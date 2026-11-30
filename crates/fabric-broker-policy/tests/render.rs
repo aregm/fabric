@@ -328,6 +328,7 @@ fn every_action_constructor_renders_in_the_theorys_argument_order() {
             },
             "System_reconcile ''a'' ''c'' [101]",
         ),
+        (Action::SystemList { account: s("a") }, "System_list ''a''"),
     ];
     for (action, expected) in cases {
         assert_eq!(

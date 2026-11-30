@@ -182,6 +182,11 @@ text \<open>
   owner is an attendee and not the organizer. ev_attendees are the other people on the event.
   ev_occurrence is set when the event is one occurrence of a recurring event, and holds its
   original start time; ev_id is then the instance id.
+
+  The owner's own attendee entry exists only on the account's primary calendar. On any other
+  calendar, for example one another person shared with the account, there is no invitation for
+  the owner to answer: ev_invitation is false there, and the entry that Google marks as the
+  calendar's own is one of ev_attendees.
 \<close>
 
 record event =
@@ -203,9 +208,10 @@ text \<open>
   whose result is disclosed. ctx_relied names the grants that an allowed or approved request
   rests on: the grants an earlier check of the same request proved to authorize it, or the
   grant the owner's approval created. It is empty for the first check of a request.
-  ctx_pending_effects are the changes the broker has handed to Google and not yet seen
-  applied. The two epochs rise with every pause and every revocation, so a proof belongs to
-  one state of both.
+  ctx_pending_effects are the changes whose request is in the state dispatching,
+  outcome_unknown or reconciling. A request in needs_owner_resolution is not a pending effect,
+  so no System_reconcile is proved for it. The two epochs rise with every pause and every
+  revocation, so a proof belongs to one state of both.
 \<close>
 
 record broker_context =
@@ -245,7 +251,8 @@ text \<open>
   whose result is released to the agent. Disclose_warning: a warning released to an agent.
   Delete_calendar, Change_sharing: account, calendar; no agent tool exists for them, and they
   are here so that the theory can say they are always blocked. System_refresh: account,
-  calendar. System_reconcile: account, calendar, event id; the broker itself asks for these.
+  calendar. System_reconcile: account, calendar, event id. System_list: account; the broker
+  lists the account's calendars. The broker itself asks for these three.
 \<close>
 
 datatype action =
@@ -263,10 +270,12 @@ datatype action =
   | Change_sharing string string
   | System_refresh string string
   | System_reconcile string string chars
+  | System_list string
 
 fun is_system :: "action \<Rightarrow> bool" where
   "is_system (System_refresh _ _) = True"
 | "is_system (System_reconcile _ _ _) = True"
+| "is_system (System_list _) = True"
 | "is_system _ = False"
 
 fun is_read :: "action \<Rightarrow> bool" where
@@ -521,6 +530,7 @@ fun system_authorized :: "broker_context \<Rightarrow> action \<Rightarrow> bool
      selected c (acct, cal) \<or> (acct, cal) \<in> set (ctx_warning_calendars c)"
 | "system_authorized c (System_reconcile acct cal ev) \<longleftrightarrow>
      (acct, cal, ev) \<in> set (ctx_pending_effects c)"
+| "system_authorized c (System_list acct) \<longleftrightarrow> acct \<in> set (ctx_connected c)"
 | "system_authorized c _ \<longleftrightarrow> False"
 
 subsection \<open>The rules\<close>

@@ -397,6 +397,7 @@ pub fn action(value: &Action) -> Result<String, PolicyError> {
             identifier(calendar)?,
             chars(event_id)
         ),
+        Action::SystemList { account } => format!("System_list {}", identifier(account)?),
     })
 }
 

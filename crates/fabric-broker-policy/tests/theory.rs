@@ -173,6 +173,7 @@ fn the_other_datatypes_are_the_theorys() {
             "Change_sharing",
             "System_refresh",
             "System_reconcile",
+            "System_list",
         ]
     );
 }

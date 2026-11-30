@@ -590,6 +590,10 @@ pub enum Action {
         calendar: String,
         event_id: String,
     },
+    /// The broker's own list of the account's calendars.
+    SystemList {
+        account: String,
+    },
 }
 
 /// Why a tool call has no broker action.
@@ -738,7 +742,9 @@ impl Action {
     #[must_use]
     pub fn needs_no_grant(&self) -> bool {
         match self {
-            Action::SystemRefresh { .. } | Action::SystemReconcile { .. } => true,
+            Action::SystemRefresh { .. }
+            | Action::SystemReconcile { .. }
+            | Action::SystemList { .. } => true,
             Action::Disclose(inner) => !inner.is_read(),
             _ => false,
         }
@@ -886,7 +892,7 @@ impl Rule {
                 "Warnings are shown only to you and are never released to an agent."
             }
             Rule::SystemAuthority => {
-                "The broker has no selected calendar or change in progress that calls for this read."
+                "The broker has no connected account, selected calendar or change in progress that calls for this read."
             }
             Rule::NoStrangers => {
                 "Someone this change reaches is not in any recipient set you approved."
