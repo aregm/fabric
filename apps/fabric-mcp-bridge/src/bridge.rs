@@ -340,6 +340,17 @@ impl Bridge {
             }
         };
         let (id, rendered, note) = match &response {
+            // An answer to a method that is not a tool (a handshake answer, or a cancel the
+            // bridge never sends) is refused as before schema version 3, when it was not an
+            // agent response at all.
+            AgentResponse::Hello { .. } | AgentResponse::Prove { .. } => {
+                self.drop_connection("broker frame refused: a handshake answer", out);
+                return;
+            }
+            AgentResponse::Cancel { .. } => {
+                self.drop_connection("broker frame refused: a cancel answer", out);
+                return;
+            }
             AgentResponse::Result { id, result, .. } => (
                 id.as_str().to_owned(),
                 render::outcome(result),

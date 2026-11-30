@@ -51,6 +51,9 @@ pub enum Wording {
     Failed,
     NeedsOwner,
     AbsenceConfirmed,
+    Completed,
+    ResolvedAsApplied,
+    ResolvedAsAbsent,
 }
 
 /// The wording class and `isError` of a state with no result.
@@ -76,8 +79,11 @@ pub const fn state_wording(state: RequestState) -> (Wording, bool) {
         S::Expired | S::Cancelled | S::Stale => (Wording::Ended, true),
         S::Undecided => (Wording::Undecided, true),
         S::TerminalFailure => (Wording::Failed, true),
-        S::NeedsOwnerResolution => (Wording::NeedsOwner, true),
+        S::NeedsOwnerResolution => (Wording::NeedsOwner, false),
         S::AbsenceConfirmed => (Wording::AbsenceConfirmed, true),
+        S::Completed => (Wording::Completed, false),
+        S::ResolvedAsApplied => (Wording::ResolvedAsApplied, false),
+        S::ResolvedAsAbsent => (Wording::ResolvedAsAbsent, true),
     }
 }
 
@@ -138,8 +144,11 @@ pub fn outcome(outcome: &ToolOutcome) -> Rendered {
             "The request failed: {}.",
             name_of!(failure_code)
         ),
-        (Wording::NeedsOwner, _) => "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar.".to_owned(),
+        (Wording::NeedsOwner, _) => "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later.".to_owned(),
         (Wording::AbsenceConfirmed, _) => "The change did not reach the calendar.".to_owned(),
+        (Wording::Completed, _) => "The request is complete.".to_owned(),
+        (Wording::ResolvedAsApplied, _) => "The owner states that the change is in the calendar.".to_owned(),
+        (Wording::ResolvedAsAbsent, _) => "The owner states that the change is not in the calendar. Nothing more will happen for this request.".to_owned(),
         // A status whose shape does not match its state cannot be read from the contract.
         _ => String::new(),
     };
@@ -356,7 +365,7 @@ mod tests {
         })
     }
 
-    // r01: each of the 23 states gives the isError and the wording class of 3.7; the second
+    // r01: each of the 26 states gives the isError and the wording class of 3.7; the second
     // block is the canonical tool_outcome.
     #[test]
     fn r01_states() {
@@ -384,7 +393,10 @@ mod tests {
             (S::TerminalFailure, Wording::Failed, true),
             (S::Reconciling, Wording::Working, false),
             (S::AbsenceConfirmed, Wording::AbsenceConfirmed, true),
-            (S::NeedsOwnerResolution, Wording::NeedsOwner, true),
+            (S::NeedsOwnerResolution, Wording::NeedsOwner, false),
+            (S::Completed, Wording::Completed, false),
+            (S::ResolvedAsApplied, Wording::ResolvedAsApplied, false),
+            (S::ResolvedAsAbsent, Wording::ResolvedAsAbsent, true),
         ];
         assert_eq!(expected.len(), RequestState::ALL.len());
         for (state, wording, is_error) in expected {
@@ -459,9 +471,14 @@ mod tests {
             }
             Wording::Failed => "The request failed: provider_rejected.",
             Wording::NeedsOwner => {
-                "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar."
+                "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later."
             }
             Wording::AbsenceConfirmed => "The change did not reach the calendar.",
+            Wording::Completed => "The request is complete.",
+            Wording::ResolvedAsApplied => "The owner states that the change is in the calendar.",
+            Wording::ResolvedAsAbsent => {
+                "The owner states that the change is not in the calendar. Nothing more will happen for this request."
+            }
         }
     }
 
