@@ -731,6 +731,7 @@ to the W04 design before the owner approves it (P2, P13).
 Names follow section 0. Where this section adds or corrects a name, A.12 lists it.
 "Rulings X-n" (for example rulings R-8), here and in sections 0, D and E, cites a ruling the lead made on
 2026-11-30 for the build of step P3. Where such a ruling departs from the first text, the text now follows it.
+"Rulings X-n" refers to section I.14, which records every such ruling under its label.
 Code is cited at main `2d41210`. Short names: ST `crates/fabric-storage/src/`, CORE
 `crates/fabric-broker-core/src/`, CC `crates/fabric-desktop-contracts/src/`, W04, PW, ADR-115, PLAN, W05, W06,
 DRAFT (the contract draft at `29cdfdf`), REV-store (the store review in `w05/review.json`), J-store (the
@@ -6094,3 +6095,97 @@ that step's pull request (the standing rule that ED12 cites).
 | W04 10.6, the broker and the trace | "opener from `KeychainKey::product()` or `TestKey`"; the trace's key is `keychain` or `test` | "opener from the Keychain key under the product's names, under the debug names with `keychain-debug`, or `TestKey`"; the trace's key is `keychain`, `keychain-debug` or `test` | P6 |
 | `apps/fabric-desktop/README.md`, the store's table in "The store" and the table in "Identifiers" | one store key item; "the names are open for the owner to confirm" | the product's names as confirmed (W04 Q2); the debug items of a scratch run; and "Fabric Calendar's Keychain items whose service ends in `.debug` come from developer runs with a scratch directory, and those whose service ends in `.test` come from tests the owner runs by hand. Both may be deleted: a scratch store then no longer opens, and an agent of a debug build must pair again. Only the services with neither ending belong to the product." | P6; the token service in P7b |
 | W05 PD12, section 4, CO10 and OQ4; the RUNBOOK | one token service | the CD-W05 session's, as W5-20 asks | GC phase 2; the RUNBOOK before the live run |
+
+### I.14 The lead's rulings for the build of step P3 (2026-11-30)
+
+These are the rulings the lead made on 2026-11-30 while step P3 was built, on points where the design was silent
+or where the build had to depart from it. Where a ruling and the design differ, the ruling wins, and the design was
+corrected in the same pull request to say what was built. The design, the storage crate's fixtures README,
+generator records and source files, and two test files of the core cite them as "ruling X-n" or "rulings X-n".
+The rows are grouped by letter.
+
+**General (G-1 to G-11).** What step P3 builds, and the form of its types, encodings and tests.
+
+| # | Ruling | Where |
+|---|---|---|
+| G-1 | Step P3 builds the store only. A new mutation, reader or type may have no caller in the core. Do not edit `crates/fabric-broker-core`, `apps/fabric-broker` or the contract crate, except the places a stage names | E.2.1 P3, A |
+| G-2 | Follow the design's text for every guard, column and stored form. Do not add a guard the design does not state, and do not leave one out. If the design is silent, take the weaker reading and say so in the report | A.4.3, A.4.4, A.4.5 |
+| G-3 | A refused guard is `StoreFault::Invariant`, as today. Every new mutation variant first checks `schema_at_least(2)` and refuses with `StoreFault::Invariant` on an older store (a store opened with `&MIGRATIONS[..1]` in tests), so it never reaches a missing table | A.4.3, A.4.5 |
+| G-4 | `OPERATION_TYPES` grows to 34 names. The store checks only that a type is in the list. It does not tie a mutation variant to an operation type, and it does not check a type against the store's version. What each commit holds and in which order (A.4.8) is the core's, in later steps, except where A.4.3 states a guard of the store | A.6, A.4.8, A.4.3 |
+| G-5 | Every enum that is stored as text in a column gets `name()`, `ALL` and `of_name()`, as `UndecidedCause` has today. The lists of invariant I27 must equal `ALL`; a unit test checks that | 0.4, A.4.7 I27 |
+| G-6 | Encodings freeze at the merge (R6). Unit tests in `rows.rs` pin, byte for byte, the stored JSON of `ObservedEvent`, of `SystemAction` in its three forms, of `EnrollmentRow` with null Options, of `ReleaseRow`, `HeldResultRow`, `ReadAttemptRow`, `SystemProofRow` or `SystemProofRecord`, `ObservationRow`, and the text of every value of every new enum. Option members are written as null (default serde), also in the new `Mutation` variants | A.2 R6, 0.5.2, A.4.3 |
+| G-7 | Derives for the new types: `Clone`, `Debug`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`, and `Copy` for fieldless enums. `Hash` only where the code needs it | 0.5.2 |
+| G-8 | `ObservedEvent`: the store gets its own copy in `rows.rs` with serde, beside the core's. The core's struct is not touched in this step (its move is step P4). The store's copy has a `Debug` that prints no attendee address, no event id and no revision (counts and lengths only), as the adapter's mirror does (`crates/fabric-google-calendar/src/calendar/mod.rs`, its `ObservedEvent`) | 0.5.2 |
+| G-9 | `SystemAction` gets `kind() -> SystemActionKind` | 0.5.2 |
+| G-10 | The five new undecided causes are named `ObservationFailed`, `ObservationTooLarge`, `ResultNotHeld`, `ResultTooLarge` and `ReleaseNotAuthorizable`, appended after `NotStated` in that order, with the stored texts of 0.4.4. `reason_of` in CORE `owner/views.rs` maps `ObservationFailed` to `UndecidedReason::ProviderUnreachable` (P2-7 is merged) and the other four as 0.4.4 says | 0.4.4 |
+| G-11 | Tests go where the pattern already is: guard tests that need only `apply` in the unit tests of `apply.rs` or `tx.rs`; tests that need a whole store in `crates/fabric-storage/tests`. New files there: `gates.rs` (one test per gate G1 to G9), and one file per stage if a stage needs it. No test touches the Keychain: the test key and a temporary directory only | A.4.3, A.8 |
+
+**The store calls and the commit check (S-1 to S-7).** The calls outside `apply`, the bound on evidence, the
+checkpoint, the readers of the dedupe, and the backup.
+
+| # | Ruling | Where |
+|---|---|---|
+| S-1 | sha256 over bytes: `crates/fabric-storage/Cargo.toml` gains `sha2 = "0.10"` (the version the contract crate uses, so no new package enters `Cargo.lock`). The store computes the digest of the content itself and refuses a `Digest` that differs. It uses the contract's `Digest` type and its text form | A.4.4 |
+| S-2 | `pub const MAX_EVIDENCE_BYTES: usize = 1_048_576` lives in the storage crate (exported from `lib.rs`). `put_evidence` refuses content past it. The core re-exports it in a later step. There is no store bound on a held payload beyond what the design states | 0.6, A.4.4, A.12 |
+| S-3 | `put_held_payload` and `put_evidence` go through `usable()` and `fail()` exactly as `apply` does. A refusal that is an `Invariant` inside a live transaction does not poison the write, as today; the commit check then refuses the commit, because the mutation that names the id has no row | A.4.4 |
+| S-4 | `Store::checkpoint` is public, as A.4.4 gives it. The store keeps a private flag that a commit sets when it applied `HeldResultPurged`, and that a checkpoint returning true clears. `Store::close` runs one checkpoint when the flag is set and ignores a busy answer. The core's own call after a purge is a later step | A.4.4, A.4.8 |
+| S-5 | `effect_evidence(&Id)` takes the effect id, as `effect_event` does. `resolution_cause(&Id)` takes the request id, as the design says | 0.5.2 |
+| S-6 | The evidence dedupe of D.6.2 needs two readers the design did not name. Both are built: `latest_found_observation_of_event(&CalendarRef, event_id: &str) -> Option<ObservationRow>`, the latest row by `observed_at_ms` (then `observation_id`) with outcome `found` for that account, calendar and event, of any request and any purpose; and `evidence_digest(&Id) -> Option<Digest>`, the stored digest of an evidence row without its content. Migration 2 gains one index for the first: `CREATE INDEX observations_event ON observations(account_id, calendar_id, event_id, observed_at_ms);` | 0.5.2, A.4.1, A.12, D.6.2 |
+| S-7 | Backup: the delete of held payloads in a copy uses a connection that does not turn on WAL. After it is closed, any `-wal`, `-shm` or `-journal` file beside the `.partial` name is removed before the rename, and on an error the `.partial` file and those files are all removed | A.7 |
+
+**Guards where section A.4.3 left a question (Q-1 to Q-8).** The answers to the questions the guards of A.4.3 and
+A.4.5 left open.
+
+| # | Ruling | Where |
+|---|---|---|
+| Q-1 | `EnrollmentPut`: `approved_at_ms` never changes once set. `key_proven_at_ms` changes only in a pending to pending move that sets or changes the key; in every other move it equals the previous row's. `removed_at_ms` is set exactly in a move to removed | A.4.3 `EnrollmentPut` |
+| Q-2 | G7 is exactly the two cases the design states. No further refusal | A.4.5 G7 |
+| Q-3 | `HeldResultStored`: when the request names a calendar, `held.account_id` must equal that calendar's account | A.4.3 `HeldResultStored` |
+| Q-4 | `ObservationRecorded`: `revision` is set exactly when the outcome is `found`. `facts` may be set only for `observe` and `found`, and `matches_approved` only for `reconcile` and `found`; either may be null there too | A.4.3 `ObservationRecorded` |
+| Q-5 | `EffectEventRecorded` for a request in `reconciling`: `evidence_id` must be `None`, and the column `evidence_id_after` is left as it is | A.4.3 `EffectEventRecorded` |
+| Q-6 | G1 and G3 may use a crate-private reader that says which table holds a grant | A.4.5, A.4.6 |
+| Q-7 | The refusal text of `GrantInserted` for an enrollment origin becomes: "a grant made by an enrollment approval is stored only by EnrollmentGrantInserted" | A.4.5 `GrantInserted` |
+| Q-8 | Migration 2 adds five columns to `effects`, not three. The rehearsal expects five NULL columns on old rows | A.4.1, A.8.2 |
+
+**Fixtures (F-1 to F-5, stage 1).** The frozen version 1 stores, their generators and their loader.
+
+| # | Ruling | Where |
+|---|---|---|
+| F-1 | Three frozen stores: `store-v1-2d41210.sql` (main before step P0), `store-v1-20eb2d8.sql` (the base of this pull request, the last main commit at store version 1) and `store-v1-20eb2d8.macos.db` (SQLCipher, the test key, made on macOS at the base). They are made by the code of those commits, in the two scratch worktrees `/Users/intel/fabric/.claude/worktrees/frozen-2d41210` and `/Users/intel/fabric/.claude/worktrees/frozen-20eb2d8`, and never by code that knows migration 2 | A.8.1 |
+| F-2 | Each generator is kept as a record that is not compiled: `tests/fixtures/write_frozen_store-2d41210.rs.txt` and `tests/fixtures/write_frozen_store-20eb2d8.rs.txt`. Each is self-contained (its own copy of the version 1 model, not `run_sequence`), because `run_sequence` gains version 2 writes in this pull request. The README in `tests/fixtures` says how each was run: check out the commit, copy the file into `crates/fabric-storage/tests`, run it as an ignored test with `FABRIC_FROZEN_STORE_DIR` set to the output directory | A.8.1 |
+| F-3 | A frozen store holds every mutation variant a version 1 store can hold (the creation row counts for `SchemaMigrated` and `StoreCreated`); every request state of contract version 2 that main's core can reach, named in the generator itself (not by iterating an enum of version 3); every `GrantEndReason` that main's core can write at that commit, so neither `agent_removed` nor `result_expired`; and, at the base only, a stored answer to `pause_agent` in its version 2 form with a command id and params the core test can repeat. The README lists what is left out and why | A.8.1, A.8.2 |
+| F-4 | `.gitattributes` gains "*.db binary" | A.8.1 |
+| F-5 | A loader for tests: load a `.sql` dump into a new store file keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere), or copy the `.macos.db`, then open with `Store::open` and the test key. One copy lives in `crates/fabric-storage/tests/common`, a second in `crates/fabric-broker-core/tests/common` (stage 7) | A.8.1, A.8.2 |
+
+**Documents (D-1 to D-6, stage 7).** Where the amendments land in ADR-115 and W04, their labels, the test ids,
+and what this design corrects.
+
+| # | Ruling | Where |
+|---|---|---|
+| D-1 | W04 3.6: the rule set replaces the replay bullet, not the `payload_version` bullet that step P0 added | A.2 |
+| D-2 | Placement: the ADR-115 "D2, the actor" amendment goes after the actor paragraph below the field table. The two D6 amendments go at the end of D6 | A.3, A.6 |
+| D-3 | Labels. A block the owner accepted on 2026-11-22 (NOV22-LEDGER) lands as "Amendment (2026-11-17, accepted by the owner 2026-11-22)", with its own date where the design gives another. The three blocks he has not seen as questions (ADR-115 D2 the actor, ADR-115 D6, W04 5.3 step 3) land as `Amendment (<its date>, approved by the owner with the merge of the pull request of migration 2)`. Apart from the label, every block lands word for word, the conditional "(40)" sentence included | A.2, A.3, A.6 |
+| D-4 | Test ids: this step's storage tests take the next free s ids of W04, and the new core test takes the next free c id. The phase 2 design calls that core test s18; W04 already has an s18, so W04 uses the new id and the phase 2 design gains a note naming it | A.8.2, E.2.1 |
+| D-5 | W04 9.2 keeps the existing s08 backup tests, one version higher, and gains rows for the new tests by name | A.8.4 |
+| D-6 | The phase 2 design is corrected where these rulings depart from it: the home of `MAX_EVIDENCE_BYTES`, sha2, the checkpoint at close, the two dedupe readers and their index, five columns, the generators as records, what a frozen store holds | 0.5.2, 0.6, A.4.1, A.4.4, A.8.1, A.12 |
+
+**After stages 2 to 6 (R-1 to R-15, ruled the night of 2026-11-30).** The rulings on what the checks of stages 2
+to 6 found.
+
+| # | Ruling | Where |
+|---|---|---|
+| R-1 | `EnrollmentPut`: `approved_at_ms` is set exactly in the move pending to approved. Every other move keeps the previous row's value. The guard refuses any other change with the text "an approval time is set exactly at the approval". Reason: a pending or removed row that carries an approval time and has no `agents` row commits today and then fails I9 at the next open, which leaves the store unable to open. A commit that an open invariant will refuse must be refused at the commit | A.4.3 `EnrollmentPut`, A.4.7 I9 |
+| R-2 | `EnrollmentPut`: a key is replaced, never taken away. A move that changes a set key to null is refused with the text "a key is replaced, never taken away". (A.4.3 lets the key change while pending; it names no move that unsets it.) | A.4.3 `EnrollmentPut` |
+| R-3 | `EnrollmentPut`: a new key needs a proof time; the store does not compare that time with the old one (the value is the core's). No code change; the design says so | A.4.3 `EnrollmentPut` |
+| R-4 | `ProverKind` gets `name()`, `ALL` and `of_name()` as the other stored enums have (G-5). The I27 unit test compares the listed prover kinds with `ProverKind::ALL`. A pin test gives each value's stored text | A.4.7 I27, 0.5.2 |
+| R-5 | The I27 list of `held_results.kind` is the two read kinds of `ReleaseKind` (`availability`, `events`). No code change; the design says so | A.4.7 I27 |
+| R-6 | Every `Mutation` variant added by migration 2 gets a byte pin in `ledger.rs`, next to `OLD_PAYLOADS`: one literal payload per variant (eleven), with every Option written as null at least once where the variant has one, and the test decodes each and encodes it again to the same bytes (the form of s18's `old_payloads_decode_and_encode_to_the_same_bytes`). Encodings freeze at the merge (R6, G-6) | A.2 R6, A.4.3 |
+| R-7 | The test gaps the second checks left open are closed where a test can reach them (the list in the working file `stages-open.md`). A guard no test can reach is named in the report, with the reason | A.4.3, A.4.4 |
+| R-8 | The guard of `ResolutionCauseRecorded` may use the reader `ReadTx::resolution_cause`: both are gated at store version 2. No code change; the design sentence "The reader is used by no guard" is corrected | 0.5.2, A.9 |
+| R-9 | The optional points of stage 2's second check (the hand-kept counts in the tests of `SessionEndReason` and `VoidReason`, and `ALL` against the variants) stay as they are: this is the pattern of `UndecidedCause` on main | 0.4.1, 0.4.2 |
+| R-10 | The four enrollment readers are not gated by version. A released build never opens a store below its own version (`Store::open` migrates first); only tests open with a shorter migration list. The design says so | 0.5.2, A.4.6 |
+| R-11 | The core test of the design ("s18") runs on the two 20eb2d8 fixtures only (the text dump everywhere, the encrypted file on macOS), because the 2d41210 fixture holds no stored `pause_agent` answer | A.8.1, A.8.2 |
+| R-12 | Rule R3 cites `EFFECT_COLUMNS` by its file and name, without a line number, in every copy (ADR-115 Open, W04 3.6, phase 2 design A.2 and A.4). This is the one departure from "word for word" of D-3, and the pull request says so | A.2 R3, A.4 |
+| R-13 | The second fitness scan stays under the id s16 (its code comment says "s16, second scan"); the "next free id" of D-4 is for new subjects | A.8.2 |
+| R-14 | Adding the line `CREATE INDEX observations_event ...` inside the SQL block of A.4.1 is allowed: the rule about code blocks forbids rewrapping or changing a line by accident, not a ruled addition | A.4.1 |
+| R-15 | These rulings are recorded in this design as section I.14, because the design, the fixtures README and two test files cite them by label and the working file that held them is not in the repository | I.14 |
