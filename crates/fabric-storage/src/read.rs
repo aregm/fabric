@@ -1050,6 +1050,17 @@ mod tests {
     use crate::mutation::Mutation;
     use crate::testing::{self, T0, TempDir, id};
 
+    /// The readers of version 1 read exactly the version 1 columns of `effects`; the columns of version 2 have
+    /// their own readers (R3).
+    #[test]
+    fn effect_columns_stay_version_1() {
+        assert_eq!(
+            EFFECT_COLUMNS,
+            "effect_id, request_id, tool, account_id, calendar_id, action_digest, provider_event_id, \
+             created_at_ms, attempts_started, first_attempt_at_ms"
+        );
+    }
+
     #[test]
     fn next_due_is_the_earliest_due_request() {
         let dir = TempDir::new();

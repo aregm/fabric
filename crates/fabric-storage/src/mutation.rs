@@ -275,10 +275,13 @@ pub enum SessionEndReason {
     AppQuit,
     /// The broker restarted while the session was live.
     BrokerRestart,
+    /// The owner removed the agent.
+    AgentRemoved,
 }
 
 impl SessionEndReason {
-    /// Disconnected | Replaced -> SessionDisconnected; IdleTimeout -> SessionIdleTimeout; AppQuit; BrokerRestart.
+    /// Disconnected | Replaced -> SessionDisconnected; IdleTimeout -> SessionIdleTimeout; AppQuit; BrokerRestart;
+    /// AgentRemoved.
     #[must_use]
     pub fn grant_end_reason(self) -> fabric_desktop_contracts::owner::GrantEndReason {
         use fabric_desktop_contracts::owner::GrantEndReason;
@@ -289,6 +292,7 @@ impl SessionEndReason {
             SessionEndReason::IdleTimeout => GrantEndReason::SessionIdleTimeout,
             SessionEndReason::AppQuit => GrantEndReason::AppQuit,
             SessionEndReason::BrokerRestart => GrantEndReason::BrokerRestart,
+            SessionEndReason::AgentRemoved => GrantEndReason::AgentRemoved,
         }
     }
 }
@@ -307,4 +311,124 @@ pub enum VoidReason {
     GrantInvalid,
     /// Its agent was paused.
     AgentPaused,
+    /// Its agent was removed.
+    AgentRemoved,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_desktop_contracts::owner::GrantEndReason;
+
+    /// Every reason a session ends keeps its stored text and the grant end reason it gives.
+    #[test]
+    fn every_session_end_reason_has_its_stored_text() {
+        let table = [
+            (
+                SessionEndReason::Disconnected,
+                "disconnected",
+                GrantEndReason::SessionDisconnected,
+            ),
+            (
+                SessionEndReason::Replaced,
+                "replaced",
+                GrantEndReason::SessionDisconnected,
+            ),
+            (
+                SessionEndReason::IdleTimeout,
+                "idle_timeout",
+                GrantEndReason::SessionIdleTimeout,
+            ),
+            (
+                SessionEndReason::AppQuit,
+                "app_quit",
+                GrantEndReason::AppQuit,
+            ),
+            (
+                SessionEndReason::BrokerRestart,
+                "broker_restart",
+                GrantEndReason::BrokerRestart,
+            ),
+            (
+                SessionEndReason::AgentRemoved,
+                "agent_removed",
+                GrantEndReason::AgentRemoved,
+            ),
+        ];
+        for (reason, text, grant) in table {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(
+                serde_json::from_value::<SessionEndReason>(serde_json::json!(text)).unwrap(),
+                reason
+            );
+            assert_eq!(reason.grant_end_reason(), grant);
+        }
+        let mut seen: Vec<usize> = table
+            .iter()
+            .map(|(r, _, _)| session_end_index(*r))
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, (0..SESSION_END_REASONS).collect::<Vec<_>>());
+    }
+
+    /// Every reason an authorization is voided keeps its stored text.
+    #[test]
+    fn every_void_reason_has_its_stored_text() {
+        let table = [
+            (VoidReason::Expired, "expired"),
+            (VoidReason::BrokerRestart, "broker_restart"),
+            (VoidReason::FenceChanged, "fence_changed"),
+            (VoidReason::GrantInvalid, "grant_invalid"),
+            (VoidReason::AgentPaused, "agent_paused"),
+            (VoidReason::AgentRemoved, "agent_removed"),
+        ];
+        for (reason, text) in table {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::json!(text)
+            );
+            assert_eq!(
+                serde_json::from_value::<VoidReason>(serde_json::json!(text)).unwrap(),
+                reason
+            );
+        }
+        let mut seen: Vec<usize> = table.iter().map(|(r, _)| void_index(*r)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, (0..VOID_REASONS).collect::<Vec<_>>());
+    }
+
+    /// The number of session end reasons; `session_end_index` must give each a place below it.
+    const SESSION_END_REASONS: usize = 6;
+
+    /// An exhaustive match, so a new reason does not compile until its test has a row.
+    fn session_end_index(reason: SessionEndReason) -> usize {
+        match reason {
+            SessionEndReason::Disconnected => 0,
+            SessionEndReason::Replaced => 1,
+            SessionEndReason::IdleTimeout => 2,
+            SessionEndReason::AppQuit => 3,
+            SessionEndReason::BrokerRestart => 4,
+            SessionEndReason::AgentRemoved => 5,
+        }
+    }
+
+    /// The number of void reasons; `void_index` must give each a place below it.
+    const VOID_REASONS: usize = 6;
+
+    /// An exhaustive match, so a new reason does not compile until its test has a row.
+    fn void_index(reason: VoidReason) -> usize {
+        match reason {
+            VoidReason::Expired => 0,
+            VoidReason::BrokerRestart => 1,
+            VoidReason::FenceChanged => 2,
+            VoidReason::GrantInvalid => 3,
+            VoidReason::AgentPaused => 4,
+            VoidReason::AgentRemoved => 5,
+        }
+    }
 }

@@ -208,7 +208,12 @@ pub(crate) const fn reason_of(cause: UndecidedCause) -> Option<UndecidedReason> 
         | UndecidedCause::NoRuling
         | UndecidedCause::NoGrant
         | UndecidedCause::ReproofsSpent
-        | UndecidedCause::JobRefused => Some(UndecidedReason::Failed),
+        | UndecidedCause::JobRefused
+        | UndecidedCause::ObservationTooLarge
+        | UndecidedCause::ResultNotHeld
+        | UndecidedCause::ResultTooLarge
+        | UndecidedCause::ReleaseNotAuthorizable => Some(UndecidedReason::Failed),
+        UndecidedCause::ObservationFailed => Some(UndecidedReason::ProviderUnreachable),
         UndecidedCause::NoProvider
         | UndecidedCause::AgentPaused
         | UndecidedCause::ReadTool
@@ -260,6 +265,11 @@ mod tests {
             (C::ReadTool, None),
             (C::NoScope, None),
             (C::NotStated, None),
+            (C::ObservationFailed, Some(R::ProviderUnreachable)),
+            (C::ObservationTooLarge, Some(R::Failed)),
+            (C::ResultNotHeld, Some(R::Failed)),
+            (C::ResultTooLarge, Some(R::Failed)),
+            (C::ReleaseNotAuthorizable, Some(R::Failed)),
         ];
         assert_eq!(table.len(), C::ALL.len());
         for cause in C::ALL {
