@@ -505,6 +505,16 @@ lemma the_outcome_of_a_change_is_released_to_its_agent:
      (Disclose (Create_event ''acct-1'' ''team'')) = Block"
   by (simp_all add: broker_simps example_defs)
 
+text \<open>
+  For a read, while its result is held, the release of the result has the outcome of the read
+  itself. So a permit of the read is a permit of its release.
+\<close>
+
+lemma a_read_permit_is_its_release:
+  assumes "is_read a" and "ctx_result_held c"
+  shows "outcome c (Disclose a) = outcome c a"
+  using assms by (cases a) (simp_all add: outcome_def block_rules_def approval_rules_def holds_def)
+
 subsection \<open>The broker's own reads (plan sections 8 and 11)\<close>
 
 definition system :: broker_context where
@@ -527,6 +537,33 @@ lemma the_brokers_own_reads:
   "first_failing base (System_refresh ''acct-1'' ''primary'') = Some Actor"
   "first_failing system (Create_event ''acct-1'' ''team'') = Some Actor"
   by (simp_all add: broker_simps example_defs system_def first_failing_def)
+
+text \<open>
+  A list of an account's calendars names no calendar, so it needs only a connected account;
+  pausing the agent does not stop it either. An agent cannot ask for it.
+\<close>
+
+lemma the_brokers_list_of_an_accounts_calendars:
+  "outcome system (System_list ''acct-1'') = Permit"
+  "first_failing system (System_list ''acct-2'') = Some System_authority"
+  "first_failing base (System_list ''acct-1'') = Some Actor"
+  by (simp_all add: broker_simps example_defs system_def first_failing_def)
+
+text \<open>
+  The same for every context. The broker's list is permitted exactly when the account is
+  connected, as long as no grant is relied on; an agent's is always blocked.
+\<close>
+
+lemma the_brokers_list_needs_a_connected_account:
+  assumes "ctx_actor c = System" and "ctx_relied c = []"
+  shows "outcome c (System_list acct) =
+           (if acct \<in> set (ctx_connected c) then Permit else Block)"
+  using assms by (simp add: outcome_def block_rules_def approval_rules_def holds_def)
+
+lemma an_agent_cannot_list_an_accounts_calendars:
+  assumes "ctx_actor c \<noteq> System"
+  shows "outcome c (System_list acct) = Block"
+  using assms by (simp add: agents_cannot_run_system_actions)
 
 subsection \<open>What a lasting approval is worth (contract README, section 10)\<close>
 

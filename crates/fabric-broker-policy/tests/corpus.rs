@@ -1273,6 +1273,30 @@ fn cases() -> Vec<Case> {
         None,
         Some(Rule::Actor),
     );
+    let list = |account: &str| Action::SystemList {
+        account: s(account),
+    };
+    add(
+        "the_brokers_list_of_an_accounts_calendars (1)",
+        system(),
+        list("acct-1"),
+        Some(Permit),
+        None,
+    );
+    add(
+        "the_brokers_list_of_an_accounts_calendars (2)",
+        system(),
+        list("acct-2"),
+        None,
+        Some(Rule::SystemAuthority),
+    );
+    add(
+        "the_brokers_list_of_an_accounts_calendars (3)",
+        base(),
+        list("acct-1"),
+        None,
+        Some(Rule::Actor),
+    );
 
     // What a lasting approval is worth (contract README, section 10).
     let asking = || Profile {
@@ -1763,6 +1787,7 @@ fn cases() -> Vec<Case> {
             vec![],
         ),
         ("the_brokers_own_reads (1)", vec![]),
+        ("the_brokers_list_of_an_accounts_calendars (1)", vec![]),
     ] {
         let case = cases
             .iter_mut()

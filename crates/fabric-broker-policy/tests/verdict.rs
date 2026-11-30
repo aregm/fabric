@@ -254,6 +254,9 @@ fn a_permit_that_needs_no_grant_may_rest_on_none() {
         calendar: s("team"),
         event_id: s("e"),
     };
+    let list = Action::SystemList {
+        account: s("acct-1"),
+    };
     let no_grants = Context {
         grants: Vec::new(),
         ..common::context()
@@ -261,6 +264,7 @@ fn a_permit_that_needs_no_grant_may_rest_on_none() {
     for (action, needs_none) in [
         (refresh, true),
         (reconcile, true),
+        (list, true),
         (create.clone().disclosed(), true),
         (common::action().disclosed(), true),
         (read.clone().disclosed().disclosed(), true),
