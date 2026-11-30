@@ -8,6 +8,7 @@ against these files because they were written by released code, not by the code 
 | File | What it is |
 |---|---|
 | `schema-v1.sql` | The normalized schema of store version 1 (migration 1), read by test s09. Its header says how it was made |
+| `schema-v2.sql` | The normalized schema of store version 2 (migrations 1 and 2), read by test s09. It was written in step P3 by a copy, in Python, of the `normalize` and `schema_dump` of `tests/migration.rs`, which gives `schema-v1.sql` byte for byte. `migration_1_matches_the_frozen_schema` compares it with migrations 1 and 2 on an empty database and with a store made by `Store::open`; `the_frozen_schema_reads_the_same_from_a_crlf_checkout` reads it from a CRLF checkout. Its header says how it was made |
 | `store-v1-2d41210.sql` | A frozen version 1 store written by main at `2d41210`, before step P0, as a text dump |
 | `store-v1-20eb2d8.sql` | A frozen version 1 store written by main at `20eb2d8`, the base of the step P3 pull request and the last main commit at store version 1, as a text dump |
 | `store-v1-20eb2d8.macos.db` | The same store as `store-v1-20eb2d8.sql`, as the SQLCipher file itself, keyed with `TEST_KEY` on macOS |
@@ -16,9 +17,11 @@ against these files because they were written by released code, not by the code 
 
 `tests/common` loads a fixture (`open_frozen`): a `.sql` dump goes into a new database file keyed
 with the test key (SQLCipher on macOS, plain SQLite elsewhere) in one transaction, and a `.macos.db`
-file is copied as it is; then `Store::open` opens it with `TestKey`. `tests/frozen.rs` opens each
-fixture at store version 1 and checks `verify_chain` and `verify_replay`; the `.macos.db` test runs
-on macOS only.
+file is copied as it is (`load_frozen`); then `Store::open_with_migrations` opens it with `TestKey`
+and the migration list the test gives. `tests/frozen.rs` gives migration 1 alone
+(`&MIGRATIONS[..1]`), so each fixture opens at store version 1 although `SCHEMA_VERSION` is 2, and
+checks `verify_chain` and `verify_replay`; the `.macos.db` test runs on macOS only. The rehearsal
+in `tests/migration.rs` loads a fixture and opens it with `Store::open`, which migrates it.
 
 ## The text dump
 
@@ -105,7 +108,8 @@ At `20eb2d8` the two moves to `undecided` carry their causes (`check_not_decided
 
 ### The answered pause_agent (20eb2d8 only)
 
-The core test of A.8.2 (s18 in the design, TEST-17) repeats this command on the migrated store and
+The core test of A.8.2 (s18 in the phase 2 design, c40 in the W04 design, TEST-17;
+`crates/fabric-broker-core/tests/migrated.rs`) repeats this command on the migrated store and
 expects the stored answer with the members of contract version 3 added.
 
 | | |

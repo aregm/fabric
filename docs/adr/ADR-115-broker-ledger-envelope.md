@@ -28,6 +28,13 @@ The broker is one process on one Mac, with one writer and one encrypted SQLCiphe
 - At commit, a transaction that applied at least one mutation appends exactly one ledger row. The ledger head in `meta` is updated in the same transaction.
 - The projection is the fold of the mutations. `verify_replay` rebuilds an in-memory database from the ledger and compares every projection table.
 - The `ledger` table is append-only. SQL triggers refuse an update or a delete.
+- Amendment (2026-11-17, accepted by the owner 2026-11-22). Two tables hold content that is neither projection nor
+  ledger: `held_result_payloads` (a read result held for its release) and `observation_evidence` (an event as the
+  provider returned it, and its before-image). They are named in `NOT_PROJECTION` with `meta`, `ledger` and `audit`;
+  replay neither builds nor compares them. A row of either is written only by `WriteTx::put_held_payload` or
+  `WriteTx::put_evidence`, in the same transaction as the mutation that names its id, and the commit fails if a mutation
+  names an id whose row is missing. A held payload is deleted only by the apply of `HeldResultPurged` and in each backup
+  copy. A reader checks the stored digest and reads a missing or mismatched row as absent.
 
 ### D2. The envelope fields
 
@@ -47,6 +54,10 @@ The broker is one process on one Mac, with one writer and one encrypted SQLCiphe
 
 The actor names who caused the row. `owner` is a command from the owner channel. `agent` is a call from an agent; in `CD-W04` only the test agent and the debug-only synthetic agent exist, and `CD-W06` brings the real agent channel. `broker` is everything the broker does on its own: start-up, recovery, timers, the proof pipeline, migrations and quit.
 
+Amendment (2026-11-17, approved by the owner with the merge of the pull request of migration 2). An `agent.prove_key`
+row names as its actor the enrollment id whose key the connection proved; while the enrollment is pending the id is
+claimed, not approved.
+
 Idempotency keys are used in three places only:
 
 - `owner_command` with the command id, on a command's transaction or on its refusal transaction. Only one of the two ever commits for one id.
@@ -56,6 +67,14 @@ Idempotency keys are used in three places only:
 Every other transaction carries none. A clash on the unique key is therefore a fault, never a normal repeat.
 
 The operation types are fixed: `store.created`, `schema.migrated`, `broker.started`, `broker.quit`, `broker.seed`, `owner.decide_request`, `owner.pause_agent`, `owner.revoke_grant`, `owner.save_profile`, `owner.save_preferences`, `owner.save_group`, `owner.disconnect_google`, `owner.refused`, `agent.connect`, `agent.disconnect`, `agent.call`, `timer.session_idle`, `request.advance`, `request.proof`, `request.authorize`, `request.dispatch`, `request.attempt`. A new store writes one `schema.migrated` row that also carries the store's creation; no separate `store.created` row is written today, but the type stays in the list.
+
+Amendment (2026-11-17, accepted by the owner 2026-11-22). Store schema version 2 adds `owner.add_agent`,
+`owner.approve_agent`, `owner.remove_agent`, `owner.select_calendars`, `owner.resolve_outcome`, `agent.prove_key`,
+`request.read`, `request.release`, `request.reconcile`, `system.proof`, `provider.observation` and `timer.result_purge`
+(34 types). Store schema version 3 adds `owner.connect_google`, `provider.connect`, `provider.calendars`,
+`provider.auth_lost` and `provider.revoke` (39 types), and `owner.refresh_calendars` if the contract adds that command
+(40). A type is written only by a build whose store version includes it; an older build refuses the newer store before
+it reads the ledger.
 
 ### D3. The hash rule
 
@@ -106,6 +125,15 @@ The `audit` table holds access records, not state changes: an owner's full-detai
 
 One logical request is one `requests` row and many ledger rows that share `correlation_id`, the request id. This is ADR-107 D1's split, and plan §11's.
 
+Amendment (2026-11-17, approved by the owner with the merge of the pull request of migration 2). Two more kinds:
+`handshake_failed`, one row per cause and known id per one-minute window, written as `agent_busy` is;
+`provider_mismatch`, one row in the commit of the attempt it concerns.
+
+Amendment (2026-11-18, approved by the owner with the merge of the pull request of migration 2). One more kind:
+`provider_differs`, one row in the commit of the attempt it concerns, when Google applied a change and returned content
+that differs from the approval; it names the request and the fixed labels of the members that differed, and holds no
+content.
+
 ### D7. ADR-107 fields left out, and why
 
 | Left out | Why |
@@ -115,7 +143,10 @@ One logical request is one `requests` row and many ledger rows that share `corre
 | Hybrid logical clock | One writer orders the rows by `seq`. `committed_at_ms` records time. |
 | `signature` (COSE_Sign1) | No gain on one device (D4). |
 | BLAKE3, UUIDv7, deterministic CBOR | None is in the tree for this crate. SHA-256 and canonical JSON are already in the contract crate. CBOR would link `fabric-policy` (`RD-9`). |
-| `payload_blob_id` | The broker stores no blobs. |
+| `payload_blob_id` | The ledger names no blob. Since store schema version 2 the store keeps two kinds of content outside the ledger, in the same encrypted file (D1 amendment): held read results, deleted at release, after 24 hours, at the account's disconnect or at the agent's removal; and evidence (the event as the provider returned it to an observation or to a change that differed), kept for good. Each is named in the ledger by a random id, never by a digest of its content, because a digest of low-entropy content would outlive the purge and let a key holder test a guess. |
+
+Amendment (2026-11-18, accepted by the owner 2026-11-22). Equal evidence of one event at one revision is kept once, and
+one evidence row may be named by observations of several requests.
 
 These are deferred to ADR-107's stage S1, not rejected. If the broker's ledger ever has to travel between devices, it needs a new envelope version, not this one extended in place. ADR-107 promises that an S1 device replays an S0 log unchanged; this ledger does not make that promise.
 
@@ -143,7 +174,63 @@ No store with real data exists yet. The only stores are test stores in temporary
 - `RD-14`'s first question for Fabric as a whole: whether Fabric keeps an operation log beyond the broker, now that the vault is PIM's. The roadmap decides it after `CD-G2a`, on evidence from this ledger.
 - Whether to anchor the ledger head outside the file, to detect a whole-file rollback.
 - Whether `CD-W06` adds a request signature by the agent's bridge (the first option above). Answered by the owner on 2026-11-17: no request signature in version 1; the key is checked once per connection (plan §15.2, `NOV17-SIGN`).
-- Replay is not version-aware. `verify_replay` applies this build's apply code to every earlier row, so a migration that changes a table the apply code writes (a renamed or retyped column, a changed constraint) would replay the rows before it wrongly. Until replay chooses its apply and decode rules by the replay database's schema version, and verification accepts every known payload version, migrations may only add tables, nullable or defaulted columns and indexes. This must be settled before `CD-W05`'s migration 2.
+
+**Migrations without version-aware replay (amendment, 2026-11-17, accepted by the owner 2026-11-22).** Replay applies
+this build's apply code to every ledger row, and runs each migration's SQL at its `SchemaMigrated` row, so a row
+committed before migration N is applied while the replay database's `user_version` is below N. Until replay chooses its
+apply and decode rules by version, every migration and every change to replay code keeps these rules.
+
+- **R1 Only add.** A migration only creates tables, adds nullable or constant-defaulted columns
+  (`ALTER TABLE ... ADD COLUMN`), and creates indexes and triggers on its own tables. It never drops, renames or
+  retypes a column, changes a constraint, backfills other than by a constant default, or changes a seed of an
+  earlier migration. Released migration SQL is frozen; its number is taken when it merges to main and is never
+  reused.
+- **R2 New tables, new variants.** A new table is written only by mutation variants added with it, and, for a
+  table outside the projection, by the store calls R9 names. An existing variant's apply writes the same tables
+  and columns as before and never refuses a row it accepted before. It may read or write a table of migration N,
+  or refuse more, only on a branch taken when the database's `user_version` is at least N; a row committed before
+  N is applied below N and cannot take the branch. Each branch is named here with its test (the replay of the
+  frozen stores of version N-1 and a unit test of the branch at version N). For migration 2: `ReadTx::grant` and
+  `ReadTx::grant_agent` also look in `enrollment_grants` (G1, G2); `GrantEnded` ends a row of `enrollment_grants`
+  (G3); `GrantInserted`, `SessionStarted` and `RequestInserted` refuse an agent whose enrollment is not approved,
+  and `GrantInserted` a grant id that `enrollment_grants` holds (G4, G5, G8); `AgentPut` accepts a new row for an
+  id that has an enrollment only while that enrollment is pending with a key, and refuses an update once it is
+  removed (G7); `EffectReserved` refuses a tool that changes no calendar (G9). A reader that no guard uses may read
+  a later table behind the same gate (G6: `live_grants`, `grants_of_agent`). Migration 3 names none.
+- **R3 Readers of guards.** No reader used by a guard during replay names a column of a later migration.
+  `EFFECT_COLUMNS` (`crates/fabric-storage/src/read.rs`), read by the guard of `DispatchIntent`, keeps the
+  ten columns of version 1; later columns of `effects` are read by queries of their own.
+- **R4 Constraints of new tables.** A new table carries no CHECK that lists values or fixes a text format; apply
+  guards and one open invariant check those. Structural CHECKs (paired NULL columns, `revision >= 1`, `number >=
+  1`) and UNIQUE indexes stay. A projection table never has a foreign key to a table outside the projection.
+- **R5 Invariants by version.** Each open invariant states the schema version it starts at (`since`) and, when a
+  later version replaces it, the last version it applies to (`until`). The check at open skips an invariant
+  outside the store's version.
+- **R6 Stored shapes only widen.** A stored JSON shape (a row type, a contract type kept in a `record` column or
+  in a ledger payload, a `Mutation` variant) gains only optional members, left out when absent and defaulted when
+  read. An enum gains only values. A new `Mutation` variant ships with the migration that creates what it
+  writes; no code that writes one merges before it. A new optional member and a new value of a stored enum that
+  need no new table or column ship no later than the first code that writes them, with the record R7 asks.
+- **R7 Contract code is replay code.** The contract crate's encoders of stored types, and the contract functions
+  that apply calls (`RequestState::is_terminal`, `RequestState::can_transition_to`, the decoders), may only widen
+  from one schema version to the next. A change that is not a widening records why no committed row is affected.
+  A test in the contract crate pins every version 2 fixture of a stored type byte for byte.
+- **R8 Values come from the core.** Ids, times and every other new value are made in the core and carried in the
+  mutation, never made while applying. An apply guard never compares a value with a constant that may change (a
+  lifetime, a size, a count); the core checks those.
+- **R9 Content outside the ledger.** Content kept outside the ledger and the projection lives in tables named in
+  `NOT_PROJECTION`, written by named store calls in the same SQLite transaction as the mutation that names it.
+  The ledger names such content by a random id, never by a digest of the content.
+- **R10 Operation types.** A new operation type is added by a dated amendment of D2 and ships in the pull request
+  of the migration that lets it be written. `payload_version` stays 1.
+- **R11 What a migration's pull request carries.** The raised `SCHEMA_VERSION`, the frozen `schema-vN.sql`, a
+  frozen store of version N-1 written by the code of version N-1, the rehearsal on it, and every list that names
+  tables: `PROJECTION_TABLES` (fitness and replay tests), `replay_differs`, `NOT_PROJECTION`, the replay model.
+
+Version-aware replay is not built now. It is needed before the first migration that cannot keep R1 to R9. It
+takes: apply rules and guard readers chosen by the replay database's `user_version`; one decode type per
+`payload_version`, with `verify_chain` accepting every known version; and a rehearsal migration that alters a
+projection table.
 
 ## Action Items
 
