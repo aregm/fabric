@@ -176,6 +176,72 @@ pub fn opener(data_dir: PathBuf) -> Opener {
     })
 }
 
+/// The path of a frozen store in the storage crate's `tests/fixtures` (design A.8.1).
+#[must_use]
+pub fn frozen_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fabric-storage/tests/fixtures")
+        .join(name)
+}
+
+/// Keys `connection` with the test key (macOS only; the statement form of design 3.1).
+#[cfg(target_os = "macos")]
+fn key_with_test_key(connection: &rusqlite::Connection) {
+    let hex: String = TEST_KEY.iter().map(|b| format!("{b:02x}")).collect();
+    connection
+        .execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+        .expect("key the connection");
+}
+
+/// Elsewhere the test store is plain SQLite and takes no key.
+#[cfg(not(target_os = "macos"))]
+fn key_with_test_key(_connection: &rusqlite::Connection) {}
+
+/// Creates `data_dir` (mode 0700 on Unix) and in it the store's database file (mode 0600 on
+/// Unix), as the store does.
+fn private_database(data_dir: &Path) -> PathBuf {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(data_dir).expect("create the data directory");
+    let database = data_dir.join(DATABASE_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&database).expect("create the database file");
+    database
+}
+
+/// Loads the frozen store `name` into `data_dir` as the store's database: a `.sql` dump goes
+/// into a new database keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere) in
+/// one transaction; a `.macos.db` file is copied as it is. The loader of the storage crate's
+/// `tests/common`, copied (rulings F-5).
+pub fn load_frozen(data_dir: &Path, name: &str) {
+    let file = frozen_fixture(name);
+    let database = private_database(data_dir);
+    if name.ends_with(".sql") {
+        let dump = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        let connection = rusqlite::Connection::open(&database).expect("open the new database");
+        key_with_test_key(&connection);
+        connection
+            .execute_batch(&format!("BEGIN;\n{dump}\nCOMMIT;"))
+            .expect("load the dump");
+        connection.close().expect("close the loaded database");
+    } else {
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        std::fs::write(&database, bytes).expect("copy the frozen database");
+    }
+}
+
 /// A connected account whose calendars are all selected.
 #[must_use]
 pub fn account(account_id: &str, calendars: &[&str]) -> Account {
@@ -566,6 +632,32 @@ impl Harness {
         };
         let _ = h.start();
         h
+    }
+
+    /// A new data directory holding the frozen store `fixture` (written by an earlier main, see
+    /// `frozen_fixture`) and a broker started on it at `now`, which must be past the fixture's
+    /// last commit. The start migrates the store and recovers its unfinished run. Returns the
+    /// start's output; nothing is seeded.
+    #[must_use]
+    pub fn on_frozen(
+        label: &str,
+        attachments: Attachments,
+        fixture: &str,
+        now: u64,
+    ) -> (Harness, Output) {
+        let tmp = TempDir::new(label);
+        let data_dir = tmp.path().join("data");
+        load_frozen(&data_dir, fixture);
+        let mut h = Harness {
+            tmp,
+            data_dir,
+            attachments,
+            broker: None,
+            now,
+            counter: 0,
+        };
+        let output = h.start();
+        (h, output)
     }
 
     /// The broker's settings: `Limits::CD_G0` and `RetryPolicy::PLAN`.
