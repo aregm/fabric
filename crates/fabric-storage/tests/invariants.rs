@@ -342,6 +342,14 @@ fn i16_a_release_of_another_agent_fails_the_open() {
         released("request-1", "effect", "[]")
     );
     assert_eq!(world_after(&sql), Some("release of another agent"));
+    // The release's own request is of agent-2; its subject and its agent are agent-1's.
+    let sql = format!(
+        "{} UPDATE releases SET request_id = 'request-2'; \
+         UPDATE requests SET state = 'completed', terminal = 1 WHERE request_id = 'request-2'; \
+         UPDATE requests SET state = 'received', terminal = 0 WHERE request_id = 'request-1';",
+        released("request-1", "effect", "[]")
+    );
+    assert_eq!(world_after(&sql), Some("release of another agent"));
 }
 
 #[test]

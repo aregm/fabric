@@ -1982,6 +1982,13 @@ mod tests {
             approved_at_ms: Some(T0 + 3),
             ..proved.clone()
         };
+        // A removed enrollment stays in the list.
+        let gone = EnrollmentRow {
+            revision: 2,
+            state: crate::rows::EnrollmentState::Removed,
+            removed_at_ms: Some(T0 + 4),
+            ..early.clone()
+        };
         let mut agent = testing::agent("agent-9", 1);
         agent.enrolled_at_ms = T0 + 3;
         let put = |row: &EnrollmentRow| Mutation::EnrollmentPut {
@@ -1999,10 +2006,12 @@ mod tests {
                     agent: agent.clone(),
                 },
                 put(&approved),
+                put(&gone),
             ],
         )
         .unwrap();
         let views = store.read(|r| r.agent_views()).unwrap();
+        assert_eq!(views[0].enrollment.as_ref(), Some(&gone));
         let order: Vec<(&str, bool, bool)> = views
             .iter()
             .map(|view| {

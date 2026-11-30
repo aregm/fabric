@@ -22,6 +22,28 @@ pub enum ProverKind {
     Synthetic,
 }
 
+impl ProverKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [ProverKind; 2] = [ProverKind::Isabelle, ProverKind::Synthetic];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProverKind::Isabelle => "isabelle",
+            ProverKind::Synthetic => "synthetic",
+        }
+    }
+
+    /// The kind a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ProverKind> {
+        ProverKind::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
 /// The broker's cause of a move to `undecided`, stored on that move (`Mutation::RequestMoved`).
 ///
 /// Its texts are stored in the ledger, so a text, once released, is never renamed or reused. The
@@ -1301,6 +1323,20 @@ mod tests {
             &ListProblem::ALL,
             ListProblem::name,
             ListProblem::of_name,
+        );
+    }
+
+    /// Ruling R-4: the texts `proof_reports.prover_kind` and `system_proofs.prover_kind` hold.
+    #[test]
+    fn every_prover_kind_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ProverKind::Isabelle, "isabelle"),
+                (ProverKind::Synthetic, "synthetic"),
+            ],
+            &ProverKind::ALL,
+            ProverKind::name,
+            ProverKind::of_name,
         );
     }
 

@@ -1552,11 +1552,19 @@ fn enrollment_moves(
             "an enrollment's name, client, destination and added time never change",
         ));
     }
-    if old.approved_at_ms.is_some() && new.approved_at_ms != old.approved_at_ms {
-        return Err(invariant("an enrollment's approval time never changes"));
+    // R-1: the approval time is set in the move pending to approved and kept by every other
+    // move. A pending row has none (a new row starts without it and no other move sets it), so
+    // this also keeps a set approval time unchanged.
+    let approval = old.state == EnrollmentState::Pending && new.state == EnrollmentState::Approved;
+    if !approval && new.approved_at_ms != old.approved_at_ms {
+        return Err(invariant("an approval time is set exactly at the approval"));
     }
     if new.removed_at_ms.is_some() != (new.state == EnrollmentState::Removed) {
         return Err(invariant("a removal time is set exactly at the removal"));
+    }
+    // R-2: a key is replaced while pending, never taken away.
+    if old.public_key.is_some() && new.public_key.is_none() {
+        return Err(invariant("a key is replaced, never taken away"));
     }
     let same_key = new.public_key == old.public_key;
     let new_key =
@@ -2445,6 +2453,20 @@ mod tests {
             apply(&mut store, vec![put(&next)]),
             Err("an enrollment's name, client, destination and added time never change")
         );
+        let mut next = proved(&added, 'a');
+        next.registered_name = fabric_desktop_contracts::scalar::Label::new("Renamed").unwrap();
+        assert_eq!(
+            apply(&mut store, vec![put(&next)]),
+            Err("an enrollment's name, client, destination and added time never change")
+        );
+        let mut next = proved(&added, 'a');
+        next.destination =
+            testing::from(serde_json::json!({ "kind": "cloud", "processor": "Other" }));
+        assert_ne!(next.destination, added.destination);
+        assert_eq!(
+            apply(&mut store, vec![put(&next)]),
+            Err("an enrollment's name, client, destination and added time never change")
+        );
         apply(&mut store, vec![put(&proved(&added, 'a'))]).unwrap();
         store.verify_replay().unwrap();
     }
@@ -2472,6 +2494,27 @@ mod tests {
             ),
             (
                 approved(&added),
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                EnrollmentRow {
+                    key_proven_at_ms: Some(T0 + 1),
+                    ..added.clone()
+                },
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                EnrollmentRow {
+                    approved_at_ms: Some(T0 + 2),
+                    ..added.clone()
+                },
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                EnrollmentRow {
+                    removed_at_ms: Some(T0 + 3),
+                    ..added.clone()
+                },
                 "an enrollment starts pending at revision 1 with no key",
             ),
             (
@@ -2532,6 +2575,15 @@ mod tests {
             apply(&mut store, vec![put(&no_time)]),
             Err("a removal time is set exactly at the removal")
         );
+        let early_time = EnrollmentRow {
+            revision: other.revision + 1,
+            removed_at_ms: Some(T0 + 3),
+            ..other.clone()
+        };
+        assert_eq!(
+            apply(&mut store, vec![put(&early_time)]),
+            Err("a removal time is set exactly at the removal")
+        );
         let gone = removed(&other);
         apply(&mut store, vec![put(&gone)]).unwrap();
         let back = EnrollmentRow {
@@ -2577,7 +2629,7 @@ mod tests {
         moved_time.approved_at_ms = Some(T0 + 7);
         assert_eq!(
             apply(&mut store, vec![put(&moved_time)]),
-            Err("an enrollment's approval time never changes")
+            Err("an approval time is set exactly at the approval")
         );
         let mut new_key = removed(&approval);
         new_key.public_key = Some(key('b'));
@@ -2595,6 +2647,98 @@ mod tests {
             Err("an agent key belongs to one enrollment")
         );
         apply(&mut store, vec![put(&proved(&late, 'c'))]).unwrap();
+        store.verify_replay().unwrap();
+    }
+
+    /// R-1: the approval time is set in the move pending to approved and kept by every other move.
+    #[test]
+    fn an_approval_time_is_set_exactly_at_the_approval() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let added = pending("agent-9");
+        let with_key = proved(&added, 'a');
+        apply(&mut store, vec![put(&added), put(&with_key)]).unwrap();
+        let early = EnrollmentRow {
+            revision: with_key.revision + 1,
+            approved_at_ms: Some(T0 + 2),
+            ..with_key.clone()
+        };
+        assert_eq!(
+            apply(&mut store, vec![put(&early)]),
+            Err("an approval time is set exactly at the approval")
+        );
+        let mut removed_early = removed(&with_key);
+        removed_early.approved_at_ms = Some(T0 + 2);
+        assert_eq!(
+            apply(&mut store, vec![put(&removed_early)]),
+            Err("an approval time is set exactly at the approval")
+        );
+        let approval = approved(&with_key);
+        apply(
+            &mut store,
+            vec![
+                Mutation::AgentPut {
+                    agent: testing::agent("agent-9", 1),
+                },
+                put(&approval),
+            ],
+        )
+        .unwrap();
+        for time in [Some(T0 + 7), None] {
+            let mut moved = removed(&approval);
+            moved.approved_at_ms = time;
+            assert_eq!(
+                apply(&mut store, vec![put(&moved)]),
+                Err("an approval time is set exactly at the approval")
+            );
+        }
+        apply(&mut store, vec![put(&removed(&approval))]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.enrollment(&id("agent-9")))
+                .unwrap()
+                .and_then(|row| row.approved_at_ms),
+            Some(T0 + 2)
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// R-2: a key is replaced while pending, never taken away.
+    #[test]
+    fn a_key_is_replaced_never_taken_away() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let added = pending("agent-9");
+        let with_key = proved(&added, 'a');
+        apply(&mut store, vec![put(&added), put(&with_key)]).unwrap();
+        for proof in [with_key.key_proven_at_ms, None, Some(T0 + 5)] {
+            let dropped = EnrollmentRow {
+                revision: with_key.revision + 1,
+                public_key: None,
+                key_proven_at_ms: proof,
+                ..with_key.clone()
+            };
+            assert_eq!(
+                apply(&mut store, vec![put(&dropped)]),
+                Err("a key is replaced, never taken away")
+            );
+        }
+        let mut removed_without = removed(&with_key);
+        removed_without.public_key = None;
+        assert_eq!(
+            apply(&mut store, vec![put(&removed_without)]),
+            Err("a key is replaced, never taken away")
+        );
+        let mut replaced = proved(&with_key, 'b');
+        replaced.key_proven_at_ms = Some(T0 + 4);
+        apply(&mut store, vec![put(&replaced)]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.enrollment(&id("agent-9")))
+                .unwrap()
+                .and_then(|row| row.public_key),
+            Some(key('b'))
+        );
         store.verify_replay().unwrap();
     }
 
@@ -2631,8 +2775,13 @@ mod tests {
         session.term = testing::from(serde_json::json!({
             "kind": "session", "session_id": "session-1"
         }));
+        let mut ended = list_grant("grant-9", "agent-1", "agent-1");
+        ended.ended = Some(testing::from(serde_json::json!({
+            "at": testing::ts(T0), "reason": "revoked_by_owner"
+        })));
         for (grant, what) in [
             (later, "a grant starts live at revision 1"),
+            (ended, "a grant starts live at revision 1"),
             (
                 list_grant("grant-9", "agent-1", "agent-2"),
                 "an enrollment grant's origin is its agent's enrollment",
@@ -3175,6 +3324,43 @@ mod tests {
         store.close().unwrap();
     }
 
+    /// Ruling S-4: after a purge, `Store::close` itself checkpoints, with no checkpoint before
+    /// it. A second connection stays open, so SQLite's own checkpoint at the last close does not
+    /// run, and only the store's checkpoint can empty the WAL.
+    #[test]
+    fn the_close_after_a_purge_empties_the_wal() {
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        store_read(&mut store, held_row()).unwrap();
+        apply(
+            &mut store,
+            vec![Mutation::HeldResultPurged {
+                held_result_id: id("held-1"),
+                at_ms: T0 + 1,
+                cause: PurgeCause::Expired,
+            }],
+        )
+        .unwrap();
+        assert!(store.purged_since_checkpoint());
+        let wal = dir.data().join(format!("{}-wal", crate::DATABASE_FILE));
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let other = Connection::open(dir.data().join(crate::DATABASE_FILE)).unwrap();
+        assert!(
+            crate::store::key_connection(
+                &other,
+                &crate::key::StoreKey::from_bytes(crate::key::TEST_KEY),
+            )
+            .is_ok()
+        );
+        let tables: i64 = other
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert!(tables > 0);
+        store.close().unwrap();
+        assert!(std::fs::metadata(&wal).map_or(true, |metadata| metadata.len() == 0));
+        drop(other);
+    }
+
     /// A.4.4: a held result whose payload was not written commits nothing, also when the
     /// closure goes on after a refused put; the reader fails closed on a changed payload.
     #[test]
@@ -3557,6 +3743,199 @@ mod tests {
             ),
             Err("an effect is released once applied")
         );
+        store.verify_replay().unwrap();
+    }
+
+    /// A.4.3 and ruling R-7: the refusals of the release guards that the tests above do not
+    /// reach: an unknown subject, a releasing request that is neither a list nor a result request,
+    /// an effect of a read, a held result named by a list's release, and a purged held result.
+    #[test]
+    fn a_release_names_a_known_subject_and_what_its_kind_needs() {
+        let permit = || fresh_permit("proof-r", "result-1", &["grant-1"]);
+        let release = |row: ReleaseRow, before: Vec<Mutation>| {
+            let dir = TempDir::new();
+            let mut store = releasing(&dir);
+            let mut mutations = before;
+            mutations.push(Mutation::ResultReleased { release: row });
+            apply(&mut store, mutations)
+        };
+        assert_eq!(
+            release(
+                ReleaseRow {
+                    subject_request_id: id("read-9"),
+                    ..events_release()
+                },
+                vec![permit()]
+            ),
+            Err("a release names a known subject")
+        );
+        assert_eq!(
+            release(
+                ReleaseRow {
+                    kind: ReleaseKind::Effect,
+                    grant_ids: Vec::new(),
+                    held_result_id: None,
+                    result_digest: Some(testing::digest('d')),
+                    ..events_release()
+                },
+                vec![fresh_permit("proof-r", "result-1", &[])]
+            ),
+            Err("an effect is released for a change")
+        );
+        // The held result of the subject is purged before the release.
+        assert_eq!(
+            release(
+                events_release(),
+                vec![
+                    Mutation::HeldResultPurged {
+                        held_result_id: id("held-1"),
+                        at_ms: T0,
+                        cause: PurgeCause::Expired,
+                    },
+                    permit(),
+                ]
+            ),
+            Err("a release names the unpurged held result of its subject")
+        );
+        // A read request in proving_fresh_permit releases nothing.
+        let mut before = vec![Mutation::RequestInserted {
+            row: read_request("read-2"),
+            due_at_ms: None,
+        }];
+        before.extend(to_fresh_permit("read-2"));
+        before.push(fresh_permit("proof-x", "read-2", &["grant-1"]));
+        assert_eq!(
+            release(
+                ReleaseRow {
+                    request_id: id("read-2"),
+                    proof_id: id("proof-x"),
+                    ..events_release()
+                },
+                before
+            ),
+            Err("a result is released by a calendar list or a result request")
+        );
+        // A list's release that names a held result.
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let mut mutations = vec![Mutation::RequestInserted {
+            row: request_of("list-1", "fabric_calendar_list", serde_json::json!({})),
+            due_at_ms: None,
+        }];
+        mutations.extend(to_fresh_permit("list-1"));
+        apply(&mut store, mutations).unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    fresh_permit("proof-l", "list-1", &["grant-1"]),
+                    Mutation::ResultReleased {
+                        release: ReleaseRow {
+                            release_id: id("release-2"),
+                            request_id: id("list-1"),
+                            subject_request_id: id("list-1"),
+                            kind: ReleaseKind::Calendars,
+                            proof_id: id("proof-l"),
+                            held_result_id: Some(id("held-1")),
+                            result_digest: Some(testing::digest('d')),
+                            ..events_release()
+                        },
+                    },
+                ]
+            ),
+            Err("a release names a held result exactly for availability and events")
+        );
+    }
+
+    /// A.4.3 and ruling R-7: a result is held only while its read is dispatching, once, under
+    /// the consumed authorization of its last attempt; a read attempt starts only after the
+    /// last one finished.
+    #[test]
+    fn a_held_result_needs_its_dispatching_read_and_a_finished_attempt() {
+        let dir = TempDir::new();
+        let mut store = queued_read(&dir);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![Mutation::HeldResultStored { held: held_row() }]
+            ),
+            Err("a result is held only while its read is dispatching")
+        );
+
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    read_finished(1, T0, ReadOutcome::Held),
+                    Mutation::HeldResultStored { held: held_row() },
+                    Mutation::HeldResultStored {
+                        held: HeldResultRow {
+                            held_result_id: id("held-2"),
+                            ..held_row()
+                        },
+                    },
+                ]
+            ),
+            Err("a request holds one result")
+        );
+        // No apply makes a consumed authorization unused again (AuthorizationConsumed and
+        // AuthorizationVoided both start from issued, and a read attempt needs it consumed), so
+        // the column is set back by hand to reach the guard.
+        store
+            .connection()
+            .execute(
+                "UPDATE authorizations SET state = 'issued', consumed_at_ms = NULL \
+                 WHERE authorization_id = 'auth-r1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    read_finished(1, T0, ReadOutcome::Held),
+                    Mutation::HeldResultStored { held: held_row() },
+                ]
+            ),
+            Err("a held read's authorization is consumed")
+        );
+
+        // Back to queued with attempt 1 unfinished: attempt 2 does not start.
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        apply(
+            &mut store,
+            vec![
+                moved("read-1", 8, "retry_wait"),
+                moved("read-1", 9, "proving_fresh_permit"),
+                moved("read-1", 10, "queued"),
+                Mutation::AuthorizationIssued {
+                    record: crate::rows::AuthorizationRecord {
+                        attempt: 2,
+                        ..testing::authorization("auth-r2", "read-1", "agent-1", "grant-1", 1, T0)
+                    },
+                },
+                Mutation::AuthorizationConsumed {
+                    authorization_id: id("auth-r2"),
+                    at_ms: T0,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(&mut store, vec![read_attempt(2, "auth-r2")]),
+            Err("a read attempt starts after the last one finished")
+        );
+        apply(
+            &mut store,
+            vec![
+                read_finished(1, T0, ReadOutcome::Transient),
+                read_attempt(2, "auth-r2"),
+            ],
+        )
+        .unwrap();
         store.verify_replay().unwrap();
     }
 
@@ -4086,6 +4465,24 @@ mod tests {
             serde_json::json!({ "account_id": "account-1", "calendar_id": "calendar-2" }),
         );
         assert!(store.read(|r| r.created_events(&other)).unwrap().is_empty());
+        // The id is reserved in calendar-1 of account-1 only.
+        let other_account: CalendarRef = testing::from(
+            serde_json::json!({ "account_id": "account-2", "calendar_id": "calendar-1" }),
+        );
+        for elsewhere in [&other, &other_account] {
+            assert_eq!(
+                store
+                    .read(|r| r.created_event(elsewhere, "fabriccreated0001"))
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(
+            store
+                .read(|r| r.created_events(&other_account))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A.4.4: evidence commits only with a change that names it, a named evidence row must
@@ -4451,12 +4848,13 @@ mod tests {
                 T0 + 3,
             )
         };
+        // Applied out of time order: the reader orders by the observation time, not the rowid.
         apply(
             &mut store,
             vec![
+                observed(absent.clone()),
                 observed(first.clone()),
                 observed(reconciled.clone()),
-                observed(absent.clone()),
             ],
         )
         .unwrap();

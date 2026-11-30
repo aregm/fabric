@@ -1922,17 +1922,9 @@ mod tests {
             listed("system_proofs", "action_kind"),
             texts(&SystemActionKind::ALL.map(SystemActionKind::name))
         );
-        // ProverKind has no ALL yet: this match breaks when a kind is added.
-        let prover = |kind: ProverKind| match kind {
-            ProverKind::Isabelle | ProverKind::Synthetic => serde_json::to_value(kind)
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        };
         assert_eq!(
             listed("system_proofs", "prover_kind"),
-            vec![prover(ProverKind::Isabelle), prover(ProverKind::Synthetic)]
+            texts(&ProverKind::ALL.map(ProverKind::name))
         );
         assert_eq!(
             listed("observations", "purpose"),
