@@ -16,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use crate::mutation::Mutation;
 use crate::read::{GrantTable, ReadTx, from_text, name_of, to_text};
 use crate::rows::{
-    AuthorizationState, EnrollmentRow, EnrollmentState, ProverKind, ReadAttemptRecord, ReadOutcome,
-    ReleaseKind, ReleaseRow, Reproofs,
+    AuthorizationState, EnrollmentRow, EnrollmentState, ObservationOutcome, ObservationPurpose,
+    ProverKind, ReadAttemptRecord, ReadOutcome, ReleaseKind, ReleaseRow, Reproofs, ResolutionCause,
 };
 use crate::tx::{StoreFault, invariant, meta_value, set_meta, sql_fault};
 
@@ -1146,6 +1146,199 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
                 ],
             )
         }
+        Mutation::EffectEventRecorded {
+            effect_id,
+            event,
+            notification,
+            evidence_id,
+            at_ms: _,
+        } => {
+            since_version_2(&read)?;
+            let effect = read
+                .effect(effect_id)?
+                .ok_or(invariant("an effect event belongs to a reserved effect"))?;
+            let request = known_request(&read, &effect.request_id)?;
+            let dispatching = match request.row.request.status.state() {
+                RequestState::Dispatching => true,
+                RequestState::Reconciling => false,
+                _ => {
+                    return Err(invariant(
+                        "an effect event is recorded while its request is dispatching or reconciling",
+                    ));
+                }
+            };
+            match (effect.tool, event) {
+                (ToolName::ProposeDelete, Some(_)) => {
+                    return Err(invariant("a delete records no event"));
+                }
+                (ToolName::ProposeDelete, None) => {}
+                (_, None) => {
+                    if !dispatching {
+                        return Err(invariant(
+                            "a reconcile answer records the event of its change",
+                        ));
+                    }
+                }
+                (_, Some(event)) => {
+                    let target = crate::read::target_event_id(&effect, &request.row.action);
+                    if target.as_deref() != Some(event.event_id.as_str()) {
+                        return Err(invariant("an effect event is the event its change targets"));
+                    }
+                }
+            }
+            let event_id = event.as_ref().map(|e| e.event_id.as_str());
+            let revision = event.as_ref().map(|e| e.revision.as_str());
+            if dispatching {
+                write(
+                    connection,
+                    "record effect event",
+                    "UPDATE effects SET event_id_after = ?2, revision_after = ?3, \
+                     notification = ?4, evidence_id_after = ?5 WHERE effect_id = ?1",
+                    params![
+                        effect_id.as_str(),
+                        event_id,
+                        revision,
+                        notification.name(),
+                        evidence_id.as_ref().map(Id::as_str)
+                    ],
+                )
+            } else {
+                // Ruling Q-5: a reconcile answer names no evidence and leaves the attempt's.
+                if evidence_id.is_some() {
+                    return Err(invariant("evidence is named only by an attempt's answer"));
+                }
+                write(
+                    connection,
+                    "record effect event",
+                    "UPDATE effects SET event_id_after = ?2, revision_after = ?3, \
+                     notification = ?4 WHERE effect_id = ?1",
+                    params![effect_id.as_str(), event_id, revision, notification.name()],
+                )
+            }
+        }
+        Mutation::SystemProofRecorded { proof } => {
+            since_version_2(&read)?;
+            if let Some(request_id) = &proof.serves_request_id {
+                known_request(&read, request_id)?;
+            }
+            if proof.action_kind != proof.record.action.kind() {
+                return Err(invariant("a system proof's kind is its action's"));
+            }
+            write(
+                connection,
+                "record system proof",
+                "INSERT INTO system_proofs (proof_id, action_kind, account_id, serves_request_id, \
+                 action_digest, prover_kind, record, recorded_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    proof.proof_id.as_str(),
+                    proof.action_kind.name(),
+                    proof.account_id.as_str(),
+                    proof.serves_request_id.as_ref().map(Id::as_str),
+                    proof.action_digest.as_str(),
+                    name_of(&proof.prover_kind),
+                    to_text(&proof.record),
+                    proof.recorded_at_ms
+                ],
+            )
+        }
+        Mutation::ResolutionCauseRecorded { effect_id, cause } => {
+            since_version_2(&read)?;
+            let effect = read
+                .effect(effect_id)?
+                .ok_or(invariant("a resolution cause belongs to a reserved effect"))?;
+            let request = known_request(&read, &effect.request_id)?;
+            if request.row.request.status.state() != RequestState::NeedsOwnerResolution {
+                return Err(invariant(
+                    "a resolution cause is recorded in needs_owner_resolution",
+                ));
+            }
+            if read.resolution_cause(&effect.request_id)?.is_some() {
+                return Err(invariant("a resolution cause is recorded once"));
+            }
+            let fits = match cause {
+                ResolutionCause::CreatedFoundDiffers | ResolutionCause::CreatedFoundCancelled => {
+                    effect.tool == ToolName::ProposeCreate
+                }
+                ResolutionCause::FoundChanged | ResolutionCause::FoundGone => matches!(
+                    effect.tool,
+                    ToolName::ProposeUpdate
+                        | ToolName::ProposeInvitation
+                        | ToolName::ProposeResponse
+                ),
+                ResolutionCause::AttemptDiffers => effect.tool != ToolName::ProposeDelete,
+                ResolutionCause::ReadsFailed | ResolutionCause::AccountDisconnected => true,
+            };
+            if !fits {
+                return Err(invariant("a resolution cause fits its change's tool"));
+            }
+            write(
+                connection,
+                "record resolution cause",
+                "UPDATE effects SET resolution_cause = ?2 WHERE effect_id = ?1",
+                params![effect_id.as_str(), cause.name()],
+            )
+        }
+        Mutation::ObservationRecorded { observation } => {
+            since_version_2(&read)?;
+            known_request(&read, &observation.request_id)?;
+            // Proof ids alone repeat: the row must serve this request.
+            if !exists(
+                connection,
+                "read system proofs",
+                "SELECT 1 FROM system_proofs WHERE proof_id = ?1 AND serves_request_id = ?2 \
+                 AND prover_kind = 'isabelle' AND json_extract(record, '$.outcome') = 'permit'",
+                [
+                    observation.proof_id.as_str(),
+                    observation.request_id.as_str(),
+                ],
+            )? {
+                return Err(invariant(
+                    "an observation rests on a permit of the Isabelle prover for its request",
+                ));
+            }
+            let found = observation.outcome == ObservationOutcome::Found;
+            if observation.revision.is_some() != found {
+                return Err(invariant(
+                    "an observation has a revision exactly when it found the event",
+                ));
+            }
+            if observation.facts.is_some()
+                && !(found && observation.purpose == ObservationPurpose::Observe)
+            {
+                return Err(invariant("only an observe that found the event has facts"));
+            }
+            if observation.matches_approved.is_some()
+                && !(found && observation.purpose == ObservationPurpose::Reconcile)
+            {
+                return Err(invariant(
+                    "only a reconcile that found the event says whether it matches",
+                ));
+            }
+            write(
+                connection,
+                "insert observation",
+                "INSERT INTO observations (observation_id, request_id, purpose, proof_id, \
+                 account_id, calendar_id, event_id, outcome, revision, facts, matches_approved, \
+                 evidence_id, observed_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    observation.observation_id.as_str(),
+                    observation.request_id.as_str(),
+                    observation.purpose.name(),
+                    observation.proof_id.as_str(),
+                    observation.account_id.as_str(),
+                    observation.calendar_id.as_str(),
+                    observation.event_id,
+                    observation.outcome.name(),
+                    observation.revision,
+                    observation.facts.as_ref().map(to_text),
+                    observation.matches_approved.map(i64::from),
+                    observation.evidence_id.as_ref().map(Id::as_str),
+                    observation.observed_at_ms
+                ],
+            )
+        }
     }
 }
 
@@ -1516,8 +1709,12 @@ mod tests {
 
     use super::*;
     use crate::mutation::{Counter, SessionEndReason, VoidReason};
+    use fabric_desktop_contracts::common::{CalendarRef, EventRef};
+
     use crate::rows::{
-        EffectRow, HeldResultRow, PurgeCause, ReadAttemptRow, RequestRow, SessionRow,
+        EffectRow, HeldResultRow, Notification, ObservationRow, ObservedEvent, PurgeCause,
+        ReadAttemptRow, RequestRow, SessionRow, SystemAction, SystemActionKind, SystemProofRecord,
+        SystemProofRow,
     };
     use crate::testing::{self, T0, TempDir, id, refused_with};
     use crate::tx::Committed;
@@ -2548,6 +2745,23 @@ mod tests {
             },
             read_attempt(1, "auth-r1"),
             read_finished(1, T0, ReadOutcome::Held),
+            effect_event("effect-1", None, Notification::Sent, None),
+            Mutation::SystemProofRecorded {
+                proof: system_proof_row(
+                    "proof-s1",
+                    None,
+                    ProofOutcome::Permit,
+                    ProverKind::Isabelle,
+                ),
+            },
+            cause("effect-1", ResolutionCause::ReadsFailed),
+            observed(observation(
+                "obs-1",
+                "request-1",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0,
+            )),
         ] {
             assert_eq!(
                 apply(&mut store, vec![mutation]),
@@ -3342,6 +3556,1152 @@ mod tests {
                 ]
             ),
             Err("an effect is released once applied")
+        );
+        store.verify_replay().unwrap();
+    }
+
+    const DELETE: &str = "fabric_calendar_propose_delete";
+    const RESPONSE: &str = "fabric_calendar_propose_response";
+
+    /// The moves of a new request through `queued` to `dispatching` (revision 7).
+    fn to_dispatching(request: &str) -> Vec<Mutation> {
+        let mut moves = to_fresh_permit(request);
+        moves.push(moved(request, 6, "queued"));
+        moves.push(moved(request, 7, "dispatching"));
+        moves
+    }
+
+    /// The world with three changes of `agent-1` dispatching, each with its effect: `request-1`
+    /// a create (`effect-1`), `request-3` a delete of `event-7` (`effect-3`) and `request-4` a
+    /// response to one occurrence of it (`effect-4`).
+    fn dispatching_changes(dir: &TempDir) -> Store {
+        let mut store = testing::world(dir);
+        let mut mutations = Vec::new();
+        for (request, tool) in [("request-3", DELETE), ("request-4", RESPONSE)] {
+            mutations.push(Mutation::RequestInserted {
+                row: testing::request(request, "agent-1", tool),
+                due_at_ms: None,
+            });
+        }
+        for (effect, request, tool) in [
+            ("effect-1", "request-1", CREATE),
+            ("effect-3", "request-3", DELETE),
+            ("effect-4", "request-4", RESPONSE),
+        ] {
+            mutations.extend(to_dispatching(request));
+            mutations.push(reserve(testing::effect(effect, request, tool)));
+        }
+        apply(&mut store, mutations).unwrap();
+        store
+    }
+
+    const UPDATE: &str = "fabric_calendar_propose_update";
+    const INVITATION: &str = "fabric_calendar_propose_invitation";
+
+    /// A new request of `agent-1` for `tool`. An update targets `event-5` and an invitation
+    /// `event-6`; the other tools take the action of [`testing::action`].
+    fn change_request(request: &str, tool: &str) -> RequestRow {
+        let target =
+            |event_id: &str| serde_json::json!({ "event_id": event_id, "revision": "rev-1" });
+        let arguments = match tool {
+            UPDATE => serde_json::json!({
+                "account_id": "account-1",
+                "calendar_id": "calendar-1",
+                "event": target("event-5"),
+                "changes": { "title": "Renamed", "start": null, "end": null,
+                             "description": null, "location": null },
+                "send_updates": "none",
+                "task": "rename the review",
+            }),
+            INVITATION => serde_json::json!({
+                "account_id": "account-1",
+                "calendar_id": "calendar-1",
+                "event": target("event-6"),
+                "attendees": ["ann@example.com"],
+                "send_updates": "none",
+                "task": "invite ann",
+            }),
+            other => return testing::request(request, "agent-1", other),
+        };
+        let mut row = serde_json::to_value(testing::request(request, "agent-1", DELETE)).unwrap();
+        row["request"]["tool"] = serde_json::json!(tool);
+        row["action"] = serde_json::json!({ "tool": tool, "arguments": arguments });
+        testing::from(row)
+    }
+
+    /// Brings each `(effect, request, tool)` to `dispatching` with its effect reserved; a create
+    /// reserves `fabriccreated` followed by the effect's number.
+    fn dispatch(store: &mut Store, changes: &[(&str, &str, &str)]) {
+        let mut mutations = Vec::new();
+        for &(effect, request, tool) in changes {
+            mutations.push(Mutation::RequestInserted {
+                row: change_request(request, tool),
+                due_at_ms: None,
+            });
+            mutations.extend(to_dispatching(request));
+            let number = effect.trim_start_matches("effect-");
+            mutations.push(reserve(EffectRow {
+                provider_event_id: (tool == CREATE).then(|| format!("fabriccreated{number:0>4}")),
+                ..testing::effect(effect, request, tool)
+            }));
+        }
+        apply(store, mutations).unwrap();
+    }
+
+    fn event_ref(event_id: &str, revision: &str) -> EventRef {
+        testing::from(serde_json::json!({ "event_id": event_id, "revision": revision }))
+    }
+
+    fn effect_event(
+        effect: &str,
+        event: Option<(&str, &str)>,
+        notification: Notification,
+        evidence: Option<&str>,
+    ) -> Mutation {
+        Mutation::EffectEventRecorded {
+            effect_id: id(effect),
+            event: event.map(|(event_id, revision)| event_ref(event_id, revision)),
+            notification,
+            evidence_id: evidence.map(id),
+            at_ms: T0,
+        }
+    }
+
+    const EVIDENCE: &[u8] = b"{\"before\":null,\"raw\":\"{}\"}";
+
+    fn evidence_digest() -> Digest {
+        Digest::new(crate::read::content_digest(EVIDENCE)).unwrap()
+    }
+
+    /// One write of `mutations`, then `put_evidence` of [`EVIDENCE`] under `evidence` when given.
+    fn with_evidence(
+        store: &mut Store,
+        evidence: Option<&str>,
+        mutations: Vec<Mutation>,
+    ) -> Result<(), &'static str> {
+        let result = store.write(testing::meta("request.attempt", T0), |tx| {
+            for mutation in mutations {
+                tx.apply(mutation)?;
+            }
+            if let Some(evidence_id) = evidence {
+                tx.put_evidence(&id(evidence_id), &evidence_digest(), EVIDENCE)?;
+            }
+            Ok::<_, TxError<()>>(())
+        });
+        match result {
+            Ok(_) => Ok(()),
+            result => Err(refused_with(result)),
+        }
+    }
+
+    fn calendar() -> CalendarRef {
+        testing::from(serde_json::json!({ "account_id": "account-1", "calendar_id": "calendar-1" }))
+    }
+
+    fn system_proof_row(
+        proof_id: &str,
+        request: Option<&str>,
+        outcome: ProofOutcome,
+        prover: ProverKind,
+    ) -> SystemProofRow {
+        SystemProofRow {
+            proof_id: id(proof_id),
+            action_kind: SystemActionKind::Refresh,
+            account_id: id("account-1"),
+            serves_request_id: request.map(id),
+            action_digest: testing::digest('c'),
+            prover_kind: prover,
+            record: SystemProofRecord {
+                action: SystemAction::Refresh {
+                    calendar: calendar(),
+                },
+                outcome,
+                failing_rule: None,
+                fence: testing::fence(),
+                undecided_reason: None,
+                check_theory_text: None,
+            },
+            recorded_at_ms: T0,
+        }
+    }
+
+    fn system_proof(proof_id: &str, request: &str) -> Mutation {
+        Mutation::SystemProofRecorded {
+            proof: system_proof_row(
+                proof_id,
+                Some(request),
+                ProofOutcome::Permit,
+                ProverKind::Isabelle,
+            ),
+        }
+    }
+
+    /// A found observation of `event-7` at `rev-1` for `request`, permitted by `proof`.
+    fn observation(
+        observation_id: &str,
+        request: &str,
+        proof: &str,
+        purpose: ObservationPurpose,
+        observed_at_ms: i64,
+    ) -> ObservationRow {
+        ObservationRow {
+            observation_id: id(observation_id),
+            request_id: id(request),
+            purpose,
+            proof_id: id(proof),
+            account_id: id("account-1"),
+            calendar_id: id("calendar-1"),
+            event_id: "event-7".to_owned(),
+            outcome: ObservationOutcome::Found,
+            revision: Some("rev-1".to_owned()),
+            facts: None,
+            matches_approved: None,
+            evidence_id: None,
+            observed_at_ms,
+        }
+    }
+
+    fn observed(observation: ObservationRow) -> Mutation {
+        Mutation::ObservationRecorded { observation }
+    }
+
+    fn facts() -> ObservedEvent {
+        ObservedEvent {
+            calendar: calendar(),
+            event_id: "event-7".to_owned(),
+            revision: "rev-1".to_owned(),
+            fabric_created: false,
+            recurring: true,
+            default_type: true,
+            timed: true,
+            invitation: true,
+            attendees: vec!["ann@example.com".to_owned()],
+            occurrence_start_ms: Some(T0),
+        }
+    }
+
+    /// A.4.3: an effect event is recorded while the request is dispatching or reconciling, names
+    /// the event its change targets, none for a delete, and evidence only for an attempt's
+    /// answer. A reconcile answer leaves the attempt's evidence (ruling Q-5).
+    #[test]
+    fn an_effect_event_is_the_event_its_change_targets() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(
+            &mut store,
+            vec![reserve(EffectRow {
+                provider_event_id: Some("fabriccreated0002".to_owned()),
+                ..testing::effect("effect-2", "request-2", CREATE)
+            })],
+        )
+        .unwrap();
+        let sent = Notification::Sent;
+        assert_eq!(
+            apply(&mut store, vec![effect_event("effect-9", None, sent, None)]),
+            Err("an effect event belongs to a reserved effect")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-2",
+                    Some(("fabriccreated0002", "rev-1")),
+                    sent,
+                    None
+                )]
+            ),
+            Err("an effect event is recorded while its request is dispatching or reconciling")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-1",
+                    Some(("event-7", "rev-1")),
+                    sent,
+                    None
+                )]
+            ),
+            Err("an effect event is the event its change targets")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-4",
+                    Some(("event-7", "rev-2")),
+                    sent,
+                    None
+                )]
+            ),
+            Err("an effect event is the event its change targets")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-3",
+                    Some(("event-7", "rev-2")),
+                    sent,
+                    None
+                )]
+            ),
+            Err("a delete records no event")
+        );
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-1"))).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-9"))).unwrap(),
+            None
+        );
+        apply(
+            &mut store,
+            vec![
+                effect_event(
+                    "effect-4",
+                    Some(("event-7_20261120", "rev-2")),
+                    Notification::NotRequested,
+                    None,
+                ),
+                effect_event("effect-3", None, sent, None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-4"))).unwrap(),
+            Some((
+                Some(event_ref("event-7_20261120", "rev-2")),
+                Notification::NotRequested
+            ))
+        );
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-3"))).unwrap(),
+            Some((None, sent))
+        );
+        // The update and invitation arms of the target; an answer that names no event; a later
+        // answer of the attempt without evidence clears the earlier evidence.
+        dispatch(
+            &mut store,
+            &[
+                ("effect-5", "request-5", UPDATE),
+                ("effect-6", "request-6", INVITATION),
+            ],
+        );
+        for (effect, wrong) in [
+            ("effect-5", "event-6"),
+            ("effect-5", "event-7"),
+            ("effect-6", "event-5"),
+            ("effect-6", "event-7"),
+        ] {
+            assert_eq!(
+                apply(
+                    &mut store,
+                    vec![effect_event(effect, Some((wrong, "rev-2")), sent, None)]
+                ),
+                Err("an effect event is the event its change targets"),
+                "{effect} {wrong}"
+            );
+        }
+        with_evidence(
+            &mut store,
+            Some("evidence-2"),
+            vec![
+                effect_event(
+                    "effect-5",
+                    Some(("event-5", "rev-2")),
+                    sent,
+                    Some("evidence-2"),
+                ),
+                effect_event("effect-6", None, Notification::Unknown, None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-5"))).unwrap(),
+            Some((Some(event_ref("event-5", "rev-2")), sent))
+        );
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-6"))).unwrap(),
+            Some((None, Notification::Unknown))
+        );
+        assert_eq!(
+            store.read(|r| r.effect_evidence(&id("effect-5"))).unwrap(),
+            Some(id("evidence-2"))
+        );
+        apply(
+            &mut store,
+            vec![
+                effect_event("effect-5", Some(("event-5", "rev-3")), sent, None),
+                effect_event("effect-6", Some(("event-6", "rev-2")), sent, None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_evidence(&id("effect-5"))).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-6"))).unwrap(),
+            Some((Some(event_ref("event-6", "rev-2")), sent))
+        );
+        // V23: an attempt's answer that named no event keeps its evidence.
+        with_evidence(
+            &mut store,
+            Some("evidence-1"),
+            vec![effect_event(
+                "effect-1",
+                None,
+                Notification::Unknown,
+                Some("evidence-1"),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_evidence(&id("effect-1"))).unwrap(),
+            Some(id("evidence-1"))
+        );
+        assert_eq!(
+            store.read(|r| r.evidence(&id("evidence-1"))).unwrap(),
+            Some(EVIDENCE.to_vec())
+        );
+        apply(
+            &mut store,
+            vec![
+                moved("request-1", 8, "outcome_unknown"),
+                moved("request-1", 9, "reconciling"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(&mut store, vec![effect_event("effect-1", None, sent, None)]),
+            Err("a reconcile answer records the event of its change")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-1",
+                    Some(("fabriccreated0001", "rev-3")),
+                    sent,
+                    Some("evidence-1")
+                )]
+            ),
+            Err("evidence is named only by an attempt's answer")
+        );
+        apply(
+            &mut store,
+            vec![effect_event(
+                "effect-1",
+                Some(("fabriccreated0001", "rev-3")),
+                sent,
+                None,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-1"))).unwrap(),
+            Some((Some(event_ref("fabriccreated0001", "rev-3")), sent))
+        );
+        assert_eq!(
+            store.read(|r| r.effect_evidence(&id("effect-1"))).unwrap(),
+            Some(id("evidence-1"))
+        );
+        assert_eq!(
+            store.read(|r| r.effect_evidence(&id("effect-3"))).unwrap(),
+            None
+        );
+        // A reconcile answer of a delete records no event either.
+        apply(
+            &mut store,
+            vec![
+                moved("request-3", 8, "outcome_unknown"),
+                moved("request-3", 9, "reconciling"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![effect_event(
+                    "effect-3",
+                    Some(("event-7", "rev-2")),
+                    sent,
+                    None
+                )]
+            ),
+            Err("a delete records no event")
+        );
+        apply(
+            &mut store,
+            vec![effect_event(
+                "effect-3",
+                None,
+                Notification::NotRequested,
+                None,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.effect_event(&id("effect-3"))).unwrap(),
+            Some((None, Notification::NotRequested))
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// The readers of the ids a create reserved read version 1 columns only.
+    #[test]
+    fn a_reserved_event_id_names_its_create() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(
+            &mut store,
+            vec![reserve(EffectRow {
+                provider_event_id: Some("fabriccreated0000".to_owned()),
+                ..testing::effect("effect-2", "request-2", CREATE)
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.created_event(&calendar(), "fabriccreated0001"))
+                .unwrap(),
+            Some(id("request-1"))
+        );
+        assert_eq!(
+            store
+                .read(|r| r.created_event(&calendar(), "event-7"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.read(|r| r.created_events(&calendar())).unwrap(),
+            vec![
+                ("fabriccreated0000".to_owned(), id("request-2")),
+                ("fabriccreated0001".to_owned(), id("request-1")),
+            ]
+        );
+        let other: CalendarRef = testing::from(
+            serde_json::json!({ "account_id": "account-1", "calendar_id": "calendar-2" }),
+        );
+        assert!(store.read(|r| r.created_events(&other)).unwrap().is_empty());
+    }
+
+    /// A.4.4: evidence commits only with a change that names it, a named evidence row must
+    /// exist, possibly from an earlier write (the dedupe of D.6.2), and a refused put leaves its
+    /// change without its row, so nothing commits.
+    #[test]
+    fn the_commit_check_refuses_evidence_that_is_missing_or_not_named() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(&mut store, vec![system_proof("proof-s1", "request-3")]).unwrap();
+        let head = store.read(|r| r.meta()).unwrap().ledger_head_seq;
+        let named = |evidence: &str| {
+            observed(ObservationRow {
+                evidence_id: Some(id(evidence)),
+                ..observation(
+                    "obs-1",
+                    "request-3",
+                    "proof-s1",
+                    ObservationPurpose::Observe,
+                    T0,
+                )
+            })
+        };
+        assert_eq!(
+            with_evidence(&mut store, None, vec![named("evidence-1")]),
+            Err("named evidence commits with its row")
+        );
+        assert_eq!(
+            with_evidence(
+                &mut store,
+                None,
+                vec![effect_event(
+                    "effect-3",
+                    None,
+                    Notification::Sent,
+                    Some("evidence-1")
+                )]
+            ),
+            Err("named evidence commits with its row")
+        );
+        assert_eq!(
+            with_evidence(&mut store, Some("evidence-1"), vec![]),
+            Err("evidence is put only with the change that names it")
+        );
+        assert_eq!(
+            with_evidence(
+                &mut store,
+                Some("evidence-1"),
+                vec![observed(observation(
+                    "obs-1",
+                    "request-3",
+                    "proof-s1",
+                    ObservationPurpose::Observe,
+                    T0
+                ))]
+            ),
+            Err("evidence is put only with the change that names it")
+        );
+        let refused_put = store.write(testing::meta("provider.observation", T0), |tx| {
+            assert_eq!(
+                tx.put_evidence(&id("evidence-1"), &testing::digest('f'), EVIDENCE),
+                Err(invariant("evidence matches its digest"))
+            );
+            let large = vec![b' '; crate::MAX_EVIDENCE_BYTES + 1];
+            let large_digest = Digest::new(crate::read::content_digest(&large)).unwrap();
+            assert_eq!(
+                tx.put_evidence(&id("evidence-1"), &large_digest, &large),
+                Err(invariant("evidence is at most MAX_EVIDENCE_BYTES"))
+            );
+            tx.apply(named("evidence-1"))?;
+            Ok::<_, TxError<()>>(())
+        });
+        assert_eq!(
+            refused_with(refused_put),
+            "named evidence commits with its row"
+        );
+        assert_eq!(store.read(|r| r.meta()).unwrap().ledger_head_seq, head);
+        assert!(
+            store
+                .read(|r| r.observations_of(&id("request-3")))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.read(|r| r.evidence(&id("evidence-1"))).unwrap(), None);
+
+        with_evidence(&mut store, Some("evidence-1"), vec![named("evidence-1")]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.evidence_digest(&id("evidence-1")))
+                .unwrap(),
+            Some(evidence_digest())
+        );
+        // The dedupe of D.6.2: a later observation of the same event and revision names the row.
+        let latest = store
+            .read(|r| r.latest_found_observation_of_event(&calendar(), "event-7"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.evidence_id, Some(id("evidence-1")));
+        apply(&mut store, vec![system_proof("proof-s2", "request-4")]).unwrap();
+        apply(
+            &mut store,
+            vec![observed(ObservationRow {
+                evidence_id: Some(id("evidence-1")),
+                ..observation(
+                    "obs-2",
+                    "request-4",
+                    "proof-s2",
+                    ObservationPurpose::Reconcile,
+                    T0 + 1,
+                )
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.latest_found_observation_of_event(&calendar(), "event-7"))
+                .unwrap()
+                .map(|o| o.observation_id),
+            Some(id("obs-2"))
+        );
+        // A later row that found nothing, and a later found row of another calendar, are not the
+        // latest found observation of the event.
+        let other_calendar = ObservationRow {
+            calendar_id: id("calendar-2"),
+            ..observation(
+                "obs-4",
+                "request-4",
+                "proof-s2",
+                ObservationPurpose::Reconcile,
+                T0 + 3,
+            )
+        };
+        apply(
+            &mut store,
+            vec![
+                observed(ObservationRow {
+                    outcome: ObservationOutcome::Absent,
+                    revision: None,
+                    ..observation(
+                        "obs-3",
+                        "request-4",
+                        "proof-s2",
+                        ObservationPurpose::Reconcile,
+                        T0 + 2,
+                    )
+                }),
+                observed(other_calendar.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.latest_found_observation_of_event(&calendar(), "event-7"))
+                .unwrap()
+                .map(|o| o.observation_id),
+            Some(id("obs-2"))
+        );
+        let calendar_2: CalendarRef = testing::from(
+            serde_json::json!({ "account_id": "account-1", "calendar_id": "calendar-2" }),
+        );
+        assert_eq!(
+            store
+                .read(|r| r.latest_found_observation_of_event(&calendar_2, "event-7"))
+                .unwrap(),
+            Some(other_calendar)
+        );
+        store
+            .connection()
+            .execute(
+                "UPDATE observation_evidence SET content = ?1",
+                [b"changed".to_vec()],
+            )
+            .unwrap();
+        assert_eq!(store.read(|r| r.evidence(&id("evidence-1"))).unwrap(), None);
+    }
+
+    /// A.4.3: a system proof serves a known request and its kind is its action's; an
+    /// observation rests on an Isabelle permit serving its request, and its revision, facts and
+    /// match fit its purpose and outcome (ruling Q-4).
+    #[test]
+    fn an_observation_rests_on_a_system_permit_of_its_request() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        let proof = |change: fn(&mut SystemProofRow)| {
+            let mut row = system_proof_row(
+                "proof-s1",
+                Some("request-3"),
+                ProofOutcome::Permit,
+                ProverKind::Isabelle,
+            );
+            change(&mut row);
+            Mutation::SystemProofRecorded { proof: row }
+        };
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![proof(|p| p.serves_request_id = Some(id("request-9")))]
+            ),
+            Err("the request exists")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![proof(|p| p.action_kind = SystemActionKind::Reconcile)]
+            ),
+            Err("a system proof's kind is its action's")
+        );
+        apply(
+            &mut store,
+            vec![
+                proof(|p| p.serves_request_id = None),
+                proof(|_| {}),
+                proof(|p| p.proof_id = id("proof-s2")),
+                Mutation::SystemProofRecorded {
+                    proof: system_proof_row(
+                        "proof-s3",
+                        Some("request-3"),
+                        ProofOutcome::Undecided,
+                        ProverKind::Isabelle,
+                    ),
+                },
+                Mutation::SystemProofRecorded {
+                    proof: system_proof_row(
+                        "proof-s4",
+                        Some("request-3"),
+                        ProofOutcome::Permit,
+                        ProverKind::Synthetic,
+                    ),
+                },
+                system_proof("proof-s5", "request-4"),
+            ],
+        )
+        .unwrap();
+        let newest: Vec<Id> = store
+            .read(|r| r.system_proofs_of(&id("request-3"), 2))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.proof_id)
+            .collect();
+        assert_eq!(newest, vec![id("proof-s4"), id("proof-s3")]);
+        assert_eq!(
+            store
+                .read(|r| r.system_proofs_of(&id("request-3"), 10))
+                .unwrap()
+                .len(),
+            4
+        );
+
+        let observe = |change: fn(&mut ObservationRow)| {
+            let mut row = observation(
+                "obs-1",
+                "request-3",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0,
+            );
+            change(&mut row);
+            observed(row)
+        };
+        let rests = "an observation rests on a permit of the Isabelle prover for its request";
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| o.request_id = id("request-9"))]
+            ),
+            Err("the request exists")
+        );
+        for proof_id in ["proof-s3", "proof-s4", "proof-s5", "proof-s9"] {
+            let row = observation(
+                "obs-1",
+                "request-3",
+                proof_id,
+                ObservationPurpose::Observe,
+                T0,
+            );
+            assert_eq!(
+                apply(&mut store, vec![observed(row)]),
+                Err(rests),
+                "{proof_id}"
+            );
+        }
+        assert_eq!(
+            apply(&mut store, vec![observe(|o| o.revision = None)]),
+            Err("an observation has a revision exactly when it found the event")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| o.outcome = ObservationOutcome::Cancelled)]
+            ),
+            Err("an observation has a revision exactly when it found the event")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| {
+                    o.purpose = ObservationPurpose::Reconcile;
+                    o.facts = Some(facts());
+                })]
+            ),
+            Err("only an observe that found the event has facts")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| o.matches_approved = Some(true))]
+            ),
+            Err("only a reconcile that found the event says whether it matches")
+        );
+        // Facts and a match need an event found, not only the purpose.
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| {
+                    o.outcome = ObservationOutcome::Absent;
+                    o.revision = None;
+                    o.facts = Some(facts());
+                })]
+            ),
+            Err("only an observe that found the event has facts")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![observe(|o| {
+                    o.purpose = ObservationPurpose::Reconcile;
+                    o.proof_id = id("proof-s2");
+                    o.outcome = ObservationOutcome::Cancelled;
+                    o.revision = None;
+                    o.matches_approved = Some(true);
+                })]
+            ),
+            Err("only a reconcile that found the event says whether it matches")
+        );
+        let first = ObservationRow {
+            facts: Some(facts()),
+            ..observation(
+                "obs-1",
+                "request-3",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0,
+            )
+        };
+        let reconciled = ObservationRow {
+            matches_approved: Some(false),
+            ..observation(
+                "obs-2",
+                "request-3",
+                "proof-s2",
+                ObservationPurpose::Reconcile,
+                T0 + 2,
+            )
+        };
+        let absent = ObservationRow {
+            outcome: ObservationOutcome::Absent,
+            revision: None,
+            ..observation(
+                "obs-3",
+                "request-3",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0 + 3,
+            )
+        };
+        apply(
+            &mut store,
+            vec![
+                observed(first.clone()),
+                observed(reconciled.clone()),
+                observed(absent.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.observations_of(&id("request-3"))).unwrap(),
+            vec![first.clone(), reconciled, absent]
+        );
+        // Reconcile rows and rows that found nothing never feed the fence (B.12).
+        assert_eq!(
+            store
+                .read(|r| r.latest_observation(&id("request-3")))
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            store
+                .read(|r| r.latest_observation(&id("request-4")))
+                .unwrap(),
+            None
+        );
+        store.verify_replay().unwrap();
+    }
+
+    fn cause(effect: &str, cause: ResolutionCause) -> Mutation {
+        Mutation::ResolutionCauseRecorded {
+            effect_id: id(effect),
+            cause,
+        }
+    }
+
+    /// D.7.6 and A.4.3: a resolution cause is written once, in `needs_owner_resolution`, and fits
+    /// the tool of the change.
+    #[test]
+    fn a_resolution_cause_is_recorded_once_and_fits_its_change() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        let fits = "a resolution cause fits its change's tool";
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![cause("effect-9", ResolutionCause::ReadsFailed)]
+            ),
+            Err("a resolution cause belongs to a reserved effect")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![cause("effect-1", ResolutionCause::AttemptDiffers)]
+            ),
+            Err("a resolution cause is recorded in needs_owner_resolution")
+        );
+        assert_eq!(
+            store
+                .read(|r| r.resolution_cause(&id("request-1")))
+                .unwrap(),
+            None
+        );
+        apply(
+            &mut store,
+            vec![
+                moved("request-1", 8, "needs_owner_resolution"),
+                moved("request-4", 8, "needs_owner_resolution"),
+                moved("request-3", 8, "outcome_unknown"),
+                moved("request-3", 9, "reconciling"),
+                moved("request-3", 10, "needs_owner_resolution"),
+            ],
+        )
+        .unwrap();
+        for (effect, refused) in [
+            ("effect-1", ResolutionCause::FoundChanged),
+            ("effect-1", ResolutionCause::FoundGone),
+            ("effect-4", ResolutionCause::CreatedFoundDiffers),
+            ("effect-4", ResolutionCause::CreatedFoundCancelled),
+            ("effect-3", ResolutionCause::AttemptDiffers),
+            ("effect-3", ResolutionCause::CreatedFoundDiffers),
+            ("effect-3", ResolutionCause::FoundGone),
+        ] {
+            assert_eq!(
+                apply(&mut store, vec![cause(effect, refused)]),
+                Err(fits),
+                "{effect} {refused:?}"
+            );
+        }
+        apply(
+            &mut store,
+            vec![
+                cause("effect-1", ResolutionCause::CreatedFoundCancelled),
+                cause("effect-4", ResolutionCause::FoundGone),
+                cause("effect-3", ResolutionCause::ReadsFailed),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![cause("effect-1", ResolutionCause::AttemptDiffers)]
+            ),
+            Err("a resolution cause is recorded once")
+        );
+        // The causes every change may take, and an attempt that differs for each tool but a
+        // delete. The column is written once, so each case has its own request.
+        let accepted = [
+            (
+                "effect-11",
+                "request-11",
+                DELETE,
+                ResolutionCause::AccountDisconnected,
+            ),
+            (
+                "effect-12",
+                "request-12",
+                CREATE,
+                ResolutionCause::AccountDisconnected,
+            ),
+            (
+                "effect-13",
+                "request-13",
+                UPDATE,
+                ResolutionCause::ReadsFailed,
+            ),
+            (
+                "effect-14",
+                "request-14",
+                CREATE,
+                ResolutionCause::AttemptDiffers,
+            ),
+            (
+                "effect-15",
+                "request-15",
+                UPDATE,
+                ResolutionCause::AttemptDiffers,
+            ),
+            (
+                "effect-16",
+                "request-16",
+                INVITATION,
+                ResolutionCause::AttemptDiffers,
+            ),
+            (
+                "effect-17",
+                "request-17",
+                RESPONSE,
+                ResolutionCause::AttemptDiffers,
+            ),
+        ];
+        let changes: Vec<_> = accepted
+            .iter()
+            .map(|&(effect, request, tool, _)| (effect, request, tool))
+            .collect();
+        dispatch(&mut store, &changes);
+        for &(effect, request, tool, accepted) in &accepted {
+            apply(
+                &mut store,
+                vec![
+                    moved(request, 8, "needs_owner_resolution"),
+                    cause(effect, accepted),
+                ],
+            )
+            .unwrap_or_else(|refused| panic!("{tool} {accepted:?}: {refused}"));
+            assert_eq!(
+                store.read(|r| r.resolution_cause(&id(request))).unwrap(),
+                Some(accepted)
+            );
+        }
+        assert_eq!(
+            store
+                .read(|r| r.resolution_cause(&id("request-1")))
+                .unwrap(),
+            Some(ResolutionCause::CreatedFoundCancelled)
+        );
+        assert_eq!(
+            store
+                .read(|r| r.resolution_cause(&id("request-3")))
+                .unwrap(),
+            Some(ResolutionCause::ReadsFailed)
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// A.4.3: an effect is released to its agent once its event is recorded and it is applied.
+    #[test]
+    fn an_effect_is_released_once_its_event_is_recorded() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        let mut mutations = vec![
+            effect_event(
+                "effect-1",
+                Some(("fabriccreated0001", "rev-1")),
+                Notification::Sent,
+                None,
+            ),
+            moved("request-1", 8, "applied"),
+            moved("request-3", 8, "applied"),
+            Mutation::RequestInserted {
+                row: result_request("result-1", "request-1"),
+                due_at_ms: None,
+            },
+            Mutation::RequestInserted {
+                row: result_request("result-3", "request-3"),
+                due_at_ms: None,
+            },
+        ];
+        mutations.extend(to_fresh_permit("result-1"));
+        mutations.extend(to_fresh_permit("result-3"));
+        apply(&mut store, mutations).unwrap();
+        let effect = |request: &str, subject: &str| ReleaseRow {
+            release_id: id(&format!("release-{request}")),
+            request_id: id(request),
+            subject_request_id: id(subject),
+            kind: ReleaseKind::Effect,
+            proof_id: id("proof-e"),
+            grant_ids: Vec::new(),
+            held_result_id: None,
+            result_digest: Some(testing::digest('d')),
+            ..events_release()
+        };
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    fresh_permit("proof-e", "result-3", &[]),
+                    Mutation::ResultReleased {
+                        release: effect("result-3", "request-3"),
+                    },
+                ]
+            ),
+            Err("an effect is released once its event is recorded")
+        );
+        apply(
+            &mut store,
+            vec![
+                fresh_permit("proof-e", "result-1", &[]),
+                Mutation::ResultReleased {
+                    release: effect("result-1", "request-1"),
+                },
+                moved("result-1", 6, "completed"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.release_of(&id("result-1")))
+                .unwrap()
+                .map(|r| r.kind),
+            Some(ReleaseKind::Effect)
         );
         store.verify_replay().unwrap();
     }

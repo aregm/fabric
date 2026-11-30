@@ -59,6 +59,9 @@ pub const DATABASE_FILE: &str = "broker.db";
 pub const LOCK_FILE: &str = "broker.lock";
 /// The directory of the verified backups taken before a migration.
 pub const BACKUP_DIR: &str = "backups";
+/// The most bytes of one observation evidence row (D.6.2, B.14); `WriteTx::put_evidence` refuses
+/// more.
+pub const MAX_EVIDENCE_BYTES: usize = 1_048_576;
 /// Reserved for the prover's work directory, which the Isabelle wiring sets (L7(e)). W04 neither creates nor reads it.
 pub const PROVER_DIR: &str = "prover";
 

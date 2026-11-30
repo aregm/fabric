@@ -236,6 +236,8 @@ pub struct WriteTx<'a> {
     pub(crate) run_id: Option<i64>,
     /// The first fault that may have ended the transaction; once set, the write only fails.
     pub(crate) poisoned: Option<StoreFault>,
+    /// The evidence rows `put_evidence` wrote in this write, for the commit check.
+    pub(crate) evidence_ids: Vec<Id>,
 }
 
 impl WriteTx<'_> {
@@ -361,6 +363,44 @@ impl WriteTx<'_> {
         written.map_err(|fault| self.fail(fault))
     }
 
+    /// Writes observation evidence outside the ledger, at most [`crate::MAX_EVIDENCE_BYTES`]. The
+    /// store computes the sha256 of `content` and refuses a `digest` that differs. The commit
+    /// check requires an `ObservationRecorded` or `EffectEventRecorded` of this write that names
+    /// it. The caller checks the size first (D.6.2). A fault poisons the write, as in `apply`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreFault::Invariant`] when refused, or a fault of the store.
+    pub fn put_evidence(
+        &mut self,
+        evidence_id: &Id,
+        digest: &Digest,
+        content: &[u8],
+    ) -> Result<(), StoreFault> {
+        self.usable()?;
+        let written = if content.len() > crate::MAX_EVIDENCE_BYTES {
+            Err(invariant("evidence is at most MAX_EVIDENCE_BYTES"))
+        } else if crate::read::content_digest(content) != digest.as_str() {
+            Err(invariant("evidence matches its digest"))
+        } else {
+            self.tx
+                .execute(
+                    "INSERT INTO observation_evidence (evidence_id, digest, content) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![evidence_id.as_str(), digest.as_str(), content],
+                )
+                .map(|_| ())
+                .map_err(|e| sql_fault("insert evidence", &e))
+        };
+        match written {
+            Ok(()) => {
+                self.evidence_ids.push(evidence_id.clone());
+                Ok(())
+            }
+            Err(fault) => Err(self.fail(fault)),
+        }
+    }
+
     /// Assigns `meta.notice_sequence + 1`; returned in `Committed::notices` in order.
     ///
     /// # Errors
@@ -401,23 +441,61 @@ impl WriteTx<'_> {
 }
 
 /// The commit check (AD6), run before the ledger row is appended: every `HeldResultStored` of the
-/// write has its payload row. A failure commits nothing.
+/// write has its payload row; every `ObservationRecorded` or `EffectEventRecorded` that names
+/// evidence finds its row, which an earlier write may have made; and every evidence row this
+/// write put is named by one of them. A failure commits nothing.
 pub(crate) fn check_commit(
     connection: &rusqlite::Connection,
     mutations: &[Mutation],
+    evidence_ids: &[Id],
 ) -> Result<(), StoreFault> {
+    let found = |sql: &str, op: &'static str, id: &Id| -> Result<bool, StoreFault> {
+        let mut statement = connection
+            .prepare_cached(sql)
+            .map_err(|e| sql_fault(op, &e))?;
+        statement
+            .exists([id.as_str()])
+            .map_err(|e| sql_fault(op, &e))
+    };
+    let mut named = Vec::new();
     for mutation in mutations {
-        if let Mutation::HeldResultStored { held } = mutation {
-            let mut statement = connection
-                .prepare_cached("SELECT 1 FROM held_result_payloads WHERE held_result_id = ?1")
-                .map_err(|e| sql_fault("read held payloads", &e))?;
-            let found = statement
-                .exists([held.held_result_id.as_str()])
-                .map_err(|e| sql_fault("read held payloads", &e))?;
-            if !found {
-                return Err(invariant("a held result commits with its payload"));
+        match mutation {
+            Mutation::HeldResultStored { held } => {
+                if !found(
+                    "SELECT 1 FROM held_result_payloads WHERE held_result_id = ?1",
+                    "read held payloads",
+                    &held.held_result_id,
+                )? {
+                    return Err(invariant("a held result commits with its payload"));
+                }
             }
+            Mutation::ObservationRecorded {
+                observation:
+                    crate::rows::ObservationRow {
+                        evidence_id: Some(evidence_id),
+                        ..
+                    },
+            }
+            | Mutation::EffectEventRecorded {
+                evidence_id: Some(evidence_id),
+                ..
+            } => {
+                if !found(
+                    "SELECT 1 FROM observation_evidence WHERE evidence_id = ?1",
+                    "read evidence",
+                    evidence_id,
+                )? {
+                    return Err(invariant("named evidence commits with its row"));
+                }
+                named.push(evidence_id);
+            }
+            _ => {}
         }
+    }
+    if evidence_ids.iter().any(|id| !named.contains(&id)) {
+        return Err(invariant(
+            "evidence is put only with the change that names it",
+        ));
     }
     Ok(())
 }

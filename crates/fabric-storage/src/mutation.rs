@@ -2,6 +2,7 @@
 //!
 //! `apply` formats contract timestamps from the `*_ms` fields with `crate::time::format_timestamp` (L1).
 
+use fabric_desktop_contracts::common::EventRef;
 use fabric_desktop_contracts::owner::{
     Account, Approval, ApprovalCard, AttemptOutcome, CustomProfile, Grant, GrantEnd,
     LifecycleStatus, Preferences, RecipientSet,
@@ -11,8 +12,8 @@ use fabric_desktop_contracts::scalar::Id;
 use crate::key::KeyKind;
 use crate::rows::{
     AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, EnrollmentRow, HeldResultRow,
-    ProofRecord, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseRow, Reproofs, RequestRow,
-    SessionRow, UndecidedCause,
+    Notification, ObservationRow, ProofRecord, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseRow,
+    Reproofs, RequestRow, ResolutionCause, SessionRow, SystemProofRow, UndecidedCause,
 };
 
 /// One projection change. A ledger row's payload is the list of a transaction's mutations.
@@ -296,6 +297,38 @@ pub enum Mutation {
         finished_at_ms: i64,
         /// Its outcome.
         outcome: ReadOutcome,
+    },
+    /// The event of an applied change and whether its attendees were notified (store version 2).
+    /// A V23 attempt's evidence is written by `WriteTx::put_evidence` in the same write.
+    EffectEventRecorded {
+        /// The effect.
+        effect_id: Id,
+        /// The event; `None` for a delete and for a V23 answer that named no event.
+        event: Option<EventRef>,
+        /// Whether Google was asked to notify the attendees.
+        notification: Notification,
+        /// The evidence of a V23 attempt, set only while the request is dispatching.
+        evidence_id: Option<Id>,
+        /// When it was recorded.
+        at_ms: i64,
+    },
+    /// A proof of an action the broker takes itself (store version 2).
+    SystemProofRecorded {
+        /// The proof.
+        proof: SystemProofRow,
+    },
+    /// Why a request needs the owner's resolution, set once at the move (store version 2).
+    ResolutionCauseRecorded {
+        /// The effect of the request.
+        effect_id: Id,
+        /// The cause.
+        cause: ResolutionCause,
+    },
+    /// What the broker saw at the provider (store version 2). Its evidence, when new, is written
+    /// by `WriteTx::put_evidence` in the same write.
+    ObservationRecorded {
+        /// The observation.
+        observation: ObservationRow,
     },
 }
 

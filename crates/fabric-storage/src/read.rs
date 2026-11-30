@@ -1,11 +1,12 @@
 //! One consistent read of the store: one `ReadTx` is one view.
 
 use fabric_desktop_contracts::agent::{Action, ResponseTarget};
+use fabric_desktop_contracts::common::{CalendarRef, EventRef};
 use fabric_desktop_contracts::owner::{
     Account, BuiltInProfile, CustomProfile, Grant, Preferences, PreferencesSettings, Profile,
     ProfileRows, Profiles, RecipientSet,
 };
-use fabric_desktop_contracts::scalar::{Count, Digest, Id, List, PublicKey};
+use fabric_desktop_contracts::scalar::{Count, Digest, Id, List, ProviderRef, PublicKey};
 use rusqlite::OptionalExtension as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,9 +15,11 @@ use crate::key::KeyKind;
 use crate::mutation::SessionEndReason;
 use crate::rows::{
     AgentRow, AgentView, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counters,
-    EffectRow, EnrollmentRow, Fence, HeldResultRecord, HeldResultRow, Meta, OpenEffect,
-    ProofRecord, ProverKind, PurgeCause, ReadAttemptRecord, ReadAttemptRow, ReadOutcome,
-    ReleaseKind, ReleaseRow, Reproofs, RequestRecord, RequestRow, SessionRow, UndecidedCause,
+    EffectRow, EnrollmentRow, Fence, HeldResultRecord, HeldResultRow, Meta, Notification,
+    ObservationOutcome, ObservationPurpose, ObservationRow, OpenEffect, ProofRecord, ProverKind,
+    PurgeCause, ReadAttemptRecord, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow, Reproofs,
+    RequestRecord, RequestRow, ResolutionCause, SessionRow, SystemActionKind, SystemProofRow,
+    UndecidedCause,
 };
 use crate::tx::{StoreFault, invariant, meta_count, meta_value, sql_fault};
 
@@ -87,6 +90,34 @@ pub(crate) fn content_digest(content: &[u8]) -> String {
         "sha256:{}",
         fabric_desktop_contracts::digest::hex(&sha2::Sha256::digest(content))
     )
+}
+
+/// A stored provider reference.
+fn provider_ref_of(
+    text: String,
+    table: &'static str,
+    column: &'static str,
+) -> Result<ProviderRef, StoreFault> {
+    ProviderRef::new(text).map_err(|_| StoreFault::Decode { table, column })
+}
+
+/// The event an effect targets: `provider_event_id` for a create, otherwise the action's target,
+/// `EventRef.event_id` (update, invitation, delete, a response to one event) or
+/// `OccurrenceRef.instance_id` (a response to one occurrence). `None` for an action that changes
+/// no event.
+pub(crate) fn target_event_id(effect: &EffectRow, action: &Action) -> Option<String> {
+    let event_id = match (&effect.provider_event_id, action) {
+        (Some(id), _) => id.clone(),
+        (None, Action::ProposeUpdate(a)) => a.event.event_id.as_str().to_owned(),
+        (None, Action::ProposeInvitation(a)) => a.event.event_id.as_str().to_owned(),
+        (None, Action::ProposeDelete(a)) => a.event.event_id.as_str().to_owned(),
+        (None, Action::ProposeResponse(a)) => match &a.target {
+            ResponseTarget::Event(event) => event.event_id.as_str().to_owned(),
+            ResponseTarget::Occurrence(occurrence) => occurrence.instance_id.as_str().to_owned(),
+        },
+        (None, _) => return None,
+    };
+    Some(event_id)
 }
 
 /// A stored small count, never negative.
@@ -411,6 +442,133 @@ impl RawRelease {
                 .map(|digest| digest_of(digest, T, "result_digest"))
                 .transpose()?,
             released_at_ms: self.released_at_ms,
+        })
+    }
+}
+
+const SYSTEM_PROOF_COLUMNS: &str = "proof_id, action_kind, account_id, serves_request_id, \
+     action_digest, prover_kind, record, recorded_at_ms";
+
+/// A `system_proofs` row as SQLite returns it.
+struct RawSystemProof {
+    proof_id: String,
+    action_kind: String,
+    account_id: String,
+    serves_request_id: Option<String>,
+    action_digest: String,
+    prover_kind: String,
+    record: String,
+    recorded_at_ms: i64,
+}
+
+impl RawSystemProof {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSystemProof> {
+        Ok(RawSystemProof {
+            proof_id: row.get(0)?,
+            action_kind: row.get(1)?,
+            account_id: row.get(2)?,
+            serves_request_id: row.get(3)?,
+            action_digest: row.get(4)?,
+            prover_kind: row.get(5)?,
+            record: row.get(6)?,
+            recorded_at_ms: row.get(7)?,
+        })
+    }
+
+    fn decode(self) -> Result<SystemProofRow, StoreFault> {
+        const T: &str = "system_proofs";
+        Ok(SystemProofRow {
+            proof_id: id_of(self.proof_id, T, "proof_id")?,
+            action_kind: known(
+                SystemActionKind::of_name(&self.action_kind),
+                T,
+                "action_kind",
+            )?,
+            account_id: id_of(self.account_id, T, "account_id")?,
+            serves_request_id: self
+                .serves_request_id
+                .map(|id| id_of(id, T, "serves_request_id"))
+                .transpose()?,
+            action_digest: digest_of(self.action_digest, T, "action_digest")?,
+            prover_kind: from_text(&format!("\"{}\"", self.prover_kind), T, "prover_kind")?,
+            record: from_text(&self.record, T, "record")?,
+            recorded_at_ms: self.recorded_at_ms,
+        })
+    }
+}
+
+const OBSERVATION_COLUMNS: &str = "observation_id, request_id, purpose, proof_id, account_id, \
+     calendar_id, event_id, outcome, revision, facts, matches_approved, evidence_id, observed_at_ms";
+
+/// An `observations` row as SQLite returns it.
+struct RawObservation {
+    observation_id: String,
+    request_id: String,
+    purpose: String,
+    proof_id: String,
+    account_id: String,
+    calendar_id: String,
+    event_id: String,
+    outcome: String,
+    revision: Option<String>,
+    facts: Option<String>,
+    matches_approved: Option<i64>,
+    evidence_id: Option<String>,
+    observed_at_ms: i64,
+}
+
+impl RawObservation {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawObservation> {
+        Ok(RawObservation {
+            observation_id: row.get(0)?,
+            request_id: row.get(1)?,
+            purpose: row.get(2)?,
+            proof_id: row.get(3)?,
+            account_id: row.get(4)?,
+            calendar_id: row.get(5)?,
+            event_id: row.get(6)?,
+            outcome: row.get(7)?,
+            revision: row.get(8)?,
+            facts: row.get(9)?,
+            matches_approved: row.get(10)?,
+            evidence_id: row.get(11)?,
+            observed_at_ms: row.get(12)?,
+        })
+    }
+
+    fn decode(self) -> Result<ObservationRow, StoreFault> {
+        const T: &str = "observations";
+        let matches_approved = match self.matches_approved {
+            None => None,
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            Some(_) => {
+                return Err(StoreFault::Decode {
+                    table: T,
+                    column: "matches_approved",
+                });
+            }
+        };
+        Ok(ObservationRow {
+            observation_id: id_of(self.observation_id, T, "observation_id")?,
+            request_id: id_of(self.request_id, T, "request_id")?,
+            purpose: known(ObservationPurpose::of_name(&self.purpose), T, "purpose")?,
+            proof_id: id_of(self.proof_id, T, "proof_id")?,
+            account_id: id_of(self.account_id, T, "account_id")?,
+            calendar_id: id_of(self.calendar_id, T, "calendar_id")?,
+            event_id: self.event_id,
+            outcome: known(ObservationOutcome::of_name(&self.outcome), T, "outcome")?,
+            revision: self.revision,
+            facts: self
+                .facts
+                .map(|facts| from_text(&facts, T, "facts"))
+                .transpose()?,
+            matches_approved,
+            evidence_id: self
+                .evidence_id
+                .map(|id| id_of(id, T, "evidence_id"))
+                .transpose()?,
+            observed_at_ms: self.observed_at_ms,
         })
     }
 }
@@ -1228,22 +1386,126 @@ impl<'a> ReadTx<'a> {
         for (raw, action) in rows {
             let effect = raw.decode()?;
             let action: Action = from_text(&action, "requests", "action")?;
-            let event_id = match (&effect.provider_event_id, &action) {
-                (Some(id), _) => id.clone(),
-                (None, Action::ProposeUpdate(a)) => a.event.event_id.as_str().to_owned(),
-                (None, Action::ProposeInvitation(a)) => a.event.event_id.as_str().to_owned(),
-                (None, Action::ProposeDelete(a)) => a.event.event_id.as_str().to_owned(),
-                (None, Action::ProposeResponse(a)) => match &a.target {
-                    ResponseTarget::Event(event) => event.event_id.as_str().to_owned(),
-                    ResponseTarget::Occurrence(occurrence) => {
-                        occurrence.instance_id.as_str().to_owned()
-                    }
-                },
-                (None, _) => return Err(invariant("an open effect names no event")),
-            };
+            let event_id = target_event_id(&effect, &action)
+                .ok_or(invariant("an open effect names no event"))?;
             effects.push(OpenEffect { effect, event_id });
         }
         Ok(effects)
+    }
+
+    /// The event an effect recorded and whether its attendees were notified; `None` before any
+    /// `EffectEventRecorded`, when `notification` is NULL (store version 2). It reads its own
+    /// columns, never `EFFECT_COLUMNS` (R3).
+    pub fn effect_event(
+        &self,
+        effect_id: &Id,
+    ) -> Result<Option<(Option<EventRef>, Notification)>, StoreFault> {
+        const T: &str = "effects";
+        let Some((event_id, revision, notification)) = self.one(
+            "read effects",
+            "SELECT event_id_after, revision_after, notification FROM effects \
+             WHERE effect_id = ?1",
+            [effect_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(notification) = notification else {
+            return Ok(None);
+        };
+        let notification = known(Notification::of_name(&notification), T, "notification")?;
+        let event = match (event_id, revision) {
+            (None, None) => None,
+            (Some(event_id), Some(revision)) => Some(EventRef {
+                event_id: provider_ref_of(event_id, T, "event_id_after")?,
+                revision: provider_ref_of(revision, T, "revision_after")?,
+            }),
+            _ => {
+                return Err(StoreFault::Decode {
+                    table: T,
+                    column: "revision_after",
+                });
+            }
+        };
+        Ok(Some((event, notification)))
+    }
+
+    /// The evidence row a V23 attempt of the effect named (`effects.evidence_id_after`, B.14);
+    /// `None` when the effect has no row or none (store version 2).
+    pub fn effect_evidence(&self, effect_id: &Id) -> Result<Option<Id>, StoreFault> {
+        self.one(
+            "read effects",
+            "SELECT evidence_id_after FROM effects WHERE effect_id = ?1",
+            [effect_id.as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )?
+        .flatten()
+        .map(|id| id_of(id, "effects", "evidence_id_after"))
+        .transpose()
+    }
+
+    /// Why the request's change needs the owner's resolution (`effects.resolution_cause`, D.7.6);
+    /// `None` when it has no effect or no cause (store version 2).
+    pub fn resolution_cause(&self, request_id: &Id) -> Result<Option<ResolutionCause>, StoreFault> {
+        self.one(
+            "read effects",
+            "SELECT resolution_cause FROM effects WHERE request_id = ?1",
+            [request_id.as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )?
+        .flatten()
+        .map(|cause| {
+            known(
+                ResolutionCause::of_name(&cause),
+                "effects",
+                "resolution_cause",
+            )
+        })
+        .transpose()
+    }
+
+    /// The request whose create reserved `event_id` in the calendar, if any. It reads version 1
+    /// columns only (index `effects_provider_event`).
+    pub fn created_event(
+        &self,
+        calendar: &CalendarRef,
+        event_id: &str,
+    ) -> Result<Option<Id>, StoreFault> {
+        self.one(
+            "read effects",
+            "SELECT request_id FROM effects WHERE account_id = ?1 AND calendar_id = ?2 \
+             AND provider_event_id = ?3",
+            rusqlite::params![
+                calendar.account_id.as_str(),
+                calendar.calendar_id.as_str(),
+                event_id
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|id| id_of(id, "effects", "request_id"))
+        .transpose()
+    }
+
+    /// Every event id reserved in the calendar with its request, in event id order. It reads
+    /// version 1 columns only.
+    pub fn created_events(&self, calendar: &CalendarRef) -> Result<Vec<(String, Id)>, StoreFault> {
+        self.all(
+            "read effects",
+            "SELECT provider_event_id, request_id FROM effects WHERE account_id = ?1 \
+             AND calendar_id = ?2 AND provider_event_id IS NOT NULL ORDER BY provider_event_id",
+            [calendar.account_id.as_str(), calendar.calendar_id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .into_iter()
+        .map(|(event_id, request_id)| Ok((event_id, id_of(request_id, "effects", "request_id")?)))
+        .collect()
     }
 
     /// The effect's attempts, in order.
@@ -1458,6 +1720,116 @@ impl<'a> ReadTx<'a> {
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )?
             .and_then(|(digest, content)| (content_digest(&content) == digest).then_some(content)))
+    }
+
+    /// The content of an evidence row, or `None` when there is none or its digest does not match
+    /// (fail closed; store version 2).
+    pub fn evidence(&self, evidence_id: &Id) -> Result<Option<Vec<u8>>, StoreFault> {
+        Ok(self
+            .one(
+                "read evidence",
+                "SELECT digest, content FROM observation_evidence WHERE evidence_id = ?1",
+                [evidence_id.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )?
+            .and_then(|(digest, content)| (content_digest(&content) == digest).then_some(content)))
+    }
+
+    /// The stored digest of an evidence row, without its content, for the dedupe of D.6.2
+    /// (store version 2).
+    pub fn evidence_digest(&self, evidence_id: &Id) -> Result<Option<Digest>, StoreFault> {
+        self.one(
+            "read evidence",
+            "SELECT digest FROM observation_evidence WHERE evidence_id = ?1",
+            [evidence_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|digest| digest_of(digest, "observation_evidence", "digest"))
+        .transpose()
+    }
+
+    /// The newest `limit` system proofs serving a request, newest first (store version 2).
+    pub fn system_proofs_of(
+        &self,
+        request_id: &Id,
+        limit: usize,
+    ) -> Result<Vec<SystemProofRow>, StoreFault> {
+        self.all(
+            "read system proofs",
+            &format!(
+                "SELECT {SYSTEM_PROOF_COLUMNS} FROM system_proofs WHERE serves_request_id = ?1 \
+                 ORDER BY system_proof_row DESC LIMIT ?2"
+            ),
+            rusqlite::params![
+                request_id.as_str(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            RawSystemProof::from_row,
+        )?
+        .into_iter()
+        .map(RawSystemProof::decode)
+        .collect()
+    }
+
+    /// A request's observations, oldest first (store version 2).
+    pub fn observations_of(&self, request_id: &Id) -> Result<Vec<ObservationRow>, StoreFault> {
+        self.all(
+            "read observations",
+            &format!(
+                "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE request_id = ?1 \
+                 ORDER BY observed_at_ms, observation_id"
+            ),
+            [request_id.as_str()],
+            RawObservation::from_row,
+        )?
+        .into_iter()
+        .map(RawObservation::decode)
+        .collect()
+    }
+
+    /// A request's latest observation with purpose `observe` and outcome `found`, the one the
+    /// fence reads (B.12); reconcile rows never count (store version 2).
+    pub fn latest_observation(
+        &self,
+        request_id: &Id,
+    ) -> Result<Option<ObservationRow>, StoreFault> {
+        self.one(
+            "read observations",
+            &format!(
+                "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE request_id = ?1 \
+                 AND purpose = 'observe' AND outcome = 'found' \
+                 ORDER BY observed_at_ms DESC, observation_id DESC LIMIT 1"
+            ),
+            [request_id.as_str()],
+            RawObservation::from_row,
+        )?
+        .map(RawObservation::decode)
+        .transpose()
+    }
+
+    /// The latest observation with outcome `found` of an event of the calendar, of any request
+    /// and any purpose, for the evidence dedupe of D.6.2 (store version 2).
+    pub fn latest_found_observation_of_event(
+        &self,
+        calendar: &CalendarRef,
+        event_id: &str,
+    ) -> Result<Option<ObservationRow>, StoreFault> {
+        self.one(
+            "read observations",
+            &format!(
+                "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE account_id = ?1 \
+                 AND calendar_id = ?2 AND event_id = ?3 AND outcome = 'found' \
+                 ORDER BY observed_at_ms DESC, observation_id DESC LIMIT 1"
+            ),
+            rusqlite::params![
+                calendar.account_id.as_str(),
+                calendar.calendar_id.as_str(),
+                event_id
+            ],
+            RawObservation::from_row,
+        )?
+        .map(RawObservation::decode)
+        .transpose()
     }
 
     /// A read request's attempts, in order (store version 2).

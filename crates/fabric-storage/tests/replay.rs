@@ -14,24 +14,26 @@ use common::{
     verify,
 };
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::ToolName;
+use fabric_desktop_contracts::common::{CalendarRef, EventRef, ToolName};
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
     AgentClient, AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus,
-    ProfileRows,
+    ProfileRows, ProofOutcome,
 };
 use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount, PublicKey};
 use fabric_storage::{
     Actor, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counter, EffectRow,
-    EnrollmentRow, EnrollmentState, Fence, HeldResultRow, IdempotencyScope, Mutation, OpMeta,
-    ProofRecord, ProverKind, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow,
-    RequestRow, SessionEndReason, SessionRow, Store, UndecidedCause,
+    EnrollmentRow, EnrollmentState, Fence, HeldResultRow, IdempotencyScope, Mutation, Notification,
+    ObservationOutcome, ObservationPurpose, ObservationRow, OpMeta, ProofRecord, ProverKind,
+    PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow, RequestRow, ResolutionCause,
+    SessionEndReason, SessionRow, Store, SystemAction, SystemActionKind, SystemProofRecord,
+    SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
 /// Every projection table the model writes (3.5: every table except `meta`, `ledger` and `audit`;
-/// phase 2 design A.8.3: the tables of migration 2 join as the model learns to write them).
-const PROJECTION_TABLES: [&str; 22] = [
+/// phase 2 design A.8.3: every table of migration 2 but the two kept outside the ledger).
+const PROJECTION_TABLES: [&str; 24] = [
     "runs",
     "counters",
     "profile_versions",
@@ -54,6 +56,8 @@ const PROJECTION_TABLES: [&str; 22] = [
     "held_results",
     "releases",
     "read_attempts",
+    "system_proofs",
+    "observations",
 ];
 
 /// A small deterministic generator (xorshift64*).
@@ -109,6 +113,12 @@ enum Stage {
     ProvingFreshPermit,
     Queued,
     Dispatching,
+    /// A change whose attempt's outcome is unknown.
+    OutcomeUnknown,
+    /// A change being reconciled, before its read-back is proved.
+    Reconciling,
+    /// A change whose read-back is proved, before the read.
+    ReconcileProved,
     Done,
 }
 
@@ -161,15 +171,20 @@ struct Model {
     /// Held results not yet released or purged: the read request, its agent and its grant.
     held: Vec<(String, String, String)>,
     releases: usize,
+    /// Changes Google applied with content that differs (V23), and changes reconciled.
+    differing: usize,
+    reconciled: usize,
 }
 
 /// One write: its metadata, its mutations and what it is, for the failure message. A held read's
-/// payload is put right after the mutation at its index (phase 2 design A.4.8).
+/// payload and an observation's or attempt's evidence are put right after the mutation at their
+/// index (phase 2 design A.4.8).
 struct Step {
     meta: OpMeta,
     mutations: Vec<Mutation>,
     what: String,
     payload: Option<(usize, String, Vec<u8>)>,
+    evidence: Option<(usize, String, Vec<u8>)>,
 }
 
 impl Model {
@@ -195,6 +210,8 @@ impl Model {
             enrollments: Vec::new(),
             held: Vec::new(),
             releases: 0,
+            differing: 0,
+            reconciled: 0,
         }
     }
 
@@ -222,6 +239,7 @@ impl Model {
             mutations,
             what: what.into(),
             payload: None,
+            evidence: None,
         }
     }
 
@@ -1136,29 +1154,145 @@ impl Model {
                 ];
                 (m, mutations, "dispatching")
             }
+            // The attempt's answer: applied and confirmed, applied with content that differs from
+            // the approval (V23, B.14), or unknown, which goes to reconciliation.
             Stage::Dispatching => {
-                p.stage = Stage::Done;
                 let mut m = m;
                 m.operation_type = "request.attempt";
-                let grant_id = p.grant_id.clone().unwrap();
+                let effect_id = id(p.effect_id.as_deref().unwrap());
+                let event = self.created_event(&p, now);
+                let roll = self.rng.below(10);
+                let outcome = if roll < 3 {
+                    AttemptOutcome::OutcomeUnknown
+                } else {
+                    AttemptOutcome::Applied
+                };
+                let mut mutations = vec![Mutation::AttemptFinished {
+                    effect_id: effect_id.clone(),
+                    number: 1,
+                    finished_at_ms: now,
+                    outcome,
+                }];
+                if roll < 3 {
+                    p.stage = Stage::OutcomeUnknown;
+                    mutations.push(moved(&mut p, status("outcome_unknown")));
+                    (m, mutations, "outcome_unknown")
+                } else if roll < 5 {
+                    p.stage = Stage::Done;
+                    let evidence_id = self.fresh("evidence");
+                    mutations.push(Mutation::EffectEventRecorded {
+                        effect_id: effect_id.clone(),
+                        event: Some(event),
+                        notification: Notification::Sent,
+                        evidence_id: Some(id(&evidence_id)),
+                        at_ms: now,
+                    });
+                    mutations.push(moved(&mut p, status("needs_owner_resolution")));
+                    mutations.push(Mutation::ResolutionCauseRecorded {
+                        effect_id,
+                        cause: ResolutionCause::AttemptDiffers,
+                    });
+                    mutations.push(self.consumed(&p, now));
+                    self.differing += 1;
+                    self.completed_approved += 1;
+                    let what = format!("{} -> needs_owner_resolution", p.request_id);
+                    self.pipelines[index] = p;
+                    let mut step = self.step(m, mutations, what);
+                    step.evidence = Some((1, evidence_id, evidence_of(&request_id)));
+                    return step;
+                } else {
+                    p.stage = Stage::Done;
+                    mutations.push(Mutation::EffectEventRecorded {
+                        effect_id,
+                        event: Some(event),
+                        notification: Notification::NotRequested,
+                        evidence_id: None,
+                        at_ms: now,
+                    });
+                    mutations.push(moved(&mut p, status("applied")));
+                    mutations.push(self.consumed(&p, now));
+                    (m, mutations, "applied")
+                }
+            }
+            Stage::OutcomeUnknown => {
+                p.stage = Stage::Reconciling;
+                (m, vec![moved(&mut p, status("reconciling"))], "reconciling")
+            }
+            // The system proof of the read-back (V8).
+            Stage::Reconciling => {
+                p.stage = Stage::ReconcileProved;
+                let proof_id = format!("{}-system-1", p.request_id);
+                let mut m = m;
+                m.operation_type = "system.proof";
+                m.causation_id = Some(proof_id.clone());
+                let calendar: CalendarRef =
+                    contract(json!({ "account_id": "acct-1", "calendar_id": "cal-primary" }));
+                let event_id = self.created_event(&p, now).event_id;
+                let proof = SystemProofRow {
+                    proof_id: id(&proof_id),
+                    action_kind: SystemActionKind::Reconcile,
+                    account_id: id("acct-1"),
+                    serves_request_id: Some(request_id.clone()),
+                    action_digest: digest_of(&proof_id),
+                    prover_kind: ProverKind::Isabelle,
+                    record: SystemProofRecord {
+                        action: SystemAction::Reconcile { calendar, event_id },
+                        outcome: ProofOutcome::Permit,
+                        failing_rule: None,
+                        fence: self.fence(),
+                        undecided_reason: None,
+                        check_theory_text: None,
+                    },
+                    recorded_at_ms: now,
+                };
+                (
+                    m,
+                    vec![Mutation::SystemProofRecorded { proof }],
+                    "reconcile proved",
+                )
+            }
+            // The read-back finds the approved change: its observation and evidence, the event,
+            // and the move to `applied` (D.7).
+            Stage::ReconcileProved => {
+                p.stage = Stage::Done;
+                let mut m = m;
+                m.operation_type = "request.reconcile";
+                let event = self.created_event(&p, now);
+                let evidence_id = self.fresh("evidence");
+                let observation = ObservationRow {
+                    observation_id: id(&self.fresh("obs")),
+                    request_id: request_id.clone(),
+                    purpose: ObservationPurpose::Reconcile,
+                    proof_id: id(&format!("{}-system-1", p.request_id)),
+                    account_id: id("acct-1"),
+                    calendar_id: id("cal-primary"),
+                    event_id: event.event_id.as_str().to_owned(),
+                    outcome: ObservationOutcome::Found,
+                    revision: Some(event.revision.as_str().to_owned()),
+                    facts: None,
+                    matches_approved: Some(true),
+                    evidence_id: Some(id(&evidence_id)),
+                    observed_at_ms: now,
+                };
                 let mutations = vec![
-                    Mutation::AttemptFinished {
+                    Mutation::ObservationRecorded { observation },
+                    Mutation::EffectEventRecorded {
                         effect_id: id(p.effect_id.as_deref().unwrap()),
-                        number: 1,
-                        finished_at_ms: now,
-                        outcome: AttemptOutcome::Applied,
+                        event: Some(event),
+                        notification: Notification::Unknown,
+                        evidence_id: None,
+                        at_ms: now,
                     },
                     moved(&mut p, status("applied")),
-                    Mutation::GrantEnded {
-                        grant_id: id(&grant_id),
-                        revision: 2,
-                        end: GrantEnd {
-                            at: ts(now),
-                            reason: GrantEndReason::Consumed,
-                        },
-                    },
+                    self.consumed(&p, now),
                 ];
-                (m, mutations, "applied")
+                self.reconciled += 1;
+                let what = format!("{} -> reconciled applied", p.request_id);
+                self.pipelines[index] = p;
+                let mut step = self.step(m, mutations, what);
+                step.evidence = Some((0, evidence_id, evidence_of(&request_id)));
+                self.completed_approved += 1;
+                return step;
             }
             Stage::Done => unreachable!("a done request is not advanced"),
         };
@@ -1168,6 +1302,26 @@ impl Model {
         let what = format!("{} -> {what}", p.request_id);
         self.pipelines[index] = p;
         self.step(m, mutations, what)
+    }
+
+    /// The event a create's attempt reserved, at a revision of `now`.
+    fn created_event(&self, p: &Pipeline, now: i64) -> EventRef {
+        contract(json!({
+            "event_id": format!("evt{}", p.request_id.replace('-', "")),
+            "revision": format!("rev{now}")
+        }))
+    }
+
+    /// The end of a change's one-request grant once Google made the change.
+    fn consumed(&self, p: &Pipeline, now: i64) -> Mutation {
+        Mutation::GrantEnded {
+            grant_id: id(p.grant_id.as_deref().unwrap()),
+            revision: 2,
+            end: GrantEnd {
+                at: ts(now),
+                reason: GrantEndReason::Consumed,
+            },
+        }
     }
 
     /// Ends a held result: its release to its agent through a `fabric_request_result` request
@@ -1368,17 +1522,23 @@ fn commit(store: &mut Store, step: Step) {
         meta,
         mutations,
         payload,
+        evidence,
         ..
     } = step;
+    let digest =
+        |content: &[u8]| Digest::new(format!("sha256:{}", common::hex(&sha256(content)))).unwrap();
     let result = store.write(meta, |tx| {
         for (i, mutation) in mutations.into_iter().enumerate() {
             tx.apply(mutation)?;
             if let Some((at, held_result_id, content)) = &payload
                 && *at == i
             {
-                let digest =
-                    Digest::new(format!("sha256:{}", common::hex(&sha256(content)))).unwrap();
-                tx.put_held_payload(&id(held_result_id), &digest, content)?;
+                tx.put_held_payload(&id(held_result_id), &digest(content), content)?;
+            }
+            if let Some((at, evidence_id, content)) = &evidence
+                && *at == i
+            {
+                tx.put_evidence(&id(evidence_id), &digest(content), content)?;
             }
         }
         Ok::<_, fabric_storage::TxError<()>>(())
@@ -1404,6 +1564,14 @@ fn advance(store: &mut Store, model: &mut Model, index: usize) {
         let step = model.advance(index);
         commit(store, step);
     }
+}
+
+/// The evidence of a read-back or an attempt, as the core writes it (D.6.2, B.14).
+fn evidence_of(request_id: &fabric_desktop_contracts::scalar::Id) -> Vec<u8> {
+    let raw = json!({ "id": request_id.as_str() }).to_string();
+    json!({ "before": null, "raw": raw })
+        .to_string()
+        .into_bytes()
 }
 
 /// The sha256 of `content`.
@@ -1472,10 +1640,15 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
             commit(&mut store, step);
         }
     }
-    // Every table is touched: at least one request goes the whole approved way, and at least one
-    // ends undecided with its cause.
-    while model.completed_approved == 0 || model.undecided_with_cause == 0 {
-        let step = model.insert_request().unwrap();
+    // Every table is touched: at least one request goes the whole approved way, at least one
+    // ends undecided with its cause, and changes end both differing and reconciled (phase 2
+    // design A.8.3).
+    while model.completed_approved == 0
+        || model.undecided_with_cause == 0
+        || model.differing == 0
+        || model.reconciled == 0
+    {
+        let step = model.insert(false).unwrap();
         commit(&mut store, step);
         let index = model.pipelines.len() - 1;
         while model.pipelines[index].stage != Stage::Done {
@@ -1553,6 +1726,11 @@ fn replay_detects_a_projection_changed_outside_apply() {
             "releases",
             "UPDATE releases SET released_at_ms = released_at_ms + 1",
         ),
+        (
+            "observations",
+            "UPDATE observations SET observed_at_ms = observed_at_ms + 1",
+        ),
+        ("effects", "UPDATE effects SET resolution_cause = NULL"),
     ] {
         let dir = TempDir::new(&format!("s13-tamper-{table}"));
         let data = dir.data_dir();
