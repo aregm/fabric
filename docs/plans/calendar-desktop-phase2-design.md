@@ -261,6 +261,7 @@ made to agree, the X row says how.
 | ED10 | `<data_dir>/bridge-keys` (0700) in debug builds with the test key, named in the configuration text | E.0, C.9.1, C.10 |
 | ED11 | A practice run is never evidence for gate G2b or G2c | E.1.11 |
 | ED12 | The amendments of E.1.9 are applied in the step that builds them, after the owner's answer | E.1.9 |
+| ED13 | In a debug build with the Keychain key source the configuration text names the socket alone, the broker makes no `bridge-keys`, and the agent's key is in the bridge's debug Keychain service | E.0, C.9.1, C.10, I.13 |
 | X1 | The removal order is C.3.3's seven steps. A.4.8 had six and one notice: step 1 already sends an agent notice (CORE `service/sessions.rs:102-104`), and a pending agent ends no grant, so P10 needs a raise of `revocation_epoch` when nothing ended. A.4.8 now matches C.3.3 | A.4.8, C.3.3 |
 | X2 | `agent.prove_key` is committed with actor `agent` and the enrollment id (AD15), not `broker`. ADR-115:42 names the agent id "the agent channel authenticated", which the verified signature does; the ledger has no foreign key on `actor_agent_id` (`crates/fabric-storage/migrations/0001_initial.sql:20, 25`). C.6.4's note changed. Closes AO6 | A.6, C.6.4 |
 | X3 | The payload delete belongs to the apply of `HeldResultPurged` (AD5). B.4.1 step 5 no longer names `delete_held_payload` | A.4.3, B.4.1 |
@@ -3212,8 +3213,10 @@ New file `BR listener.rs`, `#[cfg(unix)]`. On other platforms no listener exists
 
 #### C.9.1 The path and its checks (bind)
 
-`AgentSocket::bind(data_dir: &Path, euid: u32) -> Result<AgentSocket, SocketProblem>`, called from `Shell::route` at
-the first call where `broker.store_ready()` is true, the place Isabelle starts (BR `shell.rs:343-361`):
+`AgentSocket::bind(data_dir: &Path, euid: u32, key_dir: Option<&Path>) -> Result<AgentSocket, SocketProblem>`,
+called from `Shell::route` at the first call where `broker.store_ready()` is true, the place Isabelle starts
+(BR `shell.rs:343-361`). `key_dir` is the key directory that `debug_paths` names (C.10); a release build passes
+`None`:
 
 1. `path = data_dir/run/agent.sock`. Its length in bytes must be at most `SUN_PATH_MAX` (103 on macOS, 107 on
    Linux); otherwise `PathTooLong`. The installed path is 85 bytes plus the user's short name (W06 4.1), so a name of
@@ -3228,8 +3231,9 @@ the first call where `broker.store_ready()` is true, the place Isabelle starts (
 4. `UnixListener::bind(&path)`; `set_permissions(0o600)`; read the metadata again: a socket, mode `0o600`, owner
    `euid`. Otherwise remove it and `SocketMode`. Between bind and chmod the socket has the umask's mode, inside a
    `run/` that only this user can enter.
-5. In a debug build with the test key source, create `data_dir/bridge-keys` with mode 0700 if absent, with the
-   same checks as `run/`. It is the bridge's `--key-dir` of the configuration text (C.10).
+5. When `key_dir` is given (a debug build with the test key source, ED10), create it, `data_dir/bridge-keys`,
+   with mode 0700 if absent, with the same checks as `run/`. It is the bridge's `--key-dir` of the configuration
+   text (C.10). With the Keychain key source `key_dir` is `None` and no build makes the directory (ED13).
 6. Spawn the accept thread.
 
 A `SocketProblem` (`PathTooLong`, `RunDirUnsafe`, `RunDirOwner`, `StaleNotSocket`, `SocketMode`, `BindFailed`; six
@@ -3374,7 +3378,14 @@ The owner method `get_agent_configuration` needs a text that names the bridge's 
 - Debug build: `rule = PathRule { debug_build: true, home: None }`: any absolute path, and the text starts with the
   bridge's test line. With the test key source it also passes `DebugPaths { socket: data_dir/run/agent.sock,
   key_dir: data_dir/bridge-keys }`, so a client started from the text reaches this scratch broker with a key in a
-  file (W06 A23); with the Keychain key source it passes none.
+  file (W06 A23). With the Keychain key source it passes the socket alone, `data_dir/run/agent.sock`, and no key
+  directory (ED13; ruled 2026-11-30, I.13 LK2): the bridge then keeps the agent's key in its debug Keychain
+  service (W06 5.4). For that, `DebugPaths` gains a form with no key directory, whose shape is the bridge
+  session's (W6-10). The choice is one function of the build and the key source, `debug_paths(&Config)` in
+  `BR shell.rs`, compiled only under `cfg(debug_assertions)`; step 5 of C.9.1 makes `bridge-keys` exactly when
+  `debug_paths` names a key directory. The broker has no `HOME` and cannot tell the installed data directory
+  from another, so `debug_paths` does not ask which one it has: at the installed directory `--socket` names the
+  path the bridge would build itself.
 - LR-B4: the relay's allowlist needs no new name for the socket, which is under `FABRIC_BROKER_DATA_DIR`.
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -3385,7 +3396,7 @@ The owner method `get_agent_configuration` needs a text that names the bridge's 
 |---|---|
 | `AgentInput::Connect` and `AgentInput::Call` (a session or a call with no handshake) | `#[cfg(debug_assertions)]` on both variants and on `Core::connect` and the decoded `Call` arm (CD12) |
 | `Broker::seed`, the synthetic agent, the practice calendar, the test key | as today (W04 D11; CORE `broker.rs:87-107, 451-477`; BR `lib.rs:38-44`) |
-| `DebugPaths` in a configuration text | `configuration_texts` passes them only under `cfg(debug_assertions)` and the test key source; `config_text` refuses them when `debug_build` is false (bridge `config_text.rs:204-207`) |
+| `DebugPaths` in a configuration text | `configuration_texts` passes them only under `cfg(debug_assertions)`: both paths with the test key source, the socket alone with the Keychain key source (ED13); `config_text` refuses them when `debug_build` is false (bridge `config_text.rs:204-207`) |
 
 The test, `ct30`, is in a new file CORE `service/release_tests.rs`, declared in `service/mod.rs` as
 `#[cfg(all(test, not(debug_assertions)))] mod release_tests;`, because `service/tests.rs` is compiled only with
@@ -4762,6 +4773,7 @@ PW). "PW practice rule P1" means the practice rule P1 of PW 4.1; "PW decision P2
 | ED10 | In a debug build with the test key the broker creates `<data_dir>/bridge-keys` (mode 0700, non-recursive, after the store is open and its lock held) and the configuration text of `get_agent_configuration` carries `--socket <data_dir>/run/agent.sock` and `--key-dir <data_dir>/bridge-keys` | The debug bridge requires an existing 0700 key directory (W06 5.4) and W06 section 6 leaves its place open. Inside the scratch data directory it goes away with the run and never touches the Keychain |
 | ED11 | A practice run is never evidence for gate G2b or G2c. A G2c report names the provider of each effect it cites; a practice effect is listed only under "wiring" | PLAN 15.2 NOV17-PRACTICE; PW practice rule P7 |
 | ED12 | The amendments of E.1.9 are applied to W04 and PW in the pull request that builds them (P5 for the hook and W04 D14, P6 for the rest), after the owner's answer (OD9, OD18), never before | The standing rule: spec changes are shown before they are applied. P0 edits both documents first |
+| ED13 | In a debug build with the Keychain key source the configuration text carries `--socket <data_dir>/run/agent.sock` and no `--key-dir`, whatever the data directory, and the broker makes no `bridge-keys`. The debug bridge takes `--socket` alone and then keeps the agent's key in its debug Keychain service (W06 5.4; W6-10). ED10 is unchanged for the test key, and a release build is unchanged (ruled 2026-11-30, I.13) | The G2b live run is a debug build with the Keychain key source in its own `FABRIC_DESKTOP_DATA_DIR` (OD23), where a bridge with no flag looks at the installed path and finds no broker. A key file there would put an agent's key beside a store that can hold a Google account; ED10 allows key files because the test key keeps them in a scratch run. The broker knows its build and its key source and has no `HOME`, so the rule names nothing else |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -4821,7 +4833,7 @@ P4. Rows marked P7b exist from that step.
 | 4 | debug | test | yes | no | no | Isabelle | `Practice` | none | ` practice` | **new**: practice for a real agent |
 | 5 | debug | test | yes | yes | no | Isabelle | `Practice` | `SyntheticAgent::practice` | ` synthetic practice` | unchanged but for the seed (ED3) and, from step P5a, the script's test of step A (E.1.3) |
 | 6 | debug | test | yes | any | yes | (refused, exit 78) | | | | **new**, P7b (ED2) |
-| 7 | any | keychain | yes | refused | yes | Isabelle | `Google` | none | (none) | P7b, section D |
+| 7 | any | keychain | yes | refused | yes | Isabelle | `Google` | none | (none) | P7b, section D; in a debug build a client's bridge reaches it by `--socket` alone (ED13) |
 | 8 | debug | test | no | any | yes | none or classifier | section D | as rows 1, 2 | as rows 1, 2 | P7b; accepted (D.13, X17): the client file in every build, the loopback port only in debug with the test key; with no Isabelle nothing is permitted |
 
 Row 3 was "Isabelle, no synthetic agent" in PW 3.3 and covered the test key too. With the test key it is now row
@@ -5137,6 +5149,7 @@ Unit tests in BR, CI (no Isabelle) unless marked. Each names what it catches.
 | e17 | live, `#[ignore]`, Isabelle, by name: the built broker in row 4 and the real debug bridge with `--socket` and `--key-dir`: the stderr line and ` practice` label; enroll, approve, list, create, its effect result, update it, delete it, delete `practice-foreign-1` (blocked), pause (blocked by `agent_not_paused`), remove (connection closed, next call `not_permitted`); `agent_prove` answers `practice: true`, and the first text block of the first tool result begins with the practice sentence (W6-2) | regressions across the listener, enrollment, results and practice; an unlabelled practice run | P6 |
 | e18 | the live tests of PW 7.3 that start the broker with the test key and Isabelle and without the synthetic agent now run as practice runs: each is run by name once in P6, and any whose outcome changes is listed in the pull request | an unnoticed change of what a live test shows | P6 |
 | e19 | after step A ends `reconciled` the script proposes C and D | the script stopping after B once V7 lands | P5 |
+| e20 | `debug_paths` for each key source: with the test key it names the socket and `bridge-keys`, both under the data directory; on macOS, with the Keychain key source, it names the socket alone. A listener bound in a temporary directory with that second answer (no store opened, no Keychain touched) leaves `run/` and the socket and no `bridge-keys` | a key file beside a Keychain store; a debug Keychain broker whose text sends the bridge to the installed path (ED13) | P6 |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -5167,12 +5180,19 @@ Outside the lead's chain, each its own pull request:
 | CD-W06 phase 1 (open) | `apps/fabric-mcp-bridge`, root `Cargo.toml`, `Cargo.lock`, ADR-115 (checkbox 4), W06 design | nothing | CD-W06 session |
 | GC phase 2a, pull request 45 (branch `claude/cd-w05-adapter-rulings`, head `ccc3eec`, open for the owner; the lead's rulings of 2026-11-18, I.9): the delete's read-back (W5-11); the member label (the first member only until GC phase 2, W5-12), the empty list of normalisations and FAKE's two faults (W5-12); start and end asked always and the adapter's typed span (W5-14); the 20-page cap on a calendar list; the supersede methods (W5-15). No type of the port and nothing in the core, the store or the broker binary; it also carries the W05 design's sections 18.6 and 18.7 | `crates/fabric-google-calendar/**`, `crates/fabric-google-fake/**`, the W05 design | nothing: built from main `595f1c8` as pull request 45, ahead of step P4 | CD-W05 session |
 | GC phase 2: the `Provider` and `AccountLink` implementations (the port mapping, `ReadSpan`, `Applied.returned`, `unlink`, `AccountLink::supersede` with its registry, W5-15), every label that differed (W5-12), the returned body in `Applied` (W5-16), the raw event uncut from observe, reconcile and a V23 answer (W5-13), the dependency on the core, `KeychainTokenStore`, `SystemBrowser` | `crates/fabric-google-calendar/**` and `Cargo.lock` | P4 and GC phase 2a (pull request 45) merged | CD-W05 session |
-| Bridge phase 2: the contract's handshake types, `practice` (P2-19) in the first text block, the words for `completed` with and without a result and the one sentence for `applied` and `reconciled` (W6-3, W6-4), the cancel of P2-30 when a client cancels a call (once P2-30 merges), the Keychain key store | `apps/fabric-mcp-bridge/**` and `Cargo.lock` | P2 merged | CD-W06 session |
+| Bridge phase 2: the contract's handshake types, `practice` (P2-19) in the first text block, the words for `completed` with and without a result and the one sentence for `applied` and `reconciled` (W6-3, W6-4), the cancel of P2-30 when a client cancels a call (once P2-30 merges), the Keychain key store, and `--socket` without `--key-dir` in a debug build (ED13, W6-10) | `apps/fabric-mcp-bridge/**` and `Cargo.lock` | P2 merged | CD-W06 session |
 | Screens for version 3: S07 Agents (SR-1 to SR-8) with the approval text (OD8); the text for `completed` (SR-9); a grant whose scope names no calendar; requests of a removed agent; `select_calendars` (SR-17) and `resolve_outcome` (SR-18), before P6; the conditional practice line (SR-11, P2-24); the review of the page strings the README quotes (SR-12). `list_ended_requests` and `delete_custom` are neither called nor offered (H.1) | `apps/fabric-desktop/ui/**`; `apps/fabric-desktop/README.md` "The screens" and "What a person has to check" | P2 merged; the `completed` text before P5, the rest before P6; the lead's copy check in the packaged window before S07 is put to the owner (SR-1) | screens session |
 | Screens for Google: S01 account states, `provider_accounts` (P2-9), `undecided_reason` `provider_unreachable` (P2-7), `notification` (P2-10), `refresh_calendars` (P2-11) | `apps/fabric-desktop/ui/**` | P2 merged; before the G2b live run | screens session |
 | G2a put to the owner, with Q10 (OD10) | none | P5 merged | lead |
 | The G2b live run (W05 15.3) and the independent review | evidence only | P7b; RUNBOOK done; OD22 (D-4), OD23, OD25 and OD26 answered; the Google screens | owner with the lead and the CD-W05 session |
 | The G2c runs with the three clients | evidence only | G2b; bridge phase 2 | owner with the CD-W06 session |
+
+The requests of the G2b live run come from one real client through the bridge (ruled 2026-11-30, I.13 LK5): the
+synthetic agent is refused with the Keychain key source (BR `config.rs`, `synthetic_from`), and the owner
+channel creates no agent request. The matrix of three clients stays gate G2c's. The client reaches the run's
+broker by `--socket` alone (ED13). Bridge phase 2 carries that form with its Keychain key store, and step P6
+already waits for bridge phase 2 (E.2.2), so no step is added before the live run. One point is open and must be
+ruled before the live run: the names of the broker's Keychain items in a debug build (I.13 LK9).
 
 #### E.2.2 What each step asks of others
 
@@ -5346,10 +5366,11 @@ the re-read of the contract draft (X3-7).
 | `Faults.unknown_not_applied: u32` | BR `practice.rs` | ED6, row 6a |
 | `Faults.applied_differs: u32` | BR `practice.rs` | V23, row 8a (ruled 2026-11-18 by the lead) |
 | `BRIDGE_KEY_DIR = "bridge-keys"` under the data directory, debug builds with the test key | BR | ED10; section C's configuration text carries it |
+| `debug_paths(&Config)`, debug builds only: the socket and `bridge-keys` with the test key, the socket alone with the Keychain key source | BR `shell.rs` | ED13; C.10 |
 | The practice target rule and `can_carry_out(Practice, _, false) = true` | CORE, section D | ED7 |
 | P2-19 asked, no longer optional | section G | ED9 |
 | P2-24 (asked, by the lead's ruling of 2026-11-18; renumbered from this section's P2-21, X5): the owner's `hello.capabilities` gains `practice_calendar` in a practice run (README section 7: "No capability name is defined yet") | contract session | lets the page show the practice line without reading the build string |
-| Test ids e01 to e19 | E.1.12 | |
+| Test ids e01 to e20 | E.1.12 | |
 | Owner decision ids OD1 to OD27 (OD27 added 2026-11-22, X3-7), risk ids ER1 to ER14 | E.3, E.4 | |
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -5562,6 +5583,7 @@ The page does not call `list_ended_requests` and does not offer `delete_custom` 
 | W5-16 | `ChangeOutcome::Applied` (or the port mapping) keeps the body of a fitting 2xx answer as received, raw, under the 4 MiB read bound, uncut, for an unconfirmed create, update, invitation or response, also when no event is named (I.9 row 10), and the port mapping puts it with every label into `Applied.returned` (V23, B.14). Not in pull request 45, whose `Applied` carries the labels but not that text; GC phase 2, after step P4 (ruled 2026-11-18 by the lead) | D.2, V23, B.14 |
 | W5-17 | GC phase 2's port mapping answers a calendar list past the adapter's bound (250 calendars or 20 pages) with `ListAnswer::TooMany`, with no content, not `Failed(Rejected { provider_rejected })`; the adapter's fixed sentence `Sentence::TooManyCalendars` is not carried, since the core has its own label (`too_many_calendars`) and the page its own words. After step P4 (ruled 2026-11-18 by the lead; I.9 row 15) | D.2, D.9.2 |
 | W5-18 | The adapter maps Google's role `writerWithoutPrivateAccess` to the contract's `writer_without_private_access`, no longer to `reader`; nothing else changes for it under OD27's default (ruled 2026-11-22 by the lead, X3-7) | D.9.2, E.3 OD27 |
+| W5-19 | The step list of the G2b live run (W05 15.3, RUNBOOK) says: the owner starts the debug build with `FABRIC_DESKTOP_DATA_DIR` and without `FABRIC_BROKER_KEY_SOURCE` (OD23), in a directory whose path is at most 81 bytes, so that `<dir>/broker/run/agent.sock` fits the limit of C.9.1 step 1; the run's requests come from one real client started from the debug configuration text, which names `--socket` alone; the owner allows one Keychain dialog for the debug bridge at the first tool call (W06 Q3) and compares the pairing code on the Agents screen with the one in the agent's first answer before approving; after the run the owner disconnects the Google account in the page first (D.8.3), so that its token item does not stay in the Keychain, then removes the agent, deletes the items of the service `ai.paracels.fabric.calendar.bridge.debug` in Keychain Access, and removes the run's data directory last (ruled 2026-11-30 by the lead, I.13 LK8) | E.2.1, I.13 |
 
 **Pull request 45.** The CD-W05 session built the parts of W5-11, W5-12, W5-14 and W5-15 that need no type of the
 port, and the 20-page cap on a calendar list, as GC phase 2a in pull request 45 (branch
@@ -5590,6 +5612,7 @@ an insert or a PATCH, each found one becoming a named entry of the comparison's 
 | W6-7 | Adopt V12 and V14, and DRAFT's handshake types (`handshake.rs`) | E.2.2, C.6 | Accepted |
 | W6-8 | Accept the debug key directory `<data_dir>/bridge-keys` (0700, made by the broker) and `--socket <data_dir>/run/agent.sock` in the debug configuration text | C.9.1, C.10, E.0 ED10 | Accepted |
 | W6-9 | Review P2-15 to P2-19, the listener and the configuration text; if the weight of the bridge library matters, move `config_text` into a small crate (OPC2) | E.2.2, C.16 | Accepted |
+| W6-10 | In a debug build the bridge takes `--socket` without `--key-dir`, when serving and for `config`, and then keeps the agent's key in its debug Keychain service; `--key-dir` alone stays refused, and a release build is unchanged (W06 A23). `DebugPaths` gains a form with no key directory, and `config_text` writes the text with `--socket` alone for all three clients. When serving without `--key-dir` the bridge checks the socket before it opens the key store, so a wrong path neither reads nor makes a Keychain item. For `code`, W06 2.2 and 5.4 already give the form with no flag; whether `code` also takes `--socket`, so that it can check this run's socket first, is the bridge session's to state. The bridge's tests show each form: a01 for the command line, a `config_text` test for the text with `--socket` alone, and a process test in which `--socket` alone at a missing socket answers `broker_not_running` and makes no key file (ruled 2026-11-30 by the lead, I.13) | C.10, E.0 ED13 | Asked 2026-11-30; the form is the session's own proposal |
 
 The CD-W06 session's answers are in section 13 of its own design (pull request 38). One residual it records, its R14,
 belongs here: a call the MCP client cancelled (`notifications/cancelled`) is dropped by the bridge, but the broker
@@ -5869,3 +5892,48 @@ P2-42 (a) is left), the agent lens's S-4 (a rejected observe and a refused syste
 `provider_unreachable` than `failed`), and R-12 (the draft's core already uses the stored reader). A time of the
 last list on the provider account was considered and left out of version 1 (X3-6). No stored shape of the draft at
 `97b315d` differs from what migration 2 and migration 3 assume.
+
+### I.13 The lead's ruling on how a client reaches a debug broker with the Keychain key source (2026-11-30)
+
+On 2026-11-30 the owner accepted the form of the G2b live run (OD23; pull request 49 records the answer): a debug
+build with the Keychain key source in its own `FABRIC_DESKTOP_DATA_DIR`. No sentence of this design said how a
+client's bridge reaches that broker. The bridge took `--socket` only together with `--key-dir` (bridge
+`cli.rs:203-208`), the configuration text named both only with the test key (ED10), and a bridge with no flag
+looks at the installed path under `HOME`, where that run's broker does not listen. The owner asked the lead to
+rule on it. Four readers gathered the facts, three designers each proposed a form, and three skeptics attacked the
+proposals. Two designers chose the form below, which is also the bridge session's own; one chose key files for
+every key source. The sections state the ruled form. The ids this ruling adds: ED13, W5-19, W6-10 and the test
+e20. LK9 is found beside the ruling and is open.
+
+| # | Point | Ruling | Where |
+|---|---|---|---|
+| LK1 | The flags of a debug bridge | When serving and for `config` a debug bridge accepts three forms: no flag (the installed socket, built from `HOME`), `--socket` with `--key-dir` (a key file, as before), or `--socket` alone (new). `--key-dir` alone stays refused. Without `--key-dir` the agent's key is in the bridge's debug Keychain service, account the agent's id (W06 5.4, unchanged). A release bridge refuses both flags, exit 64 (W06 A23, unchanged). For `code`, W06 2.2 and 5.4 already give the form with no flag; whether `code` also takes `--socket` is the bridge session's to state. The live run does not need `code` (LK8) | E.0 ED13, H.3 W6-10 |
+| LK2 | The configuration text | It depends on the build and the key source only. Release: no debug path. Debug with the test key: `--socket` and `--key-dir` (ED10, unchanged). Debug with the Keychain key source: `--socket <data_dir>/run/agent.sock` alone, whatever the data directory. The broker has no `HOME` and cannot tell the installed directory from another; at the installed directory the flag names the path the bridge would build itself | C.10, C.11, E.0 ED13, E.1.2 row 7 |
+| LK3 | Key files | `bridge-keys` is made only in a debug build with the test key (C.9.1 step 5). With the Keychain key source no build makes it, so no agent key file sits in a data directory whose store can hold a Google account | C.9.1, E.0 ED13, E.1.12 e20 |
+| LK4 | The socket before the key | When serving without `--key-dir` the bridge checks the socket before it opens its key store, as W06 5.4 says for phase 2. A wrong or stale `--socket` then ends as `broker_not_running`, and no Keychain item is read or made. An answer given before the first good connection therefore carries no pairing code | H.3 W6-10 |
+| LK5 | Who sends the requests of the G2b live run | One real client through the bridge. The synthetic agent is refused with the Keychain key source, and the owner channel creates no agent request. Which client it is, is chosen at the run; the matrix of three is gate G2c's | E.2.1 |
+| LK6 | The order of the work | No step is added. Bridge phase 2 already carries the Keychain key store, and step P6 waits for bridge phase 2 (E.2.2); bridge phase 2 now carries the `--socket`-alone form too. If bridge phase 2 is ever split, the `DebugPaths` form with no key directory (W6-10) merges before step P6, which builds `debug_paths` and e20 on it, and the bridge's serving with `--socket` alone and its Keychain key store merge before the live run. No run with the Keychain key source falls back to a key file | E.2.1 |
+| LK7 | Labels | A debug run with the Keychain key source is not a practice run (ED1): its label has no ` practice`, and `agent_prove` answers `practice: false`. Its configuration text still starts with the bridge's test line, which depends on the build alone | E.1.1, C.10 |
+| LK8 | What the owner does by hand at the live run | Start the debug build as OD23 says, with `FABRIC_DESKTOP_DATA_DIR` and without `FABRIC_BROKER_KEY_SOURCE`, in a directory whose path is at most 81 bytes, so that `<dir>/broker/run/agent.sock` fits the limit of C.9.1 step 1. Copy the configuration text, which names `--socket` alone. Allow one Keychain dialog for the debug bridge at the first tool call (W06 Q3). Compare the pairing code on the Agents screen with the one in the agent's first answer. After the run disconnect the Google account in the page first (D.8.3), so that its token item does not stay in the Keychain; then remove the agent, delete the items of the service `ai.paracels.fabric.calendar.bridge.debug` in Keychain Access, and remove the directory last | H.2 W5-19 |
+| LK9 | The names of the broker's Keychain items in a debug build | Open, not ruled here: item names of its own for a debug build, as the bridge has, or the live run only on a Mac with no installed store. It must be ruled before the G2b live run; the facts are below the table | E.2.1 |
+
+Three other forms were weighed and left. Key files for every key source in a debug build need no change to the
+bridge, but they put an agent's key in a file beside a store that can hold a Google account, and ED10 allows key
+files only with the test key. A run at the installed path needs no flag, but it is not the form the owner
+accepted, and it puts the run's records into the store that an installed Fabric Calendar opens later. A new
+variable or a `--data-dir` flag is a second name for the place `--socket` already names.
+
+What the form costs: a debug bridge now has two key stores, a file and the Keychain, and the choice between them
+must be total, so that a missing `--key-dir` never falls to a file. What the form gains: the live run shows the
+bridge's Keychain store with a real client, which W06 10.4 lists among the checks only such a run can make.
+
+**Found beside it, not ruled.** The Keychain item of the store's key is named for the user, not for the data
+directory: service `ai.paracels.fabric.calendar.store`, account `database-key-v1` (ST `key.rs:202-204`;
+BR `shell.rs:193-198`). Google's token items are in one service, `ai.paracels.fabric.calendar.google`, each
+with the account `refresh-token-v1.<account id>` (W05 PD12). So the live run shares the store key's item with
+any installed Fabric Calendar: a store made in a new directory takes the key of an item that is already there
+(ST `store.rs:546-558`), and the item a first live run makes is the one an installed Fabric Calendar finds later.
+The run's Google token items carry its own account ids, so they are not shared, but they stay in the Keychain
+when the directory is removed unless the account is disconnected first (LK8). OD23 says where the tokens are
+kept, and that holds. Whether a debug build gets item names of its own, as the bridge has, or the live run is
+kept to a Mac with no installed store, is open, and must be ruled before the G2b live run (LK9).
