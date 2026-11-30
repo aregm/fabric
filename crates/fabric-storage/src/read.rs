@@ -269,6 +269,17 @@ impl<'a> ReadTx<'a> {
         ReadTx { connection }
     }
 
+    /// Whether the schema is at `version` or later. It reads `PRAGMA user_version` at each call and
+    /// never keeps it, because replay raises `user_version` between two mutations of one
+    /// connection. The gate of G1 to G9.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the gates G1 to G9 are its callers")
+    )]
+    pub(crate) fn schema_at_least(&self, version: u32) -> Result<bool, StoreFault> {
+        Ok(crate::apply::user_version(self.connection)? >= version)
+    }
+
     /// All rows of a query, each mapped.
     fn all<T, P: rusqlite::Params>(
         &self,
@@ -1059,6 +1070,24 @@ mod tests {
             "effect_id, request_id, tool, account_id, calendar_id, action_digest, provider_event_id, \
              created_at_ms, attempts_started, first_attempt_at_ms"
         );
+    }
+
+    /// The gate of G1 to G9 reads the schema version of the store it is on.
+    #[test]
+    fn schema_at_least_reads_the_store_s_version() {
+        let dir = TempDir::new();
+        let store = testing::store(&dir);
+        assert!(store.read(|r| r.schema_at_least(2)).unwrap());
+        assert!(!store.read(|r| r.schema_at_least(3)).unwrap());
+        drop(store);
+        let older = TempDir::new();
+        let store = crate::Store::open_with_migrations(
+            testing::options(&older, T0),
+            &crate::MIGRATIONS[..1],
+        )
+        .expect("a version 1 store opens");
+        assert!(store.read(|r| r.schema_at_least(1)).unwrap());
+        assert!(!store.read(|r| r.schema_at_least(2)).unwrap());
     }
 
     #[test]

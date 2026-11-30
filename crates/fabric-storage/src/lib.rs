@@ -192,17 +192,21 @@ mod tests {
             .close()
             .unwrap();
         std::fs::write(dir.data().join(BACKUP_DIR), b"not a directory").unwrap();
-        static TWO: [Migration; 2] = [
+        static THREE: [Migration; 3] = [
             Migration {
                 to: 1,
                 sql: include_str!("../migrations/0001_initial.sql"),
             },
             Migration {
                 to: 2,
+                sql: include_str!("../migrations/0002_agents_and_results.sql"),
+            },
+            Migration {
+                to: 3,
                 sql: "CREATE TABLE extra (x INTEGER) STRICT;",
             },
         ];
-        let error = Store::open_with_migrations(crate::testing::options(&dir, T0), &TWO)
+        let error = Store::open_with_migrations(crate::testing::options(&dir, T0), &THREE)
             .err()
             .unwrap();
         assert_eq!(

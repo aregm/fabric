@@ -5,14 +5,15 @@
 mod common;
 
 use common::{T0, TempDir, database_bytes, open_frozen, verify};
-use fabric_storage::{KeyKind, Store};
+use fabric_storage::{KeyKind, MIGRATIONS, Store};
 
 /// A time after every commit of the fixtures.
 const LATER: i64 = T0 + 10 * 86_400_000;
 
-/// Opens the fixture `name` in a new data directory and checks it; returns its ledger head.
+/// Opens the fixture `name` in a new data directory with migration 1 alone, so it stays at version
+/// 1, and checks it; returns its ledger head.
 fn opens_and_replays(dir: &TempDir, name: &str) -> (Store, u64) {
-    let store = open_frozen(&dir.data_dir(), name, LATER);
+    let store = open_frozen(&dir.data_dir(), name, LATER, &MIGRATIONS[..1]);
     let meta = store.read(|r| r.meta()).unwrap();
     assert_eq!(meta.schema_version, 1, "{name}");
     assert_eq!(meta.key_kind, KeyKind::Test, "{name}");

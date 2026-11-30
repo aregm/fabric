@@ -237,10 +237,11 @@ fn a_newer_schema_is_refused_and_the_file_is_unchanged() {
     seed_agent(&mut store, "agent-old", "Old", T0 + 10);
     store.close().unwrap();
 
-    // A newer build's store: a raw connection sets user_version 2 and closes cleanly.
+    // A newer build's store: a raw connection sets user_version one past this build's and closes
+    // cleanly.
     let connection = raw(&data);
     connection
-        .execute_batch("PRAGMA user_version = 2;")
+        .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
         .unwrap();
     drop(connection);
     let rows_before = count_rows(&data, "ledger");
@@ -249,7 +250,7 @@ fn a_newer_schema_is_refused_and_the_file_is_unchanged() {
     assert_eq!(
         unavailable(options(&data, TestKey, T0 + 1_000)),
         Unavailable::NewerSchema {
-            found: 2,
+            found: SCHEMA_VERSION + 1,
             supported: SCHEMA_VERSION
         }
     );

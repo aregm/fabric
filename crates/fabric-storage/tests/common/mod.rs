@@ -19,8 +19,8 @@ use fabric_desktop_contracts::scalar::{Id, Label, Timestamp};
 use fabric_desktop_contracts::typed::from_value;
 use fabric_storage::{
     Actor, AgentRow, Committed, DATABASE_FILE, IdempotencyScope, KeyError, KeyKind, KeyProvider,
-    Mutation, OpMeta, OpenError, OpenOptions, Store, StoreFault, StoreKey, TEST_KEY, TestKey,
-    TxError, Unavailable, WriteTx, format_timestamp,
+    Migration, Mutation, OpMeta, OpenError, OpenOptions, Store, StoreFault, StoreKey, TEST_KEY,
+    TestKey, TxError, Unavailable, WriteTx, format_timestamp,
 };
 use serde_json::{Value, json};
 
@@ -255,16 +255,29 @@ pub fn load_frozen_db(data_dir: &Path, file: &Path) {
     std::fs::write(&database, std::fs::read(file).unwrap()).unwrap();
 }
 
-/// Loads the frozen store `name` from `tests/fixtures` into `data_dir` and opens it with the
-/// test key at `now_ms`.
-pub fn open_frozen(data_dir: &Path, name: &str, now_ms: i64) -> Store {
+/// Loads the frozen store `name` from `tests/fixtures` into `data_dir` as the store's database.
+pub fn load_frozen(data_dir: &Path, name: &str) {
     let file = fixture(name);
     if name.ends_with(".sql") {
         load_frozen_sql(data_dir, &std::fs::read_to_string(&file).unwrap());
     } else {
         load_frozen_db(data_dir, &file);
     }
-    open(data_dir, now_ms)
+}
+
+/// Loads the frozen store `name` from `tests/fixtures` into `data_dir` and opens it with the
+/// test key at `now_ms`, with `migrations` as the build's list.
+pub fn open_frozen(
+    data_dir: &Path,
+    name: &str,
+    now_ms: i64,
+    migrations: &'static [Migration],
+) -> Store {
+    load_frozen(data_dir, name);
+    match Store::open_with_migrations(options(data_dir, TestKey, now_ms), migrations) {
+        Ok(store) => store,
+        Err(e) => panic!("the frozen store did not open: {e} ({e:?})"),
+    }
 }
 
 /// One integer from `sql` on `connection`.

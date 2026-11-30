@@ -22,7 +22,7 @@ const DOMAIN: &str = "fabric-broker-ledger-v1\n";
 pub(crate) const PAYLOAD_VERSION: i64 = 1;
 
 /// The operation types of section 4. A row of another type fails verification.
-pub(crate) const OPERATION_TYPES: [&str; 22] = [
+pub(crate) const OPERATION_TYPES: [&str; 34] = [
     "store.created",
     "schema.migrated",
     "broker.started",
@@ -45,10 +45,28 @@ pub(crate) const OPERATION_TYPES: [&str; 22] = [
     "request.authorize",
     "request.dispatch",
     "request.attempt",
+    "owner.add_agent",
+    "owner.approve_agent",
+    "owner.remove_agent",
+    "owner.select_calendars",
+    "owner.resolve_outcome",
+    "agent.prove_key",
+    "request.read",
+    "request.release",
+    "request.reconcile",
+    "system.proof",
+    "provider.observation",
+    "timer.result_purge",
 ];
 
 /// The tables that are not projection: replay neither builds nor compares them.
-pub(crate) const NOT_PROJECTION: [&str; 3] = ["meta", "ledger", "audit"];
+pub(crate) const NOT_PROJECTION: [&str; 5] = [
+    "meta",
+    "ledger",
+    "audit",
+    "held_result_payloads",
+    "observation_evidence",
+];
 
 /// "op-" + 32 lowercase hex from 128 random bits.
 ///
@@ -472,16 +490,23 @@ fn replay_differs(table: &str) -> &'static str {
         "commands" => "replay differs in commands",
         "counters" => "replay differs in counters",
         "effects" => "replay differs in effects",
+        "enrollment_grants" => "replay differs in enrollment_grants",
+        "enrollments" => "replay differs in enrollments",
         "grants" => "replay differs in grants",
+        "held_results" => "replay differs in held_results",
+        "observations" => "replay differs in observations",
         "preferences" => "replay differs in preferences",
         "profile_state" => "replay differs in profile_state",
         "profile_versions" => "replay differs in profile_versions",
         "proof_reports" => "replay differs in proof_reports",
+        "read_attempts" => "replay differs in read_attempts",
         "recipient_set_versions" => "replay differs in recipient_set_versions",
         "recipient_sets" => "replay differs in recipient_sets",
+        "releases" => "replay differs in releases",
         "requests" => "replay differs in requests",
         "runs" => "replay differs in runs",
         "sessions" => "replay differs in sessions",
+        "system_proofs" => "replay differs in system_proofs",
         _ => "replay differs in another table",
     }
 }
@@ -653,12 +678,12 @@ mod tests {
         let store = testing::world(&dir);
         store
             .connection()
-            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 2;")
+            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 3;")
             .unwrap();
         assert_eq!(
             store.verify_chain(),
             Err(StoreFault::Chain {
-                seq: 2,
+                seq: 3,
                 what: "the head in meta"
             })
         );
@@ -673,7 +698,32 @@ mod tests {
             .execute("UPDATE ledger SET causation_id = 'x' WHERE seq = 1", []);
         let delete = store.connection().execute("DELETE FROM ledger", []);
         assert!(update.is_err() && delete.is_err());
-        assert_eq!(store.verify_chain().unwrap(), 1);
+        assert_eq!(store.verify_chain().unwrap(), 2);
+    }
+
+    #[test]
+    fn migration_2_adds_the_twelve_types_of_a6_in_order() {
+        assert_eq!(
+            OPERATION_TYPES[22..],
+            [
+                "owner.add_agent",
+                "owner.approve_agent",
+                "owner.remove_agent",
+                "owner.select_calendars",
+                "owner.resolve_outcome",
+                "agent.prove_key",
+                "request.read",
+                "request.release",
+                "request.reconcile",
+                "system.proof",
+                "provider.observation",
+                "timer.result_purge",
+            ]
+        );
+        assert_eq!(
+            NOT_PROJECTION[3..],
+            ["held_result_payloads", "observation_evidence"]
+        );
     }
 
     #[test]

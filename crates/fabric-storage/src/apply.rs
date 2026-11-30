@@ -1495,7 +1495,7 @@ mod tests {
         assert_eq!(
             store.verify_replay(),
             Err(crate::StoreFault::Chain {
-                seq: 2,
+                seq: 3,
                 what: "replay differs in counters"
             })
         );

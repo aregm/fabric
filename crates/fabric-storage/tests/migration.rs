@@ -1,16 +1,17 @@
-//! Migrations, backups and the frozen schema (design 3.6, 9.2 s08 and s09).
+//! Migrations, backups and the frozen schema (design 3.6, 9.2 s08 and s09; phase 2 design A.8).
 //!
-//! The v1 store is built at test time through `Store::open` with the test key and ordinary
-//! writes; a test-only migration 2 runs through `Store::open_with_migrations` (no hand-written
-//! fixture database; section 9.2 s08).
+//! A version 1 store comes from the frozen fixtures that main wrote (`tests/fixtures`, phase 2
+//! design A.8.1); the rehearsal opens each with this build and migrates it to version 2. The s08
+//! tests build a version 2 store at test time through `Store::open` with the test key and ordinary
+//! writes, and a test-only migration 3 runs through `Store::open_with_migrations`.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
 use common::{
-    T0, TempDir, apply_all, has_agent, make_data_dir, new_store, open, preferences, query_i64, raw,
-    seed_agent, seed_meta, verify,
+    T0, TempDir, apply_all, has_agent, load_frozen, make_data_dir, new_store, open, preferences,
+    query_i64, raw, seed_agent, seed_meta, verify,
 };
 use fabric_storage::{
     BACKUP_DIR, DATABASE_FILE, MIGRATIONS, Migration, Mutation, OpenOptions, SCHEMA_VERSION, Store,
@@ -18,14 +19,18 @@ use fabric_storage::{
 };
 use serde_json::Value;
 
-/// The released migration 1 followed by a test-only migration 2.
-static WITH_V2: [Migration; 2] = [
+/// The released migrations 1 and 2 followed by a test-only migration 3.
+static WITH_V3: [Migration; 3] = [
     Migration {
         to: 1,
         sql: MIGRATIONS[0].sql,
     },
     Migration {
         to: 2,
+        sql: MIGRATIONS[1].sql,
+    },
+    Migration {
+        to: 3,
         sql: "CREATE TABLE rehearsal (rehearsal_id INTEGER PRIMARY KEY, note TEXT NOT NULL) STRICT;",
     },
 ];
@@ -34,23 +39,23 @@ fn options(data_dir: &Path, now_ms: i64) -> OpenOptions {
     common::options(data_dir, TestKey, now_ms)
 }
 
-fn open_v2(data_dir: &Path, now_ms: i64) -> Store {
-    match Store::open_with_migrations(options(data_dir, now_ms), &WITH_V2) {
+fn open_v3(data_dir: &Path, now_ms: i64) -> Store {
+    match Store::open_with_migrations(options(data_dir, now_ms), &WITH_V3) {
         Ok(store) => store,
-        Err(e) => panic!("the store did not open with migration 2: {e} ({e:?})"),
+        Err(e) => panic!("the store did not open with migration 3: {e} ({e:?})"),
     }
 }
 
-/// What a v1 store looked like before its migration.
-struct V1 {
+/// What a v2 store looked like before its migration.
+struct V2 {
     store_id: String,
     head: u64,
     last_commit_ms: i64,
 }
 
-/// A closed v1 store with a run, two agents and saved preferences; its last commit is at
+/// A closed v2 store with a run, two agents and saved preferences; its last commit is at
 /// `last_commit_ms`.
-fn v1_store(data_dir: &Path, last_commit_ms: i64) -> V1 {
+fn v2_store(data_dir: &Path, last_commit_ms: i64) -> V2 {
     let mut store = new_store(data_dir);
     seed_agent(&mut store, "agent-one", "Agent One", T0 + 10);
     seed_agent(&mut store, "agent-two", "Agent Two", T0 + 20);
@@ -63,15 +68,15 @@ fn v1_store(data_dir: &Path, last_commit_ms: i64) -> V1 {
     )
     .unwrap();
     let meta = store.read(|r| r.meta()).unwrap();
-    assert_eq!(meta.schema_version, 1);
-    let v1 = V1 {
+    assert_eq!(meta.schema_version, SCHEMA_VERSION);
+    let v2 = V2 {
         store_id: store.store_id().to_owned(),
         head: meta.ledger_head_seq,
         last_commit_ms: store.read(|r| r.last_committed_ms()).unwrap().unwrap(),
     };
-    assert_eq!(v1.last_commit_ms, last_commit_ms);
+    assert_eq!(v2.last_commit_ms, last_commit_ms);
     store.close().unwrap();
-    v1
+    v2
 }
 
 /// The files in the data directory's backup directory.
@@ -124,36 +129,36 @@ fn table_exists(connection: &rusqlite::Connection, name: &str) -> bool {
         == 1
 }
 
-/// s08 (3.6): a v1 store migrates to version 2 in one transaction that sets `user_version`
-/// and `meta.schema_version` and appends a `schema.migrated` row `{from 1, to 2}`, after one
+/// s08 (3.6): a v2 store migrates to version 3 in one transaction that sets `user_version`
+/// and `meta.schema_version` and appends a `schema.migrated` row `{from 2, to 3}`, after one
 /// backup; the data is kept and the chain and the replay verify.
 #[test]
-fn the_v1_store_migrates_with_a_verified_backup() {
+fn the_v2_store_migrates_with_a_verified_backup() {
     let dir = TempDir::new("s08-migrate");
     let data = dir.data_dir();
-    let v1 = v1_store(&data, T0 + 1_000);
+    let v2 = v2_store(&data, T0 + 1_000);
 
-    let store = open_v2(&data, T0 + 100_000);
+    let store = open_v3(&data, T0 + 100_000);
     let meta = store.read(|r| r.meta()).unwrap();
-    assert_eq!(meta.schema_version, 2);
-    assert_eq!(meta.ledger_head_seq, v1.head + 1);
+    assert_eq!(meta.schema_version, 3);
+    assert_eq!(meta.ledger_head_seq, v2.head + 1);
     assert!(has_agent(&store, "agent-one"));
     assert!(has_agent(&store, "agent-two"));
-    assert_eq!(verify(&store), v1.head + 1);
+    assert_eq!(verify(&store), v2.head + 1);
 
     let (seq, operation_type, _, payload) = last_ledger_row(&data);
-    assert_eq!(seq, v1.head + 1);
+    assert_eq!(seq, v2.head + 1);
     assert_eq!(operation_type, "schema.migrated");
     let mutations = payload["mutations"].as_array().unwrap();
     assert!(
         mutations
             .iter()
-            .any(|m| m["op"] == "schema_migrated" && m["from"] == 1 && m["to"] == 2),
-        "no schema_migrated 1 -> 2 in {payload}"
+            .any(|m| m["op"] == "schema_migrated" && m["from"] == 2 && m["to"] == 3),
+        "no schema_migrated 2 -> 3 in {payload}"
     );
 
     let connection = raw(&data);
-    assert_eq!(query_i64(&connection, "PRAGMA user_version"), 2);
+    assert_eq!(query_i64(&connection, "PRAGMA user_version"), 3);
     assert!(table_exists(&connection, "rehearsal"));
     drop(connection);
     only_backup(&data);
@@ -165,8 +170,8 @@ fn the_v1_store_migrates_with_a_verified_backup() {
 fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
     let dir = TempDir::new("s08-backup");
     let data = dir.data_dir();
-    let v1 = v1_store(&data, T0 + 1_000);
-    open_v2(&data, T0 + 100_000).close().unwrap();
+    let v2 = v2_store(&data, T0 + 1_000);
+    open_v3(&data, T0 + 100_000).close().unwrap();
     let backup = only_backup(&data);
 
     #[cfg(target_os = "macos")]
@@ -192,10 +197,10 @@ fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
         rusqlite::Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     common::key_connection(&connection, &fabric_storage::TEST_KEY);
-    assert_eq!(query_i64(&connection, "PRAGMA user_version"), 1);
+    assert_eq!(query_i64(&connection, "PRAGMA user_version"), 2);
     assert_eq!(
         query_i64(&connection, "SELECT count(*) FROM ledger"),
-        i64::try_from(v1.head).unwrap()
+        i64::try_from(v2.head).unwrap()
     );
     drop(connection);
 
@@ -205,8 +210,8 @@ fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
     make_data_dir(&copy_data);
     std::fs::copy(&backup, copy_data.join(DATABASE_FILE)).unwrap();
     let store = open(&copy_data, T0 + 200_000);
-    assert_eq!(store.store_id(), v1.store_id);
-    assert_eq!(verify(&store), v1.head);
+    assert_eq!(store.store_id(), v2.store_id);
+    assert_eq!(verify(&store), v2.head);
 }
 
 /// s08 (3.6): the backup's name is `broker-v{n}-{store_id}-h{ledger_head_seq}-{at_ms}.db`,
@@ -215,26 +220,26 @@ fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
 fn the_backup_name_binds_schema_and_ledger_head() {
     let dir = TempDir::new("s08-name");
     let data = dir.data_dir();
-    let v1 = v1_store(&data, T0 + 1_000);
+    let v2 = v2_store(&data, T0 + 1_000);
     let now_ms = T0 + 100_000;
-    open_v2(&data, now_ms).close().unwrap();
+    open_v3(&data, now_ms).close().unwrap();
 
     let backup = only_backup(&data);
     let name = backup.file_name().unwrap().to_str().unwrap();
     assert_eq!(
         name,
-        format!("broker-v1-{}-h{}-{now_ms}.db", v1.store_id, v1.head)
+        format!("broker-v2-{}-h{}-{now_ms}.db", v2.store_id, v2.head)
     );
 }
 
 /// s08 (3.6; PLAN 11 para 8): a downgrade is restoring the backup by hand; the restored file
-/// opens as version 1 with the data and the ledger it had before the migration.
+/// opens as version 2 with the data and the ledger it had before the migration.
 #[test]
-fn restoring_the_backup_reopens_version_1() {
+fn restoring_the_backup_reopens_version_2() {
     let dir = TempDir::new("s08-restore");
     let data = dir.data_dir();
-    let v1 = v1_store(&data, T0 + 1_000);
-    open_v2(&data, T0 + 100_000).close().unwrap();
+    let v2 = v2_store(&data, T0 + 1_000);
+    open_v3(&data, T0 + 100_000).close().unwrap();
     let backup = only_backup(&data);
 
     for suffix in ["", "-wal", "-shm"] {
@@ -248,10 +253,10 @@ fn restoring_the_backup_reopens_version_1() {
     let store = open(&data, T0 + 200_000);
     let meta = store.read(|r| r.meta()).unwrap();
     assert_eq!(meta.schema_version, SCHEMA_VERSION);
-    assert_eq!(meta.ledger_head_seq, v1.head);
-    assert_eq!(store.store_id(), v1.store_id);
+    assert_eq!(meta.ledger_head_seq, v2.head);
+    assert_eq!(store.store_id(), v2.store_id);
     assert!(has_agent(&store, "agent-one"));
-    assert_eq!(verify(&store), v1.head);
+    assert_eq!(verify(&store), v2.head);
     store.close().unwrap();
     assert!(!table_exists(&raw(&data), "rehearsal"));
 }
@@ -263,12 +268,12 @@ fn restoring_the_backup_reopens_version_1() {
 fn a_migration_with_a_clock_behind_the_last_commit_keeps_ledger_time_non_decreasing() {
     let dir = TempDir::new("s08-clock");
     let data = dir.data_dir();
-    let v1 = v1_store(&data, T0 + 10_000);
+    let v2 = v2_store(&data, T0 + 10_000);
 
-    let store = open_v2(&data, T0);
+    let store = open_v3(&data, T0);
     store.close().unwrap();
     let (seq, operation_type, committed_at_ms, _) = last_ledger_row(&data);
-    assert_eq!(seq, v1.head + 1);
+    assert_eq!(seq, v2.head + 1);
     assert_eq!(operation_type, "schema.migrated");
     assert_eq!(committed_at_ms, T0 + 10_000);
     let name = only_backup(&data);
@@ -279,8 +284,237 @@ fn a_migration_with_a_clock_behind_the_last_commit_keeps_ledger_time_non_decreas
         "the backup name is not dated at the last commit: {name:?}"
     );
 
-    let store = open_v2(&data, T0);
-    assert_eq!(verify(&store), v1.head + 1);
+    let store = open_v3(&data, T0);
+    assert_eq!(verify(&store), v2.head + 1);
+}
+
+/// A time after every commit of the frozen stores.
+const LATER: i64 = T0 + 10 * 86_400_000;
+
+/// The tables migration 2 adds that are projection.
+const PROJECTION_OF_V2: [&str; 7] = [
+    "enrollments",
+    "enrollment_grants",
+    "held_results",
+    "releases",
+    "read_attempts",
+    "system_proofs",
+    "observations",
+];
+
+/// The tables migration 2 adds that are not projection.
+const NOT_PROJECTION_OF_V2: [&str; 2] = ["held_result_payloads", "observation_evidence"];
+
+/// The columns migration 2 adds to `effects`, after the ten of version 1.
+const EFFECTS_COLUMNS_OF_V2: [&str; 5] = [
+    "event_id_after",
+    "revision_after",
+    "notification",
+    "evidence_id_after",
+    "resolution_cause",
+];
+
+/// The tables of a database, by name, without the ones SQLite makes itself.
+fn tables(connection: &rusqlite::Connection) -> Vec<String> {
+    connection
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The column names of `table`, in order.
+fn columns(connection: &rusqlite::Connection, table: &str) -> Vec<String> {
+    connection
+        .prepare(&format!(
+            "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Every row of `table` in rowid order, each as its values.
+fn rows(connection: &rusqlite::Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = connection
+        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .unwrap();
+    let count = statement.column_count();
+    statement
+        .query_map([], |r| {
+            (0..count)
+                .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                .collect()
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// One case of the rehearsal (phase 2 design A.4.9, A.8.2): the frozen store `name`, written by
+/// main at store version 1, opened by this build. Opening takes the version 1 backup and verifies
+/// it, then runs migration 2 in one transaction. The chain and the replay verify, every row of a
+/// version 1 table is the fixture's, the five new columns of `effects` are NULL on every old row,
+/// and the tables of migration 2 exist and are empty.
+fn rehearse(name: &str) {
+    let dir = TempDir::new("rehearsal");
+    let data = dir.data_dir();
+    load_frozen(&data, name);
+
+    let before = raw(&data);
+    assert_eq!(query_i64(&before, "PRAGMA user_version"), 1, "{name}");
+    let v1_tables = tables(&before);
+    assert_eq!(
+        v1_tables.len(),
+        20,
+        "{name}: meta, ledger, audit and 17 projection tables"
+    );
+    let fixture: Vec<(String, Vec<String>, Vec<Vec<rusqlite::types::Value>>)> = v1_tables
+        .iter()
+        .map(|table| (table.clone(), columns(&before, table), rows(&before, table)))
+        .collect();
+    let store_id: String = before
+        .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let head = u64::try_from(query_i64(&before, "SELECT max(seq) FROM ledger")).unwrap();
+    let last_commit_ms = query_i64(&before, "SELECT max(committed_at_ms) FROM ledger");
+    assert!(last_commit_ms <= LATER, "{name}");
+    drop(before);
+
+    let store = open(&data, LATER);
+    #[cfg(target_os = "macos")]
+    assert_ne!(
+        &common::database_bytes(&data)[..16],
+        b"SQLite format 3\0",
+        "{name}: the store is plaintext"
+    );
+
+    // The backup before migration 2 is a version 1 copy that verifies; it holds no table of
+    // migration 2, so nothing was deleted from it.
+    let backup = only_backup(&data);
+    assert_eq!(
+        backup.file_name().unwrap().to_str().unwrap(),
+        format!("broker-v1-{store_id}-h{head}-{LATER}.db"),
+        "{name}"
+    );
+    let copy = TempDir::new("rehearsal-backup");
+    let copy_data = copy.data_dir();
+    make_data_dir(&copy_data);
+    std::fs::copy(&backup, copy_data.join(DATABASE_FILE)).unwrap();
+    let copy_store = open_frozen_copy(&copy_data);
+    assert_eq!(
+        copy_store.read(|r| r.meta()).unwrap().schema_version,
+        1,
+        "{name}"
+    );
+    assert_eq!(verify(&copy_store), head, "{name}");
+    copy_store.close().unwrap();
+    let copy_connection = raw(&copy_data);
+    assert_eq!(tables(&copy_connection), v1_tables, "{name}");
+    drop(copy_connection);
+
+    // The store is at version 2 with one more row, the migration, dated no earlier than the last
+    // commit; the chain and the replay verify.
+    let meta = store.read(|r| r.meta()).unwrap();
+    assert_eq!(meta.schema_version, 2, "{name}");
+    assert_eq!(meta.ledger_head_seq, head + 1, "{name}");
+    assert_eq!(verify(&store), head + 1, "{name}");
+    store.close().unwrap();
+    let (seq, operation_type, committed_at_ms, payload) = last_ledger_row(&data);
+    assert_eq!(seq, head + 1, "{name}");
+    assert_eq!(operation_type, "schema.migrated", "{name}");
+    assert!(committed_at_ms >= last_commit_ms, "{name}");
+    assert_eq!(
+        payload["mutations"],
+        serde_json::json!([{ "from": 1, "op": "schema_migrated", "to": 2 }]),
+        "{name}"
+    );
+
+    // Every row of a version 1 table is the fixture's. The ledger gains the migration row, meta
+    // gains the new version and head, and effects gains five NULL columns.
+    let after = raw(&data);
+    assert_eq!(query_i64(&after, "PRAGMA user_version"), 2, "{name}");
+    for (table, old_columns, old_rows) in &fixture {
+        let new_rows = rows(&after, table);
+        match table.as_str() {
+            "meta" => {
+                let changed = ["schema_version", "ledger_head_seq", "ledger_head_hash"];
+                let keep =
+                    |rows: &[Vec<rusqlite::types::Value>]| -> Vec<Vec<rusqlite::types::Value>> {
+                        rows.iter()
+                        .filter(|row| {
+                            !matches!(&row[0], rusqlite::types::Value::Text(key) if changed.contains(&key.as_str()))
+                        })
+                        .cloned()
+                        .collect()
+                    };
+                assert_eq!(keep(&new_rows), keep(old_rows), "{name}: meta");
+            }
+            "ledger" => {
+                assert_eq!(new_rows.len(), old_rows.len() + 1, "{name}: ledger");
+                assert_eq!(&new_rows[..old_rows.len()], &old_rows[..], "{name}: ledger");
+            }
+            "effects" => {
+                let mut expected = old_columns.clone();
+                expected.extend(EFFECTS_COLUMNS_OF_V2.iter().map(|c| (*c).to_owned()));
+                assert_eq!(columns(&after, table), expected, "{name}: effects");
+                assert_eq!(new_rows.len(), old_rows.len(), "{name}: effects");
+                for (new, old) in new_rows.iter().zip(old_rows) {
+                    assert_eq!(&new[..old.len()], &old[..], "{name}: effects");
+                    assert!(
+                        new[old.len()..]
+                            .iter()
+                            .all(|v| *v == rusqlite::types::Value::Null),
+                        "{name}: a new column of effects is set on an old row"
+                    );
+                }
+            }
+            _ => {
+                assert_eq!(&columns(&after, table), old_columns, "{name}: {table}");
+                assert_eq!(&new_rows, old_rows, "{name}: {table}");
+            }
+        }
+    }
+    for table in PROJECTION_OF_V2.iter().chain(&NOT_PROJECTION_OF_V2) {
+        assert!(table_exists(&after, table), "{name}: {table}");
+        assert_eq!(
+            query_i64(&after, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{name}: {table}"
+        );
+    }
+    assert_eq!(
+        tables(&after).len(),
+        v1_tables.len() + PROJECTION_OF_V2.len() + NOT_PROJECTION_OF_V2.len(),
+        "{name}"
+    );
+}
+
+/// Opens a backup copy of a version 1 store as it is, with migration 1 alone.
+fn open_frozen_copy(data_dir: &Path) -> Store {
+    match Store::open_with_migrations(options(data_dir, LATER), &MIGRATIONS[..1]) {
+        Ok(store) => store,
+        Err(e) => panic!("the backup did not open: {e} ({e:?})"),
+    }
+}
+
+/// The rehearsal of migration 2 on each frozen store written by main (phase 2 design A.8.2): the
+/// two text dumps on every platform, and the SQLCipher file on macOS.
+#[test]
+fn a_store_written_by_main_migrates_and_replays() {
+    rehearse("store-v1-2d41210.sql");
+    rehearse("store-v1-20eb2d8.sql");
+    #[cfg(target_os = "macos")]
+    rehearse("store-v1-20eb2d8.macos.db");
 }
 
 /// The normalized form of one schema statement: SQL comments removed, whitespace collapsed, no
@@ -332,9 +566,14 @@ fn schema_dump(connection: &rusqlite::Connection) -> String {
     out
 }
 
-/// The fixture without its header (everything up to the first blank line).
-fn frozen_schema() -> String {
+/// The schema of version 1 without its header (everything up to the first blank line).
+fn frozen_schema_v1() -> String {
     schema_of(include_str!("fixtures/schema-v1.sql"))
+}
+
+/// The schema of version 2 without its header.
+fn frozen_schema_v2() -> String {
+    schema_of(include_str!("fixtures/schema-v2.sql"))
 }
 
 /// The schema part of the fixture's text, with line ends made LF: a checkout may turn them into
@@ -347,20 +586,42 @@ fn schema_of(fixture: &str) -> String {
 #[test]
 fn the_frozen_schema_reads_the_same_from_a_crlf_checkout() {
     let fixture = include_str!("fixtures/schema-v1.sql");
-    assert_eq!(schema_of(&fixture.replace('\n', "\r\n")), frozen_schema());
+    assert_eq!(
+        schema_of(&fixture.replace('\n', "\r\n")),
+        frozen_schema_v1()
+    );
+    let fixture = include_str!("fixtures/schema-v2.sql");
+    assert_eq!(
+        schema_of(&fixture.replace('\n', "\r\n")),
+        frozen_schema_v2()
+    );
 }
 
-/// s09 (3.5, 3.6): released migration SQL is frozen. Migration 1 on an empty database, and a
-/// store created by `Store::open`, have exactly the schema of `tests/fixtures/schema-v1.sql`.
+/// s09 (3.5, 3.6; phase 2 design A.8.2): released migration SQL is frozen. Migration 1 alone on an
+/// empty database has exactly the schema of `tests/fixtures/schema-v1.sql`; migrations 1 and 2 on
+/// an empty database, and a store created by `Store::open`, have exactly the schema of
+/// `tests/fixtures/schema-v2.sql`.
 #[test]
 fn migration_1_matches_the_frozen_schema() {
     assert_eq!(MIGRATIONS[0].to, 1);
     let empty = rusqlite::Connection::open_in_memory().unwrap();
     empty.execute_batch(MIGRATIONS[0].sql).unwrap();
-    assert_eq!(schema_dump(&empty), frozen_schema(), "migration 1 SQL");
+    assert_eq!(schema_dump(&empty), frozen_schema_v1(), "migration 1 SQL");
+
+    assert_eq!(MIGRATIONS[1].to, 2);
+    empty.execute_batch(MIGRATIONS[1].sql).unwrap();
+    assert_eq!(
+        schema_dump(&empty),
+        frozen_schema_v2(),
+        "migrations 1 and 2 SQL"
+    );
 
     let dir = TempDir::new("s09");
     let data = dir.data_dir();
     open(&data, T0).close().unwrap();
-    assert_eq!(schema_dump(&raw(&data)), frozen_schema(), "a created store");
+    assert_eq!(
+        schema_dump(&raw(&data)),
+        frozen_schema_v2(),
+        "a created store"
+    );
 }

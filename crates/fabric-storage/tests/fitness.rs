@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// The projection tables of section 3.5: every table except `meta`, `ledger` and `audit`.
-const PROJECTION_TABLES: [&str; 17] = [
+/// The projection tables of section 3.5 and of migration 2 (phase 2 design A.8.3): every table
+/// except `meta`, `ledger`, `audit`, `held_result_payloads` and `observation_evidence`.
+const PROJECTION_TABLES: [&str; 24] = [
     "runs",
     "counters",
     "profile_versions",
@@ -29,6 +30,13 @@ const PROJECTION_TABLES: [&str; 17] = [
     "effects",
     "attempts",
     "commands",
+    "enrollments",
+    "enrollment_grants",
+    "held_results",
+    "releases",
+    "read_attempts",
+    "system_proofs",
+    "observations",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
