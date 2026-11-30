@@ -313,8 +313,10 @@ impl Store {
                 .map_err(|e| fault_or(&e, "migration"))?;
             }
         }
-        // 10. The invariants of the current schema.
-        check_invariants(&connection)?;
+        // 10. The invariants of the store's version.
+        let version =
+            crate::apply::user_version(&connection).map_err(|e| fault_or(&e, "user_version"))?;
+        check_invariants(&connection, version)?;
         // 11.
         let meta = ReadTx::new(&connection)
             .meta()
@@ -918,11 +920,33 @@ fn check_created(connection: &Connection, kind: KeyKind) -> Result<(), OpenError
     Ok(())
 }
 
-/// Step 10: queries of the current schema that must return no row (3.4).
-const INVARIANTS: [(&str, &str); 7] = [
-    (
-        "request state",
-        "SELECT 1 FROM requests WHERE state NOT IN ('received', 'validating', \
+/// An open invariant: a query that must return no row on a store whose version is in
+/// `since..=until` (design A.4.7, AD11).
+struct Invariant {
+    /// The name `Unavailable::Integrity` carries.
+    check: &'static str,
+    /// The first store version it applies to.
+    since: u32,
+    /// The last store version it applies to; `None` for every later one.
+    until: Option<u32>,
+    sql: &'static str,
+}
+
+impl Invariant {
+    /// Whether it applies to a store at `version`.
+    fn applies(&self, version: u32) -> bool {
+        self.since <= version && self.until.is_none_or(|until| version <= until)
+    }
+}
+
+/// Step 10: queries of the schema that must return no row (3.4, design A.4.7).
+const INVARIANTS: [Invariant; 27] = [
+    // I1.
+    Invariant {
+        check: "request state",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM requests WHERE state NOT IN ('received', 'validating', \
          'proving_classification', 'allowed', 'pending_approval', 'blocked', 'undecided', \
          'approved', 'denied', 'expired', 'cancelled', 'stale', 'proving_fresh_permit', 'queued', \
          'dispatching', 'applied', 'reconciled', 'retry_wait', 'outcome_unknown', \
@@ -931,46 +955,263 @@ const INVARIANTS: [(&str, &str); 7] = [
          OR terminal != (state IN ('blocked', 'undecided', 'denied', 'expired', 'cancelled', \
          'stale', 'reconciled', 'terminal_failure', 'absence_confirmed', \
          'resolved_as_applied', 'resolved_as_absent', 'completed')) LIMIT 1",
-    ),
-    (
-        "pending request without a card",
-        "SELECT 1 FROM requests WHERE state = 'pending_approval' AND card IS NULL LIMIT 1",
-    ),
-    (
-        "two live sessions of one agent",
-        "SELECT 1 FROM sessions WHERE ended_at_ms IS NULL GROUP BY agent_id \
+    },
+    // I2.
+    Invariant {
+        check: "pending request without a card",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM requests WHERE state = 'pending_approval' AND card IS NULL LIMIT 1",
+    },
+    // I3.
+    Invariant {
+        check: "two live sessions of one agent",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM sessions WHERE ended_at_ms IS NULL GROUP BY agent_id \
          HAVING count(*) > 1 LIMIT 1",
-    ),
-    (
-        "session grant without its session",
-        "SELECT 1 FROM grants g WHERE g.term_kind = 'session' AND NOT EXISTS \
+    },
+    // I4.
+    Invariant {
+        check: "session grant without its session",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM grants g WHERE g.term_kind = 'session' AND NOT EXISTS \
          (SELECT 1 FROM sessions s WHERE s.session_id = g.session_id) LIMIT 1",
-    ),
-    (
-        "issued authorization of an earlier run",
-        "SELECT 1 FROM authorizations WHERE state = 'issued' \
+    },
+    // I5.
+    Invariant {
+        check: "issued authorization of an earlier run",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM authorizations WHERE state = 'issued' \
          AND run_id < (SELECT max(run_id) FROM runs) LIMIT 1",
-    ),
-    (
-        "relied grant of another agent",
-        "SELECT 1 FROM requests r, json_each(r.relied_grant_ids) j WHERE NOT EXISTS \
+    },
+    // I6: a version 1 store has no enrollment grants.
+    Invariant {
+        check: "relied grant of another agent",
+        since: 1,
+        until: Some(1),
+        sql: "SELECT 1 FROM requests r, json_each(r.relied_grant_ids) j WHERE NOT EXISTS \
          (SELECT 1 FROM grants g WHERE g.grant_id = j.value AND g.agent_id = r.agent_id) LIMIT 1",
-    ),
-    (
-        "active profile",
-        "SELECT 1 FROM profile_state p WHERE p.id = 1 AND NOT ( \
+    },
+    // I7.
+    Invariant {
+        check: "active profile",
+        since: 1,
+        until: None,
+        sql: "SELECT 1 FROM profile_state p WHERE p.id = 1 AND NOT ( \
          (p.active_profile_id IN ('careful', 'flexible') AND p.active_version = 1) \
          OR EXISTS (SELECT 1 FROM profile_versions v WHERE v.profile_id = p.active_profile_id \
          AND v.version = p.active_version))",
-    ),
+    },
+    // I6b: I6 over both grant tables.
+    Invariant {
+        check: "relied grant of another agent",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM requests r, json_each(r.relied_grant_ids) j WHERE NOT EXISTS \
+         (SELECT 1 FROM grants g WHERE g.grant_id = j.value AND g.agent_id = r.agent_id) \
+         AND NOT EXISTS (SELECT 1 FROM enrollment_grants e WHERE e.grant_id = j.value \
+         AND e.agent_id = r.agent_id) LIMIT 1",
+    },
+    // I8.
+    Invariant {
+        check: "agent row of a never approved enrollment",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM agents a JOIN enrollments e ON e.enrollment_id = a.agent_id \
+         WHERE json_extract(e.record, '$.approved_at_ms') IS NULL LIMIT 1",
+    },
+    // I9.
+    Invariant {
+        check: "approved enrollment without its agent",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM enrollments e WHERE json_extract(e.record, '$.approved_at_ms') \
+         IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = e.enrollment_id) \
+         LIMIT 1",
+    },
+    // I10.
+    Invariant {
+        check: "live grant of an agent not approved",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM enrollments e WHERE e.state <> 'approved' AND (EXISTS \
+         (SELECT 1 FROM grants g WHERE g.agent_id = e.enrollment_id AND g.ended_at_ms IS NULL) \
+         OR EXISTS (SELECT 1 FROM enrollment_grants x WHERE x.agent_id = e.enrollment_id \
+         AND x.ended_at_ms IS NULL)) LIMIT 1",
+    },
+    // I11.
+    Invariant {
+        check: "live session of an agent not approved",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM sessions s JOIN enrollments e ON e.enrollment_id = s.agent_id \
+         WHERE s.ended_at_ms IS NULL AND e.state <> 'approved' LIMIT 1",
+    },
+    // I12.
+    Invariant {
+        check: "enrollment state",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM enrollments WHERE state NOT IN ('pending', 'approved', 'removed') \
+         OR state IS NOT json_extract(record, '$.state') \
+         OR public_key IS NOT json_extract(record, '$.public_key') \
+         OR revision IS NOT json_extract(record, '$.revision') LIMIT 1",
+    },
+    // I13.
+    Invariant {
+        check: "enrollment grant shape",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM enrollment_grants WHERE \
+         json_extract(record, '$.origin.enrollment_id') IS NOT agent_id \
+         OR json_extract(record, '$.tools') IS NOT '[\"fabric_calendar_list\"]' \
+         OR json_array_length(record, '$.scope.calendars') IS NOT 0 \
+         OR json_extract(record, '$.scope.window') IS NOT NULL \
+         OR json_extract(record, '$.scope.fields') IS NOT NULL \
+         OR json_extract(record, '$.scope.recipients') IS NOT NULL \
+         OR json_extract(record, '$.scope.send_updates') IS NOT NULL \
+         OR json_extract(record, '$.term.kind') IS NOT 'until_revoked' \
+         OR json_extract(record, '$.purpose') IS NOT '' LIMIT 1",
+    },
+    // I14.
+    Invariant {
+        check: "enrollment grant end",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM enrollment_grants WHERE end_reason IS NOT NULL \
+         AND end_reason NOT IN ('revoked_by_owner', 'agent_removed') LIMIT 1",
+    },
+    // I15.
+    Invariant {
+        check: "completed without one release",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM requests r WHERE r.state = 'completed' AND NOT EXISTS \
+         (SELECT 1 FROM releases x WHERE x.request_id = r.request_id) \
+         UNION ALL SELECT 1 FROM releases x JOIN requests r ON r.request_id = x.request_id \
+         WHERE r.state <> 'completed' LIMIT 1",
+    },
+    // I16.
+    Invariant {
+        check: "release of another agent",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM releases x JOIN requests a ON a.request_id = x.request_id \
+         JOIN requests b ON b.request_id = x.subject_request_id \
+         WHERE a.agent_id <> x.agent_id OR b.agent_id <> x.agent_id LIMIT 1",
+    },
+    // I17.
+    Invariant {
+        check: "held result of a non-read",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM held_results h JOIN requests r ON r.request_id = h.request_id \
+         WHERE json_extract(r.action, '$.tool') NOT IN ('fabric_calendar_availability', \
+         'fabric_calendar_read') OR r.agent_id <> h.agent_id LIMIT 1",
+    },
+    // I18. An unpurged held result without its payload is not an invariant: a backup copy has none.
+    Invariant {
+        check: "payload of a purged result",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM held_result_payloads p JOIN held_results h \
+         ON h.held_result_id = p.held_result_id WHERE h.purged_at_ms IS NOT NULL LIMIT 1",
+    },
+    // I19.
+    Invariant {
+        check: "read with an effect",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM effects WHERE tool IN ('fabric_calendar_list', \
+         'fabric_calendar_availability', 'fabric_calendar_read', 'fabric_request_result') LIMIT 1",
+    },
+    // I20.
+    Invariant {
+        check: "observation evidence missing",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM observations o WHERE o.evidence_id IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM observation_evidence v WHERE v.evidence_id = o.evidence_id) \
+         UNION ALL SELECT 1 FROM effects e WHERE e.evidence_id_after IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM observation_evidence v WHERE v.evidence_id = e.evidence_id_after) LIMIT 1",
+    },
+    // I21.
+    Invariant {
+        check: "effect event of a create",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM effects WHERE tool = 'fabric_calendar_propose_create' \
+         AND event_id_after IS NOT NULL AND event_id_after IS NOT provider_event_id LIMIT 1",
+    },
+    // I24.
+    Invariant {
+        check: "grant id in both tables",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM grants g JOIN enrollment_grants e ON e.grant_id = g.grant_id LIMIT 1",
+    },
+    // I25.
+    Invariant {
+        check: "authorization of two attempts",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM read_attempts r JOIN attempts a \
+         ON a.authorization_id = r.authorization_id LIMIT 1",
+    },
+    // I26.
+    Invariant {
+        check: "release kind and grants",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM releases x JOIN requests s ON s.request_id = x.subject_request_id \
+         WHERE (x.kind = 'effect') <> (json_extract(s.action, '$.tool') \
+         LIKE 'fabric_calendar_propose_%') OR (x.grant_ids = '[]') <> (x.kind = 'effect') LIMIT 1",
+    },
+    // I27. A NULL column yields no row.
+    Invariant {
+        check: "stored enum text",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM held_results WHERE kind NOT IN ('availability', 'events') \
+         OR purge_cause NOT IN ('released', 'expired', 'account_disconnected', 'agent_removed') \
+         UNION ALL SELECT 1 FROM releases \
+         WHERE kind NOT IN ('calendars', 'availability', 'events', 'effect') \
+         UNION ALL SELECT 1 FROM read_attempts WHERE outcome NOT IN ('held', 'stopped', 'stale', \
+         'transient', 'rejected', 'no_answer_in_time') \
+         UNION ALL SELECT 1 FROM system_proofs \
+         WHERE action_kind NOT IN ('refresh', 'reconcile', 'list_calendars') \
+         OR prover_kind NOT IN ('isabelle', 'synthetic') \
+         UNION ALL SELECT 1 FROM observations WHERE purpose NOT IN ('observe', 'reconcile') \
+         OR outcome NOT IN ('found', 'cancelled', 'absent') \
+         UNION ALL SELECT 1 FROM effects WHERE notification NOT IN ('sent', 'not_requested', \
+         'unknown') OR resolution_cause NOT IN ('attempt_differs', 'created_found_differs', \
+         'created_found_cancelled', 'found_changed', 'found_gone', 'reads_failed', \
+         'account_disconnected') LIMIT 1",
+    },
+    // I28. It holds on a store written by main, which never moves a request into these states.
+    Invariant {
+        check: "owner's resolution without its cause",
+        since: 2,
+        until: None,
+        sql: "SELECT 1 FROM requests r WHERE r.state IN ('needs_owner_resolution', \
+         'resolved_as_applied', 'resolved_as_absent') AND NOT EXISTS (SELECT 1 FROM effects e \
+         WHERE e.request_id = r.request_id AND e.resolution_cause IS NOT NULL) LIMIT 1",
+    },
 ];
 
-/// Step 10: every invariant query returns no row.
-fn check_invariants(connection: &Connection) -> Result<(), OpenError> {
-    for (check, sql) in INVARIANTS {
-        let found = first_text(connection, sql).map_err(|e| io_or(&e, check))?;
+/// Step 10: every invariant that applies to a store at `version` returns no row.
+fn check_invariants(connection: &Connection, version: u32) -> Result<(), OpenError> {
+    for invariant in INVARIANTS.iter().filter(|i| i.applies(version)) {
+        let found =
+            first_text(connection, invariant.sql).map_err(|e| io_or(&e, invariant.check))?;
         if found.is_some() {
-            return Err(Unavailable::Integrity { check }.into());
+            return Err(Unavailable::Integrity {
+                check: invariant.check,
+            }
+            .into());
         }
     }
     Ok(())
@@ -1532,5 +1773,143 @@ mod tests {
         );
         let store = testing::store(&dir);
         assert_eq!(store.verify_chain().unwrap(), 2);
+    }
+
+    /// The number of invariants that apply to a store at `version`.
+    fn applying(version: u32) -> usize {
+        INVARIANTS.iter().filter(|i| i.applies(version)).count()
+    }
+
+    /// Design A.4.7: 27 entries; seven apply at version 1 (I1 to I7) and 26 at version 2 (I6 is
+    /// skipped).
+    #[test]
+    fn twenty_six_invariants_apply_at_version_2_and_seven_at_version_1() {
+        assert_eq!(INVARIANTS.len(), 27);
+        assert_eq!(applying(0), 0);
+        assert_eq!(applying(1), 7);
+        assert_eq!(applying(2), 26);
+        assert_eq!(applying(crate::SCHEMA_VERSION), 26);
+        let skipped: Vec<&str> = INVARIANTS
+            .iter()
+            .filter(|i| !i.applies(2))
+            .map(|i| i.check)
+            .collect();
+        assert_eq!(skipped, vec!["relied grant of another agent"]);
+        let names = |version: u32| -> Vec<&str> {
+            INVARIANTS
+                .iter()
+                .filter(|i| i.applies(version))
+                .map(|i| i.check)
+                .collect()
+        };
+        assert_eq!(
+            names(1),
+            vec![
+                "request state",
+                "pending request without a card",
+                "two live sessions of one agent",
+                "session grant without its session",
+                "issued authorization of an earlier run",
+                "relied grant of another agent",
+                "active profile",
+            ]
+        );
+    }
+
+    /// The values of one column that I27 accepts.
+    fn listed(table: &str, column: &str) -> Vec<String> {
+        let sql = INVARIANTS
+            .iter()
+            .find(|i| i.check == "stored enum text")
+            .unwrap()
+            .sql;
+        let part = sql
+            .split("UNION ALL")
+            .find(|part| part.contains(&format!("FROM {table} ")))
+            .unwrap();
+        let list = part.split(&format!(" {column} NOT IN (")).nth(1).unwrap();
+        list[..list.find(')').unwrap()]
+            .split(',')
+            .map(|text| text.trim().trim_matches('\'').to_owned())
+            .collect()
+    }
+
+    fn texts(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Ruling G-5: each list of I27 is every value of the stored enum, in its order.
+    #[test]
+    fn the_lists_of_i27_are_every_stored_value() {
+        use crate::rows::{
+            Notification, ObservationOutcome, ObservationPurpose, ProverKind, PurgeCause,
+            ReadOutcome, ReleaseKind, ResolutionCause, SystemActionKind,
+        };
+        // A held result is a read's answer, so its kind is one of the two read kinds.
+        let held: Vec<&str> = ReleaseKind::ALL
+            .iter()
+            .filter(|kind| matches!(kind, ReleaseKind::Availability | ReleaseKind::Events))
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(listed("held_results", "kind"), texts(&held));
+        assert_eq!(
+            listed("held_results", "purge_cause"),
+            texts(&PurgeCause::ALL.map(PurgeCause::name))
+        );
+        assert_eq!(
+            listed("releases", "kind"),
+            texts(&ReleaseKind::ALL.map(ReleaseKind::name))
+        );
+        assert_eq!(
+            listed("read_attempts", "outcome"),
+            texts(&ReadOutcome::ALL.map(ReadOutcome::name))
+        );
+        assert_eq!(
+            listed("system_proofs", "action_kind"),
+            texts(&SystemActionKind::ALL.map(SystemActionKind::name))
+        );
+        // ProverKind has no ALL yet: this match breaks when a kind is added.
+        let prover = |kind: ProverKind| match kind {
+            ProverKind::Isabelle | ProverKind::Synthetic => serde_json::to_value(kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        };
+        assert_eq!(
+            listed("system_proofs", "prover_kind"),
+            vec![prover(ProverKind::Isabelle), prover(ProverKind::Synthetic)]
+        );
+        assert_eq!(
+            listed("observations", "purpose"),
+            texts(&ObservationPurpose::ALL.map(ObservationPurpose::name))
+        );
+        assert_eq!(
+            listed("observations", "outcome"),
+            texts(&ObservationOutcome::ALL.map(ObservationOutcome::name))
+        );
+        assert_eq!(
+            listed("effects", "notification"),
+            texts(&Notification::ALL.map(Notification::name))
+        );
+        assert_eq!(
+            listed("effects", "resolution_cause"),
+            texts(&ResolutionCause::ALL.map(ResolutionCause::name))
+        );
+        // I12's list of enrollment states.
+        let sql = INVARIANTS
+            .iter()
+            .find(|i| i.check == "enrollment state")
+            .unwrap()
+            .sql;
+        let list = sql.split("state NOT IN (").nth(1).unwrap();
+        let states: Vec<String> = list[..list.find(')').unwrap()]
+            .split(',')
+            .map(|text| text.trim().trim_matches('\'').to_owned())
+            .collect();
+        assert_eq!(
+            states,
+            texts(&crate::rows::EnrollmentState::ALL.map(crate::rows::EnrollmentState::name))
+        );
     }
 }
