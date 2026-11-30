@@ -10,8 +10,9 @@ use fabric_desktop_contracts::scalar::Id;
 
 use crate::key::KeyKind;
 use crate::rows::{
-    AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, EnrollmentRow, ProofRecord,
-    Reproofs, RequestRow, SessionRow, UndecidedCause,
+    AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, EnrollmentRow, HeldResultRow,
+    ProofRecord, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseRow, Reproofs, RequestRow,
+    SessionRow, UndecidedCause,
 };
 
 /// One projection change. A ledger row's payload is the list of a transaction's mutations.
@@ -259,6 +260,42 @@ pub enum Mutation {
     EnrollmentGrantInserted {
         /// The grant.
         grant: Grant,
+    },
+    /// A result was released to its agent (store version 2).
+    ResultReleased {
+        /// The release.
+        release: ReleaseRow,
+    },
+    /// A read's answer is held for its release (store version 2). Its content is written by
+    /// `WriteTx::put_held_payload` in the same write.
+    HeldResultStored {
+        /// The held result.
+        held: HeldResultRow,
+    },
+    /// A held result was purged; its content is deleted with it (store version 2).
+    HeldResultPurged {
+        /// The held result.
+        held_result_id: Id,
+        /// When it was purged.
+        at_ms: i64,
+        /// Why.
+        cause: PurgeCause,
+    },
+    /// A read attempt is about to be handed to the provider (store version 2).
+    ReadIntent {
+        /// The attempt.
+        attempt: ReadAttemptRow,
+    },
+    /// A read attempt finished (store version 2).
+    ReadFinished {
+        /// The read request.
+        request_id: Id,
+        /// The attempt's number.
+        number: u32,
+        /// When it finished, on the core clock of the write.
+        finished_at_ms: i64,
+        /// Its outcome.
+        outcome: ReadOutcome,
     },
 }
 

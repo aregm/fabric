@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::key::{KeyKind, KeyProvider, StoreKey};
 use crate::migrate::{MIGRATIONS, Migration};
+use crate::mutation::Mutation;
 use crate::read::ReadTx;
 use crate::tx::{AuditEntry, Committed, OpMeta, StoreFault, TxError, WriteTx, sql_fault};
 
@@ -209,6 +210,9 @@ pub struct Store {
     store_id: String,
     key_kind: KeyKind,
     migrations: &'static [Migration],
+    /// Set by a commit that applied `HeldResultPurged`; cleared by a checkpoint that was not busy
+    /// (AD13).
+    purged_since_checkpoint: bool,
 }
 
 impl Store {
@@ -328,6 +332,7 @@ impl Store {
             store_id: meta.store_id,
             key_kind: meta.key_kind,
             migrations,
+            purged_since_checkpoint: false,
         })
     }
 
@@ -407,6 +412,7 @@ impl Store {
             run_id,
             ..
         } = write;
+        crate::tx::check_commit(&tx, &mutations)?;
         let ledger_seq = if mutations.is_empty() {
             None
         } else {
@@ -414,6 +420,12 @@ impl Store {
             Some(crate::ledger::append(&tx, &meta, &mutations, run)?)
         };
         tx.commit().map_err(|e| sql_fault("commit", &e))?;
+        if mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::HeldResultPurged { .. }))
+        {
+            self.purged_since_checkpoint = true;
+        }
         Ok(Committed {
             value,
             ledger_seq,
@@ -467,14 +479,54 @@ impl Store {
         tx.finish().map_err(|e| sql_fault("end read", &e))
     }
 
-    /// Closes the connection and releases the lock.
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`, so older WAL frames no longer hold the pages of a
+    /// deleted payload (AD13). `Ok(false)` when it was busy, which is not a fault; it is tried
+    /// again at the next purge and at close.
     ///
     /// # Errors
     ///
-    /// A [`StoreFault`] when the connection does not close cleanly.
-    pub fn close(self) -> Result<(), StoreFault> {
+    /// A fault of the store.
+    pub fn checkpoint(&mut self) -> Result<bool, StoreFault> {
+        let busy: i64 = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|e| sql_fault("checkpoint", &e))?;
+        if busy != 0 {
+            return Ok(false);
+        }
+        self.purged_since_checkpoint = false;
+        Ok(true)
+    }
+
+    /// Closes the connection and releases the lock. After a purge that no checkpoint has
+    /// followed, it runs one checkpoint first; a busy one is ignored (AD13).
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreFault`] when the checkpoint fails or the connection does not close cleanly.
+    pub fn close(mut self) -> Result<(), StoreFault> {
+        let checkpointed = self.checkpoint_after_purge();
         let Store { connection, .. } = self;
-        connection.close().map_err(|(_, e)| sql_fault("close", &e))
+        let closed = connection.close().map_err(|(_, e)| sql_fault("close", &e));
+        checkpointed.and(closed)
+    }
+
+    /// The checkpoint of [`Store::close`]: one, when a purge has committed since the last one
+    /// that was not busy. A busy answer is not a fault.
+    pub(crate) fn checkpoint_after_purge(&mut self) -> Result<(), StoreFault> {
+        if !self.purged_since_checkpoint {
+            return Ok(());
+        }
+        match self.checkpoint() {
+            Ok(_) | Err(StoreFault::Busy) => Ok(()),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// Whether a purge has committed that no checkpoint has followed.
+    #[cfg(test)]
+    pub(crate) fn purged_since_checkpoint(&self) -> bool {
+        self.purged_since_checkpoint
     }
 }
 

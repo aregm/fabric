@@ -4,17 +4,21 @@
 //! The same function applies a mutation inside a write and again during replay, so every guard
 //! reads only the database it writes: never the clock, never memory.
 
+use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::lifecycle::RequestState;
 use fabric_desktop_contracts::owner::{
-    BuiltInProfile, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm,
+    BuiltInProfile, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm, ProofOutcome, ProofPurpose,
 };
 use fabric_desktop_contracts::scalar::{Id, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::mutation::Mutation;
 use crate::read::{GrantTable, ReadTx, from_text, name_of, to_text};
-use crate::rows::{AuthorizationState, EnrollmentRow, EnrollmentState, Reproofs};
+use crate::rows::{
+    AuthorizationState, EnrollmentRow, EnrollmentState, ProverKind, ReadAttemptRecord, ReadOutcome,
+    ReleaseKind, ReleaseRow, Reproofs,
+};
 use crate::tx::{StoreFault, invariant, meta_value, set_meta, sql_fault};
 
 /// Applies one mutation to the projection after checking its guards.
@@ -927,7 +931,377 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
                 ],
             )
         }
+        Mutation::ResultReleased { release } => {
+            since_version_2(&read)?;
+            release_guards(connection, &read, release)?;
+            write(
+                connection,
+                "insert release",
+                "INSERT INTO releases (release_id, request_id, subject_request_id, agent_id, kind, \
+                 proof_id, grant_ids, held_result_id, result_digest, released_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    release.release_id.as_str(),
+                    release.request_id.as_str(),
+                    release.subject_request_id.as_str(),
+                    release.agent_id.as_str(),
+                    release.kind.name(),
+                    release.proof_id.as_str(),
+                    to_text(&release.grant_ids),
+                    release.held_result_id.as_ref().map(Id::as_str),
+                    release.result_digest.as_ref().map(|digest| digest.as_str()),
+                    release.released_at_ms
+                ],
+            )
+        }
+        Mutation::HeldResultStored { held } => {
+            since_version_2(&read)?;
+            let request = known_request(&read, &held.request_id)?;
+            let (kind, account_id) = match &request.row.action {
+                Action::CalendarAvailability(a) => (ReleaseKind::Availability, &a.account_id),
+                Action::CalendarRead(a) => (ReleaseKind::Events, &a.account_id),
+                _ => {
+                    return Err(invariant(
+                        "only an availability or read request holds a result",
+                    ));
+                }
+            };
+            if request.row.request.agent_id != held.agent_id {
+                return Err(invariant("a held result belongs to its request's agent"));
+            }
+            if request.row.request.status.state() != RequestState::Dispatching {
+                return Err(invariant(
+                    "a result is held only while its read is dispatching",
+                ));
+            }
+            let attempt = match read.read_attempts(&held.request_id)?.pop() {
+                Some(ReadAttemptRecord {
+                    row,
+                    finished: Some((_, ReadOutcome::Held)),
+                }) => row,
+                _ => {
+                    return Err(invariant(
+                        "a result is held after its last read attempt finished held",
+                    ));
+                }
+            };
+            // AD8: a read is never held under stale authority.
+            let (authorization, _) = authorization_of(connection, &attempt.authorization_id)?;
+            if authorization.state != AuthorizationState::Consumed {
+                return Err(invariant("a held read's authorization is consumed"));
+            }
+            if !current_epochs(&read, &authorization.fence)? {
+                return Err(invariant("a result is held only under the current epochs"));
+            }
+            if read.held_result_of(&held.request_id)?.is_some() {
+                return Err(invariant("a request holds one result"));
+            }
+            if held.kind != kind {
+                return Err(invariant("a held result's kind is its tool's"));
+            }
+            if held.account_id != *account_id {
+                return Err(invariant("a held result's account is its request's"));
+            }
+            if held.purge_due_at_ms <= held.stored_at_ms {
+                return Err(invariant("a held result is purged after it is stored"));
+            }
+            write(
+                connection,
+                "insert held result",
+                "INSERT INTO held_results (held_result_id, request_id, agent_id, account_id, kind, \
+                 bytes, stored_at_ms, purge_due_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    held.held_result_id.as_str(),
+                    held.request_id.as_str(),
+                    held.agent_id.as_str(),
+                    held.account_id.as_str(),
+                    held.kind.name(),
+                    signed(held.bytes)?,
+                    held.stored_at_ms,
+                    held.purge_due_at_ms
+                ],
+            )
+        }
+        Mutation::HeldResultPurged {
+            held_result_id,
+            at_ms,
+            cause,
+        } => {
+            since_version_2(&read)?;
+            let held = read
+                .held_result(held_result_id)?
+                .ok_or(invariant("only a known held result is purged"))?;
+            if held.purged.is_some() {
+                return Err(invariant("a held result is purged once"));
+            }
+            write(
+                connection,
+                "purge held result",
+                "UPDATE held_results SET purged_at_ms = ?2, purge_cause = ?3 \
+                 WHERE held_result_id = ?1",
+                params![held_result_id.as_str(), at_ms, cause.name()],
+            )?;
+            // AD5: the content goes with the purge. Replay and a backup copy have no row.
+            write(
+                connection,
+                "delete held payload",
+                "DELETE FROM held_result_payloads WHERE held_result_id = ?1",
+                [held_result_id.as_str()],
+            )
+        }
+        Mutation::ReadIntent { attempt } => {
+            since_version_2(&read)?;
+            let request = known_request(&read, &attempt.request_id)?;
+            if !matches!(
+                request.row.request.tool,
+                ToolName::CalendarAvailability | ToolName::CalendarRead
+            ) {
+                return Err(invariant(
+                    "a read attempt belongs to an availability or read request",
+                ));
+            }
+            if request.row.request.status.state() != RequestState::Queued {
+                return Err(invariant("a read attempt starts from queued"));
+            }
+            let (authorization, _) = authorization_of(connection, &attempt.authorization_id)?;
+            if authorization.authorization.request_id != attempt.request_id {
+                return Err(invariant(
+                    "a read attempt's authorization is for its request",
+                ));
+            }
+            if authorization.state != AuthorizationState::Consumed {
+                return Err(invariant(
+                    "a read attempt follows the consumption of its authorization",
+                ));
+            }
+            let authorization_id = attempt.authorization_id.as_str();
+            if exists(
+                connection,
+                "read attempts",
+                "SELECT 1 FROM attempts WHERE authorization_id = ?1",
+                [authorization_id],
+            )? || exists(
+                connection,
+                "read read attempts",
+                "SELECT 1 FROM read_attempts WHERE authorization_id = ?1",
+                [authorization_id],
+            )? {
+                return Err(invariant("an authorization serves one attempt"));
+            }
+            let expected = match read.read_attempts(&attempt.request_id)?.pop() {
+                None => Some(1),
+                Some(last) => {
+                    if last.finished.is_none() {
+                        return Err(invariant(
+                            "a read attempt starts after the last one finished",
+                        ));
+                    }
+                    last.row.number.checked_add(1)
+                }
+            };
+            if expected != Some(attempt.number) {
+                return Err(invariant("read attempts are numbered from one, in order"));
+            }
+            write(
+                connection,
+                "insert read attempt",
+                "INSERT INTO read_attempts (request_id, number, authorization_id, started_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    attempt.request_id.as_str(),
+                    i64::from(attempt.number),
+                    authorization_id,
+                    attempt.started_at_ms
+                ],
+            )
+        }
+        Mutation::ReadFinished {
+            request_id,
+            number,
+            finished_at_ms,
+            outcome,
+        } => {
+            since_version_2(&read)?;
+            let attempt = read
+                .read_attempts(request_id)?
+                .into_iter()
+                .find(|attempt| attempt.row.number == *number)
+                .ok_or(invariant("only a started read attempt finishes"))?;
+            if attempt.finished.is_some() {
+                return Err(invariant("a read attempt finishes once"));
+            }
+            if *finished_at_ms < attempt.row.started_at_ms {
+                return Err(invariant("a read attempt finishes after it starts"));
+            }
+            write(
+                connection,
+                "finish read attempt",
+                "UPDATE read_attempts SET finished_at_ms = ?3, outcome = ?4 \
+                 WHERE request_id = ?1 AND number = ?2",
+                params![
+                    request_id.as_str(),
+                    i64::from(*number),
+                    finished_at_ms,
+                    outcome.name()
+                ],
+            )
+        }
     }
+}
+
+/// Whether a fence's epochs equal the counters now (AD8).
+fn current_epochs(read: &ReadTx<'_>, fence: &crate::rows::Fence) -> Result<bool, StoreFault> {
+    let counters = read.counters()?;
+    Ok(fence.pause_epoch == counters.pause_epoch
+        && fence.revocation_epoch == counters.revocation_epoch)
+}
+
+/// The guards of `ResultReleased` (A.4.3).
+fn release_guards(
+    connection: &Connection,
+    read: &ReadTx<'_>,
+    release: &ReleaseRow,
+) -> Result<(), StoreFault> {
+    let releasing = known_request(read, &release.request_id)?;
+    if releasing.row.request.agent_id != release.agent_id {
+        return Err(invariant("a release belongs to its request's agent"));
+    }
+    if releasing.row.request.status.state() != RequestState::ProvingFreshPermit {
+        return Err(invariant("a result is released from proving_fresh_permit"));
+    }
+    if read.release_of(&release.request_id)?.is_some() {
+        return Err(invariant("a request releases once"));
+    }
+    let subject = read
+        .request(&release.subject_request_id)?
+        .ok_or(invariant("a release names a known subject"))?;
+    if subject.row.request.agent_id != release.agent_id {
+        return Err(invariant("a release's subject belongs to its agent"));
+    }
+    if not_approved(read, &release.agent_id)? {
+        return Err(invariant("a release goes to an approved agent"));
+    }
+    // Proof ids alone repeat: the proof is the newest row of the releasing request.
+    let proof = read
+        .latest_proof_of(&release.request_id)?
+        .filter(|proof| proof.report.proof_id == release.proof_id)
+        .ok_or(invariant("a release names its request's newest proof"))?;
+    if proof.report.purpose != ProofPurpose::FreshPermit
+        || proof.report.outcome != ProofOutcome::Permit
+        || proof.prover != ProverKind::Isabelle
+    {
+        return Err(invariant(
+            "a release rests on a fresh permit of the Isabelle prover",
+        ));
+    }
+    if proof.authorizing_grants != release.grant_ids {
+        return Err(invariant("a release's grants are its proof's"));
+    }
+    // AD8: a result is never released under stale authority.
+    if !current_epochs(read, &proof.fence)? {
+        return Err(invariant(
+            "a result is released only under the current epochs",
+        ));
+    }
+    grants_of(
+        read,
+        &release.agent_id,
+        &release.grant_ids,
+        "a released grant belongs to the agent",
+    )?;
+    if release.grant_ids.is_empty() != (release.kind == ReleaseKind::Effect) {
+        return Err(invariant("only an effect is released without grants"));
+    }
+    match (release.kind, &releasing.row.action) {
+        (ReleaseKind::Calendars, Action::CalendarList(_)) => {
+            if release.subject_request_id != release.request_id {
+                return Err(invariant("a calendar list releases its own result"));
+            }
+        }
+        (ReleaseKind::Calendars, _) | (_, Action::CalendarList(_)) => {
+            return Err(invariant(
+                "a calendar list releases calendars, and only it does",
+            ));
+        }
+        (_, Action::RequestResult(arguments)) => {
+            if arguments.request_id != release.subject_request_id {
+                return Err(invariant("a result request releases the result it names"));
+            }
+        }
+        _ => {
+            return Err(invariant(
+                "a result is released by a calendar list or a result request",
+            ));
+        }
+    }
+    let subject_tool = subject.row.request.tool;
+    match release.kind {
+        ReleaseKind::Calendars => {}
+        ReleaseKind::Availability | ReleaseKind::Events => {
+            let tool = if release.kind == ReleaseKind::Availability {
+                ToolName::CalendarAvailability
+            } else {
+                ToolName::CalendarRead
+            };
+            if subject_tool != tool {
+                return Err(invariant("a held kind is its subject's tool's"));
+            }
+            let held = read.held_result_of(&release.subject_request_id)?;
+            let named = held.is_some_and(|held| {
+                held.row.kind == release.kind
+                    && held.purged.is_none()
+                    && release.held_result_id.as_ref() == Some(&held.row.held_result_id)
+            });
+            if !named {
+                return Err(invariant(
+                    "a release names the unpurged held result of its subject",
+                ));
+            }
+        }
+        ReleaseKind::Effect => {
+            if !matches!(
+                subject_tool,
+                ToolName::ProposeCreate
+                    | ToolName::ProposeUpdate
+                    | ToolName::ProposeInvitation
+                    | ToolName::ProposeResponse
+                    | ToolName::ProposeDelete
+            ) {
+                return Err(invariant("an effect is released for a change"));
+            }
+            if !matches!(
+                subject.row.request.status.state(),
+                RequestState::Applied | RequestState::Reconciled
+            ) {
+                return Err(invariant("an effect is released once applied"));
+            }
+            if !exists(
+                connection,
+                "read effects",
+                "SELECT 1 FROM effects WHERE request_id = ?1 AND notification IS NOT NULL",
+                [release.subject_request_id.as_str()],
+            )? {
+                return Err(invariant(
+                    "an effect is released once its event is recorded",
+                ));
+            }
+        }
+    }
+    let held_kind = matches!(
+        release.kind,
+        ReleaseKind::Availability | ReleaseKind::Events
+    );
+    if release.held_result_id.is_some() != held_kind {
+        return Err(invariant(
+            "a release names a held result exactly for availability and events",
+        ));
+    }
+    if release.result_digest.is_some() == held_kind {
+        return Err(invariant(
+            "a release names a result digest exactly for calendars and an effect",
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a mutation of store version 2 on an older store, so it never reaches a missing table.
@@ -1138,10 +1512,15 @@ fn authorization_of(
 mod tests {
     use fabric_desktop_contracts::owner::{GrantEndReason, LifecycleStatus};
 
+    use fabric_desktop_contracts::scalar::Digest;
+
     use super::*;
     use crate::mutation::{Counter, SessionEndReason, VoidReason};
-    use crate::rows::{EffectRow, SessionRow};
+    use crate::rows::{
+        EffectRow, HeldResultRow, PurgeCause, ReadAttemptRow, RequestRow, SessionRow,
+    };
     use crate::testing::{self, T0, TempDir, id, refused_with};
+    use crate::tx::Committed;
     use crate::{Store, TxError};
 
     const CREATE: &str = "fabric_calendar_propose_create";
@@ -2158,12 +2537,813 @@ mod tests {
         for mutation in [
             put(&pending("agent-9")),
             list(list_grant("grant-9", "agent-1", "agent-1")),
+            Mutation::ResultReleased {
+                release: events_release(),
+            },
+            Mutation::HeldResultStored { held: held_row() },
+            Mutation::HeldResultPurged {
+                held_result_id: id("held-1"),
+                at_ms: T0,
+                cause: PurgeCause::Expired,
+            },
+            read_attempt(1, "auth-r1"),
+            read_finished(1, T0, ReadOutcome::Held),
         ] {
             assert_eq!(
                 apply(&mut store, vec![mutation]),
                 Err("this change needs store version 2")
             );
         }
+    }
+
+    const READ: &str = "fabric_calendar_read";
+
+    /// A new request of `agent-1` with `tool` and its `arguments`, received at `T0`.
+    fn request_of(request_id: &str, tool: &str, arguments: serde_json::Value) -> RequestRow {
+        let account = arguments.get("account_id").cloned();
+        testing::from(serde_json::json!({
+            "request": {
+                "request_id": request_id,
+                "revision": 1,
+                "agent_id": "agent-1",
+                "tool": tool,
+                "account_id": account,
+                "received_at": testing::ts(T0),
+                "updated_at": testing::ts(T0),
+                "request_digest": testing::digest('a'),
+                "status": { "state": "received" },
+            },
+            "action": { "tool": tool, "arguments": arguments },
+            "scope": null,
+            "session_id": null,
+            "call_id": format!("call-{request_id}"),
+        }))
+    }
+
+    /// A read of the events of `calendar-1` of `account-1`.
+    fn read_request(request_id: &str) -> RequestRow {
+        request_of(
+            request_id,
+            READ,
+            serde_json::json!({
+                "account_id": "account-1",
+                "calendar_ids": ["calendar-1"],
+                "window": { "start": testing::ts(T0), "end": testing::ts(T0 + 86_400_000) },
+                "fields": ["time", "title"],
+                "task": "see the week",
+            }),
+        )
+    }
+
+    /// The moves of a new request through `allowed` to `proving_fresh_permit` (revision 5).
+    fn to_fresh_permit(request: &str) -> Vec<Mutation> {
+        [
+            (2, "validating"),
+            (3, "proving_classification"),
+            (4, "allowed"),
+            (5, "proving_fresh_permit"),
+        ]
+        .into_iter()
+        .map(|(revision, state)| moved(request, revision, state))
+        .collect()
+    }
+
+    fn read_attempt(number: u32, authorization: &str) -> Mutation {
+        Mutation::ReadIntent {
+            attempt: ReadAttemptRow {
+                request_id: id("read-1"),
+                number,
+                authorization_id: id(authorization),
+                started_at_ms: T0,
+            },
+        }
+    }
+
+    fn read_finished(number: u32, finished_at_ms: i64, outcome: ReadOutcome) -> Mutation {
+        Mutation::ReadFinished {
+            request_id: id("read-1"),
+            number,
+            finished_at_ms,
+            outcome,
+        }
+    }
+
+    /// The world with `read-1` of `agent-1` queued under `auth-r1`, issued at `T0` in run 1.
+    fn queued_read(dir: &TempDir) -> Store {
+        let mut store = testing::world(dir);
+        let mut mutations = vec![Mutation::RequestInserted {
+            row: read_request("read-1"),
+            due_at_ms: None,
+        }];
+        mutations.extend(to_fresh_permit("read-1"));
+        mutations.push(moved("read-1", 6, "queued"));
+        mutations.push(Mutation::AuthorizationIssued {
+            record: testing::authorization("auth-r1", "read-1", "agent-1", "grant-1", 1, T0),
+        });
+        apply(&mut store, mutations).unwrap();
+        store
+    }
+
+    fn consumed_read() -> Mutation {
+        Mutation::AuthorizationConsumed {
+            authorization_id: id("auth-r1"),
+            at_ms: T0,
+        }
+    }
+
+    /// The world with `read-1` dispatching its first attempt.
+    fn dispatching_read(dir: &TempDir) -> Store {
+        let mut store = queued_read(dir);
+        apply(
+            &mut store,
+            vec![
+                consumed_read(),
+                read_attempt(1, "auth-r1"),
+                moved("read-1", 7, "dispatching"),
+            ],
+        )
+        .unwrap();
+        store
+    }
+
+    fn held_row() -> HeldResultRow {
+        HeldResultRow {
+            held_result_id: id("held-1"),
+            request_id: id("read-1"),
+            agent_id: id("agent-1"),
+            account_id: id("account-1"),
+            kind: ReleaseKind::Events,
+            bytes: 13,
+            stored_at_ms: T0,
+            purge_due_at_ms: T0 + 86_400_000,
+        }
+    }
+
+    const CONTENT: &[u8] = b"{\"events\":[]}";
+
+    fn content_digest() -> Digest {
+        Digest::new(crate::read::content_digest(CONTENT)).unwrap()
+    }
+
+    /// The `request.read` write of a held read: the attempt finished held, the held result, its
+    /// payload, the move to `applied` (A.4.8).
+    fn store_read(store: &mut Store, held: HeldResultRow) -> Result<Committed<()>, TxError<()>> {
+        store.write(testing::meta_of("request.read", T0, "read-1"), |tx| {
+            tx.apply(read_finished(1, T0, ReadOutcome::Held))?;
+            let held_result_id = held.held_result_id.clone();
+            tx.apply(Mutation::HeldResultStored { held })?;
+            tx.put_held_payload(&held_result_id, &content_digest(), CONTENT)?;
+            tx.apply(moved("read-1", 8, "applied"))?;
+            Ok(())
+        })
+    }
+
+    /// A.8.2 and A.4.3: the stored guard of `HeldResultStored`.
+    #[test]
+    fn a_stored_read_commits_and_a_stale_one_is_refused() {
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        store_read(&mut store, held_row()).unwrap();
+        let held = store
+            .read(|r| r.held_result_of(&id("read-1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!((held.row, held.purged), (held_row(), None));
+        assert_eq!(
+            store.read(|r| r.held_payload(&id("held-1"))).unwrap(),
+            Some(CONTENT.to_vec())
+        );
+        let attempts = store.read(|r| r.read_attempts(&id("read-1"))).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].finished, Some((T0, ReadOutcome::Held)));
+        store.verify_replay().unwrap();
+
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    read_finished(1, T0, ReadOutcome::Stale),
+                    Mutation::HeldResultStored { held: held_row() },
+                ]
+            ),
+            Err("a result is held after its last read attempt finished held")
+        );
+        assert!(
+            store
+                .read(|r| r.held_result_of(&id("read-1")))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A.4.3: a held result fits its read: kind, account, purge time and the epochs of its
+    /// authorization (AD8).
+    #[test]
+    fn a_held_result_fits_its_read() {
+        let hold = |change: fn(&mut HeldResultRow), before: Vec<Mutation>| {
+            let dir = TempDir::new();
+            let mut store = dispatching_read(&dir);
+            let mut held = held_row();
+            change(&mut held);
+            let mut mutations = before;
+            mutations.push(read_finished(1, T0, ReadOutcome::Held));
+            mutations.push(Mutation::HeldResultStored { held });
+            apply(&mut store, mutations)
+        };
+        assert_eq!(
+            hold(|h| h.kind = ReleaseKind::Availability, vec![]),
+            Err("a held result's kind is its tool's")
+        );
+        assert_eq!(
+            hold(|h| h.account_id = id("account-2"), vec![]),
+            Err("a held result's account is its request's")
+        );
+        assert_eq!(
+            hold(|h| h.purge_due_at_ms = h.stored_at_ms, vec![]),
+            Err("a held result is purged after it is stored")
+        );
+        assert_eq!(
+            hold(|h| h.agent_id = id("agent-2"), vec![]),
+            Err("a held result belongs to its request's agent")
+        );
+        assert_eq!(
+            hold(
+                |_| {},
+                vec![Mutation::CounterRaised {
+                    counter: Counter::PauseEpoch,
+                    to: 1,
+                }]
+            ),
+            Err("a result is held only under the current epochs")
+        );
+        assert_eq!(
+            hold(|h| h.request_id = id("request-1"), vec![]),
+            Err("only an availability or read request holds a result")
+        );
+    }
+
+    /// A.4.3: a read attempt starts from `queued` under the request's consumed authorization, once,
+    /// numbered in order, and finishes once, not before it starts.
+    #[test]
+    fn a_read_attempt_follows_its_consumed_authorization_in_order() {
+        let dir = TempDir::new();
+        let mut store = queued_read(&dir);
+        assert_eq!(
+            apply(&mut store, vec![read_attempt(1, "auth-r1")]),
+            Err("a read attempt follows the consumption of its authorization")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![consumed_read(), read_attempt(2, "auth-r1")]
+            ),
+            Err("read attempts are numbered from one, in order")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![Mutation::ReadIntent {
+                    attempt: ReadAttemptRow {
+                        request_id: id("request-1"),
+                        number: 1,
+                        authorization_id: id("auth-r1"),
+                        started_at_ms: T0,
+                    },
+                }]
+            ),
+            Err("a read attempt belongs to an availability or read request")
+        );
+        apply(
+            &mut store,
+            vec![
+                consumed_read(),
+                read_attempt(1, "auth-r1"),
+                moved("read-1", 7, "dispatching"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![read_finished(2, T0, ReadOutcome::Transient)]
+            ),
+            Err("only a started read attempt finishes")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![read_finished(1, T0 - 1, ReadOutcome::Transient)]
+            ),
+            Err("a read attempt finishes after it starts")
+        );
+        apply(
+            &mut store,
+            vec![read_finished(1, T0 + 5, ReadOutcome::Transient)],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![read_finished(1, T0 + 6, ReadOutcome::Held)]
+            ),
+            Err("a read attempt finishes once")
+        );
+        assert_eq!(
+            store.read(|r| r.read_attempts(&id("read-1"))).unwrap()[0].finished,
+            Some((T0 + 5, ReadOutcome::Transient))
+        );
+        assert_eq!(
+            apply(&mut store, vec![read_attempt(2, "auth-r1")]),
+            Err("a read attempt starts from queued")
+        );
+        // Back to queued for a retry: the consumed authorization of attempt 1 serves no other.
+        apply(
+            &mut store,
+            vec![
+                moved("read-1", 8, "retry_wait"),
+                moved("read-1", 9, "proving_fresh_permit"),
+                moved("read-1", 10, "queued"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(&mut store, vec![read_attempt(2, "auth-r1")]),
+            Err("an authorization serves one attempt")
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// A.4.3: a read attempt's authorization is for its own request.
+    #[test]
+    fn a_read_attempt_takes_the_authorization_of_its_request() {
+        let dir = TempDir::new();
+        let mut store = queued_read(&dir);
+        let mut mutations = vec![Mutation::RequestInserted {
+            row: read_request("read-2"),
+            due_at_ms: None,
+        }];
+        mutations.extend(to_fresh_permit("read-2"));
+        mutations.push(moved("read-2", 6, "queued"));
+        mutations.push(Mutation::AuthorizationIssued {
+            record: testing::authorization("auth-r2", "read-2", "agent-1", "grant-1", 1, T0),
+        });
+        mutations.push(Mutation::AuthorizationConsumed {
+            authorization_id: id("auth-r2"),
+            at_ms: T0,
+        });
+        apply(&mut store, mutations).unwrap();
+        assert_eq!(
+            apply(&mut store, vec![read_attempt(1, "auth-r2")]),
+            Err("a read attempt's authorization is for its request")
+        );
+    }
+
+    /// AD5: the purge deletes the content in the same apply, once; the store then checkpoints.
+    #[test]
+    fn a_held_result_is_purged_once_with_its_content() {
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        store_read(&mut store, held_row()).unwrap();
+        let purge = |held: &str| Mutation::HeldResultPurged {
+            held_result_id: id(held),
+            at_ms: T0 + 1,
+            cause: PurgeCause::Expired,
+        };
+        assert_eq!(
+            store.read(|r| r.due_purges(T0 + 86_400_000)).unwrap(),
+            vec![held_row()]
+        );
+        assert_eq!(
+            store.read(|r| r.next_purge_due_ms()).unwrap(),
+            Some(T0 + 86_400_000)
+        );
+        assert_eq!(
+            apply(&mut store, vec![purge("held-9")]),
+            Err("only a known held result is purged")
+        );
+        apply(&mut store, vec![purge("held-1")]).unwrap();
+        assert_eq!(store.read(|r| r.held_payload(&id("held-1"))).unwrap(), None);
+        let payloads: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM held_result_payloads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(payloads, 0);
+        let held = store
+            .read(|r| r.held_result_of(&id("read-1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.purged, Some((T0 + 1, PurgeCause::Expired)));
+        assert!(store.read(|r| r.due_purges(i64::MAX)).unwrap().is_empty());
+        assert_eq!(store.read(|r| r.next_purge_due_ms()).unwrap(), None);
+        assert!(
+            store
+                .read(|r| r.unpurged_held_results_of_agent(&id("agent-1")))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            apply(&mut store, vec![purge("held-1")]),
+            Err("a held result is purged once")
+        );
+        store.verify_replay().unwrap();
+        // Ruling S-4: the purge leaves a checkpoint owed, and the one close runs truncates the WAL.
+        assert!(store.purged_since_checkpoint());
+        let wal = dir.data().join(format!("{}-wal", crate::DATABASE_FILE));
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        store.checkpoint_after_purge().unwrap();
+        assert!(!store.purged_since_checkpoint());
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(store.checkpoint(), Ok(true));
+        store.close().unwrap();
+    }
+
+    /// A.4.4: a held result whose payload was not written commits nothing, also when the
+    /// closure goes on after a refused put; the reader fails closed on a changed payload.
+    #[test]
+    fn the_commit_check_refuses_a_held_result_without_its_payload() {
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        let head = store.read(|r| r.meta()).unwrap().ledger_head_seq;
+        let without = store.write(testing::meta_of("request.read", T0, "read-1"), |tx| {
+            tx.apply(read_finished(1, T0, ReadOutcome::Held))?;
+            tx.apply(Mutation::HeldResultStored { held: held_row() })?;
+            Ok::<_, TxError<()>>(())
+        });
+        assert_eq!(
+            refused_with(without),
+            "a held result commits with its payload"
+        );
+        let refused_put = store.write(testing::meta_of("request.read", T0, "read-1"), |tx| {
+            assert_eq!(
+                tx.put_held_payload(&id("held-1"), &content_digest(), CONTENT),
+                Err(invariant(
+                    "a held payload follows its HeldResultStored in the same write"
+                ))
+            );
+            tx.apply(read_finished(1, T0, ReadOutcome::Held))?;
+            tx.apply(Mutation::HeldResultStored { held: held_row() })?;
+            assert_eq!(
+                tx.put_held_payload(&id("held-1"), &testing::digest('f'), CONTENT),
+                Err(invariant("a held payload matches its digest"))
+            );
+            Ok::<_, TxError<()>>(())
+        });
+        assert_eq!(
+            refused_with(refused_put),
+            "a held result commits with its payload"
+        );
+        assert_eq!(store.read(|r| r.meta()).unwrap().ledger_head_seq, head);
+        assert!(
+            store
+                .read(|r| r.held_result_of(&id("read-1")))
+                .unwrap()
+                .is_none()
+        );
+
+        store_read(&mut store, held_row()).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE held_result_payloads SET content = ?1",
+                [b"changed".to_vec()],
+            )
+            .unwrap();
+        assert_eq!(store.read(|r| r.held_payload(&id("held-1"))).unwrap(), None);
+    }
+
+    /// A result request of `agent-1` naming `subject`.
+    fn result_request(request_id: &str, subject: &str) -> RequestRow {
+        request_of(
+            request_id,
+            "fabric_request_result",
+            serde_json::json!({ "request_id": subject }),
+        )
+    }
+
+    /// The fresh permit of `request_id` on `grants`, by the Isabelle prover.
+    fn fresh_permit(proof_id: &str, request_id: &str, grants: &[&str]) -> Mutation {
+        let mut proof = testing::proof(proof_id, request_id, "isabelle");
+        proof.report.purpose = ProofPurpose::FreshPermit;
+        proof.authorizing_grants = grants.iter().map(|g| id(g)).collect();
+        Mutation::ProofRecorded { proof, at_ms: T0 }
+    }
+
+    fn events_release() -> ReleaseRow {
+        ReleaseRow {
+            release_id: id("release-1"),
+            request_id: id("result-1"),
+            subject_request_id: id("read-1"),
+            agent_id: id("agent-1"),
+            kind: ReleaseKind::Events,
+            proof_id: id("proof-r"),
+            grant_ids: vec![id("grant-1")],
+            held_result_id: Some(id("held-1")),
+            result_digest: None,
+            released_at_ms: T0,
+        }
+    }
+
+    /// The world with `read-1` held and reconciled, and `result-1` naming it in
+    /// `proving_fresh_permit`.
+    fn releasing(dir: &TempDir) -> Store {
+        let mut store = dispatching_read(dir);
+        store_read(&mut store, held_row()).unwrap();
+        let mut mutations = vec![
+            moved("read-1", 9, "reconciled"),
+            Mutation::RequestInserted {
+                row: result_request("result-1", "read-1"),
+                due_at_ms: None,
+            },
+        ];
+        mutations.extend(to_fresh_permit("result-1"));
+        apply(&mut store, mutations).unwrap();
+        store
+    }
+
+    /// A.4.3: a release rests on the releasing request's newest fresh permit, under the current
+    /// epochs, and names what it releases as its kind requires.
+    #[test]
+    fn a_release_rests_on_its_fresh_permit_and_names_its_result() {
+        let release = |change: fn(&mut ReleaseRow), proof: Mutation| {
+            let dir = TempDir::new();
+            let mut store = releasing(&dir);
+            let mut row = events_release();
+            change(&mut row);
+            apply(
+                &mut store,
+                vec![proof, Mutation::ResultReleased { release: row }],
+            )
+        };
+        let permit = || fresh_permit("proof-r", "result-1", &["grant-1"]);
+        assert_eq!(
+            release(|r| r.proof_id = id("proof-x"), permit()),
+            Err("a release names its request's newest proof")
+        );
+        assert_eq!(
+            release(|r| r.grant_ids = vec![id("grant-2")], permit()),
+            Err("a release's grants are its proof's")
+        );
+        assert_eq!(
+            release(
+                |r| r.grant_ids = vec![id("grant-2")],
+                fresh_permit("proof-r", "result-1", &["grant-2"])
+            ),
+            Err("a released grant belongs to the agent")
+        );
+        assert_eq!(
+            release(
+                |_| {},
+                Mutation::ProofRecorded {
+                    proof: testing::proof("proof-r", "result-1", "isabelle"),
+                    at_ms: T0,
+                }
+            ),
+            Err("a release rests on a fresh permit of the Isabelle prover")
+        );
+        assert_eq!(
+            release(|r| r.kind = ReleaseKind::Availability, permit()),
+            Err("a held kind is its subject's tool's")
+        );
+        assert_eq!(
+            release(|r| r.held_result_id = Some(id("held-9")), permit()),
+            Err("a release names the unpurged held result of its subject")
+        );
+        assert_eq!(
+            release(|r| r.result_digest = Some(testing::digest('d')), permit()),
+            Err("a release names a result digest exactly for calendars and an effect")
+        );
+        assert_eq!(
+            release(|r| r.subject_request_id = id("request-1"), permit()),
+            Err("a result request releases the result it names")
+        );
+        assert_eq!(
+            release(|r| r.kind = ReleaseKind::Calendars, permit()),
+            Err("a calendar list releases calendars, and only it does")
+        );
+        assert_eq!(
+            release(|r| r.agent_id = id("agent-2"), permit()),
+            Err("a release belongs to its request's agent")
+        );
+        assert_eq!(
+            release(|r| r.subject_request_id = id("request-2"), permit()),
+            Err("a release's subject belongs to its agent")
+        );
+        assert_eq!(
+            release(
+                |r| r.grant_ids = Vec::new(),
+                fresh_permit("proof-r", "result-1", &[])
+            ),
+            Err("only an effect is released without grants")
+        );
+        assert_eq!(
+            release(
+                |r| {
+                    r.kind = ReleaseKind::Effect;
+                    r.held_result_id = None;
+                },
+                permit()
+            ),
+            Err("only an effect is released without grants")
+        );
+
+        // The proof is the newest proof row of the releasing request, not any row with its id.
+        let dir = TempDir::new();
+        let mut store = releasing(&dir);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    permit(),
+                    fresh_permit("proof-s", "result-1", &["grant-1"]),
+                    Mutation::ResultReleased {
+                        release: events_release()
+                    },
+                ]
+            ),
+            Err("a release names its request's newest proof")
+        );
+        // A second release of the same request, before it moves on, is refused.
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    permit(),
+                    Mutation::ResultReleased {
+                        release: events_release()
+                    },
+                    Mutation::ResultReleased {
+                        release: ReleaseRow {
+                            release_id: id("release-9"),
+                            ..events_release()
+                        }
+                    },
+                ]
+            ),
+            Err("a request releases once")
+        );
+
+        // The release of `request.release` (A.4.8): proof, release, purge, end, completion.
+        let dir = TempDir::new();
+        let mut store = releasing(&dir);
+        let raised = Mutation::CounterRaised {
+            counter: Counter::RevocationEpoch,
+            to: 1,
+        };
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    permit(),
+                    raised.clone(),
+                    Mutation::ResultReleased {
+                        release: events_release()
+                    },
+                ]
+            ),
+            Err("a result is released only under the current epochs")
+        );
+        apply(
+            &mut store,
+            vec![
+                permit(),
+                Mutation::ResultReleased {
+                    release: events_release(),
+                },
+                Mutation::HeldResultPurged {
+                    held_result_id: id("held-1"),
+                    at_ms: T0,
+                    cause: PurgeCause::Released,
+                },
+                ended("grant-1", 2),
+                raised,
+                moved("result-1", 6, "completed"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(|r| r.release_of(&id("result-1"))).unwrap(),
+            Some(events_release())
+        );
+        assert_eq!(
+            store
+                .read(|r| r.releases_of_subject(&id("read-1"), 10))
+                .unwrap(),
+            vec![events_release()]
+        );
+        assert_eq!(store.read(|r| r.held_payload(&id("held-1"))).unwrap(), None);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![Mutation::ResultReleased {
+                    release: events_release()
+                }]
+            ),
+            Err("a result is released from proving_fresh_permit")
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// A.4.3: a release goes only to an agent whose enrollment is approved.
+    #[test]
+    fn a_release_goes_to_an_approved_agent() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let enrolled = proved(&pending("agent-9"), 'a');
+        let mut row = result_request("result-9", "result-9");
+        row.request.agent_id = id("agent-9");
+        let mut mutations = vec![
+            put(&pending("agent-9")),
+            put(&enrolled),
+            Mutation::AgentPut {
+                agent: testing::agent("agent-9", 1),
+            },
+            put(&approved(&enrolled)),
+            Mutation::RequestInserted {
+                row,
+                due_at_ms: None,
+            },
+        ];
+        mutations.extend(to_fresh_permit("result-9"));
+        mutations.push(put(&removed(&approved(&enrolled))));
+        apply(&mut store, mutations).unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![Mutation::ResultReleased {
+                    release: ReleaseRow {
+                        request_id: id("result-9"),
+                        subject_request_id: id("result-9"),
+                        agent_id: id("agent-9"),
+                        ..events_release()
+                    }
+                }]
+            ),
+            Err("a release goes to an approved agent")
+        );
+    }
+
+    /// A.4.3: a calendar list releases its own result with a digest; an effect is released only
+    /// for an applied change.
+    #[test]
+    fn a_list_releases_itself_and_an_effect_needs_an_applied_change() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let mut mutations = vec![Mutation::RequestInserted {
+            row: request_of("list-1", "fabric_calendar_list", serde_json::json!({})),
+            due_at_ms: None,
+        }];
+        mutations.extend(to_fresh_permit("list-1"));
+        mutations.push(Mutation::RequestInserted {
+            row: result_request("result-2", "request-1"),
+            due_at_ms: None,
+        });
+        mutations.extend(to_fresh_permit("result-2"));
+        apply(&mut store, mutations).unwrap();
+        let list = ReleaseRow {
+            release_id: id("release-2"),
+            request_id: id("list-1"),
+            subject_request_id: id("list-1"),
+            kind: ReleaseKind::Calendars,
+            proof_id: id("proof-l"),
+            held_result_id: None,
+            result_digest: Some(testing::digest('d')),
+            ..events_release()
+        };
+        apply(
+            &mut store,
+            vec![
+                fresh_permit("proof-l", "list-1", &["grant-1"]),
+                Mutation::ResultReleased { release: list },
+                moved("list-1", 6, "completed"),
+            ],
+        )
+        .unwrap();
+        let effect = ReleaseRow {
+            release_id: id("release-3"),
+            request_id: id("result-2"),
+            subject_request_id: id("request-1"),
+            kind: ReleaseKind::Effect,
+            proof_id: id("proof-e"),
+            grant_ids: Vec::new(),
+            held_result_id: None,
+            result_digest: Some(testing::digest('d')),
+            ..events_release()
+        };
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    fresh_permit("proof-e", "result-2", &[]),
+                    Mutation::ResultReleased { release: effect },
+                ]
+            ),
+            Err("an effect is released once applied")
+        );
+        store.verify_replay().unwrap();
     }
 
     // The two tests below write the projection beside `apply`, as a tampering process would;

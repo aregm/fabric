@@ -2,7 +2,7 @@
 
 use fabric_desktop_contracts::lifecycle::RequestState;
 use fabric_desktop_contracts::owner::{Change, OwnerNotice};
-use fabric_desktop_contracts::scalar::{Id, PositiveCount};
+use fabric_desktop_contracts::scalar::{Digest, Id, PositiveCount};
 
 use crate::mutation::Mutation;
 use crate::read::ReadTx;
@@ -322,6 +322,45 @@ impl WriteTx<'_> {
         Ok(())
     }
 
+    /// Writes a held result's content outside the ledger. Refused unless this write applied
+    /// `HeldResultStored` with this id. The store computes the sha256 of `content` and refuses a
+    /// `digest` that differs. A fault poisons the write, as in `apply`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreFault::Invariant`] when refused, or a fault of the store.
+    pub fn put_held_payload(
+        &mut self,
+        held_result_id: &Id,
+        digest: &Digest,
+        content: &[u8],
+    ) -> Result<(), StoreFault> {
+        self.usable()?;
+        let stored = self.mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                Mutation::HeldResultStored { held } if held.held_result_id == *held_result_id
+            )
+        });
+        let written = if !stored {
+            Err(invariant(
+                "a held payload follows its HeldResultStored in the same write",
+            ))
+        } else if crate::read::content_digest(content) != digest.as_str() {
+            Err(invariant("a held payload matches its digest"))
+        } else {
+            self.tx
+                .execute(
+                    "INSERT INTO held_result_payloads (held_result_id, digest, content) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![held_result_id.as_str(), digest.as_str(), content],
+                )
+                .map(|_| ())
+                .map_err(|e| sql_fault("insert held payload", &e))
+        };
+        written.map_err(|fault| self.fail(fault))
+    }
+
     /// Assigns `meta.notice_sequence + 1`; returned in `Committed::notices` in order.
     ///
     /// # Errors
@@ -359,6 +398,28 @@ impl WriteTx<'_> {
     pub fn run_id(&self) -> Option<i64> {
         self.run_id
     }
+}
+
+/// The commit check (AD6), run before the ledger row is appended: every `HeldResultStored` of the
+/// write has its payload row. A failure commits nothing.
+pub(crate) fn check_commit(
+    connection: &rusqlite::Connection,
+    mutations: &[Mutation],
+) -> Result<(), StoreFault> {
+    for mutation in mutations {
+        if let Mutation::HeldResultStored { held } = mutation {
+            let mut statement = connection
+                .prepare_cached("SELECT 1 FROM held_result_payloads WHERE held_result_id = ?1")
+                .map_err(|e| sql_fault("read held payloads", &e))?;
+            let found = statement
+                .exists([held.held_result_id.as_str()])
+                .map_err(|e| sql_fault("read held payloads", &e))?;
+            if !found {
+                return Err(invariant("a held result commits with its payload"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Appends one audit row. The audit table is not chained and never replayed (D24).

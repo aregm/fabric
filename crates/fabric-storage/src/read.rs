@@ -5,7 +5,7 @@ use fabric_desktop_contracts::owner::{
     Account, BuiltInProfile, CustomProfile, Grant, Preferences, PreferencesSettings, Profile,
     ProfileRows, Profiles, RecipientSet,
 };
-use fabric_desktop_contracts::scalar::{Count, Id, List, PublicKey};
+use fabric_desktop_contracts::scalar::{Count, Digest, Id, List, PublicKey};
 use rusqlite::OptionalExtension as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,8 +14,9 @@ use crate::key::KeyKind;
 use crate::mutation::SessionEndReason;
 use crate::rows::{
     AgentRow, AgentView, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counters,
-    EffectRow, EnrollmentRow, Fence, Meta, OpenEffect, ProofRecord, ProverKind, Reproofs,
-    RequestRecord, RequestRow, SessionRow, UndecidedCause,
+    EffectRow, EnrollmentRow, Fence, HeldResultRecord, HeldResultRow, Meta, OpenEffect,
+    ProofRecord, ProverKind, PurgeCause, ReadAttemptRecord, ReadAttemptRow, ReadOutcome,
+    ReleaseKind, ReleaseRow, Reproofs, RequestRecord, RequestRow, SessionRow, UndecidedCause,
 };
 use crate::tx::{StoreFault, invariant, meta_count, meta_value, sql_fault};
 
@@ -63,6 +64,29 @@ fn id_of(text: String, table: &'static str, column: &'static str) -> Result<Id, 
 /// A stored count, never negative.
 fn count_of(value: i64, table: &'static str, column: &'static str) -> Result<u64, StoreFault> {
     u64::try_from(value).map_err(|_| StoreFault::Decode { table, column })
+}
+
+/// A stored digest.
+fn digest_of(
+    text: String,
+    table: &'static str,
+    column: &'static str,
+) -> Result<Digest, StoreFault> {
+    Digest::new(text).map_err(|_| StoreFault::Decode { table, column })
+}
+
+/// A stored enum text this build knows.
+fn known<T>(value: Option<T>, table: &'static str, column: &'static str) -> Result<T, StoreFault> {
+    value.ok_or(StoreFault::Decode { table, column })
+}
+
+/// The digest text of content, `sha256:` and 64 lowercase hex, as the contract writes a digest.
+pub(crate) fn content_digest(content: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!(
+        "sha256:{}",
+        fabric_desktop_contracts::digest::hex(&sha2::Sha256::digest(content))
+    )
 }
 
 /// A stored small count, never negative.
@@ -268,6 +292,125 @@ impl RawEffect {
             created_at_ms: self.created_at_ms,
             attempts_started: small_count_of(self.attempts_started, T, "attempts_started")?,
             first_attempt_at_ms: self.first_attempt_at_ms,
+        })
+    }
+}
+
+const HELD_RESULT_COLUMNS: &str = "held_result_id, request_id, agent_id, account_id, kind, bytes, \
+     stored_at_ms, purge_due_at_ms, purged_at_ms, purge_cause";
+
+/// A `held_results` row as SQLite returns it.
+struct RawHeldResult {
+    held_result_id: String,
+    request_id: String,
+    agent_id: String,
+    account_id: String,
+    kind: String,
+    bytes: i64,
+    stored_at_ms: i64,
+    purge_due_at_ms: i64,
+    purged_at_ms: Option<i64>,
+    purge_cause: Option<String>,
+}
+
+impl RawHeldResult {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHeldResult> {
+        Ok(RawHeldResult {
+            held_result_id: row.get(0)?,
+            request_id: row.get(1)?,
+            agent_id: row.get(2)?,
+            account_id: row.get(3)?,
+            kind: row.get(4)?,
+            bytes: row.get(5)?,
+            stored_at_ms: row.get(6)?,
+            purge_due_at_ms: row.get(7)?,
+            purged_at_ms: row.get(8)?,
+            purge_cause: row.get(9)?,
+        })
+    }
+
+    fn decode(self) -> Result<HeldResultRecord, StoreFault> {
+        const T: &str = "held_results";
+        let purged = match (self.purged_at_ms, self.purge_cause) {
+            (None, None) => None,
+            (Some(at_ms), Some(cause)) => {
+                Some((at_ms, known(PurgeCause::of_name(&cause), T, "purge_cause")?))
+            }
+            _ => {
+                return Err(StoreFault::Decode {
+                    table: T,
+                    column: "purge_cause",
+                });
+            }
+        };
+        Ok(HeldResultRecord {
+            row: HeldResultRow {
+                held_result_id: id_of(self.held_result_id, T, "held_result_id")?,
+                request_id: id_of(self.request_id, T, "request_id")?,
+                agent_id: id_of(self.agent_id, T, "agent_id")?,
+                account_id: id_of(self.account_id, T, "account_id")?,
+                kind: known(ReleaseKind::of_name(&self.kind), T, "kind")?,
+                bytes: count_of(self.bytes, T, "bytes")?,
+                stored_at_ms: self.stored_at_ms,
+                purge_due_at_ms: self.purge_due_at_ms,
+            },
+            purged,
+        })
+    }
+}
+
+const RELEASE_COLUMNS: &str = "release_id, request_id, subject_request_id, agent_id, kind, proof_id, \
+     grant_ids, held_result_id, result_digest, released_at_ms";
+
+/// A `releases` row as SQLite returns it.
+struct RawRelease {
+    release_id: String,
+    request_id: String,
+    subject_request_id: String,
+    agent_id: String,
+    kind: String,
+    proof_id: String,
+    grant_ids: String,
+    held_result_id: Option<String>,
+    result_digest: Option<String>,
+    released_at_ms: i64,
+}
+
+impl RawRelease {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRelease> {
+        Ok(RawRelease {
+            release_id: row.get(0)?,
+            request_id: row.get(1)?,
+            subject_request_id: row.get(2)?,
+            agent_id: row.get(3)?,
+            kind: row.get(4)?,
+            proof_id: row.get(5)?,
+            grant_ids: row.get(6)?,
+            held_result_id: row.get(7)?,
+            result_digest: row.get(8)?,
+            released_at_ms: row.get(9)?,
+        })
+    }
+
+    fn decode(self) -> Result<ReleaseRow, StoreFault> {
+        const T: &str = "releases";
+        Ok(ReleaseRow {
+            release_id: id_of(self.release_id, T, "release_id")?,
+            request_id: id_of(self.request_id, T, "request_id")?,
+            subject_request_id: id_of(self.subject_request_id, T, "subject_request_id")?,
+            agent_id: id_of(self.agent_id, T, "agent_id")?,
+            kind: known(ReleaseKind::of_name(&self.kind), T, "kind")?,
+            proof_id: id_of(self.proof_id, T, "proof_id")?,
+            grant_ids: from_text(&self.grant_ids, T, "grant_ids")?,
+            held_result_id: self
+                .held_result_id
+                .map(|id| id_of(id, T, "held_result_id"))
+                .transpose()?,
+            result_digest: self
+                .result_digest
+                .map(|digest| digest_of(digest, T, "result_digest"))
+                .transpose()?,
+            released_at_ms: self.released_at_ms,
         })
     }
 }
@@ -1160,6 +1303,209 @@ impl<'a> ReadTx<'a> {
             })
         })
         .transpose()
+    }
+
+    /// The newest `proof_reports` row of a request, any kind.
+    pub(crate) fn latest_proof_of(
+        &self,
+        request_id: &Id,
+    ) -> Result<Option<ProofRecord>, StoreFault> {
+        self.one(
+            "read proofs",
+            "SELECT record FROM proof_reports WHERE request_id = ?1 \
+             ORDER BY proof_row DESC LIMIT 1",
+            [request_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "proof_reports", "record"))
+        .transpose()
+    }
+
+    /// The release a request made, by the releasing request's id (store version 2).
+    pub fn release_of(&self, request_id: &Id) -> Result<Option<ReleaseRow>, StoreFault> {
+        self.one(
+            "read releases",
+            &format!("SELECT {RELEASE_COLUMNS} FROM releases WHERE request_id = ?1"),
+            [request_id.as_str()],
+            RawRelease::from_row,
+        )?
+        .map(RawRelease::decode)
+        .transpose()
+    }
+
+    /// The newest `limit` releases of a request's result, newest first (store version 2).
+    pub fn releases_of_subject(
+        &self,
+        subject_request_id: &Id,
+        limit: usize,
+    ) -> Result<Vec<ReleaseRow>, StoreFault> {
+        self.all(
+            "read releases",
+            &format!(
+                "SELECT {RELEASE_COLUMNS} FROM releases WHERE subject_request_id = ?1 \
+                 ORDER BY released_at_ms DESC, rowid DESC LIMIT ?2"
+            ),
+            rusqlite::params![
+                subject_request_id.as_str(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            RawRelease::from_row,
+        )?
+        .into_iter()
+        .map(RawRelease::decode)
+        .collect()
+    }
+
+    /// The held result of a read request, purged or not (store version 2).
+    pub fn held_result_of(&self, request_id: &Id) -> Result<Option<HeldResultRecord>, StoreFault> {
+        self.one(
+            "read held results",
+            &format!("SELECT {HELD_RESULT_COLUMNS} FROM held_results WHERE request_id = ?1"),
+            [request_id.as_str()],
+            RawHeldResult::from_row,
+        )?
+        .map(RawHeldResult::decode)
+        .transpose()
+    }
+
+    /// One held result, by its id.
+    pub(crate) fn held_result(
+        &self,
+        held_result_id: &Id,
+    ) -> Result<Option<HeldResultRecord>, StoreFault> {
+        self.one(
+            "read held results",
+            &format!("SELECT {HELD_RESULT_COLUMNS} FROM held_results WHERE held_result_id = ?1"),
+            [held_result_id.as_str()],
+            RawHeldResult::from_row,
+        )?
+        .map(RawHeldResult::decode)
+        .transpose()
+    }
+
+    /// The unpurged held results that match `filter`, in the order they were stored.
+    fn unpurged<P: rusqlite::Params>(
+        &self,
+        filter: &str,
+        params: P,
+    ) -> Result<Vec<HeldResultRow>, StoreFault> {
+        self.all(
+            "read held results",
+            &format!(
+                "SELECT {HELD_RESULT_COLUMNS} FROM held_results WHERE purged_at_ms IS NULL \
+                 AND {filter} ORDER BY stored_at_ms, held_result_id"
+            ),
+            params,
+            RawHeldResult::from_row,
+        )?
+        .into_iter()
+        .map(|raw| raw.decode().map(|record| record.row))
+        .collect()
+    }
+
+    /// The unpurged held results of an account, in the order they were stored (store version 2).
+    pub fn unpurged_held_results_of_account(
+        &self,
+        account_id: &Id,
+    ) -> Result<Vec<HeldResultRow>, StoreFault> {
+        self.unpurged("account_id = ?1", [account_id.as_str()])
+    }
+
+    /// The unpurged held results of an agent, in the order they were stored (store version 2).
+    pub fn unpurged_held_results_of_agent(
+        &self,
+        agent_id: &Id,
+    ) -> Result<Vec<HeldResultRow>, StoreFault> {
+        self.unpurged("agent_id = ?1", [agent_id.as_str()])
+    }
+
+    /// The earliest `purge_due_at_ms` of an unpurged held result (store version 2).
+    pub fn next_purge_due_ms(&self) -> Result<Option<i64>, StoreFault> {
+        Ok(self
+            .one(
+                "read held results",
+                "SELECT min(purge_due_at_ms) FROM held_results WHERE purged_at_ms IS NULL",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )?
+            .flatten())
+    }
+
+    /// The unpurged held results due at `now_ms`, earliest first (store version 2).
+    pub fn due_purges(&self, now_ms: i64) -> Result<Vec<HeldResultRow>, StoreFault> {
+        self.all(
+            "read held results",
+            &format!(
+                "SELECT {HELD_RESULT_COLUMNS} FROM held_results WHERE purged_at_ms IS NULL \
+                 AND purge_due_at_ms <= ?1 ORDER BY purge_due_at_ms, held_result_id"
+            ),
+            [now_ms],
+            RawHeldResult::from_row,
+        )?
+        .into_iter()
+        .map(|raw| raw.decode().map(|record| record.row))
+        .collect()
+    }
+
+    /// The content of a held result, or `None` when it has none or its digest does not match
+    /// (fail closed; store version 2).
+    pub fn held_payload(&self, held_result_id: &Id) -> Result<Option<Vec<u8>>, StoreFault> {
+        Ok(self
+            .one(
+                "read held payloads",
+                "SELECT digest, content FROM held_result_payloads WHERE held_result_id = ?1",
+                [held_result_id.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )?
+            .and_then(|(digest, content)| (content_digest(&content) == digest).then_some(content)))
+    }
+
+    /// A read request's attempts, in order (store version 2).
+    pub fn read_attempts(&self, request_id: &Id) -> Result<Vec<ReadAttemptRecord>, StoreFault> {
+        const T: &str = "read_attempts";
+        self.all(
+            "read read attempts",
+            "SELECT request_id, number, authorization_id, started_at_ms, finished_at_ms, outcome \
+             FROM read_attempts WHERE request_id = ?1 ORDER BY number",
+            [request_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )?
+        .into_iter()
+        .map(
+            |(request_id, number, authorization_id, started_at_ms, finished_at_ms, outcome)| {
+                let finished = match (finished_at_ms, outcome) {
+                    (None, None) => None,
+                    (Some(at_ms), Some(outcome)) => {
+                        Some((at_ms, known(ReadOutcome::of_name(&outcome), T, "outcome")?))
+                    }
+                    _ => {
+                        return Err(StoreFault::Decode {
+                            table: T,
+                            column: "outcome",
+                        });
+                    }
+                };
+                Ok(ReadAttemptRecord {
+                    row: ReadAttemptRow {
+                        request_id: id_of(request_id, T, "request_id")?,
+                        number: small_count_of(number, T, "number")?,
+                        authorization_id: id_of(authorization_id, T, "authorization_id")?,
+                        started_at_ms,
+                    },
+                    finished,
+                })
+            },
+        )
+        .collect()
     }
 
     /// Earliest `requests.due_at_ms`. Session idle deadlines and audit windows are the core's (memory).

@@ -14,10 +14,12 @@ use common::{
     new_store, open, preferences, query_i64, raw, seed_agent, seed_meta, ts, verify,
 };
 use fabric_desktop_contracts::owner::{AgentClient, GrantEnd, GrantEndReason};
-use fabric_desktop_contracts::scalar::{Label, PublicKey};
+use fabric_desktop_contracts::scalar::{Digest, Label, PublicKey};
 use fabric_storage::{
-    Actor, BACKUP_DIR, DATABASE_FILE, EnrollmentRow, EnrollmentState, MIGRATIONS, Migration,
-    Mutation, OpenOptions, SCHEMA_VERSION, Store, TestKey,
+    Actor, AuthorizationRecord, AuthorizationState, BACKUP_DIR, DATABASE_FILE, EnrollmentRow,
+    EnrollmentState, Fence, HeldResultRow, MIGRATIONS, Migration, Mutation, OpenOptions,
+    PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, RequestRow, SCHEMA_VERSION, Store,
+    TestKey,
 };
 use serde_json::Value;
 
@@ -288,6 +290,275 @@ fn a_migration_with_a_clock_behind_the_last_commit_keeps_ledger_time_non_decreas
 
     let store = open_v3(&data, T0);
     assert_eq!(verify(&store), v2.head + 1);
+}
+
+/// The content of a held read in the purge tests.
+const HELD_CONTENT: &[u8] = b"{\"events\":[{\"title\":\"FABRIC-HELD-MARKER\"}]}";
+
+/// The sha256 digest of the held content, in the contract's text form.
+fn held_digest() -> Digest {
+    use sha2::Digest as _;
+    let hex: String = sha2::Sha256::digest(HELD_CONTENT)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Digest::new(format!("sha256:{hex}")).unwrap()
+}
+
+/// Writes a read request `request` of `agent-one` through to a held result `held` with its
+/// payload, in the writes the core makes (phase 2 design A.4.8), in run 1.
+fn hold_read(store: &mut Store, request: &str, held: &str, now_ms: i64) {
+    let correlated = |operation_type, actor| {
+        let mut m = meta(operation_type, actor, now_ms);
+        m.correlation_id = Some(id(request));
+        m
+    };
+    let row: RequestRow = contract(serde_json::json!({
+        "request": {
+            "request_id": request,
+            "revision": 1,
+            "agent_id": "agent-one",
+            "tool": "fabric_calendar_read",
+            "account_id": "account-one",
+            "received_at": ts(now_ms),
+            "updated_at": ts(now_ms),
+            "request_digest": held_digest(),
+            "status": { "state": "received" },
+        },
+        "action": { "tool": "fabric_calendar_read", "arguments": {
+            "account_id": "account-one",
+            "calendar_ids": ["calendar-one"],
+            "window": { "start": ts(now_ms), "end": ts(now_ms + 86_400_000) },
+            "fields": ["time", "title"],
+            "task": "see the week",
+        } },
+        "scope": null,
+        "session_id": null,
+        "call_id": format!("call-{request}"),
+    }));
+    let grant_id = format!("grant-{request}");
+    let grant = contract(serde_json::json!({
+        "grant_id": grant_id,
+        "revision": 1,
+        "agent_id": "agent-one",
+        "purpose": "see the week",
+        "tools": ["fabric_calendar_read"],
+        "scope": {
+            "calendars": [{ "account_id": "account-one", "calendar_id": "calendar-one" }],
+            "window": null, "fields": null, "recipients": null, "send_updates": null,
+        },
+        "term": { "kind": "until_revoked", "expires_at": null },
+        "origin": { "request_id": request, "approval_digest": held_digest() },
+        "policy": { "profile_id": "careful", "version": 1 },
+        "revocation_epoch": 0,
+        "created_at": ts(now_ms),
+        "ended": null,
+    }));
+    let moved = |revision: u64, state: &str| Mutation::RequestMoved {
+        request_id: id(request),
+        revision,
+        status: contract(serde_json::json!({ "state": state })),
+        at_ms: now_ms,
+        due_at_ms: None,
+        undecided_cause: None,
+    };
+    let authorization_id = format!("auth-{request}");
+    let authorization = AuthorizationRecord {
+        authorization: contract(serde_json::json!({
+            "profile": "fabric-broker-authorization/1",
+            "authorization_id": authorization_id,
+            "request_id": request,
+            "agent_id": "agent-one",
+            "action_digest": held_digest(),
+            "proof_id": "proof-1",
+            "grant_id": grant_id,
+            "issued_at": ts(now_ms),
+            "expires_at": ts(now_ms + 60_000),
+            "lifetime_seconds": 60,
+            "consumed_at": null,
+        })),
+        grant_ids: vec![id(&grant_id)],
+        attempt: 1,
+        run_id: 1,
+        fence: Fence {
+            pause_epoch: 0,
+            revocation_epoch: 0,
+            event_revision: None,
+        },
+        state: AuthorizationState::Issued,
+    };
+    apply_all(
+        store,
+        correlated("agent.call", Actor::agent(id("agent-one"))),
+        vec![Mutation::RequestInserted {
+            row,
+            due_at_ms: None,
+        }],
+    )
+    .unwrap();
+    apply_all(
+        store,
+        correlated("request.authorize", Actor::broker()),
+        vec![
+            Mutation::GrantInserted { grant },
+            moved(2, "validating"),
+            moved(3, "proving_classification"),
+            moved(4, "allowed"),
+            moved(5, "proving_fresh_permit"),
+            moved(6, "queued"),
+            Mutation::AuthorizationIssued {
+                record: authorization,
+            },
+        ],
+    )
+    .unwrap();
+    apply_all(
+        store,
+        correlated("request.dispatch", Actor::broker()),
+        vec![
+            Mutation::AuthorizationConsumed {
+                authorization_id: id(&authorization_id),
+                at_ms: now_ms,
+            },
+            Mutation::ReadIntent {
+                attempt: ReadAttemptRow {
+                    request_id: id(request),
+                    number: 1,
+                    authorization_id: id(&authorization_id),
+                    started_at_ms: now_ms,
+                },
+            },
+            moved(7, "dispatching"),
+        ],
+    )
+    .unwrap();
+    store
+        .write(correlated("request.read", Actor::broker()), |tx| {
+            tx.apply(Mutation::ReadFinished {
+                request_id: id(request),
+                number: 1,
+                finished_at_ms: now_ms,
+                outcome: ReadOutcome::Held,
+            })?;
+            tx.apply(Mutation::HeldResultStored {
+                held: HeldResultRow {
+                    held_result_id: id(held),
+                    request_id: id(request),
+                    agent_id: id("agent-one"),
+                    account_id: id("account-one"),
+                    kind: ReleaseKind::Events,
+                    bytes: u64::try_from(HELD_CONTENT.len()).unwrap(),
+                    stored_at_ms: now_ms,
+                    purge_due_at_ms: now_ms + 86_400_000,
+                },
+            })?;
+            tx.put_held_payload(&id(held), &held_digest(), HELD_CONTENT)?;
+            tx.apply(moved(8, "applied"))?;
+            tx.apply(moved(9, "reconciled"))?;
+            Ok::<_, fabric_storage::TxError<()>>(())
+        })
+        .unwrap();
+}
+
+/// Phase 2 design A.8.2 and A.7: after `HeldResultPurged` the payload row is gone and the reader
+/// answers None; the backup before the next migration (version 2 to the test-only version 3)
+/// holds no payload row, not even of a result that is still held.
+#[test]
+fn a_held_payload_is_gone_after_its_purge() {
+    let dir = TempDir::new("held-purge");
+    let data = dir.data_dir();
+    let mut store = new_store(&data);
+    seed_agent(&mut store, "agent-one", "Agent One", T0 + 2);
+    hold_read(&mut store, "read-one", "held-one", T0 + 3);
+    hold_read(&mut store, "read-two", "held-two", T0 + 4);
+    assert_eq!(
+        store.read(|r| r.held_payload(&id("held-one"))).unwrap(),
+        Some(HELD_CONTENT.to_vec())
+    );
+    apply_all(
+        &mut store,
+        meta("timer.result_purge", Actor::broker(), T0 + 5),
+        vec![Mutation::HeldResultPurged {
+            held_result_id: id("held-one"),
+            at_ms: T0 + 5,
+            cause: PurgeCause::Expired,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        store.read(|r| r.held_payload(&id("held-one"))).unwrap(),
+        None
+    );
+    assert_eq!(
+        query_i64(
+            &raw(&data),
+            "SELECT count(*) FROM held_result_payloads WHERE held_result_id = 'held-one'"
+        ),
+        0
+    );
+    verify(&store);
+    store.close().unwrap();
+
+    let store = open_v3(&data, T0 + 100_000);
+    assert_eq!(
+        store.read(|r| r.held_payload(&id("held-two"))).unwrap(),
+        Some(HELD_CONTENT.to_vec())
+    );
+    verify(&store);
+    drop(store);
+    let backup = only_backup(&data);
+    assert!(
+        backup
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("broker-v2-")
+    );
+    let connection =
+        rusqlite::Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    common::key_connection(&connection, &fabric_storage::TEST_KEY);
+    assert_eq!(
+        query_i64(&connection, "SELECT count(*) FROM held_result_payloads"),
+        0
+    );
+    assert_eq!(
+        query_i64(&connection, "SELECT count(*) FROM held_results"),
+        2
+    );
+    drop(connection);
+    let bytes = std::fs::read(&backup).unwrap();
+    assert!(
+        !bytes
+            .windows(b"FABRIC-HELD-MARKER".len())
+            .any(|w| w == b"FABRIC-HELD-MARKER"),
+        "the backup file holds held content"
+    );
+}
+
+/// Phase 2 design A.8.2 and A.7: a `.partial` copy left in `backups/`, and the files beside it,
+/// are gone after the next open that migrates, which leaves one finished backup.
+#[test]
+fn a_partial_backup_is_removed_at_the_next_migrating_open() {
+    let dir = TempDir::new("partial-backup");
+    let data = dir.data_dir();
+    v2_store(&data, T0 + 1_000);
+    let backups_dir = data.join(BACKUP_DIR);
+    make_data_dir(&backups_dir);
+    let left = "broker-v2-store-0-h3-1.db.partial";
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        std::fs::write(backups_dir.join(format!("{left}{suffix}")), b"payload").unwrap();
+    }
+
+    open_v3(&data, T0 + 100_000).close().unwrap();
+    let backup = only_backup(&data);
+    let name = backup.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.starts_with("broker-v2-") && name.ends_with(".db"),
+        "{name}"
+    );
+    assert!(!name.contains(".partial"), "{name}");
 }
 
 /// A time after every commit of the frozen stores.
