@@ -214,6 +214,59 @@ pub fn key_connection(connection: &rusqlite::Connection, key: &[u8; 32]) {
 #[cfg(not(target_os = "macos"))]
 pub fn key_connection(_connection: &rusqlite::Connection, _key: &[u8; 32]) {}
 
+/// The path of a file in `tests/fixtures`.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Creates the store's database file in `data_dir` with mode 0600 on Unix, as the store does.
+fn private_database(data_dir: &Path) -> PathBuf {
+    make_data_dir(data_dir);
+    let database = data_dir.join(DATABASE_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&database).unwrap();
+    database
+}
+
+/// Loads the text dump of a frozen store (`tests/fixtures/store-v1-*.sql`) into a new database
+/// in `data_dir`, keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere), in one
+/// transaction, and closes it.
+pub fn load_frozen_sql(data_dir: &Path, dump: &str) {
+    let connection = rusqlite::Connection::open(private_database(data_dir)).unwrap();
+    key_connection(&connection, &TEST_KEY);
+    connection
+        .execute_batch(&format!("BEGIN;\n{dump}\nCOMMIT;"))
+        .unwrap();
+    connection.close().unwrap();
+}
+
+/// Copies a frozen SQLCipher file (`tests/fixtures/store-v1-*.macos.db`) into `data_dir` as the
+/// store's database.
+pub fn load_frozen_db(data_dir: &Path, file: &Path) {
+    let database = private_database(data_dir);
+    std::fs::write(&database, std::fs::read(file).unwrap()).unwrap();
+}
+
+/// Loads the frozen store `name` from `tests/fixtures` into `data_dir` and opens it with the
+/// test key at `now_ms`.
+pub fn open_frozen(data_dir: &Path, name: &str, now_ms: i64) -> Store {
+    let file = fixture(name);
+    if name.ends_with(".sql") {
+        load_frozen_sql(data_dir, &std::fs::read_to_string(&file).unwrap());
+    } else {
+        load_frozen_db(data_dir, &file);
+    }
+    open(data_dir, now_ms)
+}
+
 /// One integer from `sql` on `connection`.
 pub fn query_i64(connection: &rusqlite::Connection, sql: &str) -> i64 {
     connection.query_row(sql, [], |r| r.get(0)).unwrap()
