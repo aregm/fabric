@@ -10,8 +10,8 @@ use fabric_desktop_contracts::scalar::Id;
 
 use crate::key::KeyKind;
 use crate::rows::{
-    AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, ProofRecord, Reproofs,
-    RequestRow, SessionRow, UndecidedCause,
+    AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, EnrollmentRow, ProofRecord,
+    Reproofs, RequestRow, SessionRow, UndecidedCause,
 };
 
 /// One projection change. A ledger row's payload is the list of a transaction's mutations.
@@ -248,6 +248,17 @@ pub enum Mutation {
     CommandAnswered {
         /// The command and its answer.
         row: CommandRow,
+    },
+    /// An enrollment was created or changed (store version 2).
+    EnrollmentPut {
+        /// The whole record.
+        enrollment: EnrollmentRow,
+    },
+    /// The list grant of an approved or seeded agent (store version 2). Its origin is the
+    /// enrollment, so it has no origin request.
+    EnrollmentGrantInserted {
+        /// The grant.
+        grant: Grant,
     },
 }
 

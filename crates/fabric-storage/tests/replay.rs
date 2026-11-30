@@ -16,18 +16,20 @@ use common::{
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
-    AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus, ProfileRows,
+    AgentClient, AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus,
+    ProfileRows,
 };
-use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount};
+use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount, PublicKey};
 use fabric_storage::{
     Actor, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counter, EffectRow,
-    Fence, IdempotencyScope, Mutation, OpMeta, ProofRecord, ProverKind, RequestRow,
-    SessionEndReason, SessionRow, Store, UndecidedCause,
+    EnrollmentRow, EnrollmentState, Fence, IdempotencyScope, Mutation, OpMeta, ProofRecord,
+    ProverKind, RequestRow, SessionEndReason, SessionRow, Store, UndecidedCause,
 };
 use serde_json::{Value, json};
 
-/// Every projection table (3.5: every table except `meta`, `ledger` and `audit`).
-const PROJECTION_TABLES: [&str; 17] = [
+/// Every projection table the model writes (3.5: every table except `meta`, `ledger` and `audit`;
+/// phase 2 design A.8.3: the tables of migration 2 join as the model learns to write them).
+const PROJECTION_TABLES: [&str; 19] = [
     "runs",
     "counters",
     "profile_versions",
@@ -45,6 +47,8 @@ const PROJECTION_TABLES: [&str; 17] = [
     "effects",
     "attempts",
     "commands",
+    "enrollments",
+    "enrollment_grants",
 ];
 
 /// A small deterministic generator (xorshift64*).
@@ -136,6 +140,8 @@ struct Model {
     pipelines: Vec<Pipeline>,
     completed_approved: usize,
     undecided_with_cause: usize,
+    /// Each enrollment's last row, and whether its list grant ended.
+    enrollments: Vec<(EnrollmentRow, bool)>,
 }
 
 /// One write: its metadata, its mutations and what it is, for the failure message.
@@ -165,6 +171,7 @@ impl Model {
             pipelines: Vec::new(),
             completed_approved: 0,
             undecided_with_cause: 0,
+            enrollments: Vec::new(),
         }
     }
 
@@ -223,6 +230,160 @@ impl Model {
             vec![Mutation::AgentPut { agent: row }],
             format!("add {agent_id}"),
         )
+    }
+
+    /// One step of an enrollment, as the owner and the agent take them (phase 2 design A.6,
+    /// A.4.8): `owner.add_agent`, `agent.prove_key` (a new key each time) or
+    /// `owner.approve_agent` with the agents row, the approval and the list grant. An approved
+    /// agent then acts as any other.
+    fn enrollment_step(&mut self) -> Step {
+        let now = self.tick();
+        let pending: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| self.enrollments[i].0.state == EnrollmentState::Pending)
+            .collect();
+        if pending.is_empty() || self.rng.chance(30) {
+            let agent_id = self.fresh("enrolled");
+            let row = EnrollmentRow {
+                enrollment_id: id(&agent_id),
+                revision: 1,
+                registered_name: Label::new("Enrolled agent").unwrap(),
+                destination: contract(json!({ "kind": "cloud", "processor": "Anthropic" })),
+                client: AgentClient::ClaudeDesktop,
+                state: EnrollmentState::Pending,
+                public_key: None,
+                added_at_ms: now,
+                key_proven_at_ms: None,
+                approved_at_ms: None,
+                removed_at_ms: None,
+            };
+            self.enrollments.push((row.clone(), false));
+            let (m, answered) = self.command("owner.add_agent", "add_agent");
+            return self.step(
+                m,
+                vec![Mutation::EnrollmentPut { enrollment: row }, answered],
+                format!("add enrollment {agent_id}"),
+            );
+        }
+        let i = pending[usize::try_from(self.rng.below(pending.len() as u64)).unwrap()];
+        let old = self.enrollments[i].0.clone();
+        let agent_id = old.enrollment_id.as_str().to_owned();
+        if old.public_key.is_none() || self.rng.chance(30) {
+            self.next += 1;
+            let row = EnrollmentRow {
+                revision: old.revision + 1,
+                public_key: Some(PublicKey::new(format!("ed25519:{:064x}", self.next)).unwrap()),
+                key_proven_at_ms: Some(now),
+                ..old
+            };
+            self.enrollments[i].0 = row.clone();
+            return self.step(
+                meta("agent.prove_key", Actor::agent(id(&agent_id)), now),
+                vec![Mutation::EnrollmentPut { enrollment: row }],
+                format!("prove the key of {agent_id}"),
+            );
+        }
+        let row = EnrollmentRow {
+            revision: old.revision + 1,
+            state: EnrollmentState::Approved,
+            approved_at_ms: Some(now),
+            ..old
+        };
+        self.enrollments[i].0 = row.clone();
+        self.agents.push((agent_id.clone(), 1, false));
+        let mut agent = agent_row(&agent_id, 1, "Enrolled agent");
+        agent.enrolled_at_ms = now;
+        let grant = contract(json!({
+            "grant_id": format!("list-{agent_id}"),
+            "revision": 1,
+            "agent_id": agent_id,
+            "purpose": "",
+            "tools": ["fabric_calendar_list"],
+            "scope": {
+                "calendars": [], "window": null, "fields": null, "recipients": null,
+                "send_updates": null
+            },
+            "term": { "kind": "until_revoked", "expires_at": null },
+            "origin": { "enrollment_id": agent_id },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": self.revocation_epoch,
+            "created_at": ts(now),
+            "ended": null
+        }));
+        let (m, answered) = self.command("owner.approve_agent", "approve_agent");
+        self.step(
+            m,
+            vec![
+                Mutation::AgentPut { agent },
+                Mutation::EnrollmentPut { enrollment: row },
+                Mutation::EnrollmentGrantInserted { grant },
+                answered,
+            ],
+            format!("approve {agent_id}"),
+        )
+    }
+
+    /// The owner revokes the list grant of an approved agent (G3).
+    fn revoke_list(&mut self) -> Option<Step> {
+        let live: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| {
+                self.enrollments[i].0.state == EnrollmentState::Approved && !self.enrollments[i].1
+            })
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let now = self.tick();
+        let i = live[usize::try_from(self.rng.below(live.len() as u64)).unwrap()];
+        self.enrollments[i].1 = true;
+        let agent_id = self.enrollments[i].0.enrollment_id.as_str().to_owned();
+        self.revocation_epoch += 1;
+        let (m, answered) = self.command("owner.revoke_grant", "revoke_grant");
+        Some(self.step(
+            m,
+            vec![
+                Mutation::GrantEnded {
+                    grant_id: id(&format!("list-{agent_id}")),
+                    revision: 2,
+                    end: GrantEnd {
+                        at: ts(now),
+                        reason: GrantEndReason::RevokedByOwner,
+                    },
+                },
+                Mutation::CounterRaised {
+                    counter: Counter::RevocationEpoch,
+                    to: self.revocation_epoch,
+                },
+                answered,
+            ],
+            format!("revoke the list grant of {agent_id}"),
+        ))
+    }
+
+    /// The owner removes an enrollment before its approval.
+    fn remove_pending(&mut self) -> Option<Step> {
+        let pending: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| self.enrollments[i].0.state == EnrollmentState::Pending)
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let now = self.tick();
+        let i = pending[usize::try_from(self.rng.below(pending.len() as u64)).unwrap()];
+        let old = self.enrollments[i].0.clone();
+        let agent_id = old.enrollment_id.as_str().to_owned();
+        let row = EnrollmentRow {
+            revision: old.revision + 1,
+            state: EnrollmentState::Removed,
+            removed_at_ms: Some(now),
+            ..old
+        };
+        self.enrollments[i].0 = row.clone();
+        let (m, answered) = self.command("owner.remove_agent", "remove_agent");
+        Some(self.step(
+            m,
+            vec![Mutation::EnrollmentPut { enrollment: row }, answered],
+            format!("remove {agent_id}"),
+        ))
     }
 
     fn pause_agent(&mut self) -> Option<Step> {
@@ -934,8 +1095,17 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
     commit(&mut store, model.save_group());
     commit(&mut store, model.raise_revocation());
     commit(&mut store, model.save_profile(true));
+    // An agent added, proved and approved, with its list grant (phase 2 design A.8.3).
+    while !model
+        .enrollments
+        .iter()
+        .any(|(row, _)| row.state == EnrollmentState::Approved)
+    {
+        let step = model.enrollment_step();
+        commit(&mut store, step);
+    }
     for _ in 0..steps {
-        let step = match model.rng.below(16) {
+        let step = match model.rng.below(19) {
             0 => Some(model.add_agent()),
             1 => model.pause_agent(),
             2 => model.start_session(),
@@ -951,6 +1121,9 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
                 None
             }
             11 | 12 => model.insert_request(),
+            13 => Some(model.enrollment_step()),
+            14 => model.revoke_list(),
+            15 => model.remove_pending(),
             _ => {
                 if let Some(index) = model.open_pipeline() {
                     advance(&mut store, &mut model, index);
@@ -1011,6 +1184,14 @@ fn replay_detects_a_projection_changed_outside_apply() {
         ),
         ("requests", "UPDATE requests SET revision = revision + 1"),
         ("grants", "DELETE FROM grants"),
+        (
+            "enrollments",
+            "UPDATE enrollments SET added_at_ms = added_at_ms + 1",
+        ),
+        (
+            "enrollment_grants",
+            "UPDATE enrollment_grants SET revision = revision + 1",
+        ),
     ] {
         let dir = TempDir::new(&format!("s13-tamper-{table}"));
         let data = dir.data_dir();

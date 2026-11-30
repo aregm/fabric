@@ -6,13 +6,15 @@
 
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::lifecycle::RequestState;
-use fabric_desktop_contracts::owner::{BuiltInProfile, GrantEnd, GrantTerm};
+use fabric_desktop_contracts::owner::{
+    BuiltInProfile, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm,
+};
 use fabric_desktop_contracts::scalar::{Id, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::mutation::Mutation;
-use crate::read::{ReadTx, from_text, name_of, to_text};
-use crate::rows::{AuthorizationState, Reproofs};
+use crate::read::{GrantTable, ReadTx, from_text, name_of, to_text};
+use crate::rows::{AuthorizationState, EnrollmentRow, EnrollmentState, Reproofs};
 use crate::tx::{StoreFault, invariant, meta_value, set_meta, sql_fault};
 
 /// Applies one mutation to the projection after checking its guards.
@@ -86,6 +88,23 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
         Mutation::AgentPut { agent } => {
             let old = read.agent(&agent.agent_id)?.map(|a| a.revision);
             next_revision(old, agent.revision, "an agent's revision rises by one")?;
+            // G7: an enrolled agent's row is made only by its approval and never changes once it
+            // is removed. A seeded agent has no enrollment.
+            if read.schema_at_least(2)?
+                && let Some(enrollment) = read.enrollment(&agent.agent_id)?
+            {
+                if old.is_none()
+                    && (enrollment.state != EnrollmentState::Pending
+                        || enrollment.public_key.is_none())
+                {
+                    return Err(invariant(
+                        "a new agent of an enrollment needs it pending with a key",
+                    ));
+                }
+                if old.is_some() && enrollment.state == EnrollmentState::Removed {
+                    return Err(invariant("a removed agent never changes"));
+                }
+            }
             write(
                 connection,
                 "put agent",
@@ -111,6 +130,10 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
             }
             if read.agent(&session.agent_id)?.is_none() {
                 return Err(invariant("a session belongs to a known agent"));
+            }
+            // G5.
+            if not_approved(&read, &session.agent_id)? {
+                return Err(invariant("a session belongs to an approved agent"));
             }
             write(
                 connection,
@@ -322,6 +345,10 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
             if row.action.tool() != request.tool {
                 return Err(invariant("a request's tool is its action's"));
             }
+            // G8.
+            if not_approved(&read, &request.agent_id)? {
+                return Err(invariant("a request belongs to an approved agent"));
+            }
             write(
                 connection,
                 "insert request",
@@ -486,12 +513,26 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
             }
             let Some(origin_request_id) = grant.origin.request_id() else {
                 return Err(invariant(
-                    "a grant made by an enrollment approval is not stored by this version of the store",
+                    "a grant made by an enrollment approval is stored only by EnrollmentGrantInserted",
                 ));
             };
             let origin = known_request(&read, origin_request_id)?;
             if origin.row.request.agent_id != grant.agent_id {
                 return Err(invariant("a grant belongs to its origin request's agent"));
+            }
+            // G4.
+            if not_approved(&read, &grant.agent_id)? {
+                return Err(invariant("a grant belongs to an approved agent"));
+            }
+            if read.schema_at_least(2)?
+                && exists(
+                    connection,
+                    "read enrollment grants",
+                    "SELECT 1 FROM enrollment_grants WHERE grant_id = ?1",
+                    [grant.grant_id.as_str()],
+                )?
+            {
+                return Err(invariant("a grant id is in one grant table"));
             }
             let (kind, action_digest, session_id) = match &grant.term {
                 GrantTerm::OneRequest { action_digest } => {
@@ -521,8 +562,8 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
             revision,
             end,
         } => {
-            let mut grant = read
-                .grant(grant_id)?
+            let (mut grant, table) = read
+                .grant_in(grant_id)?
                 .ok_or(invariant("only a known grant ends"))?;
             if grant.ended.is_some() {
                 return Err(invariant("an ended grant never changes"));
@@ -536,11 +577,33 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
                 at: end.at.clone(),
                 reason: end.reason,
             });
+            // G3: an enrollment grant ends only by the owner's revocation or the agent's removal.
+            let (op, sql) = match table {
+                GrantTable::Grants => (
+                    "end grant",
+                    "UPDATE grants SET revision = ?2, record = ?3, ended_at_ms = ?4, \
+                     end_reason = ?5 WHERE grant_id = ?1",
+                ),
+                GrantTable::EnrollmentGrants => {
+                    if !matches!(
+                        end.reason,
+                        GrantEndReason::RevokedByOwner | GrantEndReason::AgentRemoved
+                    ) {
+                        return Err(invariant(
+                            "an enrollment grant ends only by revocation or removal",
+                        ));
+                    }
+                    (
+                        "end enrollment grant",
+                        "UPDATE enrollment_grants SET revision = ?2, record = ?3, \
+                         ended_at_ms = ?4, end_reason = ?5 WHERE grant_id = ?1",
+                    )
+                }
+            };
             write(
                 connection,
-                "end grant",
-                "UPDATE grants SET revision = ?2, record = ?3, ended_at_ms = ?4, end_reason = ?5 \
-                 WHERE grant_id = ?1",
+                op,
+                sql,
                 params![
                     grant_id.as_str(),
                     signed(*revision)?,
@@ -650,6 +713,18 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
             if request.row.action.tool() != effect.tool {
                 return Err(invariant("an effect's tool is its request's"));
             }
+            // G9.
+            if read.schema_at_least(2)?
+                && matches!(
+                    effect.tool,
+                    ToolName::CalendarList
+                        | ToolName::CalendarAvailability
+                        | ToolName::CalendarRead
+                        | ToolName::RequestResult
+                )
+            {
+                return Err(invariant("only a change reserves an effect"));
+            }
             let create = effect.tool == ToolName::ProposeCreate;
             if create != effect.provider_event_id.is_some() {
                 return Err(invariant("only a create reserves its event id, always"));
@@ -756,7 +831,213 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
                 row.answer
             ],
         ),
+        Mutation::EnrollmentPut { enrollment } => {
+            since_version_2(&read)?;
+            let old = read.enrollment(&enrollment.enrollment_id)?;
+            enrollment_moves(&read, old.as_ref(), enrollment)?;
+            // A removed enrollment keeps its key, so a removed agent's key is never taken again.
+            // The unique index is the second line.
+            if let Some(key) = &enrollment.public_key
+                && exists(
+                    connection,
+                    "read enrollments",
+                    "SELECT 1 FROM enrollments WHERE public_key = ?1 AND enrollment_id <> ?2",
+                    [key.as_str(), enrollment.enrollment_id.as_str()],
+                )?
+            {
+                return Err(invariant("an agent key belongs to one enrollment"));
+            }
+            write(
+                connection,
+                "put enrollment",
+                "INSERT INTO enrollments (enrollment_id, revision, state, public_key, record, \
+                 added_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (enrollment_id) DO \
+                 UPDATE SET revision = excluded.revision, state = excluded.state, \
+                 public_key = excluded.public_key, record = excluded.record, \
+                 added_at_ms = excluded.added_at_ms",
+                params![
+                    enrollment.enrollment_id.as_str(),
+                    signed(enrollment.revision)?,
+                    enrollment.state.name(),
+                    enrollment.public_key.as_ref().map(|key| key.as_str()),
+                    to_text(enrollment),
+                    enrollment.added_at_ms
+                ],
+            )
+        }
+        Mutation::EnrollmentGrantInserted { grant } => {
+            since_version_2(&read)?;
+            if grant.revision.get() != 1 || grant.ended.is_some() {
+                return Err(invariant("a grant starts live at revision 1"));
+            }
+            match &grant.origin {
+                GrantOrigin::Enrollment { enrollment_id } if *enrollment_id == grant.agent_id => {}
+                _ => {
+                    return Err(invariant(
+                        "an enrollment grant's origin is its agent's enrollment",
+                    ));
+                }
+            }
+            let scope = &grant.scope;
+            if grant.tools[..] != [ToolName::CalendarList]
+                || !scope.calendars.is_empty()
+                || scope.window.is_some()
+                || scope.fields.is_some()
+                || scope.recipients.is_some()
+                || scope.send_updates.is_some()
+                || grant.term != GrantTerm::UntilRevoked
+                || !grant.purpose.as_str().is_empty()
+            {
+                return Err(invariant(
+                    "an enrollment grant gives the calendar list until revoked",
+                ));
+            }
+            if read.agent(&grant.agent_id)?.is_none() {
+                return Err(invariant("an enrollment grant belongs to a known agent"));
+            }
+            if not_approved(&read, &grant.agent_id)? {
+                return Err(invariant("a grant belongs to an approved agent"));
+            }
+            // The unique index is the second line.
+            if exists(
+                connection,
+                "read enrollment grants",
+                "SELECT 1 FROM enrollment_grants WHERE agent_id = ?1",
+                [grant.agent_id.as_str()],
+            )? {
+                return Err(invariant("an agent has one enrollment grant, ever"));
+            }
+            if exists(
+                connection,
+                "read grants",
+                "SELECT 1 FROM grants WHERE grant_id = ?1",
+                [grant.grant_id.as_str()],
+            )? {
+                return Err(invariant("a grant id is in one grant table"));
+            }
+            write(
+                connection,
+                "insert enrollment grant",
+                "INSERT INTO enrollment_grants (grant_id, agent_id, revision, record) \
+                 VALUES (?1, ?2, 1, ?3)",
+                params![
+                    grant.grant_id.as_str(),
+                    grant.agent_id.as_str(),
+                    to_text(grant)
+                ],
+            )
+        }
     }
+}
+
+/// Refuses a mutation of store version 2 on an older store, so it never reaches a missing table.
+fn since_version_2(read: &ReadTx<'_>) -> Result<(), StoreFault> {
+    if read.schema_at_least(2)? {
+        Ok(())
+    } else {
+        Err(invariant("this change needs store version 2"))
+    }
+}
+
+/// Whether, at store version 2, the agent has an enrollment that is not approved (G4, G5, G8).
+/// A seeded agent has none.
+fn not_approved(read: &ReadTx<'_>, agent_id: &Id) -> Result<bool, StoreFault> {
+    if !read.schema_at_least(2)? {
+        return Ok(false);
+    }
+    Ok(read
+        .enrollment(agent_id)?
+        .is_some_and(|enrollment| enrollment.state != EnrollmentState::Approved))
+}
+
+/// The guards of `EnrollmentPut` on the stored row, if any, and the new one.
+fn enrollment_moves(
+    read: &ReadTx<'_>,
+    old: Option<&EnrollmentRow>,
+    new: &EnrollmentRow,
+) -> Result<(), StoreFault> {
+    let Some(old) = old else {
+        if new.state != EnrollmentState::Pending
+            || new.revision != 1
+            || new.public_key.is_some()
+            || new.key_proven_at_ms.is_some()
+            || new.approved_at_ms.is_some()
+            || new.removed_at_ms.is_some()
+        {
+            return Err(invariant(
+                "an enrollment starts pending at revision 1 with no key",
+            ));
+        }
+        if read.agent(&new.enrollment_id)?.is_some() {
+            return Err(invariant("an enrollment never takes a known agent's id"));
+        }
+        return Ok(());
+    };
+    if new.revision != old.revision + 1 {
+        return Err(invariant("an enrollment's revision rises by one"));
+    }
+    if new.registered_name != old.registered_name
+        || new.client != old.client
+        || new.destination != old.destination
+        || new.added_at_ms != old.added_at_ms
+    {
+        return Err(invariant(
+            "an enrollment's name, client, destination and added time never change",
+        ));
+    }
+    if old.approved_at_ms.is_some() && new.approved_at_ms != old.approved_at_ms {
+        return Err(invariant("an enrollment's approval time never changes"));
+    }
+    if new.removed_at_ms.is_some() != (new.state == EnrollmentState::Removed) {
+        return Err(invariant("a removal time is set exactly at the removal"));
+    }
+    let same_key = new.public_key == old.public_key;
+    let new_key =
+        old.state == EnrollmentState::Pending && new.state == EnrollmentState::Pending && !same_key;
+    if new_key {
+        if new.key_proven_at_ms.is_none() {
+            return Err(invariant("a new key has its proof time"));
+        }
+    } else if new.key_proven_at_ms != old.key_proven_at_ms {
+        return Err(invariant("a proof time changes only with the key"));
+    }
+    match (old.state, new.state) {
+        (EnrollmentState::Pending, EnrollmentState::Pending) => Ok(()),
+        (EnrollmentState::Pending, EnrollmentState::Approved) => {
+            if new.public_key.is_none() || !same_key {
+                return Err(invariant("an approval keeps the proven key"));
+            }
+            if new.approved_at_ms.is_none() {
+                return Err(invariant("an approval has its time"));
+            }
+            if read.agent(&new.enrollment_id)?.is_none() {
+                return Err(invariant("an approved enrollment has its agent"));
+            }
+            Ok(())
+        }
+        (EnrollmentState::Pending | EnrollmentState::Approved, EnrollmentState::Removed) => {
+            if !same_key {
+                return Err(invariant("a removal keeps the key"));
+            }
+            Ok(())
+        }
+        _ => Err(invariant(
+            "an enrollment moves from pending to approved or removed, and from approved to removed",
+        )),
+    }
+}
+
+/// Whether a query finds a row.
+fn exists<P: rusqlite::Params>(
+    connection: &Connection,
+    op: &'static str,
+    sql: &str,
+    params: P,
+) -> Result<bool, StoreFault> {
+    let mut statement = connection
+        .prepare_cached(sql)
+        .map_err(|e| sql_fault(op, &e))?;
+    statement.exists(params).map_err(|e| sql_fault(op, &e))
 }
 
 /// Runs one projection write.
@@ -1475,6 +1756,414 @@ mod tests {
         );
         assert!(store.read(|r| r.recipient_sets()).unwrap().is_empty());
         store.verify_replay().unwrap();
+    }
+
+    /// A new enrollment of `enrollment_id`: pending, revision 1, no key.
+    fn pending(enrollment_id: &str) -> EnrollmentRow {
+        EnrollmentRow {
+            enrollment_id: id(enrollment_id),
+            revision: 1,
+            registered_name: fabric_desktop_contracts::scalar::Label::new("New agent").unwrap(),
+            destination: testing::from(serde_json::json!({
+                "kind": "cloud", "processor": "Anthropic"
+            })),
+            client: fabric_desktop_contracts::owner::AgentClient::ClaudeCode,
+            state: EnrollmentState::Pending,
+            public_key: None,
+            added_at_ms: T0,
+            key_proven_at_ms: None,
+            approved_at_ms: None,
+            removed_at_ms: None,
+        }
+    }
+
+    fn key(fill: char) -> fabric_desktop_contracts::scalar::PublicKey {
+        fabric_desktop_contracts::scalar::PublicKey::new(format!(
+            "ed25519:{}",
+            fill.to_string().repeat(64)
+        ))
+        .unwrap()
+    }
+
+    /// The next revision of `row`, pending with the key `fill` proved at `T0 + 1`.
+    fn proved(row: &EnrollmentRow, fill: char) -> EnrollmentRow {
+        EnrollmentRow {
+            revision: row.revision + 1,
+            public_key: Some(key(fill)),
+            key_proven_at_ms: Some(T0 + 1),
+            ..row.clone()
+        }
+    }
+
+    /// The next revision of `row`, approved at `T0 + 2`.
+    fn approved(row: &EnrollmentRow) -> EnrollmentRow {
+        EnrollmentRow {
+            revision: row.revision + 1,
+            state: EnrollmentState::Approved,
+            approved_at_ms: Some(T0 + 2),
+            ..row.clone()
+        }
+    }
+
+    /// The next revision of `row`, removed at `T0 + 3`.
+    fn removed(row: &EnrollmentRow) -> EnrollmentRow {
+        EnrollmentRow {
+            revision: row.revision + 1,
+            state: EnrollmentState::Removed,
+            removed_at_ms: Some(T0 + 3),
+            ..row.clone()
+        }
+    }
+
+    fn put(row: &EnrollmentRow) -> Mutation {
+        Mutation::EnrollmentPut {
+            enrollment: row.clone(),
+        }
+    }
+
+    /// The list grant `grant_id` of `agent_id`, whose origin names `origin`.
+    fn list_grant(
+        grant_id: &str,
+        agent_id: &str,
+        origin: &str,
+    ) -> fabric_desktop_contracts::owner::Grant {
+        testing::from(serde_json::json!({
+            "grant_id": grant_id,
+            "revision": 1,
+            "agent_id": agent_id,
+            "purpose": "",
+            "tools": ["fabric_calendar_list"],
+            "scope": {
+                "calendars": [], "window": null, "fields": null, "recipients": null,
+                "send_updates": null,
+            },
+            "term": { "kind": "until_revoked", "expires_at": null },
+            "origin": { "enrollment_id": origin },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": 0,
+            "created_at": testing::ts(T0),
+            "ended": null,
+        }))
+    }
+
+    fn list(grant: fabric_desktop_contracts::owner::Grant) -> Mutation {
+        Mutation::EnrollmentGrantInserted { grant }
+    }
+
+    /// A.4.3: the name, client, destination and added time of an enrollment never change.
+    #[test]
+    fn an_enrollment_put_that_changes_the_client_is_refused() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let added = pending("agent-9");
+        apply(&mut store, vec![put(&added)]).unwrap();
+        let mut next = proved(&added, 'a');
+        next.client = fabric_desktop_contracts::owner::AgentClient::ClaudeDesktop;
+        assert_eq!(
+            apply(&mut store, vec![put(&next)]),
+            Err("an enrollment's name, client, destination and added time never change")
+        );
+        let mut next = proved(&added, 'a');
+        next.added_at_ms = T0 + 5;
+        assert_eq!(
+            apply(&mut store, vec![put(&next)]),
+            Err("an enrollment's name, client, destination and added time never change")
+        );
+        apply(&mut store, vec![put(&proved(&added, 'a'))]).unwrap();
+        store.verify_replay().unwrap();
+    }
+
+    /// A.4.3: an enrollment starts pending, moves to approved or removed, and leaves removed never.
+    #[test]
+    fn an_enrollment_moves_from_pending_to_approved_or_removed() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let added = pending("agent-9");
+        for (row, what) in [
+            (
+                EnrollmentRow {
+                    revision: 2,
+                    ..added.clone()
+                },
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                EnrollmentRow {
+                    public_key: Some(key('a')),
+                    ..added.clone()
+                },
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                approved(&added),
+                "an enrollment starts pending at revision 1 with no key",
+            ),
+            (
+                pending("agent-1"),
+                "an enrollment never takes a known agent's id",
+            ),
+        ] {
+            assert_eq!(apply(&mut store, vec![put(&row)]), Err(what));
+        }
+        apply(&mut store, vec![put(&added)]).unwrap();
+        let mut skipped = proved(&added, 'a');
+        skipped.revision = 3;
+        assert_eq!(
+            apply(&mut store, vec![put(&skipped)]),
+            Err("an enrollment's revision rises by one")
+        );
+        let mut unproved = proved(&added, 'a');
+        unproved.key_proven_at_ms = None;
+        assert_eq!(
+            apply(&mut store, vec![put(&unproved)]),
+            Err("a new key has its proof time")
+        );
+        assert_eq!(
+            apply(&mut store, vec![put(&approved(&added))]),
+            Err("an approval keeps the proven key")
+        );
+        let with_key = proved(&added, 'a');
+        apply(&mut store, vec![put(&with_key)]).unwrap();
+        let mut same_key = proved(&with_key, 'a');
+        same_key.key_proven_at_ms = Some(T0 + 9);
+        assert_eq!(
+            apply(&mut store, vec![put(&same_key)]),
+            Err("a proof time changes only with the key")
+        );
+        let mut untimed = approved(&with_key);
+        untimed.approved_at_ms = None;
+        assert_eq!(
+            apply(&mut store, vec![put(&untimed)]),
+            Err("an approval has its time")
+        );
+        let mut swapped = approved(&with_key);
+        swapped.public_key = Some(key('b'));
+        assert_eq!(
+            apply(&mut store, vec![put(&swapped)]),
+            Err("an approval keeps the proven key")
+        );
+
+        // Another enrollment never takes the key; its removal while pending is a move.
+        let other = pending("agent-8");
+        apply(&mut store, vec![put(&other)]).unwrap();
+        assert_eq!(
+            apply(&mut store, vec![put(&proved(&other, 'a'))]),
+            Err("an agent key belongs to one enrollment")
+        );
+        let mut no_time = removed(&other);
+        no_time.removed_at_ms = None;
+        assert_eq!(
+            apply(&mut store, vec![put(&no_time)]),
+            Err("a removal time is set exactly at the removal")
+        );
+        let gone = removed(&other);
+        apply(&mut store, vec![put(&gone)]).unwrap();
+        let back = EnrollmentRow {
+            revision: gone.revision + 1,
+            state: EnrollmentState::Pending,
+            removed_at_ms: None,
+            ..gone.clone()
+        };
+        assert_eq!(
+            apply(&mut store, vec![put(&back)]),
+            Err(
+                "an enrollment moves from pending to approved or removed, and from approved to removed"
+            )
+        );
+
+        // The approval needs the agents row of the same id.
+        let approval = approved(&with_key);
+        assert_eq!(
+            apply(&mut store, vec![put(&approval)]),
+            Err("an approved enrollment has its agent")
+        );
+        apply(
+            &mut store,
+            vec![
+                Mutation::AgentPut {
+                    agent: testing::agent("agent-9", 1),
+                },
+                put(&approval),
+            ],
+        )
+        .unwrap();
+        let again = EnrollmentRow {
+            revision: approval.revision + 1,
+            ..approval.clone()
+        };
+        assert_eq!(
+            apply(&mut store, vec![put(&again)]),
+            Err(
+                "an enrollment moves from pending to approved or removed, and from approved to removed"
+            )
+        );
+        let mut moved_time = removed(&approval);
+        moved_time.approved_at_ms = Some(T0 + 7);
+        assert_eq!(
+            apply(&mut store, vec![put(&moved_time)]),
+            Err("an enrollment's approval time never changes")
+        );
+        let mut new_key = removed(&approval);
+        new_key.public_key = Some(key('b'));
+        assert_eq!(
+            apply(&mut store, vec![put(&new_key)]),
+            Err("a removal keeps the key")
+        );
+        apply(&mut store, vec![put(&removed(&approval))]).unwrap();
+
+        // A removed agent's key is never accepted again.
+        let late = pending("agent-7");
+        apply(&mut store, vec![put(&late)]).unwrap();
+        assert_eq!(
+            apply(&mut store, vec![put(&proved(&late, 'a'))]),
+            Err("an agent key belongs to one enrollment")
+        );
+        apply(&mut store, vec![put(&proved(&late, 'c'))]).unwrap();
+        store.verify_replay().unwrap();
+    }
+
+    /// G4: a grant made by an enrollment approval never enters `grants`.
+    #[test]
+    fn a_grant_with_an_enrollment_origin_is_refused() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![Mutation::GrantInserted {
+                    grant: list_grant("grant-9", "agent-1", "agent-1"),
+                }]
+            ),
+            Err("a grant made by an enrollment approval is stored only by EnrollmentGrantInserted")
+        );
+    }
+
+    /// A.4.3: the list grant of an approved or seeded agent, its shape, and one per agent.
+    #[test]
+    fn an_enrollment_grant_gives_the_calendar_list_once() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let mut later = list_grant("grant-9", "agent-1", "agent-1");
+        later.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+        let mut create = list_grant("grant-9", "agent-1", "agent-1");
+        create.tools = testing::from(serde_json::json!(["fabric_calendar_propose_create"]));
+        let mut purpose = list_grant("grant-9", "agent-1", "agent-1");
+        purpose.purpose = fabric_desktop_contracts::scalar::Text::new("plan").unwrap();
+        let mut calendars = list_grant("grant-9", "agent-1", "agent-1");
+        calendars.scope = testing::grant("grant-9", "agent-1", "request-1").scope;
+        let mut session = list_grant("grant-9", "agent-1", "agent-1");
+        session.term = testing::from(serde_json::json!({
+            "kind": "session", "session_id": "session-1"
+        }));
+        for (grant, what) in [
+            (later, "a grant starts live at revision 1"),
+            (
+                list_grant("grant-9", "agent-1", "agent-2"),
+                "an enrollment grant's origin is its agent's enrollment",
+            ),
+            (
+                testing::grant("grant-9", "agent-1", "request-1"),
+                "an enrollment grant's origin is its agent's enrollment",
+            ),
+            (
+                create,
+                "an enrollment grant gives the calendar list until revoked",
+            ),
+            (
+                purpose,
+                "an enrollment grant gives the calendar list until revoked",
+            ),
+            (
+                calendars,
+                "an enrollment grant gives the calendar list until revoked",
+            ),
+            (
+                session,
+                "an enrollment grant gives the calendar list until revoked",
+            ),
+            (
+                list_grant("grant-9", "agent-5", "agent-5"),
+                "an enrollment grant belongs to a known agent",
+            ),
+            (
+                list_grant("grant-2", "agent-1", "agent-1"),
+                "a grant id is in one grant table",
+            ),
+        ] {
+            assert_eq!(apply(&mut store, vec![list(grant)]), Err(what));
+        }
+        // A seeded agent, with no enrollment, gets it once.
+        apply(
+            &mut store,
+            vec![list(list_grant("grant-9", "agent-1", "agent-1"))],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![list(list_grant("grant-8", "agent-1", "agent-1"))]
+            ),
+            Err("an agent has one enrollment grant, ever")
+        );
+        // An enrolled agent gets it after its approval, in the same commit.
+        let added = pending("agent-9");
+        let with_key = proved(&added, 'a');
+        apply(&mut store, vec![put(&added), put(&with_key)]).unwrap();
+        let agent = Mutation::AgentPut {
+            agent: testing::agent("agent-9", 1),
+        };
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![
+                    agent.clone(),
+                    list(list_grant("grant-7", "agent-9", "agent-9")),
+                ]
+            ),
+            Err("a grant belongs to an approved agent")
+        );
+        apply(
+            &mut store,
+            vec![
+                agent,
+                put(&approved(&with_key)),
+                list(list_grant("grant-7", "agent-9", "agent-9")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.grant(&id("grant-7")))
+                .unwrap()
+                .map(|grant| grant.agent_id),
+            Some(id("agent-9"))
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// The new changes need store version 2; on an older store they never reach a missing table.
+    #[test]
+    fn a_change_of_version_2_is_refused_on_a_version_1_store() {
+        let dir = TempDir::new();
+        let mut store =
+            Store::open_with_migrations(testing::options(&dir, T0), &crate::MIGRATIONS[..1])
+                .unwrap();
+        apply(
+            &mut store,
+            vec![Mutation::AgentPut {
+                agent: testing::agent("agent-1", 1),
+            }],
+        )
+        .unwrap();
+        for mutation in [
+            put(&pending("agent-9")),
+            list(list_grant("grant-9", "agent-1", "agent-1")),
+        ] {
+            assert_eq!(
+                apply(&mut store, vec![mutation]),
+                Err("this change needs store version 2")
+            );
+        }
     }
 
     // The two tests below write the projection beside `apply`, as a tampering process would;

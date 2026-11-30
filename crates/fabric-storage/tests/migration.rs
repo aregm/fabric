@@ -10,12 +10,14 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{
-    T0, TempDir, apply_all, has_agent, load_frozen, make_data_dir, new_store, open, preferences,
-    query_i64, raw, seed_agent, seed_meta, verify,
+    T0, TempDir, agent_row, apply_all, contract, has_agent, id, load_frozen, make_data_dir, meta,
+    new_store, open, preferences, query_i64, raw, seed_agent, seed_meta, ts, verify,
 };
+use fabric_desktop_contracts::owner::{AgentClient, GrantEnd, GrantEndReason};
+use fabric_desktop_contracts::scalar::{Label, PublicKey};
 use fabric_storage::{
-    BACKUP_DIR, DATABASE_FILE, MIGRATIONS, Migration, Mutation, OpenOptions, SCHEMA_VERSION, Store,
-    TestKey,
+    Actor, BACKUP_DIR, DATABASE_FILE, EnrollmentRow, EnrollmentState, MIGRATIONS, Migration,
+    Mutation, OpenOptions, SCHEMA_VERSION, Store, TestKey,
 };
 use serde_json::Value;
 
@@ -362,7 +364,8 @@ fn rows(connection: &rusqlite::Connection, table: &str) -> Vec<Vec<rusqlite::typ
 /// main at store version 1, opened by this build. Opening takes the version 1 backup and verifies
 /// it, then runs migration 2 in one transaction. The chain and the replay verify, every row of a
 /// version 1 table is the fixture's, the five new columns of `effects` are NULL on every old row,
-/// and the tables of migration 2 exist and are empty.
+/// and the tables of migration 2 exist and are empty. Then an agent is enrolled and its list grant
+/// revoked, and the replay verifies again across the migration row.
 fn rehearse(name: &str) {
     let dir = TempDir::new("rehearsal");
     let data = dir.data_dir();
@@ -497,6 +500,114 @@ fn rehearse(name: &str) {
         v1_tables.len() + PROJECTION_OF_V2.len() + NOT_PROJECTION_OF_V2.len(),
         "{name}"
     );
+    drop(after);
+
+    // A write of version 2 after the migration row: an agent added, its key proved, its approval
+    // with the list grant, and the grant revoked. The replay takes G1 to G3 after that row.
+    let mut store = open(&data, LATER + 1_000);
+    enroll_and_revoke(&mut store, LATER + 1_000);
+    assert_eq!(verify(&store), head + 5, "{name}");
+    let enrollment = store
+        .read(|r| r.enrollment(&id(ENROLLED)))
+        .unwrap()
+        .expect("the enrollment is stored");
+    assert_eq!(enrollment.state, EnrollmentState::Approved, "{name}");
+    let grant = store
+        .read(|r| r.grant(&id(&format!("list-{ENROLLED}"))))
+        .unwrap()
+        .expect("the list grant is stored");
+    assert!(grant.ended.is_some(), "{name}");
+    store.close().unwrap();
+}
+
+/// The agent the rehearsal enrolls after the migration.
+const ENROLLED: &str = "agent-enrolled-1";
+
+/// Adds, proves and approves the agent `ENROLLED` and revokes its list grant, in four commits
+/// from `now_ms` on (phase 2 design A.4.8, A.6).
+fn enroll_and_revoke(store: &mut Store, now_ms: i64) {
+    let added = EnrollmentRow {
+        enrollment_id: id(ENROLLED),
+        revision: 1,
+        registered_name: Label::new("Enrolled agent").unwrap(),
+        destination: contract(serde_json::json!({ "kind": "cloud", "processor": "Anthropic" })),
+        client: AgentClient::CodexDesktop,
+        state: EnrollmentState::Pending,
+        public_key: None,
+        added_at_ms: now_ms,
+        key_proven_at_ms: None,
+        approved_at_ms: None,
+        removed_at_ms: None,
+    };
+    let proved = EnrollmentRow {
+        revision: 2,
+        public_key: Some(PublicKey::new(format!("ed25519:{}", "e".repeat(64))).unwrap()),
+        key_proven_at_ms: Some(now_ms + 1),
+        ..added.clone()
+    };
+    let approved = EnrollmentRow {
+        revision: 3,
+        state: EnrollmentState::Approved,
+        approved_at_ms: Some(now_ms + 2),
+        ..proved.clone()
+    };
+    let mut agent = agent_row(ENROLLED, 1, "Enrolled agent");
+    agent.enrolled_at_ms = now_ms + 2;
+    let grant_id = format!("list-{ENROLLED}");
+    let grant = contract(serde_json::json!({
+        "grant_id": grant_id,
+        "revision": 1,
+        "agent_id": ENROLLED,
+        "purpose": "",
+        "tools": ["fabric_calendar_list"],
+        "scope": {
+            "calendars": [], "window": null, "fields": null, "recipients": null,
+            "send_updates": null
+        },
+        "term": { "kind": "until_revoked", "expires_at": null },
+        "origin": { "enrollment_id": ENROLLED },
+        "policy": { "profile_id": "careful", "version": 1 },
+        "revocation_epoch": 0,
+        "created_at": ts(now_ms + 2),
+        "ended": null
+    }));
+    let put = |enrollment: &EnrollmentRow| Mutation::EnrollmentPut {
+        enrollment: enrollment.clone(),
+    };
+    let writes = [
+        ("owner.add_agent", Actor::owner(), vec![put(&added)]),
+        (
+            "agent.prove_key",
+            Actor::agent(id(ENROLLED)),
+            vec![put(&proved)],
+        ),
+        (
+            "owner.approve_agent",
+            Actor::owner(),
+            vec![
+                Mutation::AgentPut { agent },
+                put(&approved),
+                Mutation::EnrollmentGrantInserted { grant },
+            ],
+        ),
+        (
+            "owner.revoke_grant",
+            Actor::owner(),
+            vec![Mutation::GrantEnded {
+                grant_id: id(&grant_id),
+                revision: 2,
+                end: GrantEnd {
+                    at: ts(now_ms + 3),
+                    reason: GrantEndReason::RevokedByOwner,
+                },
+            }],
+        ),
+    ];
+    for (n, (operation_type, actor, mutations)) in writes.into_iter().enumerate() {
+        let at = now_ms + i64::try_from(n).unwrap();
+        apply_all(store, meta(operation_type, actor, at), mutations)
+            .unwrap_or_else(|e| panic!("the write {operation_type} was refused: {e:?}"));
+    }
 }
 
 /// Opens a backup copy of a version 1 store as it is, with migration 1 alone.

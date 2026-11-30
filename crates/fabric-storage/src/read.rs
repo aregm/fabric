@@ -5,7 +5,7 @@ use fabric_desktop_contracts::owner::{
     Account, BuiltInProfile, CustomProfile, Grant, Preferences, PreferencesSettings, Profile,
     ProfileRows, Profiles, RecipientSet,
 };
-use fabric_desktop_contracts::scalar::{Count, Id, List};
+use fabric_desktop_contracts::scalar::{Count, Id, List, PublicKey};
 use rusqlite::OptionalExtension as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -13,11 +13,20 @@ use serde::de::DeserializeOwned;
 use crate::key::KeyKind;
 use crate::mutation::SessionEndReason;
 use crate::rows::{
-    AgentRow, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counters, EffectRow,
-    Fence, Meta, OpenEffect, ProofRecord, ProverKind, Reproofs, RequestRecord, RequestRow,
-    SessionRow, UndecidedCause,
+    AgentRow, AgentView, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counters,
+    EffectRow, EnrollmentRow, Fence, Meta, OpenEffect, ProofRecord, ProverKind, Reproofs,
+    RequestRecord, RequestRow, SessionRow, UndecidedCause,
 };
 use crate::tx::{StoreFault, invariant, meta_count, meta_value, sql_fault};
+
+/// The table that holds a grant (G1, G3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantTable {
+    /// `grants`: a grant made by the owner's approval of a request.
+    Grants,
+    /// `enrollment_grants`: the list grant of an approved or seeded agent (store version 2).
+    EnrollmentGrants,
+}
 
 /// A read inside a transaction: [`crate::Store::read`] or [`crate::WriteTx::read`].
 pub struct ReadTx<'a> {
@@ -272,10 +281,6 @@ impl<'a> ReadTx<'a> {
     /// Whether the schema is at `version` or later. It reads `PRAGMA user_version` at each call and
     /// never keeps it, because replay raises `user_version` between two mutations of one
     /// connection. The gate of G1 to G9.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the gates G1 to G9 are its callers")
-    )]
     pub(crate) fn schema_at_least(&self, version: u32) -> Result<bool, StoreFault> {
         Ok(crate::apply::user_version(self.connection)? >= version)
     }
@@ -638,6 +643,64 @@ impl<'a> ReadTx<'a> {
         .transpose()
     }
 
+    /// One enrollment (store version 2).
+    pub fn enrollment(&self, id: &Id) -> Result<Option<EnrollmentRow>, StoreFault> {
+        self.one(
+            "read enrollments",
+            "SELECT record FROM enrollments WHERE enrollment_id = ?1",
+            [id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "enrollments", "record"))
+        .transpose()
+    }
+
+    /// The enrollment that holds `key`, removed ones included (store version 2).
+    pub fn enrollment_by_key(&self, key: &PublicKey) -> Result<Option<EnrollmentRow>, StoreFault> {
+        self.one(
+            "read enrollments",
+            "SELECT record FROM enrollments WHERE public_key = ?1",
+            [key.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "enrollments", "record"))
+        .transpose()
+    }
+
+    /// Every agent: pending, approved and removed enrollments with their agents rows, and seeded
+    /// agents, which have no enrollment. Ordered by the time the agent was added (`enrolled_at_ms`
+    /// for a seeded agent), then by id (store version 2).
+    pub fn agent_views(&self) -> Result<Vec<AgentView>, StoreFault> {
+        self.all(
+            "read agent views",
+            "SELECT e.added_at_ms, e.enrollment_id, e.record, a.record FROM enrollments e \
+             LEFT JOIN agents a ON a.agent_id = e.enrollment_id \
+             UNION ALL SELECT a.enrolled_at_ms, a.agent_id, NULL, a.record FROM agents a \
+             WHERE NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.enrollment_id = a.agent_id) \
+             ORDER BY 1, 2",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?
+        .into_iter()
+        .map(|(enrollment, agent)| agent_view_of(enrollment, agent))
+        .collect()
+    }
+
+    /// Both rows of one agent; `None` when it has neither (store version 2).
+    pub fn agent_view(&self, id: &Id) -> Result<Option<AgentView>, StoreFault> {
+        let enrollment = self.enrollment(id)?;
+        let agent = self.agent(id)?;
+        if enrollment.is_none() && agent.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(AgentView { enrollment, agent }))
+    }
+
     /// One session, live or ended.
     pub fn session(&self, id: &Id) -> Result<Option<SessionRow>, StoreFault> {
         self.one(
@@ -787,52 +850,109 @@ impl<'a> ReadTx<'a> {
         )
     }
 
-    /// One grant.
+    /// One grant, of either table at store version 2 (G1).
     pub fn grant(&self, id: &Id) -> Result<Option<Grant>, StoreFault> {
-        self.one(
+        Ok(self.grant_in(id)?.map(|(grant, _)| grant))
+    }
+
+    /// One grant and the table that holds it. At store version 2 a grant that `grants` does not
+    /// hold is looked up in `enrollment_grants` (G1); I24 keeps an id out of one of them.
+    pub(crate) fn grant_in(&self, id: &Id) -> Result<Option<(Grant, GrantTable)>, StoreFault> {
+        let record = self.one(
             "read grants",
             "SELECT record FROM grants WHERE grant_id = ?1",
             [id.as_str()],
             |row| row.get::<_, String>(0),
+        )?;
+        if let Some(record) = record {
+            return Ok(Some((
+                from_text(&record, "grants", "record")?,
+                GrantTable::Grants,
+            )));
+        }
+        if !self.schema_at_least(2)? {
+            return Ok(None);
+        }
+        self.one(
+            "read enrollment grants",
+            "SELECT record FROM enrollment_grants WHERE grant_id = ?1",
+            [id.as_str()],
+            |row| row.get::<_, String>(0),
         )?
-        .map(|record| from_text(&record, "grants", "record"))
+        .map(|record| {
+            Ok((
+                from_text(&record, "enrollment_grants", "record")?,
+                GrantTable::EnrollmentGrants,
+            ))
+        })
         .transpose()
     }
 
-    /// The agent that owns a grant, if the grant exists.
+    /// The agent that owns a grant, if the grant exists; of either table at store version 2 (G2).
     pub(crate) fn grant_agent(&self, id: &Id) -> Result<Option<String>, StoreFault> {
-        self.one(
+        let agent = self.one(
             "read grants",
             "SELECT agent_id FROM grants WHERE grant_id = ?1",
+            [id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?;
+        if agent.is_some() || !self.schema_at_least(2)? {
+            return Ok(agent);
+        }
+        self.one(
+            "read enrollment grants",
+            "SELECT agent_id FROM enrollment_grants WHERE grant_id = ?1",
             [id.as_str()],
             |row| row.get::<_, String>(0),
         )
     }
 
-    /// Every grant not ended.
+    /// Every grant not ended: `grants` in insertion order, then at store version 2
+    /// `enrollment_grants` in insertion order (G6).
     pub fn live_grants(&self) -> Result<Vec<Grant>, StoreFault> {
-        self.all(
-            "read grants",
+        self.grants_where(
             "SELECT record FROM grants WHERE ended_at_ms IS NULL ORDER BY rowid",
-            [],
-            |row| row.get::<_, String>(0),
-        )?
-        .iter()
-        .map(|record| from_text(record, "grants", "record"))
-        .collect()
+            "SELECT record FROM enrollment_grants WHERE ended_at_ms IS NULL ORDER BY rowid",
+            rusqlite::params![],
+        )
     }
 
-    /// Live and ended.
+    /// Live and ended: `grants` in insertion order, then at store version 2 `enrollment_grants`
+    /// in insertion order (G6).
     pub fn grants_of_agent(&self, agent_id: &Id) -> Result<Vec<Grant>, StoreFault> {
-        self.all(
-            "read grants",
+        self.grants_where(
             "SELECT record FROM grants WHERE agent_id = ?1 ORDER BY rowid",
+            "SELECT record FROM enrollment_grants WHERE agent_id = ?1 ORDER BY rowid",
             [agent_id.as_str()],
-            |row| row.get::<_, String>(0),
-        )?
-        .iter()
-        .map(|record| from_text(record, "grants", "record"))
-        .collect()
+        )
+    }
+
+    /// The grants a query of `grants` finds, followed at store version 2 by those the same query
+    /// of `enrollment_grants` finds.
+    fn grants_where<P: rusqlite::Params + Copy>(
+        &self,
+        of_grants: &str,
+        of_enrollment_grants: &str,
+        params: P,
+    ) -> Result<Vec<Grant>, StoreFault> {
+        let mut grants = self
+            .all("read grants", of_grants, params, |row| {
+                row.get::<_, String>(0)
+            })?
+            .iter()
+            .map(|record| from_text(record, "grants", "record"))
+            .collect::<Result<Vec<Grant>, StoreFault>>()?;
+        if self.schema_at_least(2)? {
+            for record in self.all(
+                "read enrollment grants",
+                of_enrollment_grants,
+                params,
+                |row| row.get::<_, String>(0),
+            )? {
+                grants.push(from_text(&record, "enrollment_grants", "record")?);
+            }
+        }
+        Ok(grants)
     }
 
     /// Newest row, any kind.
@@ -1055,6 +1175,21 @@ impl<'a> ReadTx<'a> {
     }
 }
 
+/// An agent view of the two records an `agent_views` row holds.
+fn agent_view_of(
+    enrollment: Option<String>,
+    agent: Option<String>,
+) -> Result<AgentView, StoreFault> {
+    Ok(AgentView {
+        enrollment: enrollment
+            .map(|record| from_text(&record, "enrollments", "record"))
+            .transpose()?,
+        agent: agent
+            .map(|record| from_text(&record, "agents", "record"))
+            .transpose()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,6 +1223,112 @@ mod tests {
         .expect("a version 1 store opens");
         assert!(store.read(|r| r.schema_at_least(1)).unwrap());
         assert!(!store.read(|r| r.schema_at_least(2)).unwrap());
+    }
+
+    /// An enrollment of `enrollment_id` added at `added_at_ms`, pending with no key.
+    fn enrollment_row(enrollment_id: &str, added_at_ms: i64) -> EnrollmentRow {
+        testing::from(serde_json::json!({
+            "enrollment_id": enrollment_id,
+            "revision": 1,
+            "registered_name": "New agent",
+            "destination": { "kind": "cloud", "processor": "Anthropic" },
+            "client": "claude_code",
+            "state": "pending",
+            "public_key": null,
+            "added_at_ms": added_at_ms,
+            "key_proven_at_ms": null,
+            "approved_at_ms": null,
+            "removed_at_ms": null,
+        }))
+    }
+
+    /// 0.5.2 and C.2.1: every agent, enrolled or seeded, by the time it was added, then by id.
+    #[test]
+    fn agent_views_hold_every_agent_in_the_order_it_was_added() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let early = enrollment_row("agent-0", T0 - 5);
+        let tied = enrollment_row("agent-3", T0);
+        // Added before the seeded agents and approved after them: only its added time sorts it here.
+        let added = enrollment_row("agent-9", T0 - 2);
+        let key = PublicKey::new(format!("ed25519:{}", "a".repeat(64))).unwrap();
+        let proved = EnrollmentRow {
+            revision: 2,
+            public_key: Some(key.clone()),
+            key_proven_at_ms: Some(T0 + 2),
+            ..added.clone()
+        };
+        let approved = EnrollmentRow {
+            revision: 3,
+            state: crate::rows::EnrollmentState::Approved,
+            approved_at_ms: Some(T0 + 3),
+            ..proved.clone()
+        };
+        let mut agent = testing::agent("agent-9", 1);
+        agent.enrolled_at_ms = T0 + 3;
+        let put = |row: &EnrollmentRow| Mutation::EnrollmentPut {
+            enrollment: row.clone(),
+        };
+        testing::apply_all(
+            &mut store,
+            T0,
+            vec![
+                put(&early),
+                put(&tied),
+                put(&added),
+                put(&proved),
+                Mutation::AgentPut {
+                    agent: agent.clone(),
+                },
+                put(&approved),
+            ],
+        )
+        .unwrap();
+        let views = store.read(|r| r.agent_views()).unwrap();
+        let order: Vec<(&str, bool, bool)> = views
+            .iter()
+            .map(|view| {
+                let id = view.enrollment.as_ref().map_or_else(
+                    || view.agent.as_ref().unwrap().agent_id.as_str(),
+                    |e| e.enrollment_id.as_str(),
+                );
+                (id, view.enrollment.is_some(), view.agent.is_some())
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("agent-0", true, false),
+                ("agent-9", true, true),
+                ("agent-1", false, true),
+                ("agent-2", false, true),
+                ("agent-3", true, false),
+            ]
+        );
+        let view = store.read(|r| r.agent_view(&id("agent-9"))).unwrap();
+        assert_eq!(
+            view,
+            Some(AgentView {
+                enrollment: Some(approved.clone()),
+                agent: Some(agent),
+            })
+        );
+        let seeded = store
+            .read(|r| r.agent_view(&id("agent-1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(seeded.enrollment, None);
+        assert_eq!(store.read(|r| r.agent_view(&id("agent-5"))).unwrap(), None);
+        assert_eq!(
+            store.read(|r| r.enrollment(&id("agent-3"))).unwrap(),
+            Some(tied)
+        );
+        assert_eq!(
+            store.read(|r| r.enrollment_by_key(&key)).unwrap(),
+            Some(approved)
+        );
+        let other = PublicKey::new(format!("ed25519:{}", "b".repeat(64))).unwrap();
+        assert_eq!(store.read(|r| r.enrollment_by_key(&other)).unwrap(), None);
     }
 
     #[test]
