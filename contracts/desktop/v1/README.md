@@ -469,7 +469,7 @@ Version 3:
 83. `private.after` shows what Google holds before the owner resolves a request whose applied change differs from the approval. It is bounded like `private.before`.
 84. `resolve_outcome` answers `invalid_params` to `absent` for a request whose reason is `applied_differs`.
 85. A request can reach `needs_owner_resolution` straight from `dispatching`, with no reconciliation, when Google applied the change and returned other content than was approved.
-86. Fabric does not write to a calendar whose access is `writer_without_private_access`, and such a calendar cannot be Agent Drafts. The plan does not name this access level. For a private event there the broker would hold no full view of the event as it was, so this is the narrower reading. The broker's design puts the question to the owner as its decision OD27; if the owner decides that Fabric writes there, this choice and its sentences in section 7 go.
+86. Fabric does not write to a calendar whose access is `writer_without_private_access`, and such a calendar cannot be Agent Drafts. For a private event there the broker would hold no full view of the event as it was. This is the owner's decision of 2026-11-30, recorded in plan section 15.5 (NOV30-FIFTH-ACCESS); the broker's design asked it as its decision OD27.
 87. A request's details say with two booleans, `more_system_proofs` and `more_releases`, that older entries of a list were left out, as `more` does for ended requests. They give no count. The broker's design asked for them, so that the owner is told when the list of what left the broker is not whole.
 
 ## 15. Not covered
