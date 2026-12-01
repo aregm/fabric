@@ -537,6 +537,93 @@ fn a_held_payload_is_gone_after_its_purge() {
     );
 }
 
+/// Whether `bytes` hold the marker of [`HELD_CONTENT`].
+fn holds_marker(bytes: &[u8]) -> bool {
+    bytes
+        .windows(b"FABRIC-HELD-MARKER".len())
+        .any(|w| w == b"FABRIC-HELD-MARKER")
+}
+
+/// The store's database as SQLite reads it, page by page, through the keyed connection; `None`
+/// when this SQLite build has no `sqlite_dbpage` table.
+fn decrypted_pages(data: &Path) -> Option<Vec<u8>> {
+    let connection = raw(data);
+    let mut statement = connection.prepare("SELECT data FROM sqlite_dbpage").ok()?;
+    let pages = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    Some(pages.concat())
+}
+
+/// AD5, AD13 and ruling R-26 (review F16): after a purge and the close that checkpoints it, no
+/// byte of the purged payload is left in the store's file, free pages included (`secure_delete`).
+///
+/// Off macOS the store is plain SQLite and the file and any WAL beside it are searched as they
+/// are. On macOS the file is encrypted, so the search reads the decrypted pages through the keyed
+/// connection with `SELECT data FROM sqlite_dbpage`. The SQLCipher that `rusqlite` bundles is
+/// built without `SQLITE_ENABLE_DBPAGE_VTAB`, so on macOS this table is missing today and the
+/// search cannot run there: that is a gap of this test, which only checks the live rows on
+/// macOS (no payload row, the reader answers None). The test searches the pages as soon as a
+/// build offers the table.
+#[test]
+fn a_purged_payload_leaves_no_bytes_in_the_store_file() {
+    let dir = TempDir::new("held-bytes");
+    let data = dir.data_dir();
+    let mut store = new_store(&data);
+    seed_agent(&mut store, "agent-one", "Agent One", T0 + 2);
+    hold_read(&mut store, "read-one", "held-one", T0 + 3);
+    store.close().unwrap();
+    // The search sees the payload before its purge, which shows it finds what it looks for.
+    let before = if cfg!(target_os = "macos") {
+        decrypted_pages(&data)
+    } else {
+        Some(std::fs::read(data.join(DATABASE_FILE)).unwrap())
+    };
+    if let Some(bytes) = &before {
+        assert!(holds_marker(bytes), "the search does not see the payload");
+    }
+
+    let mut store = common::open(&data, T0 + 5);
+    apply_all(
+        &mut store,
+        meta("timer.result_purge", Actor::broker(), T0 + 5),
+        vec![Mutation::HeldResultPurged {
+            held_result_id: id("held-one"),
+            at_ms: T0 + 5,
+            cause: PurgeCause::Expired,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        store.read(|r| r.held_payload(&id("held-one"))).unwrap(),
+        None
+    );
+    store.close().unwrap();
+    assert_eq!(
+        query_i64(&raw(&data), "SELECT count(*) FROM held_result_payloads"),
+        0
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(before.is_some(), decrypted_pages(&data).is_some());
+        if let Some(pages) = decrypted_pages(&data) {
+            assert!(!holds_marker(&pages), "a decrypted page holds held content");
+        }
+    } else {
+        for suffix in ["", "-wal", "-journal"] {
+            let file = data.join(format!("{DATABASE_FILE}{suffix}"));
+            if let Ok(bytes) = std::fs::read(&file) {
+                assert!(
+                    !holds_marker(&bytes),
+                    "{} holds held content",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
 /// Phase 2 design A.8.2 and A.7: a `.partial` copy left in `backups/`, and the files beside it,
 /// are gone after the next open that migrates, which leaves one finished backup.
 #[test]
@@ -774,7 +861,7 @@ fn rehearse(name: &str) {
     drop(after);
 
     // A write of version 2 after the migration row: an agent added, its key proved, its approval
-    // with the list grant, and the grant revoked. The replay takes G1 to G3 after that row.
+    // with the list grant, and the grant revoked. The replay takes G1, G3 and G7 after that row.
     let mut store = open(&data, LATER + 1_000);
     enroll_and_revoke(&mut store, LATER + 1_000);
     assert_eq!(verify(&store), head + 5, "{name}");

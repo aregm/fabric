@@ -3282,6 +3282,27 @@ mod tests {
             store.read(|r| r.next_purge_due_ms()).unwrap(),
             Some(T0 + 86_400_000)
         );
+        // Ruling R-26 (review F14): the account's unpurged held results, by the account only.
+        assert_eq!(
+            store
+                .read(|r| r.unpurged_held_results_of_account(&id("account-1")))
+                .unwrap(),
+            vec![held_row()]
+        );
+        for other in ["account-2", "agent-1"] {
+            assert!(
+                store
+                    .read(|r| r.unpurged_held_results_of_account(&id(other)))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store
+                .read(|r| r.unpurged_held_results_of_agent(&id("agent-1")))
+                .unwrap(),
+            vec![held_row()]
+        );
         assert_eq!(
             apply(&mut store, vec![purge("held-9")]),
             Err("only a known held result is purged")
@@ -3305,6 +3326,12 @@ mod tests {
         assert!(
             store
                 .read(|r| r.unpurged_held_results_of_agent(&id("agent-1")))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .read(|r| r.unpurged_held_results_of_account(&id("account-1")))
                 .unwrap()
                 .is_empty()
         );
@@ -3359,6 +3386,49 @@ mod tests {
         store.close().unwrap();
         assert!(std::fs::metadata(&wal).map_or(true, |metadata| metadata.len() == 0));
         drop(other);
+    }
+
+    /// Ruling R-26 (review F12, S-4): a checkpoint that a reader keeps busy answers `Ok(false)`
+    /// and keeps the flag, so the close tries again; the close ignores a busy answer.
+    #[test]
+    fn a_busy_checkpoint_answers_false_and_keeps_the_flag() {
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        store_read(&mut store, held_row()).unwrap();
+        apply(
+            &mut store,
+            vec![Mutation::HeldResultPurged {
+                held_result_id: id("held-1"),
+                at_ms: T0 + 1,
+                cause: PurgeCause::Expired,
+            }],
+        )
+        .unwrap();
+        assert!(store.purged_since_checkpoint());
+        // A reader of another connection holds its snapshot, so the WAL cannot be truncated.
+        let reader = Connection::open(dir.data().join(crate::DATABASE_FILE)).unwrap();
+        assert!(
+            crate::store::key_connection(
+                &reader,
+                &crate::key::StoreKey::from_bytes(crate::key::TEST_KEY),
+            )
+            .is_ok()
+        );
+        reader.execute_batch("BEGIN").unwrap();
+        let tables: i64 = reader
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert!(tables > 0);
+        assert_eq!(store.checkpoint(), Ok(false));
+        assert!(store.purged_since_checkpoint());
+        store.checkpoint_after_purge().unwrap();
+        assert!(store.purged_since_checkpoint());
+        store.close().unwrap();
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        let mut store = Store::open(testing::options(&dir, T0)).unwrap();
+        assert_eq!(store.checkpoint(), Ok(true));
+        store.close().unwrap();
     }
 
     /// A.4.4: a held result whose payload was not written commits nothing, also when the
@@ -3643,6 +3713,68 @@ mod tests {
                 }]
             ),
             Err("a result is released from proving_fresh_permit")
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// Ruling R-26 (review F14): `releases_of_subject` lists the newest releases first by
+    /// `released_at_ms`, then the one written last, and stops at `limit`.
+    #[test]
+    fn the_releases_of_a_subject_are_newest_first_up_to_the_limit() {
+        let dir = TempDir::new();
+        let mut store = releasing(&dir);
+        // result-1 is written first with the newest time; result-2 and result-3 share a time.
+        let mut rows = Vec::new();
+        for (n, released_at_ms) in [(1, T0 + 2), (2, T0 + 1), (3, T0 + 1)] {
+            let request = format!("result-{n}");
+            let proof = format!("proof-r{n}");
+            let mut mutations = Vec::new();
+            if n > 1 {
+                mutations.push(Mutation::RequestInserted {
+                    row: result_request(&request, "read-1"),
+                    due_at_ms: None,
+                });
+                mutations.extend(to_fresh_permit(&request));
+            }
+            let row = ReleaseRow {
+                release_id: id(&format!("release-{n}")),
+                request_id: id(&request),
+                proof_id: id(&proof),
+                released_at_ms,
+                ..events_release()
+            };
+            mutations.push(fresh_permit(&proof, &request, &["grant-1"]));
+            mutations.push(Mutation::ResultReleased {
+                release: row.clone(),
+            });
+            mutations.push(moved(&request, 6, "completed"));
+            apply(&mut store, mutations).unwrap();
+            rows.push(row);
+        }
+        let [first, second, third] = <[ReleaseRow; 3]>::try_from(rows).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.releases_of_subject(&id("read-1"), 10))
+                .unwrap(),
+            vec![first.clone(), third.clone(), second]
+        );
+        assert_eq!(
+            store
+                .read(|r| r.releases_of_subject(&id("read-1"), 2))
+                .unwrap(),
+            vec![first, third]
+        );
+        assert!(
+            store
+                .read(|r| r.releases_of_subject(&id("read-1"), 0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .read(|r| r.releases_of_subject(&id("request-1"), 10))
+                .unwrap()
+                .is_empty()
         );
         store.verify_replay().unwrap();
     }
@@ -4659,6 +4791,231 @@ mod tests {
         assert_eq!(store.read(|r| r.evidence(&id("evidence-1"))).unwrap(), None);
     }
 
+    /// Ruling R-18: of observations at one `observed_at_ms`, the row written last is the latest,
+    /// whatever their ids. `observations` is a rowid table, and replay applies the ledger's rows
+    /// in order, so the rowid order is the order of the writes, also after a replay or a reopen.
+    #[test]
+    fn observations_of_one_time_are_read_in_the_order_written() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(&mut store, vec![system_proof("proof-s1", "request-3")]).unwrap();
+        let at = |observation_id: &str, revision: &str| ObservationRow {
+            revision: Some(revision.to_owned()),
+            ..observation(
+                observation_id,
+                "request-3",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0,
+            )
+        };
+        // Written first with the larger id, then with the smaller one, in two writes.
+        let first = at("obs-ffff", "rev-a");
+        let last = at("obs-0000", "rev-b");
+        apply(&mut store, vec![observed(first.clone())]).unwrap();
+        apply(&mut store, vec![observed(last.clone())]).unwrap();
+        let read = |store: &Store| {
+            store
+                .read(|r| {
+                    Ok((
+                        r.latest_observation(&id("request-3"))?,
+                        r.observations_of(&id("request-3"))?,
+                        r.latest_found_observation_of_event(&calendar(), "event-7")?,
+                    ))
+                })
+                .unwrap()
+        };
+        let expected = (
+            Some(last.clone()),
+            vec![first.clone(), last.clone()],
+            Some(last.clone()),
+        );
+        assert_eq!(read(&store), expected);
+        store.verify_replay().unwrap();
+        store.close().unwrap();
+        let store = Store::open(testing::options(&dir, T0)).unwrap();
+        assert_eq!(read(&store), expected);
+
+        // The same within one write, and for the event reader across requests.
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(
+            &mut store,
+            vec![
+                system_proof("proof-s1", "request-3"),
+                system_proof("proof-s2", "request-4"),
+            ],
+        )
+        .unwrap();
+        let of_request_4 = ObservationRow {
+            revision: Some("rev-c".to_owned()),
+            ..observation(
+                "obs-0001",
+                "request-4",
+                "proof-s2",
+                ObservationPurpose::Reconcile,
+                T0,
+            )
+        };
+        apply(
+            &mut store,
+            vec![observed(first.clone()), observed(of_request_4.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.latest_found_observation_of_event(&calendar(), "event-7"))
+                .unwrap(),
+            Some(of_request_4)
+        );
+        apply(&mut store, vec![observed(last.clone())]).unwrap();
+        assert_eq!(read(&store), expected);
+        store.verify_replay().unwrap();
+    }
+
+    /// Ruling R-19: `evidence_digest` reads a row whose content no longer matches its digest as
+    /// absent, as `evidence` does.
+    #[test]
+    fn a_mismatched_evidence_row_has_no_digest() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(&mut store, vec![system_proof("proof-s1", "request-3")]).unwrap();
+        let named = observed(ObservationRow {
+            evidence_id: Some(id("evidence-1")),
+            ..observation(
+                "obs-1",
+                "request-3",
+                "proof-s1",
+                ObservationPurpose::Observe,
+                T0,
+            )
+        });
+        with_evidence(&mut store, Some("evidence-1"), vec![named]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.evidence_digest(&id("evidence-1")))
+                .unwrap(),
+            Some(evidence_digest())
+        );
+        store
+            .connection()
+            .execute(
+                "UPDATE observation_evidence SET content = ?1 WHERE evidence_id = 'evidence-1'",
+                [b"changed".to_vec()],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.evidence_digest(&id("evidence-1")))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.read(|r| r.evidence(&id("evidence-1"))).unwrap(), None);
+        assert_eq!(
+            store
+                .read(|r| r.evidence_digest(&id("evidence-9")))
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Ruling R-26 (review F12): evidence of exactly `MAX_EVIDENCE_BYTES` is put and read back;
+    /// one byte more is refused (`the_commit_check_refuses_evidence_that_is_missing_or_not_named`).
+    #[test]
+    fn evidence_of_exactly_the_bound_is_put() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(&mut store, vec![system_proof("proof-s1", "request-3")]).unwrap();
+        let content = vec![b' '; crate::MAX_EVIDENCE_BYTES];
+        let digest = Digest::new(crate::read::content_digest(&content)).unwrap();
+        store
+            .write(testing::meta("provider.observation", T0), |tx| {
+                tx.put_evidence(&id("evidence-max"), &digest, &content)?;
+                tx.apply(observed(ObservationRow {
+                    evidence_id: Some(id("evidence-max")),
+                    ..observation(
+                        "obs-1",
+                        "request-3",
+                        "proof-s1",
+                        ObservationPurpose::Observe,
+                        T0,
+                    )
+                }))?;
+                Ok::<_, TxError<()>>(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.read(|r| r.evidence(&id("evidence-max"))).unwrap(),
+            Some(content)
+        );
+        assert_eq!(
+            store
+                .read(|r| r.evidence_digest(&id("evidence-max")))
+                .unwrap(),
+            Some(digest)
+        );
+    }
+
+    /// Ruling R-26 (review F12): a second put of one id fails as a fault of the store, which ends
+    /// the write, and nothing commits.
+    #[test]
+    fn a_second_put_of_one_id_commits_nothing() {
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(&mut store, vec![system_proof("proof-s1", "request-3")]).unwrap();
+        let head = store.read(|r| r.meta()).unwrap().ledger_head_seq;
+        let named = |observation_id: &str| {
+            observed(ObservationRow {
+                evidence_id: Some(id("evidence-1")),
+                ..observation(
+                    observation_id,
+                    "request-3",
+                    "proof-s1",
+                    ObservationPurpose::Observe,
+                    T0,
+                )
+            })
+        };
+        let twice = store.write(testing::meta("provider.observation", T0), |tx| {
+            tx.put_evidence(&id("evidence-1"), &evidence_digest(), EVIDENCE)?;
+            tx.apply(named("obs-1"))?;
+            let again = tx.put_evidence(&id("evidence-1"), &evidence_digest(), EVIDENCE);
+            assert!(matches!(again, Err(StoreFault::Sql { .. })), "{again:?}");
+            assert!(tx.apply(named("obs-2")).is_err());
+            Ok::<_, TxError<()>>(())
+        });
+        assert!(
+            matches!(twice, Err(TxError::Fault(StoreFault::Sql { .. }))),
+            "{twice:?}"
+        );
+        assert_eq!(store.read(|r| r.meta()).unwrap().ledger_head_seq, head);
+        assert_eq!(store.read(|r| r.evidence(&id("evidence-1"))).unwrap(), None);
+
+        // The same for a held payload.
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        let head = store.read(|r| r.meta()).unwrap().ledger_head_seq;
+        let twice = store.write(testing::meta_of("request.read", T0, "read-1"), |tx| {
+            tx.apply(read_finished(1, T0, ReadOutcome::Held))?;
+            tx.apply(Mutation::HeldResultStored { held: held_row() })?;
+            tx.put_held_payload(&id("held-1"), &content_digest(), CONTENT)?;
+            let again = tx.put_held_payload(&id("held-1"), &content_digest(), CONTENT);
+            assert!(matches!(again, Err(StoreFault::Sql { .. })), "{again:?}");
+            Ok::<_, TxError<()>>(())
+        });
+        assert!(
+            matches!(twice, Err(TxError::Fault(StoreFault::Sql { .. }))),
+            "{twice:?}"
+        );
+        assert_eq!(store.read(|r| r.meta()).unwrap().ledger_head_seq, head);
+        assert!(
+            store
+                .read(|r| r.held_result_of(&id("read-1")))
+                .unwrap()
+                .is_none()
+        );
+    }
+
     /// A.4.3: a system proof serves a known request and its kind is its action's; an
     /// observation rests on an Isabelle permit serving its request, and its revision, facts and
     /// match fit its purpose and outcome (ruling Q-4).
@@ -4912,17 +5269,17 @@ mod tests {
                 .unwrap(),
             None
         );
-        apply(
-            &mut store,
-            vec![
-                moved("request-1", 8, "needs_owner_resolution"),
-                moved("request-4", 8, "needs_owner_resolution"),
+        // The move and its cause commit together (R-16 (d)), so each refused cause is tried in a
+        // write that also holds its request's move.
+        let moves_of = |effect: &str| match effect {
+            "effect-1" => vec![moved("request-1", 8, "needs_owner_resolution")],
+            "effect-4" => vec![moved("request-4", 8, "needs_owner_resolution")],
+            _ => vec![
                 moved("request-3", 8, "outcome_unknown"),
                 moved("request-3", 9, "reconciling"),
                 moved("request-3", 10, "needs_owner_resolution"),
             ],
-        )
-        .unwrap();
+        };
         for (effect, refused) in [
             ("effect-1", ResolutionCause::FoundChanged),
             ("effect-1", ResolutionCause::FoundGone),
@@ -4932,21 +5289,24 @@ mod tests {
             ("effect-3", ResolutionCause::CreatedFoundDiffers),
             ("effect-3", ResolutionCause::FoundGone),
         ] {
+            let mut mutations = moves_of(effect);
+            mutations.push(cause(effect, refused));
             assert_eq!(
-                apply(&mut store, vec![cause(effect, refused)]),
+                apply(&mut store, mutations),
                 Err(fits),
                 "{effect} {refused:?}"
             );
         }
-        apply(
-            &mut store,
-            vec![
-                cause("effect-1", ResolutionCause::CreatedFoundCancelled),
-                cause("effect-4", ResolutionCause::FoundGone),
-                cause("effect-3", ResolutionCause::ReadsFailed),
-            ],
-        )
-        .unwrap();
+        let mut mutations = Vec::new();
+        for (effect, accepted) in [
+            ("effect-1", ResolutionCause::CreatedFoundCancelled),
+            ("effect-4", ResolutionCause::FoundGone),
+            ("effect-3", ResolutionCause::ReadsFailed),
+        ] {
+            mutations.extend(moves_of(effect));
+            mutations.push(cause(effect, accepted));
+        }
+        apply(&mut store, mutations).unwrap();
         assert_eq!(
             apply(
                 &mut store,
@@ -5150,5 +5510,298 @@ mod tests {
         );
         assert!(!fault.to_string().contains(marker));
         assert!(!format!("{fault:?}").contains(marker));
+    }
+
+    // Ruling R-16: the checks of `tx::check_commit` that keep the end of a write within the open
+    // invariants of version 2. Each refused write leaves the ledger head where it was, and the store
+    // closes and opens again with no fault; each order of A.4.8 still commits.
+
+    /// The write `write` makes is refused with `what` at the commit, the ledger head does not move,
+    /// and the store closes and opens again (its open invariants hold).
+    fn refused_at_commit(
+        dir: &TempDir,
+        mut store: Store,
+        write: impl FnOnce(&mut Store) -> Result<Committed<()>, TxError<()>>,
+        what: &str,
+    ) {
+        let head = store.read(|r| r.meta()).unwrap().ledger_head_seq;
+        assert_eq!(refused_with(write(&mut store)), what);
+        assert_eq!(store.read(|r| r.meta()).unwrap().ledger_head_seq, head);
+        store.verify_replay().unwrap();
+        reopens(dir, store);
+    }
+
+    /// The store closes and opens again with no fault.
+    fn reopens(dir: &TempDir, store: Store) {
+        store.close().unwrap();
+        Store::open(testing::options(dir, T0))
+            .expect("the store opens again")
+            .close()
+            .unwrap();
+    }
+
+    /// One write of `mutations` at `T0`.
+    fn write_of(
+        mutations: Vec<Mutation>,
+    ) -> impl FnOnce(&mut Store) -> Result<Committed<()>, TxError<()>> {
+        move |store| testing::apply_all(store, T0, mutations)
+    }
+
+    const NO_LIVE_GRANT: &str = "an agent that is not approved keeps no live grant";
+    const NO_LIVE_SESSION: &str = "an agent that is not approved keeps no live session";
+
+    /// The world with `agent-9` added, its key proved and approved in the order of A.4.8
+    /// (`owner.add_agent`, `agent.prove_key`, `owner.approve_agent`: `AgentPut`, then
+    /// `EnrollmentPut` approved, then the enrollment grant `grant-9`, in one write), with a
+    /// one-request grant `grant-8` on its request `request-9` and a live session `session-9`.
+    /// Returns the approved enrollment row.
+    fn enrolled_agent_9(store: &mut Store) -> EnrollmentRow {
+        let added = pending("agent-9");
+        apply(store, vec![put(&added)]).unwrap();
+        let with_key = proved(&added, 'a');
+        apply(store, vec![put(&with_key)]).unwrap();
+        let approval = approved(&with_key);
+        apply(
+            store,
+            vec![
+                Mutation::AgentPut {
+                    agent: testing::agent("agent-9", 1),
+                },
+                put(&approval),
+                list(list_grant("grant-9", "agent-9", "agent-9")),
+            ],
+        )
+        .unwrap();
+        let mut row = testing::request("request-9", "agent-9", CREATE);
+        row.request.agent_id = id("agent-9");
+        apply(
+            store,
+            vec![
+                Mutation::RequestInserted {
+                    row,
+                    due_at_ms: None,
+                },
+                Mutation::GrantInserted {
+                    grant: testing::grant("grant-8", "agent-9", "request-9"),
+                },
+                Mutation::SessionStarted {
+                    session: SessionRow {
+                        session_id: id("session-9"),
+                        agent_id: id("agent-9"),
+                        run_id: 1,
+                        started_at_ms: T0,
+                        ended: None,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        approval
+    }
+
+    /// The end of `grant` by the agent's removal.
+    fn removed_grant(grant: &str) -> Mutation {
+        Mutation::GrantEnded {
+            grant_id: id(grant),
+            revision: 2,
+            end: GrantEnd {
+                at: testing::ts(T0),
+                reason: GrantEndReason::AgentRemoved,
+            },
+        }
+    }
+
+    fn session_9_ended() -> Mutation {
+        Mutation::SessionEnded {
+            session_id: id("session-9"),
+            at_ms: T0,
+            reason: SessionEndReason::AgentRemoved,
+        }
+    }
+
+    /// R-16 (a), I10 and I11 (review F1): a removal that leaves a live grant (of either table) or a
+    /// live session of the agent is refused at the commit; the removal of `owner.remove_agent`
+    /// (A.4.8), with the session end and the grant ends before the `EnrollmentPut` removed in one
+    /// write, commits.
+    #[test]
+    fn a_removal_commits_with_the_ends_of_the_agents_grants_and_session() {
+        for (mutations, what) in [
+            (Vec::new(), NO_LIVE_GRANT),
+            (vec![removed_grant("grant-9")], NO_LIVE_GRANT),
+            (vec![removed_grant("grant-8")], NO_LIVE_GRANT),
+            (
+                vec![removed_grant("grant-8"), removed_grant("grant-9")],
+                NO_LIVE_SESSION,
+            ),
+            (
+                vec![session_9_ended(), removed_grant("grant-8")],
+                NO_LIVE_GRANT,
+            ),
+        ] {
+            let dir = TempDir::new();
+            let mut store = testing::world(&dir);
+            let approval = enrolled_agent_9(&mut store);
+            let mut mutations = mutations;
+            mutations.push(put(&removed(&approval)));
+            refused_at_commit(&dir, store, write_of(mutations), what);
+        }
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let approval = enrolled_agent_9(&mut store);
+        apply(
+            &mut store,
+            vec![
+                session_9_ended(),
+                removed_grant("grant-8"),
+                removed_grant("grant-9"),
+                put(&removed(&approval)),
+            ],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
+    }
+
+    /// R-16 (b), I8 (review F2, both forms): an enrolled agent's `AgentPut` without the approval in
+    /// the same write is refused at the commit, alone or with a removal of the pending
+    /// enrollment; the approval of `owner.approve_agent` (A.4.8) commits.
+    #[test]
+    fn an_enrolled_agents_row_commits_with_its_approval() {
+        let what = "an enrolled agent's row commits with its approval";
+        let agent_9 = || Mutation::AgentPut {
+            agent: testing::agent("agent-9", 1),
+        };
+        let with_key = proved(&pending("agent-9"), 'a');
+        for mutations in [vec![agent_9()], vec![agent_9(), put(&removed(&with_key))]] {
+            let dir = TempDir::new();
+            let mut store = testing::world(&dir);
+            apply(&mut store, vec![put(&pending("agent-9"))]).unwrap();
+            apply(&mut store, vec![put(&with_key)]).unwrap();
+            refused_at_commit(&dir, store, write_of(mutations), what);
+        }
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        enrolled_agent_9(&mut store);
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
+    }
+
+    /// R-16 (c), I15 (review F3, both directions): a release without its request's move to
+    /// `completed`, and a move to `completed` without a release, are refused at the commit; the
+    /// release of `request.release` (A.4.8), with `ResultReleased` and the move to `completed` in
+    /// one write, commits.
+    #[test]
+    fn a_release_and_its_requests_completion_commit_together() {
+        let what = "a release and its request's completion commit together";
+        let permit = || fresh_permit("proof-r", "result-1", &["grant-1"]);
+        let release = || Mutation::ResultReleased {
+            release: events_release(),
+        };
+        for mutations in [
+            vec![permit(), release()],
+            vec![permit(), moved("result-1", 6, "completed")],
+        ] {
+            let dir = TempDir::new();
+            let store = releasing(&dir);
+            refused_at_commit(&dir, store, write_of(mutations), what);
+        }
+        let dir = TempDir::new();
+        let mut store = releasing(&dir);
+        apply(
+            &mut store,
+            vec![
+                permit(),
+                release(),
+                Mutation::HeldResultPurged {
+                    held_result_id: id("held-1"),
+                    at_ms: T0,
+                    cause: PurgeCause::Released,
+                },
+                moved("result-1", 6, "completed"),
+            ],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
+    }
+
+    /// R-16 (d), I28 (review F4): a move to `needs_owner_resolution` without its
+    /// `ResolutionCauseRecorded`, of a change with an effect or of a read with none, is refused
+    /// at the commit; the move with its cause in one write (A.4.8, D.7.6) commits.
+    #[test]
+    fn an_owners_resolution_commits_with_its_cause() {
+        let what = "an owner's resolution commits with its cause";
+        let dir = TempDir::new();
+        let store = dispatching_changes(&dir);
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![moved("request-1", 8, "needs_owner_resolution")]),
+            what,
+        );
+        let dir = TempDir::new();
+        let store = dispatching_read(&dir);
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![moved("read-1", 8, "needs_owner_resolution")]),
+            what,
+        );
+        let dir = TempDir::new();
+        let mut store = dispatching_changes(&dir);
+        apply(
+            &mut store,
+            vec![
+                moved("request-1", 8, "needs_owner_resolution"),
+                cause("effect-1", ResolutionCause::CreatedFoundCancelled),
+            ],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
+    }
+
+    /// R-16 (e), I18 (reviews F5, F7, F10): a held result stored and purged in one write fails
+    /// in every order. Stored, purged, then its payload put leaves a payload of a purged result;
+    /// stored, payload put, then purged leaves a stored result without its payload. The
+    /// `request.read` write of A.4.8 (`HeldResultStored` with its payload) commits.
+    #[test]
+    fn a_purged_result_keeps_no_payload() {
+        let purge = || Mutation::HeldResultPurged {
+            held_result_id: id("held-1"),
+            at_ms: T0,
+            cause: PurgeCause::Released,
+        };
+        for (put_first, what) in [
+            (false, "a purged result keeps no payload"),
+            (true, "a held result commits with its payload"),
+        ] {
+            let dir = TempDir::new();
+            let store = dispatching_read(&dir);
+            refused_at_commit(
+                &dir,
+                store,
+                |store| {
+                    store.write(testing::meta_of("request.read", T0, "read-1"), |tx| {
+                        tx.apply(read_finished(1, T0, ReadOutcome::Held))?;
+                        tx.apply(Mutation::HeldResultStored { held: held_row() })?;
+                        if put_first {
+                            tx.put_held_payload(&id("held-1"), &content_digest(), CONTENT)?;
+                            tx.apply(purge())?;
+                        } else {
+                            tx.apply(purge())?;
+                            tx.put_held_payload(&id("held-1"), &content_digest(), CONTENT)?;
+                        }
+                        Ok(())
+                    })
+                },
+                what,
+            );
+        }
+        let dir = TempDir::new();
+        let mut store = dispatching_read(&dir);
+        store_read(&mut store, held_row()).unwrap();
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
     }
 }

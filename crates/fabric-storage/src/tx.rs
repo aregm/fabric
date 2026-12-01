@@ -238,6 +238,8 @@ pub struct WriteTx<'a> {
     pub(crate) poisoned: Option<StoreFault>,
     /// The evidence rows `put_evidence` wrote in this write, for the commit check.
     pub(crate) evidence_ids: Vec<Id>,
+    /// The held results `put_held_payload` wrote a payload of in this write, for the commit check.
+    pub(crate) held_payload_ids: Vec<Id>,
 }
 
 impl WriteTx<'_> {
@@ -360,7 +362,13 @@ impl WriteTx<'_> {
                 .map(|_| ())
                 .map_err(|e| sql_fault("insert held payload", &e))
         };
-        written.map_err(|fault| self.fail(fault))
+        match written {
+            Ok(()) => {
+                self.held_payload_ids.push(held_result_id.clone());
+                Ok(())
+            }
+            Err(fault) => Err(self.fail(fault)),
+        }
     }
 
     /// Writes observation evidence outside the ledger, at most [`crate::MAX_EVIDENCE_BYTES`]. The
@@ -444,10 +452,23 @@ impl WriteTx<'_> {
 /// write has its payload row; every `ObservationRecorded` or `EffectEventRecorded` that names
 /// evidence finds its row, which an earlier write may have made; and every evidence row this
 /// write put is named by one of them. A failure commits nothing.
+///
+/// At store version 2 it also refuses a write whose end state an open invariant of version 2 would
+/// refuse at the next open (ruling R-16), on the rows the write touched only, each check the
+/// invariant's query restricted to one id: (a) I10 and I11 for each `EnrollmentPut`, (b) I8 for each
+/// `AgentPut`, (c) I15 for each `ResultReleased` (its releasing request) and each `RequestMoved` to
+/// `completed`, (d) I28 for each `RequestMoved` to `needs_owner_resolution`, `resolved_as_applied` or
+/// `resolved_as_absent`, and (e) I18 for each `HeldResultStored`, `HeldResultPurged` and
+/// `put_held_payload` (`held_payload_ids`). It runs at the end of the write, so the order inside a
+/// write stays free, and never in replay, so no ledger row can fail it later. In (e) the
+/// `HeldResultStored` trigger alone catches every case today, since `put_held_payload` needs a
+/// `HeldResultStored` of its id in the same write and a purge deletes the payload; the other two
+/// triggers, which R-16 names, are defence in depth should either rule change.
 pub(crate) fn check_commit(
     connection: &rusqlite::Connection,
     mutations: &[Mutation],
     evidence_ids: &[Id],
+    held_payload_ids: &[Id],
 ) -> Result<(), StoreFault> {
     let found = |sql: &str, op: &'static str, id: &Id| -> Result<bool, StoreFault> {
         let mut statement = connection
@@ -456,6 +477,22 @@ pub(crate) fn check_commit(
         statement
             .exists([id.as_str()])
             .map_err(|e| sql_fault(op, &e))
+    };
+    let version_2 = ReadTx::new(connection).schema_at_least(2)?;
+    // (e) I18 for one held result.
+    let keeps_no_payload = |held_result_id: &Id| -> Result<(), StoreFault> {
+        if version_2
+            && found(
+                "SELECT 1 FROM held_result_payloads p JOIN held_results h \
+                 ON h.held_result_id = p.held_result_id \
+                 WHERE p.held_result_id = ?1 AND h.purged_at_ms IS NOT NULL",
+                "read held payloads",
+                held_result_id,
+            )?
+        {
+            return Err(invariant("a purged result keeps no payload"));
+        }
+        Ok(())
     };
     let mut named = Vec::new();
     for mutation in mutations {
@@ -468,6 +505,10 @@ pub(crate) fn check_commit(
                 )? {
                     return Err(invariant("a held result commits with its payload"));
                 }
+                keeps_no_payload(&held.held_result_id)?;
+            }
+            Mutation::HeldResultPurged { held_result_id, .. } => {
+                keeps_no_payload(held_result_id)?;
             }
             Mutation::ObservationRecorded {
                 observation:
@@ -489,12 +530,107 @@ pub(crate) fn check_commit(
                 }
                 named.push(evidence_id);
             }
+            // (a) I10 and I11 for one enrollment.
+            Mutation::EnrollmentPut { enrollment } if version_2 => {
+                if found(
+                    "SELECT 1 FROM enrollments e WHERE e.enrollment_id = ?1 \
+                     AND e.state <> 'approved' AND (EXISTS (SELECT 1 FROM grants g \
+                     WHERE g.agent_id = e.enrollment_id AND g.ended_at_ms IS NULL) \
+                     OR EXISTS (SELECT 1 FROM enrollment_grants x \
+                     WHERE x.agent_id = e.enrollment_id AND x.ended_at_ms IS NULL))",
+                    "read live grants",
+                    &enrollment.enrollment_id,
+                )? {
+                    return Err(invariant(
+                        "an agent that is not approved keeps no live grant",
+                    ));
+                }
+                if found(
+                    "SELECT 1 FROM sessions s JOIN enrollments e ON e.enrollment_id = s.agent_id \
+                     WHERE e.enrollment_id = ?1 AND s.ended_at_ms IS NULL \
+                     AND e.state <> 'approved'",
+                    "read live sessions",
+                    &enrollment.enrollment_id,
+                )? {
+                    return Err(invariant(
+                        "an agent that is not approved keeps no live session",
+                    ));
+                }
+            }
+            // (b) I8 for one agent.
+            Mutation::AgentPut { agent } if version_2 => {
+                if found(
+                    "SELECT 1 FROM agents a JOIN enrollments e ON e.enrollment_id = a.agent_id \
+                     WHERE a.agent_id = ?1 AND json_extract(e.record, '$.approved_at_ms') IS NULL",
+                    "read enrollments",
+                    &agent.agent_id,
+                )? {
+                    return Err(invariant(
+                        "an enrolled agent's row commits with its approval",
+                    ));
+                }
+            }
+            // (c) I15 for the releasing request.
+            Mutation::ResultReleased { release } if version_2 => {
+                completes_with_its_release(&found, &release.request_id)?;
+            }
+            Mutation::RequestMoved {
+                request_id, status, ..
+            } if version_2 => match status.state() {
+                RequestState::Completed => completes_with_its_release(&found, request_id)?,
+                // (d) I28 for one request.
+                RequestState::NeedsOwnerResolution
+                | RequestState::ResolvedAsApplied
+                | RequestState::ResolvedAsAbsent => resolves_with_its_cause(&found, request_id)?,
+                _ => {}
+            },
             _ => {}
         }
+    }
+    for held_result_id in held_payload_ids {
+        keeps_no_payload(held_result_id)?;
     }
     if evidence_ids.iter().any(|id| !named.contains(&id)) {
         return Err(invariant(
             "evidence is put only with the change that names it",
+        ));
+    }
+    Ok(())
+}
+
+/// Check (d) of [`check_commit`]: I28 restricted to one request.
+fn resolves_with_its_cause(
+    found: &impl Fn(&str, &'static str, &Id) -> Result<bool, StoreFault>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    if found(
+        "SELECT 1 FROM requests r WHERE r.request_id = ?1 \
+         AND r.state IN ('needs_owner_resolution', 'resolved_as_applied', 'resolved_as_absent') \
+         AND NOT EXISTS (SELECT 1 FROM effects e \
+         WHERE e.request_id = r.request_id AND e.resolution_cause IS NOT NULL)",
+        "read resolution cause",
+        request_id,
+    )? {
+        return Err(invariant("an owner's resolution commits with its cause"));
+    }
+    Ok(())
+}
+
+/// Check (c) of [`check_commit`]: I15 restricted to one request.
+fn completes_with_its_release(
+    found: &impl Fn(&str, &'static str, &Id) -> Result<bool, StoreFault>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    if found(
+        "SELECT 1 FROM requests r WHERE r.request_id = ?1 AND r.state = 'completed' \
+         AND NOT EXISTS (SELECT 1 FROM releases x WHERE x.request_id = r.request_id) \
+         UNION ALL SELECT 1 FROM releases x JOIN requests r ON r.request_id = x.request_id \
+         WHERE x.request_id = ?1 AND r.state <> 'completed'",
+        "read releases",
+        request_id,
+    )? {
+        return Err(invariant(
+            "a release and its request's completion commit together",
         ));
     }
     Ok(())

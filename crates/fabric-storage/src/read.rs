@@ -1735,16 +1735,18 @@ impl<'a> ReadTx<'a> {
             .and_then(|(digest, content)| (content_digest(&content) == digest).then_some(content)))
     }
 
-    /// The stored digest of an evidence row, without its content, for the dedupe of D.6.2
-    /// (store version 2).
+    /// The stored digest of an evidence row, for the dedupe of D.6.2, or `None` when there is no
+    /// row or its content does not match the digest (fail closed, as [`ReadTx::evidence`]; ruling
+    /// R-19; store version 2).
     pub fn evidence_digest(&self, evidence_id: &Id) -> Result<Option<Digest>, StoreFault> {
         self.one(
             "read evidence",
-            "SELECT digest FROM observation_evidence WHERE evidence_id = ?1",
+            "SELECT digest, content FROM observation_evidence WHERE evidence_id = ?1",
             [evidence_id.as_str()],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )?
-        .map(|digest| digest_of(digest, "observation_evidence", "digest"))
+        .filter(|(digest, content)| content_digest(content) == *digest)
+        .map(|(digest, _)| digest_of(digest, "observation_evidence", "digest"))
         .transpose()
     }
 
@@ -1771,13 +1773,14 @@ impl<'a> ReadTx<'a> {
         .collect()
     }
 
-    /// A request's observations, oldest first (store version 2).
+    /// A request's observations, oldest first; rows of one time in the order they were written
+    /// (`rowid`, ruling R-18; store version 2).
     pub fn observations_of(&self, request_id: &Id) -> Result<Vec<ObservationRow>, StoreFault> {
         self.all(
             "read observations",
             &format!(
                 "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE request_id = ?1 \
-                 ORDER BY observed_at_ms, observation_id"
+                 ORDER BY observed_at_ms, rowid"
             ),
             [request_id.as_str()],
             RawObservation::from_row,
@@ -1788,7 +1791,8 @@ impl<'a> ReadTx<'a> {
     }
 
     /// A request's latest observation with purpose `observe` and outcome `found`, the one the
-    /// fence reads (B.12); reconcile rows never count (store version 2).
+    /// fence reads (B.12); reconcile rows never count. Of rows of one time, the one written last
+    /// (`rowid`, ruling R-18; store version 2).
     pub fn latest_observation(
         &self,
         request_id: &Id,
@@ -1798,7 +1802,7 @@ impl<'a> ReadTx<'a> {
             &format!(
                 "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE request_id = ?1 \
                  AND purpose = 'observe' AND outcome = 'found' \
-                 ORDER BY observed_at_ms DESC, observation_id DESC LIMIT 1"
+                 ORDER BY observed_at_ms DESC, rowid DESC LIMIT 1"
             ),
             [request_id.as_str()],
             RawObservation::from_row,
@@ -1808,7 +1812,8 @@ impl<'a> ReadTx<'a> {
     }
 
     /// The latest observation with outcome `found` of an event of the calendar, of any request
-    /// and any purpose, for the evidence dedupe of D.6.2 (store version 2).
+    /// and any purpose, for the evidence dedupe of D.6.2. Of rows of one time, the one written last
+    /// (`rowid`, ruling R-18; store version 2).
     pub fn latest_found_observation_of_event(
         &self,
         calendar: &CalendarRef,
@@ -1819,7 +1824,7 @@ impl<'a> ReadTx<'a> {
             &format!(
                 "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE account_id = ?1 \
                  AND calendar_id = ?2 AND event_id = ?3 AND outcome = 'found' \
-                 ORDER BY observed_at_ms DESC, observation_id DESC LIMIT 1"
+                 ORDER BY observed_at_ms DESC, rowid DESC LIMIT 1"
             ),
             rusqlite::params![
                 calendar.account_id.as_str(),

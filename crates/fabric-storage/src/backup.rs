@@ -263,12 +263,49 @@ mod tests {
         let key = StoreKey::from_bytes(crate::TEST_KEY);
         // With no migrations the check of the written copy fails: its ledger names a migration.
         let taken = take(store.connection(), &dir.data(), &key, 2, T0, &[]);
-        assert!(taken.is_err(), "{taken:?}");
+        assert_eq!(
+            taken,
+            Err(StoreFault::Chain {
+                seq: 1,
+                what: "a migration this build does not have"
+            })
+        );
         let left: Vec<_> = std::fs::read_dir(dir.data().join(crate::BACKUP_DIR))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "{left:?}");
         store.close().unwrap();
+    }
+
+    /// Ruling S-7 and R-26 (review F17): `remove_beside` removes the `-wal`, `-shm` and
+    /// `-journal` files beside a path, and only those; with none there it does nothing.
+    #[test]
+    fn remove_beside_removes_the_journal_files_beside_a_path() {
+        let dir = TempDir::new();
+        let path = dir.path().join("copy.db.partial");
+        let names = [
+            "copy.db.partial",
+            "copy.db.partial-wal",
+            "copy.db.partial-shm",
+            "copy.db.partial-journal",
+            "copy.db.partial-other",
+            "copy.db-wal",
+        ];
+        for name in names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        remove_beside(&path).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["copy.db-wal", "copy.db.partial", "copy.db.partial-other"]
+        );
+        remove_beside(&path).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

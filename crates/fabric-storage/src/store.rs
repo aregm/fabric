@@ -402,6 +402,7 @@ impl Store {
             run_id,
             poisoned: None,
             evidence_ids: Vec::new(),
+            held_payload_ids: Vec::new(),
         };
         let value = f(&mut write)?;
         // A fault the closure went on after may have ended the transaction: append and commit nothing.
@@ -412,9 +413,10 @@ impl Store {
             notices,
             run_id,
             evidence_ids,
+            held_payload_ids,
             ..
         } = write;
-        crate::tx::check_commit(&tx, &mutations, &evidence_ids)?;
+        crate::tx::check_commit(&tx, &mutations, &evidence_ids, &held_payload_ids)?;
         let ledger_seq = if mutations.is_empty() {
             None
         } else {

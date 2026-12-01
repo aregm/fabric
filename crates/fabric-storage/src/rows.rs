@@ -496,7 +496,9 @@ pub struct ObservedEvent {
     pub occurrence_start_ms: Option<i64>,
 }
 
-/// Prints the flags and counts; never an id, an address or a revision.
+/// Prints the flags and counts; never an id, an address or a revision. Its purpose is to hide the event's facts
+/// (ruling R-22): ids and revisions are not content, so the rows that carry them (`ObservationRow`, the
+/// mutations, `SystemAction`) derive `Debug` under G-7, as `EffectRow` does.
 impl fmt::Debug for ObservedEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObservedEvent")
