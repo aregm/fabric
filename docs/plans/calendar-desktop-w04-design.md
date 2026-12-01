@@ -20,7 +20,12 @@ part of contract schema version 2 (branch `claude/cd-broker-prover-reasons`): th
 s18 to s23 and c32 to c36; updated 2026-11-17 by the duration rule of contract schema version 2 (branch
 `claude/cd-broker-duration-rule`): the duration a card proposes and the refusal of a longer one (D40, D22, D20, 5.7,
 6.1), the approval the details carry (6.1), the session's idle boundary (5.5), with the tests c37 to c39, p09 and p10
-and the changed process tests p04, p06 and p07 (9.4).
+and the changed process tests p04, p06 and p07 (9.4); updated 2026-11-30 by step P3 of phase 2, store migration 2
+(branch `claude/cd-p3-store-migration-2`): store schema version 2, whose tables, mutations and guards section A of
+`docs/plans/calendar-desktop-phase2-design.md` describes; the other writers of D3, 3.4 step 10 (the invariants by
+version), 3.5, 3.6 (the backup without held payloads, and the rules R1 to R11 of ADR-115's amendment), the operation
+types of section 4, 5.3 step 3 (a repeated `pause_agent`), the list of 10.2 and the risk R22 (11.1), with the tests
+s24 to s37 and the changed tests of s08, s09, s16, s27, s28 and s30 (9.1, 9.2) and c40 (9.3).
 
 Abbreviations (paths relative to the repository root):
 
@@ -309,7 +314,9 @@ meaning; 78 configuration; 75 halt after a failed write (5.2).
    `committed_at_ms` non-decreasing, head equal to `meta.ledger_head_*`. Any failure -> `Integrity` naming the first
    failing check.
 9. `user_version` < `SCHEMA_VERSION`: backup (3.6), then migrate.
-10. Invariant queries, written for `SCHEMA_VERSION` and therefore run after any migration; each must return no row:
+10. The invariants chosen by the store's version, run after any migration. Read `user_version`; a failed read is
+    `Integrity` with the check `user_version`. Then run the open invariants that apply at that version: 7 at version
+    1 and 26 at version 2 (phase 2 design A.4.7; rule R5 of 3.6). Each must return no row. The seven of version 1:
     a request state not among the 23 or `terminal` disagreeing with it; `pending_approval` without a card; more than
     one live session per agent; a session grant whose session is unknown; an `issued` authorization of a run earlier
     than the newest run; a relied grant id that names no grant of the request's agent; the active profile not
@@ -340,6 +347,8 @@ a newer Fabric Calendar (schema 2); this build reads schema 1. Nothing was chang
 and an agent call answered `internal`. The `Io` message never tells the owner to move the store aside.
 
 ### 3.5 Schema version 1 (`crates/fabric-storage/migrations/0001_initial.sql`)
+
+Schema version 2 is described in section A of the phase 2 design and frozen in `tests/fixtures/schema-v2.sql`.
 
 Timestamps are integer UTC ms. `record`, `action`, `scope`, `card`, `approval`, `report`, `fence`, `grant_ids`,
 `relied_grant_ids` columns hold canonical JSON (`fabric_desktop_contracts::canonical`) of the named contract or row
@@ -526,12 +535,12 @@ What `apply` guards (each mutation runs in a savepoint, so a refused guard leave
   `check: "backup"`, or `Io` for a passing I/O code) and the store file unchanged. Since store version 2 the rows of
   `held_result_payloads` are deleted in the copy before it is verified, when the copy has that table (A.7).
 - No reverse migration; downgrade = restore the backup by hand (PLAN 11 para 8). Backups contain no token.
+- The rules R1 to R11 in the next bullet are those of ADR-115's amendment, copied word for word. They are not the
+  risks of section 11 of this design, which use the same letter. "A.7" above is section A.7 of the phase 2 design.
 - **Migrations without version-aware replay (amendment, 2026-11-17, accepted by the owner 2026-11-22).** Replay applies
   this build's apply code to every ledger row, and runs each migration's SQL at its `SchemaMigrated` row, so a row
   committed before migration N is applied while the replay database's `user_version` is below N. Until replay chooses
   its apply and decode rules by version, every migration and every change to replay code keeps these rules.
-  (The rules below are R1 to R11 of ADR-115's amendment, copied word for word. They are not the risks of section 11
-  of this design, which use the same letter. "A.7" above is section A.7 of the phase 2 design.)
 
   - **R1 Only add.** A migration only creates tables, adds nullable or constant-defaulted columns
     (`ALTER TABLE ... ADD COLUMN`), and creates indexes and triggers on its own tables. It never drops, renames or
@@ -1367,8 +1376,8 @@ Each name states what the test proves.
 | s15 | `crash.rs` | `a_committed_write_survives_sigkill` | 7.1, `synchronous = FULL` |
 | s15 | `crash.rs` | `a_store_left_without_tables_is_created_on_the_next_open` | 3.4 step 7, both setups of 7.2 |
 | s16 | `fitness.rs` | `only_apply_writes_projection_tables` | D3: a source scan of `crates/fabric-storage/src` |
-| — | `fitness.rs` | `the_scan_finds_projection_writes_and_ignores_comments` | the scan itself |
-| s16 | `fitness.rs` | `only_the_store_calls_the_purge_and_the_backup_write_the_tables_outside_the_ledger` | D3 since store version 2: `held_result_payloads` and `observation_evidence` are written only by `WriteTx::put_held_payload`, `WriteTx::put_evidence`, the purge in `apply.rs` and the backup copy |
+| — | `fitness.rs` | `the_scan_finds_projection_writes_and_ignores_comments` | the scan itself; also each verb of the second scan, and the cut of a test module that keeps the code after it |
+| s16 | `fitness.rs` | `only_the_store_calls_the_purge_and_the_backup_write_the_tables_outside_the_ledger` | D3 since store version 2: `held_result_payloads` and `observation_evidence` are written only by `WriteTx::put_held_payload`, `WriteTx::put_evidence`, the purge in `apply.rs` and the backup copy; the scan compares what each file of `src` writes (verb and table, outside its test modules, `src/testing.rs` skipped) with that exact list, so a missing write fails as an extra one does |
 | s17 | `secrecy.rs` | `failures_print_no_key_and_no_content` | D37: a wrong key (macOS), an injected trigger, a JSON column corrupted to hold a marker (as a JSON string, which serde would quote), a failed backup; no Display, Debug or owner message holds the key's hex or the marker |
 | M1 | `keychain.rs` (macOS, ignored) | `keychain_key_round_trip` | 3.2: the key goes into the Keychain and comes back unchanged |
 | s18 | `src/ledger.rs` (unit) | `old_payloads_decode_and_encode_to_the_same_bytes` | 3.6: a payload of every `Mutation` variant as the store wrote it before `undecided_cause` existed decodes and encodes to the same bytes; a move with the member does too, and the reader finds it |
@@ -1385,11 +1394,16 @@ Each name states what the test proves.
 | s26 | `src/read.rs` (unit) | `effect_columns_stay_version_1` | R3 of 3.6: `EFFECT_COLUMNS` keeps the ten columns of version 1 |
 | s27 | `migration.rs` | `a_held_payload_is_gone_after_its_purge` | after `HeldResultPurged` the payload row is gone and the reader answers None; the backup before a migration to a test-only version 3 holds no payload row |
 | s27 | `src/apply.rs` (unit) | `the_close_after_a_purge_empties_the_wal` | after a purge, `Store::close` checkpoints, so the `-wal` file is gone or empty while a second connection stays open |
+| s27 | `src/apply.rs` (unit) | `a_busy_checkpoint_answers_false_and_keeps_the_flag` | while another connection reads, `Store::checkpoint` answers false and the purge flag stays set; `Store::close` still succeeds; after the reader ends, a reopened store checkpoints |
+| s27 | `migration.rs` | `a_purged_payload_leaves_no_bytes_in_the_store_file` | after a purge and `Store::close` no payload row is left; off macOS no byte of the payload's marker is in `broker.db` or a file beside it; on macOS the search runs through the keyed connection only when the build has `sqlite_dbpage`, which this SQLCipher build lacks, so there it checks the rows alone (the gap is stated in the test) |
 | s28 | `migration.rs` | `a_partial_backup_is_removed_at_the_next_migrating_open` | a `.partial` copy left in `backups/`, and the files beside it, are gone after the next open that migrates |
-| s28 | `src/backup.rs` (unit) | `a_failed_backup_leaves_no_file` | a backup that fails its check leaves no partial copy and no file beside it |
+| s28 | `src/backup.rs` (unit) | `a_failed_backup_leaves_no_file` | a backup that fails its check leaves no partial copy and no file beside it, and names its error (`StoreFault::Chain`) |
+| s28 | `src/backup.rs` (unit) | `remove_beside_removes_the_journal_files_beside_a_path` | `remove_beside` removes exactly the `-wal`, `-shm` and `-journal` files of its path; a second call is a no-op |
 | s29 | `src/apply.rs` (unit) | `a_stored_read_commits_and_a_stale_one_is_refused` | `ReadFinished` held, `HeldResultStored`, `put_held_payload` and `RequestMoved` in that order commit; `HeldResultStored` after a stale `ReadFinished` is refused |
 | s30 | `src/apply.rs` (unit) | `the_commit_check_refuses_a_held_result_without_its_payload` | a `HeldResultStored` without `put_held_payload` commits nothing, also when the write goes on after a refused put; the reader fails closed on a changed payload |
 | s30 | `src/apply.rs` (unit) | `the_commit_check_refuses_evidence_that_is_missing_or_not_named` | an `ObservationRecorded` that names missing evidence commits nothing, and evidence commits only with a change that names it |
+| s30 | `src/apply.rs` (unit) | `evidence_of_exactly_the_bound_is_put` | evidence of exactly `MAX_EVIDENCE_BYTES`, named by its observation, commits and reads back with its digest |
+| s30 | `src/apply.rs` (unit) | `a_second_put_of_one_id_commits_nothing` | a second `put_evidence` or `put_held_payload` of one id fails and the whole write commits nothing |
 | s31 | `invariants.rs` | `the_test_world_passes_every_invariant` and one `i<n>_..._fails_the_open` test per invariant it reaches (I1, I5 to I21, I24 to I28) | R5 of 3.6: a store that breaks an open invariant at a version it applies to fails the next open |
 | s31 | `src/store.rs` (unit) | `twenty_six_invariants_apply_at_version_2_and_seven_at_version_1`, `the_lists_of_i27_are_every_stored_value` | R5 of 3.6: seven invariants apply at version 1 and 26 at version 2; each list of I27 is every value of its stored enum |
 | s32 | `src/ledger.rs` (unit) | `new_payloads_decode_and_encode_to_the_same_bytes` | R6 of 3.6: a payload of every `Mutation` variant migration 2 adds, with every optional member null at least once, decodes and encodes to the same bytes; a new variant does not compile until it has a payload |
@@ -1398,6 +1412,10 @@ Each name states what the test proves.
 | s34 | `src/mutation.rs` (unit) | `every_session_end_reason_has_its_stored_text`, `every_void_reason_has_its_stored_text` | R6 of 3.6: each value keeps its stored text, `agent_removed` included |
 | s35 | `src/apply.rs` (unit) | the other tests that migration 2 added to the file | the guards of the new `Mutation` variants (enrollments and their grants, releases, held results and their purge, read attempts, effect events, resolution causes, observations) and the gated branches of existing variants commit what they allow and refuse the rest with their texts; a change of version 2 is refused on a version 1 store |
 | s36 | `src/read.rs` (unit) | `schema_at_least_reads_the_store_s_version`, `agent_views_hold_every_agent_in_the_order_it_was_added` | the gate reads the version of the store it is on; the agent views hold every agent, enrolled or seeded and a removed one included, in the order it was added |
+| s36 | `src/apply.rs` (unit) | `observations_of_one_time_are_read_in_the_order_written` | the three observation readers break a tie of equal `observed_at_ms` by the order written, live, after replay and after a reopen |
+| s36 | `src/apply.rs` (unit) | `a_mismatched_evidence_row_has_no_digest` | `evidence_digest` answers None for evidence whose content no longer matches its digest, as `evidence` does |
+| s36 | `src/apply.rs` (unit) | `the_releases_of_a_subject_are_newest_first_up_to_the_limit`, `a_held_result_is_purged_once_with_its_content` | `releases_of_subject` lists newest first by `released_at_ms`, and of equal times the one written last first, up to its limit; the unpurged held results of an account and of an agent hold the stored result until its purge |
+| s37 | `src/apply.rs` (unit) | `a_removal_commits_with_the_ends_of_the_agents_grants_and_session`, `an_enrolled_agents_row_commits_with_its_approval`, `a_release_and_its_requests_completion_commit_together`, `an_owners_resolution_commits_with_its_cause`, `a_purged_result_keeps_no_payload` | the commit check refuses what the open would refuse (I10 and I11, I8, I15, I28, I18 at store version 2): each such write is refused, the ledger head does not move and the store opens again; the order of phase 2 design A.4.8 still commits |
 
 ### 9.3 Core acceptance (`crates/fabric-broker-core/tests/`; in-process, test key)
 
@@ -1588,19 +1606,24 @@ connection to the store, except the tests' second connection for fault injection
   and `OpenError::Unavailable(Unavailable)`, whose `store_reason()`, `retry_may_help()` and `message()` drive 3.4's
   table.
 - Writing: `Store::write(OpMeta, |tx: &mut WriteTx| ...)` returns `Committed { value, ledger_seq, notices }` or
-  `TxError::{Refused, Fault}`; inside, `WriteTx::apply(Mutation)`, `notify(Change)`, `audit(AuditEntry)`, `read()`.
+  `TxError::{Refused, Fault}`; inside, `WriteTx::apply(Mutation)`, `notify(Change)`, `audit(AuditEntry)`, `read()`,
+  and since store version 2 `WriteTx::put_held_payload` and `WriteTx::put_evidence`, which write the two tables
+  outside the ledger in the same transaction.
   `Store::write_audit` writes audit rows only. `OpMeta` carries the operation type, the actor, the idempotency key,
   causation, correlation and `now_ms` (section 4).
 - Reading: `Store::read(|r: &ReadTx| ...)`, one consistent view: meta, counters, runs, profiles, preferences,
   recipient sets, accounts, agents, sessions, requests (by id, by call, open, due, counts), grants, proofs,
   authorizations, effects (`open_effects` with each effect's target event, `OpenEffect`), attempts, commands,
   `next_due_ms`.
-- Checking: `Store::verify_chain`, `Store::verify_replay`.
+- Checking: `Store::verify_chain`, `Store::verify_replay`. `Store::checkpoint` runs `wal_checkpoint(TRUNCATE)` and
+  answers false when it was busy.
 - Records: `rows` (`AgentRow`, `SessionRow`, `RequestRow`, `RequestRecord`, `Reproofs`, `ProofRecord`, `ProverKind`,
   `Fence`, `AuthorizationRecord`, `EffectRow`, `OpenEffect`, `AttemptRow`, `CommandRow`, `Meta`, `Counters`) and
   `mutation` (`Mutation`, `Counter`, `SessionEndReason`, `VoidReason`; serialized with tag `op`, payload version 1).
-- Constants: `DATABASE_FILE`, `LOCK_FILE`, `BACKUP_DIR`, `PROVER_DIR`, `SCHEMA_VERSION`, `MIGRATIONS`; `time`:
-  `format_timestamp`, `MAX_TIMESTAMP_MS`; `ledger::operation_id`.
+- Constants: `DATABASE_FILE`, `LOCK_FILE`, `BACKUP_DIR`, `PROVER_DIR`, `SCHEMA_VERSION`, `MIGRATIONS`,
+  `MAX_EVIDENCE_BYTES`; `time`: `format_timestamp`, `MAX_TIMESTAMP_MS`; `ledger::operation_id`.
+- Version 2: the new rows and readers are in section 0.5.2 of the phase 2 design, the new mutations in its A.4.3,
+  and the store calls outside `apply` with the commit check in its A.4.4.
 
 ### 10.3 Ports (`crates/fabric-broker-core/src/ports.rs`)
 

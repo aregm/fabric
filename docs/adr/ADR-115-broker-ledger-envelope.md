@@ -68,6 +68,10 @@ Every other transaction carries none. A clash on the unique key is therefore a f
 
 The operation types are fixed: `store.created`, `schema.migrated`, `broker.started`, `broker.quit`, `broker.seed`, `owner.decide_request`, `owner.pause_agent`, `owner.revoke_grant`, `owner.save_profile`, `owner.save_preferences`, `owner.save_group`, `owner.disconnect_google`, `owner.refused`, `agent.connect`, `agent.disconnect`, `agent.call`, `timer.session_idle`, `request.advance`, `request.proof`, `request.authorize`, `request.dispatch`, `request.attempt`. A new store writes one `schema.migrated` row that also carries the store's creation; no separate `store.created` row is written today, but the type stays in the list.
 
+Amendment (2026-11-30, approved by the owner with the merge of the pull request of migration 2). Migration 1 writes one
+`schema.migrated` row, which also carries the store's creation. Each later migration runs in its own transaction and
+writes one more. So a store created at schema version 2 starts with two `schema.migrated` rows.
+
 Amendment (2026-11-17, accepted by the owner 2026-11-22). Store schema version 2 adds `owner.add_agent`,
 `owner.approve_agent`, `owner.remove_agent`, `owner.select_calendars`, `owner.resolve_outcome`, `agent.prove_key`,
 `request.read`, `request.release`, `request.reconcile`, `system.proof`, `provider.observation` and `timer.result_purge`
