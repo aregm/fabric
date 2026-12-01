@@ -319,12 +319,12 @@ Each shape is defined once; the other sections point to it.
 
 ### 0.4 Enum values that are stored or sent
 
-#### 0.4.1 `SessionEndReason` (ST `mutation.rs:258`), stored text
+#### 0.4.1 `SessionEndReason` (ST `mutation.rs`), stored text
 
 `disconnected`, `replaced`, `idle_timeout`, `app_quit`, `broker_restart`, **`agent_removed` (new)**.
 `grant_end_reason(AgentRemoved) = GrantEndReason::AgentRemoved` (P4).
 
-#### 0.4.2 `VoidReason` (ST `mutation.rs:290`), stored text
+#### 0.4.2 `VoidReason` (ST `mutation.rs`), stored text
 
 `expired`, `broker_restart`, `fence_changed`, `grant_invalid`, `agent_paused`, **`agent_removed` (new)**.
 
@@ -337,7 +337,7 @@ No value is added by phase 2 except the request P2-4: **`result_expired` (propos
 
 | Cause (stored text) | When | Contract `UndecidedReason` shown |
 |---|---|---|
-| `observation_failed` | an observe failed and the CO6 table says `undecided` (D.6.3) | `provider_unreachable` after P2-7; `failed` until then |
+| `observation_failed` | an observe failed and the CO6 table says `undecided` (D.6.3) | `provider_unreachable` (P2-7 is merged) |
 | `observation_too_large` | an observe answer past `MAX_BEFORE_VIEW_BYTES` or `MAX_EVIDENCE_BYTES` in `proving_fresh_permit` (D.6.2; ruled 2026-11-18 by the lead) | `failed`, never `provider_unreachable` |
 | `result_not_held` | the release commit finds no held result or no event (purged or mismatched since the proof) | `failed` |
 | `result_too_large` | the answer with the result would pass `MAX_FRAME_BYTES` | `failed` |
@@ -553,14 +553,40 @@ the placeholder, the row with `subject` null, and the known subjects from it), `
 they ship in step P3. The core applies DD12's state test and D.6.3's five-minute test with `ReadTx::request` on that
 id.
 
-`effect_evidence(&Id) -> Option<Id>` names the evidence row of a V23 attempt (`effects.evidence_id_after`, B.14);
+As built in step P3. `release_of(&Id)` and `held_result_of(&Id)` take a request id: the releasing request and the
+read request (each column is unique). `releases_of_subject` returns `Vec<ReleaseRow>`, newest first (by
+`released_at_ms`, then insertion). `unpurged_held_results_of_account`, `unpurged_held_results_of_agent` and
+`due_purges` return `Vec<HeldResultRow>`: the first two in the order stored (`stored_at_ms`, then id), `due_purges`
+earliest due first (`purge_due_at_ms`, then id). `created_events` is in the order of the reserved event id
+(`provider_event_id`). Two more readers serve the evidence dedupe of D.6.2 (rulings S-6):
+`latest_found_observation_of_event(&CalendarRef, event_id: &str) -> Option<ObservationRow>`, the latest row with
+outcome `found` of that account, calendar and event, of any request and any purpose (by `observed_at_ms`, then
+insertion), with the index `observations_event` of A.4.1; and `evidence_digest(&Id) -> Option<Digest>`, the
+stored digest of an evidence row. It reads the content and returns the digest only when the content matches it,
+as `evidence` and `held_payload` do; a mismatched row reads as absent (rulings R-19).
+`observations_of` lists a request's rows oldest first by `observed_at_ms`, and `latest_observation` and
+`latest_found_observation_of_event` take the latest. All three break a tie of equal `observed_at_ms` by insertion
+(`rowid`), not by the random observation id: the row written last is the latest (rulings R-18).
+The four enrollment readers (`enrollment`,
+`enrollment_by_key`, `agent_views`, `agent_view`) have no gate: they need store version 2 and fault on a version 1
+store. A released build never opens a store below its own version, because `Store::open` migrates first; only
+tests open with a shorter migration list (rulings R-10). The store's `ObservedEvent` has the members of CORE
+`ports.rs` `ObservedEvent` (the line numbers in the block above are older), and its `Debug` is written by hand:
+it prints no attendee address, event id or revision (rulings G-8).
+Ids and revisions are not content; the rows that carry them (`ObservationRow`, the mutations, `SystemAction`)
+derive `Debug` under G-7, as `EffectRow` does on main (rulings R-22).
+
+`effect_evidence(&Id) -> Option<Id>` takes the effect id, as `effect_event` does (rulings S-5), and names the
+evidence row of a V23 attempt (`effects.evidence_id_after`, B.14);
 `get_request_details` reads it with `evidence` to build `private.after` (P2-32); for a create found under its
 reserved id with other content it reads the latest `reconcile` row of `observations_of` instead (B.14). It ships
 in step P3.
 
 `resolution_cause(&Id) -> Option<ResolutionCause>` reads `effects.resolution_cause` of a request's effect;
-`get_request_details` maps it to `owner_resolution_reason` (P2-31; D.7.6). The reader is used by no guard; only
-`ResolutionCauseRecorded`'s own guard reads the column, which is in the same migration (R3). It ships in step P3.
+`get_request_details` maps it to `owner_resolution_reason` (P2-31; D.7.6). The guard of
+`ResolutionCauseRecorded` uses this reader to find the column still null. The guard is gated at store version 2 (it
+checks the version first), so the reader is never reached from a version 1 row (R3; rulings R-8). The reader
+itself has no gate, as the enrollment readers have none (rulings R-10). It ships in step P3.
 `ResolutionCause` also has `pub const ALL: [ResolutionCause; 7]`, its values in the order of 0.4, for the
 exhaustive test of D.7.6.
 
@@ -686,7 +712,7 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `ZONE_SLACK_MS` | 50_400_000 (14 h, the widest UTC offset); an all-day span is widened by it each way for the overlap check of a read only, never stored or released | CORE | the lead's ruling of 2026-11-18 (DD17; B.3.4 step 2.1); exact bounds wait for a zone database, CD-W09's (I.5 D-18) |
 | `AGENT_WRITE_TIMEOUT_MS` | 5_000, the write timeout of a connection's writer thread | BR `listener.rs` | C.9.6 |
 | `ACCEPT_RETRY_MS` | 100, the accept thread's sleep after an accept error | BR `listener.rs` | C.9.2 |
-| `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14) | CORE | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
+| `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14) | ST `lib.rs`; the core re-exports it in a later step (rulings S-2) | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
 | `MAX_BEFORE_VIEW_BYTES` | 393_216 (384 KiB), the before-view in canonical form, and on its own the after-view of V23 (P2-32). Two views take at most 786_432 bytes, which leaves 262_144 of `MAX_FRAME_BYTES` for the rest of one `get_request_details` answer, the headroom `MAX_READ_RESULT_BYTES` leaves. The frame test of D.6.2 holds both views at this bound; if it fails, the bound is lowered in that step and the value found is written here, in A.7, A.9 ST3, OD5 (b), OD26 and W5-13 | CORE | the lead's rulings of 2026-11-18 (the second lowered it from 524_288); owner OD26 |
 | `MAX_DETAIL_SYSTEM_PROOFS` | 50; `get_request_details` sends the newest 50 system proofs of a request (`system_proofs_of`). The schema allows 200; the broker sends fewer so that the largest answer fits one frame. The frame test of D.6.2 holds 50 at their largest; if it fails, the bound is lowered in that step and the value found is written here. The view reads one entry more than the limit to learn whether older ones exist, sends the newest 50 and sets `more_system_proofs` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24) |
 | `MAX_DETAIL_RELEASES` | 50; `get_request_details` sends the newest 50 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 50 at their largest, each with 50 grant ids; if it fails, the bound is lowered in that step and the value found is written here. The view reads one entry more than the limit to learn whether older ones exist, sends the newest 50 and sets `more_releases` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24) |
@@ -710,6 +736,9 @@ rehearsal, and an answer to each store request (ST1 to ST11, LR-S1 to LR-S4). It
 to the W04 design before the owner approves it (P2, P13).
 
 Names follow section 0. Where this section adds or corrects a name, A.12 lists it.
+"Rulings X-n" (for example rulings R-8), here and in sections 0, D and E, cites a ruling the lead made on
+2026-11-30 for the build of step P3. Where such a ruling departs from the first text, the text now follows it.
+"Rulings X-n" refers to section I.14, which records every such ruling under its label.
 Code is cited at main `2d41210`. Short names: ST `crates/fabric-storage/src/`, CORE
 `crates/fabric-broker-core/src/`, CC `crates/fabric-desktop-contracts/src/`, W04, PW, ADR-115, PLAN, W05, W06,
 DRAFT (the contract draft at `29cdfdf`), REV-store (the store review in `w05/review.json`), J-store (the
@@ -773,7 +802,7 @@ copied word for word into both.
 >   removed (G7); `EffectReserved` refuses a tool that changes no calendar (G9). A reader that no guard uses may read
 >   a later table behind the same gate (G6: `live_grants`, `grants_of_agent`). Migration 3 names none.
 > - **R3 Readers of guards.** No reader used by a guard during replay names a column of a later migration.
->   `EFFECT_COLUMNS` (`crates/fabric-storage/src/read.rs:212`), read by the guard of `DispatchIntent`, keeps the
+>   `EFFECT_COLUMNS` (`crates/fabric-storage/src/read.rs`), read by the guard of `DispatchIntent`, keeps the
 >   ten columns of version 1; later columns of `effects` are read by queries of their own.
 > - **R4 Constraints of new tables.** A new table carries no CHECK that lists values or fixes a text format; apply
 >   guards and one open invariant check those. Structural CHECKs (paired NULL columns, `revision >= 1`, `number >=
@@ -1035,6 +1064,7 @@ CREATE TABLE observations (
   evidence_id TEXT,                          -- names observation_evidence; no foreign key (R4)
   observed_at_ms INTEGER NOT NULL) STRICT;
 CREATE INDEX observations_request ON observations(request_id, observed_at_ms);
+CREATE INDEX observations_event ON observations(account_id, calendar_id, event_id, observed_at_ms);
 
 -- Not projection (NOT_PROJECTION). The event as the provider returned it and its before-image.
 CREATE TABLE observation_evidence (
@@ -1059,6 +1089,8 @@ Notes for the builder:
 - `held_result_payloads` references `held_results`, so the payload is written after `HeldResultStored` in the same
   transaction. `observations.evidence_id` and `effects.evidence_id_after` have no foreign key (R4, AD7).
 - No table of this migration is seeded.
+- `observations_event` serves `latest_found_observation_of_event`, the reader of the evidence dedupe of D.6.2
+  (rulings S-6).
 
 #### A.4.2 The tables, what writes them and what answers which request
 
@@ -1071,9 +1103,9 @@ Notes for the builder:
 | `releases` | yes | `ResultReleased` | `release_of`, `releases_of_subject` | LR-C4, LR-C5, ST4, CO13 |
 | `read_attempts` | yes | `ReadIntent`, `ReadFinished` | `read_attempts` | CO5, PO3 |
 | `system_proofs` | yes | `SystemProofRecorded` | `system_proofs_of` | CO9, PO8 |
-| `observations` | yes | `ObservationRecorded` | `observations_of`, `latest_observation` | ST3, PO2, PO4, CO6, CO8 |
-| `observation_evidence` | no | `WriteTx::put_evidence` | `evidence` | ST3 |
-| `effects` (5 columns) | yes | `EffectEventRecorded`, `ResolutionCauseRecorded` | `effect_event`, `effect_evidence` and `resolution_cause` only, never `EFFECT_COLUMNS` (R3) | ST5, P4, V23, P2-31 |
+| `observations` | yes | `ObservationRecorded` | `observations_of`, `latest_observation`, `latest_found_observation_of_event` | ST3, PO2, PO4, CO6, CO8 |
+| `observation_evidence` | no | `WriteTx::put_evidence` | `evidence`, `evidence_digest` | ST3 |
+| `effects` (5 columns) | yes | `EffectEventRecorded`, `ResolutionCauseRecorded` | `effect_event`, `effect_evidence` and `resolution_cause`; also the guard of `ResultReleased` (`notification`, its own query) and the guard of `ResolutionCauseRecorded` (through `resolution_cause`); never `EFFECT_COLUMNS` (R3) | ST5, P4, V23, P2-31 |
 
 New values in existing TEXT columns, no migration needed (none of these columns has a CHECK on values,
 `0001_initial.sql`): `sessions.end_reason` `agent_removed`; `authorizations.void_reason` `agent_removed`;
@@ -1087,16 +1119,16 @@ free now and frozen from the merge (R6). A refused guard is `StoreFault::Invaria
 
 | Variant | Members | Writes | Guards |
 |---|---|---|---|
-| `EnrollmentPut` | `enrollment: EnrollmentRow` | `enrollments` | Columns equal the row (`state`, `public_key`, `revision`, `added_at_ms`). A new row: state `pending`, revision 1, no key, `key_proven_at_ms`, `approved_at_ms`, `removed_at_ms` all null, and no `agents` row has its id. An existing row: revision rises by exactly 1; `enrollment_id`, `registered_name`, `client`, `destination`, `added_at_ms` never change. The store does not check `destination` against `client`: that table is the core's (CD3), and replay must not depend on it. A unit test: an `EnrollmentPut` that changes `client` is refused. Moves: `pending -> pending` (the key may change; `key_proven_at_ms` is set exactly when the key is set or changed), `pending -> approved` (key present and equal to the previous row's, `approved_at_ms` set, an `agents` row of that id exists), `pending -> removed` and `approved -> removed` (key unchanged, `removed_at_ms` set). Nothing leaves `removed`. A query refuses a key another enrollment holds, with `StoreFault::Invariant`; a removed enrollment keeps its key, so a removed agent's key is never accepted again; a key replaced while pending is free. The unique index stays as the second line |
+| `EnrollmentPut` | `enrollment: EnrollmentRow` | `enrollments` | Columns equal the row (`state`, `public_key`, `revision`, `added_at_ms`). A new row: state `pending`, revision 1, no key, `key_proven_at_ms`, `approved_at_ms`, `removed_at_ms` all null, and no `agents` row has its id. An existing row: revision rises by exactly 1; `enrollment_id`, `registered_name`, `client`, `destination`, `added_at_ms` never change. The store does not check `destination` against `client`: that table is the core's (CD3), and replay must not depend on it. A unit test: an `EnrollmentPut` that changes `client` is refused. Moves: `pending -> pending` (the key may change; `key_proven_at_ms` is set exactly when the key is set or changed), `pending -> approved` (key present and equal to the previous row's, `approved_at_ms` set, an `agents` row of that id exists), `pending -> removed` and `approved -> removed` (key unchanged, `removed_at_ms` set). Nothing leaves `removed`. A query refuses a key another enrollment holds, with `StoreFault::Invariant`; a removed enrollment keeps its key, so a removed agent's key is never accepted again; a key replaced while pending is free. The unique index stays as the second line. As built (rulings Q-1, R-1 to R-3): `approved_at_ms` is set exactly in the move from `pending` to `approved`, and every other move keeps the previous row's value; any other change is refused with "an approval time is set exactly at the approval", because a pending or removed row with an approval time and no `agents` row would commit and then fail I9 at the next open. A key is replaced, never taken away: a move that changes a set key to null is refused with "a key is replaced, never taken away". A new key needs its proof time; the store does not compare that time with the old one, which is the core's value. `removed_at_ms` is set exactly in a move to `removed`, and `key_proven_at_ms` changes only in a move from `pending` to `pending` that sets or changes the key. The commit check holds I10 and I11 at the commit (A.4.4, rulings R-16) |
 | `EnrollmentGrantInserted` | `grant: Grant` | `enrollment_grants` | Revision 1, not ended; origin `Enrollment { enrollment_id }` with `enrollment_id == grant.agent_id`; tools exactly `[fabric_calendar_list]`; `scope.calendars` empty and `window`, `fields`, `recipients`, `send_updates` null; term `until_revoked`; purpose `""`; the agent has an `agents` row and either an `approved` enrollment or none (a seeded agent, V13); no earlier row for the agent, tested by a query that refuses with `StoreFault::Invariant` (the unique index stays as the second line); no `grants` row has the same `grant_id` (AD9) |
-| `ResultReleased` | `release: ReleaseRow` | `releases` | The releasing request exists, belongs to `agent_id`, is in `proving_fresh_permit` and has no release yet. The subject exists and belongs to the same agent. The agent's enrollment row, when it has one, is `approved`. `proof_id` names the newest `proof_reports` row of the releasing request (the `ProofRecorded` before it in this transaction, B.4.1 step 1; proof ids alone repeat, `0001_initial.sql:91`), and that row has purpose `fresh_permit`, outcome `permit`, prover `isabelle`; `grant_ids` equals its `authorizing_grants`; its fence `pause_epoch` and `revocation_epoch` equal `counters` now (AD8). `grant_ids` are grants of the agent (`grants_of`, G2). `grant_ids` is empty exactly when `kind` is `effect`. The kind fits the tools: `calendars` exactly when the releasing tool is `fabric_calendar_list`, and then `subject_request_id = request_id`; otherwise the releasing tool is `fabric_request_result` and `json_extract(action, '$.arguments.request_id')` of the releasing request equals `subject_request_id`; `availability` and `events` need the subject's tool `fabric_calendar_availability` and `fabric_calendar_read` and a held result of that kind; `effect` needs a subject whose tool is one of the five change tools, in `applied` or `reconciled`, with an `effects` row whose `notification` is set. `held_result_id` is set exactly for `availability` and `events` and names an unpurged held result of the subject. `result_digest` is set exactly for `calendars` and `effect` |
-| `HeldResultStored` | `held: HeldResultRow` | `held_results` | The request is a `fabric_calendar_availability` or `fabric_calendar_read` of `agent_id`, in `dispatching`; its last `read_attempts` row is finished with outcome `held` (the `ReadFinished` before it in this transaction, A.4.8); the authorization that row names is consumed and its fence epochs equal `counters` now (AD8); no held result for the request yet; not purged; `kind` matches the tool; `purge_due_at_ms > stored_at_ms` (the core sets it from `HELD_RESULT_LIFETIME_MS`, R8). The commit check of A.4.4 requires its payload row |
-| `HeldResultPurged` | `held_result_id: Id, at_ms: i64, cause: PurgeCause` | `held_results`; deletes the `held_result_payloads` row (AD5) | The row exists and is not purged. Sets `purged_at_ms` and `purge_cause`, then `DELETE FROM held_result_payloads WHERE held_result_id = ?` (no row is not an error: replay and a backup copy have none) |
+| `ResultReleased` | `release: ReleaseRow` | `releases` | The releasing request exists, belongs to `agent_id`, is in `proving_fresh_permit` and has no release yet. The subject exists and belongs to the same agent. The agent's enrollment row, when it has one, is `approved`. `proof_id` names the newest `proof_reports` row of the releasing request (the `ProofRecorded` before it in this transaction, B.4.1 step 1; proof ids alone repeat, `0001_initial.sql:91`), and that row has purpose `fresh_permit`, outcome `permit`, prover `isabelle`; `grant_ids` equals its `authorizing_grants`; its fence `pause_epoch` and `revocation_epoch` equal `counters` now (AD8). `grant_ids` are grants of the agent (`grants_of`, G2). `grant_ids` is empty exactly when `kind` is `effect`. The kind fits the tools: `calendars` exactly when the releasing tool is `fabric_calendar_list`, and then `subject_request_id = request_id`; otherwise the releasing tool is `fabric_request_result` and `json_extract(action, '$.arguments.request_id')` of the releasing request equals `subject_request_id`; `availability` and `events` need the subject's tool `fabric_calendar_availability` and `fabric_calendar_read` and a held result of that kind; `effect` needs a subject whose tool is one of the five change tools, in `applied` or `reconciled`, with an `effects` row whose `notification` is set. `held_result_id` is set exactly for `availability` and `events` and names an unpurged held result of the subject. `result_digest` is set exactly for `calendars` and `effect`. The commit check holds I15 at the commit (A.4.4, rulings R-16) |
+| `HeldResultStored` | `held: HeldResultRow` | `held_results` | The request is a `fabric_calendar_availability` or `fabric_calendar_read` of `agent_id`, in `dispatching`; its last `read_attempts` row is finished with outcome `held` (the `ReadFinished` before it in this transaction, A.4.8); the authorization that row names is consumed and its fence epochs equal `counters` now (AD8); no held result for the request yet; not purged; `kind` matches the tool; `purge_due_at_ms > stored_at_ms` (the core sets it from `HELD_RESULT_LIFETIME_MS`, R8). The commit check of A.4.4 requires its payload row and holds I18 (rulings R-16) |
+| `HeldResultPurged` | `held_result_id: Id, at_ms: i64, cause: PurgeCause` | `held_results`; deletes the `held_result_payloads` row (AD5) | The row exists and is not purged. Sets `purged_at_ms` and `purge_cause`, then `DELETE FROM held_result_payloads WHERE held_result_id = ?` (no row is not an error: replay and a backup copy have none). The commit check holds I18 at the commit (A.4.4, rulings R-16) |
 | `ReadIntent` | `attempt: ReadAttemptRow` | `read_attempts` | The request is an availability or read request in `queued`. The authorization is the request's, `consumed` (the `AuthorizationConsumed` before it in this transaction), and named by no `attempts` or `read_attempts` row. `number` is one more than the request's last attempt, and that attempt is finished |
 | `ReadFinished` | `request_id: Id, number: u32, finished_at_ms: i64, outcome: ReadOutcome` | `read_attempts` | The attempt exists and is unfinished; `finished_at_ms >= started_at_ms`. `finished_at_ms` is the commit's time on the core clock (`cx.now_ms`), as `AttemptFinished` takes it (CORE `service/pipeline.rs:924-929`), never `ReadDone.finished_at_ms` |
-| `EffectEventRecorded` | `effect_id: Id, event: Option<EventRef>, notification: Notification, evidence_id: Option<Id>, at_ms: i64` | `effects.event_id_after`, `revision_after`, `notification`, `evidence_id_after` | The effect exists; its request is in `dispatching` (an attempt's answer) or `reconciling` (a reconcile answer). `event` is none for a delete, and for a V23 attempt whose answer named no event (I.9 row 10); never for a reconcile answer of a create, update, invitation or response. For a create `event.event_id` equals `provider_event_id`; for update, invitation and response it equals the id that `open_effects` computes (ST `read.rs:927-938`): the action's target event, and `instance_id` for a response to one occurrence. `evidence_id` is set only while the request is in `dispatching` (the evidence of a V23 attempt, B.14, also one that named no event); the commit check of A.4.4 requires its evidence row. May overwrite an earlier value |
+| `EffectEventRecorded` | `effect_id: Id, event: Option<EventRef>, notification: Notification, evidence_id: Option<Id>, at_ms: i64` | `effects.event_id_after`, `revision_after`, `notification`, `evidence_id_after` | The effect exists; its request is in `dispatching` (an attempt's answer) or `reconciling` (a reconcile answer). `event` is none for a delete, and for a V23 attempt whose answer named no event (I.9 row 10); never for a reconcile answer of a create, update, invitation or response. For a create `event.event_id` equals `provider_event_id`; for update, invitation and response it equals the id that `open_effects` computes (`read::target_event_id`, which `open_effects` and this guard both use): the action's target event, and `instance_id` for a response to one occurrence. `evidence_id` is set only while the request is in `dispatching` (the evidence of a V23 attempt, B.14, also one that named no event); the commit check of A.4.4 requires its evidence row. May overwrite an earlier value. A reconcile answer names no evidence and leaves `evidence_id_after` as it is (rulings Q-5) |
 | `SystemProofRecorded` | `proof: SystemProofRow` | `system_proofs` | `serves_request_id`, when set, exists; `prover_kind` is a known kind; `action_kind` matches `record.action` |
-| `ResolutionCauseRecorded` | `effect_id: Id, cause: ResolutionCause` | `effects.resolution_cause` | The effect exists and its request is in `needs_owner_resolution` (the `RequestMoved` before it in this transaction, A.4.8); the column is null (written once: nothing re-enters the state). The cause fits the tool: `created_found_differs` and `created_found_cancelled` only for a create; `found_changed` and `found_gone` only for an update, invitation or response; `attempt_differs` never for a delete (D.7.6). Unit tests: a request in another state, a second write and a cause that does not fit the tool are refused |
+| `ResolutionCauseRecorded` | `effect_id: Id, cause: ResolutionCause` | `effects.resolution_cause` | The effect exists and its request is in `needs_owner_resolution` (the `RequestMoved` before it in this transaction, A.4.8); the column is null (written once: nothing re-enters the state). The cause fits the tool: `created_found_differs` and `created_found_cancelled` only for a create; `found_changed` and `found_gone` only for an update, invitation or response; `attempt_differs` never for a delete (D.7.6). Unit tests: a request in another state, a second write and a cause that does not fit the tool are refused. The move to `needs_owner_resolution` commits with its cause: the commit check holds I28 (A.4.4, rulings R-16) |
 | `ObservationRecorded` | `observation: ObservationRow` | `observations` | The request exists. `proof_id` names a `system_proofs` row serving this request with outcome `permit` and prover `isabelle`. `revision` is set exactly when `outcome` is `found` (a cancelled read-back carries none, D.2; ruled 2026-11-18 by the lead, I.5 D-22); `facts` only for `observe` and `found`; `matches_approved` only for `reconcile` and `found`. The commit check of A.4.4 requires the evidence row when `evidence_id` is set |
 
 The row types (ST `rows.rs`), as 0.5.2 fixes them: `EnrollmentState`,
@@ -1144,13 +1176,53 @@ impl Store {
 }
 ```
 
-The commit check (AD6), in `Store::write` after the closure and before the ledger row is appended (ST
-`store.rs:400-410`): for every `HeldResultStored` among the transaction's mutations a `held_result_payloads` row of
+The commit check (AD6), in `Store::write` after the closure and before the ledger row is appended
+(`tx::check_commit`): for every `HeldResultStored` among the transaction's mutations a `held_result_payloads` row of
 that id exists; for every `ObservationRecorded` or `EffectEventRecorded` with an `evidence_id` an
 `observation_evidence` row of that id exists; and every evidence row written by `put_evidence` in this transaction
 is named by an `ObservationRecorded` or an `EffectEventRecorded` of it. A failure is `StoreFault::Invariant` and
-nothing commits. Both calls go through `usable()` and poison the write on a fault, as `apply` does (ST
-`tx.rs:244-264`).
+nothing commits. Both calls go through `usable()` and `fail()` as `apply` does (rulings S-3): a refusal that is
+`StoreFault::Invariant` inside a live transaction does not poison the write, and the commit check then refuses
+the commit, because the mutation that names the id has no row. `tx::check_commit` runs in `Store::write` after
+`usable()` and before `ledger::append`, with the mutations and `evidence_ids`, the field in which `WriteTx` collects
+the ids that `put_evidence` wrote. A `HeldResultStored` and a `HeldResultPurged` of the same id in
+one write fail the check in every order: a purge after `put_held_payload` deletes the payload, so the write is
+refused with "a held result commits with its payload"; a `put_held_payload` after the purge leaves a payload on a
+purged result, so check (e) below refuses it. No order of A.4.8 does that.
+The comment "a fault here poisons the write" on `put_evidence` above is older; this paragraph takes precedence.
+
+At store version 2 the commit check also runs five end-of-write checks (rulings R-16). A write whose end state an
+invariant of version 2 would refuse at the next open is refused at the commit. Each check is the query of the
+invariant it mirrors, restricted to the ids the write touched. The checks run only at store version 2 (read once
+per commit check with `ReadTx::schema_at_least(2)`) and never in replay. So the order inside a write stays free,
+and no ledger row can fail one of them later. A failure is `StoreFault::Invariant`, and nothing commits.
+
+- (a) I10 and I11. For each `EnrollmentPut` of the write whose enrollment is not `approved` at the end, the agent
+  has no live grant in `grants` or `enrollment_grants` and no live session. Texts: "an agent that is not approved
+  keeps no live grant" and "an agent that is not approved keeps no live session". The grants are checked first.
+- (b) I8. For each `AgentPut` of the write whose id has an `enrollments` row, that enrollment has its approval
+  time at the end. Text: "an enrolled agent's row commits with its approval".
+- (c) I15. For each `ResultReleased` (its releasing request) and each `RequestMoved` to `completed`, the request
+  is `completed` and has its `releases` row at the end. Text: "a release and its request's completion commit
+  together".
+- (d) I28. For each `RequestMoved` to `needs_owner_resolution`, `resolved_as_applied` or `resolved_as_absent`, an
+  effect of the request has its `resolution_cause` at the end; a request with no effect is refused too. Text: "an
+  owner's resolution commits with its cause".
+- (e) I18. For each `HeldResultStored`, each `HeldResultPurged` and each `put_held_payload` of the write, no
+  payload row exists for a purged held result at the end. Text: "a purged result keeps no payload". For a
+  `HeldResultStored` the payload check above runs first.
+
+The checks run with the mutations, in the order of the write, then for the ids of `put_held_payload`, and then
+the check that every evidence row written is named. `tx::check_commit` also takes `held_payload_ids`, the field in
+which `WriteTx` collects the ids that `put_held_payload` wrote. In (e) the trigger `HeldResultStored` alone catches
+every case today; the other two are defence in depth.
+
+The invariants of version 1 (I1 to I7) keep the guards main has (rulings R-17). I5 (an issued authorization of an
+earlier run) is held by the start's own write, which voids them with its `RunStarted`, as on main.
+
+The store computes the sha256 of the content with the crate `sha2` 0.10, the version the contract crate uses, and
+compares it with the given `Digest` in the contract's text form (rulings S-1). `MAX_EVIDENCE_BYTES` is the storage
+crate's constant (ST `lib.rs`, rulings S-2); the core re-exports it in a later step.
 
 An `ObservationRecorded` may name an evidence row that an earlier commit wrote (the dedupe of D.6.2); the check
 then finds that row. So one evidence row may be named by observations of several requests. No evidence row is
@@ -1159,26 +1231,27 @@ but by its `EffectEventRecorded.evidence_id`, which the check above accepts (rul
 
 The fitness test s16 (`crates/fabric-storage/tests/fitness.rs`) gains a second scan: the two non-projection tables
 are written only in `tx.rs` (the two calls), `apply.rs` (the delete of AD5) and `backup.rs` (the delete of A.7).
-The scan's prefix list (`crates/fabric-storage/tests/fitness.rs:63-66`, today `main` and `temp`) gains `backup`, so
-`DELETE FROM backup.held_result_payloads` is seen.
+The scan's prefix list (`written_of` in `crates/fabric-storage/tests/fitness.rs`, before step P3 `main` and `temp`)
+gains `backup`, so `DELETE FROM backup.held_result_payloads` is seen.
 
 #### A.4.5 Existing variants, and the branches gated at version 2
 
 No existing variant gains a member. Changes are new enum values and the gated branches below. Every branch tests
 `ReadTx::schema_at_least(2)`. "Unreachable before 2" is the reason no row committed before migration 2 can take the
 branch; the test is the replay of the frozen version 1 stores (A.8) plus a unit test of the branch at version 2.
+For G9 the replay crosses the migration row with change effects only (A.8.2).
 
 | # | Existing code | Branch at `user_version >= 2` | Unreachable before 2 because |
 |---|---|---|---|
-| G1 | `ReadTx::grant` (ST `read.rs:750`), used by the apply of `GrantEnded` (ST `apply.rs:512-546`) | When `grants` has no row of the id, look in `enrollment_grants` | Before migration 2 the table does not exist in the replay database, and no earlier row names an id that is only in it (I24) |
-| G2 | `ReadTx::grant_agent` (ST `read.rs:762`), used by `grants_of` (ST `apply.rs:822-834`) for `ReliedGrantSet`, `AuthorizationIssued` and the new `ResultReleased` | Same lookup | Same |
+| G1 | `ReadTx::grant` and the crate-private `grant_in` (ST `read.rs`), used by the apply of `GrantEnded` | When `grants` has no row of the id, look in `enrollment_grants` | Before migration 2 the table does not exist in the replay database, and no earlier row names an id that is only in it (I24) |
+| G2 | `ReadTx::grant_agent` (ST `read.rs`), used by `grants_of` (ST `apply.rs`) for `ReliedGrantSet`, `AuthorizationIssued` and the new `ResultReleased` | Same lookup | Same |
 | G3 | The apply of `GrantEnded` | When the grant is in `enrollment_grants`, update that row (revision rises by 1, `record`, `ended_at_ms`, `end_reason`); the reason must be `revoked_by_owner` or `agent_removed` | No earlier row ends a grant of that table |
-| G4 | The apply of `GrantInserted` (ST `apply.rs:481-510`, as DRAFT edits it) | Refuse when the agent has an `enrollments` row that is not `approved`, or when `enrollment_grants` holds the same `grant_id`. DRAFT's refusal of an enrollment origin stays | No `enrollments` or `enrollment_grants` row exists before migration 2 |
-| G5 | The apply of `SessionStarted` (ST `apply.rs:105-125`) | Refuse when the agent has an `enrollments` row that is not `approved` | Same |
-| G6 | `ReadTx::live_grants`, `ReadTx::grants_of_agent` (ST `read.rs:772, 785`); read by the core only, never by a guard | Union with `enrollment_grants`, in insertion order of each table, `grants` first | Not a replay path; the gate only keeps a short-list test store readable |
-| G7 | The apply of `AgentPut` (ST `apply.rs:86-103`) | A new `agents` row whose id has an `enrollments` row is allowed only when that enrollment is `pending` with a key (the approval commit, A.4.8). An update of an agent whose enrollment is `removed` is refused | No `enrollments` row exists before migration 2 |
+| G4 | The apply of `GrantInserted` (ST `apply.rs`, as DRAFT edits it) | Refuse when the agent has an `enrollments` row that is not `approved`, or when `enrollment_grants` holds the same `grant_id`. DRAFT's refusal of an enrollment origin stays, with the text "a grant made by an enrollment approval is stored only by EnrollmentGrantInserted" (rulings Q-7). The first refusal can bite only on a removed agent: a pending agent has no request (G8), so no grant names one as its origin request | No `enrollments` or `enrollment_grants` row exists before migration 2 |
+| G5 | The apply of `SessionStarted` (ST `apply.rs`) | Refuse when the agent has an `enrollments` row that is not `approved` | Same |
+| G6 | `ReadTx::live_grants`, `ReadTx::grants_of_agent` (ST `read.rs`); read by the core only, never by a guard | Union with `enrollment_grants`, in insertion order of each table, `grants` first | Not a replay path; the gate only keeps a short-list test store readable |
+| G7 | The apply of `AgentPut` (ST `apply.rs`) | A new `agents` row whose id has an `enrollments` row is allowed only when that enrollment is `pending` with a key (the approval commit, A.4.8). An update of an agent whose enrollment is `removed` is refused. A new row for an `approved` enrollment cannot occur: an approved enrollment always has its `agents` row (the `EnrollmentPut` guard, I9), so an `AgentPut` for it is an update. The commit check holds I8 at the commit (A.4.4, rulings R-16) | No `enrollments` row exists before migration 2 |
 | G8 | The apply of `RequestInserted` (ST `apply.rs:316-347`) | Refuse when the agent has an `enrollments` row that is not `approved` | Same |
-| G9 | The apply of `EffectReserved` (ST `apply.rs:641-669`) | Refuse a tool that changes no calendar: `fabric_calendar_list`, `fabric_calendar_availability`, `fabric_calendar_read`, `fabric_request_result` | Main accepts a fresh permit only for a change (`context.change`, CORE `service/pipeline.rs:159-168`; `is_change`, CORE `service/requests.rs:108-117`), and only that path reserves an effect (CORE `service/pipeline.rs:848-872`) |
+| G9 | The apply of `EffectReserved` (ST `apply.rs`) | Refuse a tool that changes no calendar: `fabric_calendar_list`, `fabric_calendar_availability`, `fabric_calendar_read`, `fabric_request_result` | Main accepts a fresh permit only for a change (`context.change`, CORE `service/pipeline.rs:159-168`; `is_change`, CORE `service/requests.rs:108-117`), and only that path reserves an effect (CORE `service/pipeline.rs:848-872`) |
 
 Other existing variants:
 
@@ -1186,13 +1259,13 @@ Other existing variants:
 |---|---|
 | `SessionEnded` | `reason` may be `SessionEndReason::AgentRemoved` (text `agent_removed`); `grant_end_reason(AgentRemoved) = GrantEndReason::AgentRemoved` (ST `mutation.rs:258-285`) |
 | `AuthorizationVoided` | `reason` may be `VoidReason::AgentRemoved` (ST `mutation.rs:290-301`) |
-| `RequestMoved` | P0 adds its optional cause member; phase 2 adds the undecided causes and the state `completed` (0.4.4, 0.4.5). The five causes are added to the stored cause type in step P3 and first written in step P5. `can_transition_to` and `is_terminal` are the contract's (R7) |
+| `RequestMoved` | P0 adds its optional cause member; phase 2 adds the undecided causes and the state `completed` (0.4.4, 0.4.5). The five causes are added to the stored cause type in step P3 and first written in step P5. `can_transition_to` and `is_terminal` are the contract's (R7). The commit check holds I15 for a move to `completed` and I28 for a move to an owner's state (A.4.4, rulings R-16) |
 | `AccountPut`, `AttemptFinished`, `DispatchIntent`, `ProofRecorded` and the rest | Unchanged. `AttemptFinished` keeps its shape; the applied event is recorded by `EffectEventRecorded` in the same `request.attempt` commit (P4) |
 
 `SessionEndReason::AgentRemoved`, `VoidReason::AgentRemoved` and the five undecided causes of 0.4.4 are added in the
 step P3 pull request; nothing writes them before steps P5 and P6 (R6).
 
-`EFFECT_COLUMNS` (ST `read.rs:212`) gains no column (R3). A unit test pins its text.
+`EFFECT_COLUMNS` (ST `read.rs`) gains no column (R3). A unit test pins its text.
 
 #### A.4.6 The readers that see two tables
 
@@ -1213,11 +1286,13 @@ origin and is never a one-request grant. That is section C's edit; the store giv
 
 Branches that read `enrollments` only: G4, G5, G7, G8, and the new readers `enrollment`, `enrollment_by_key`,
 `agent_view` and `agent_views` (pending, approved and removed agents, and seeded agents with no enrollment row).
+These four readers have no gate: they need store version 2 and fault on a version 1 store. A released build never
+opens a store below its own version, because `Store::open` migrates first (rulings R-10).
 
 #### A.4.7 Open invariants
 
-`INVARIANTS` (ST `store.rs:922-966`) becomes a list of `Invariant { check, since, until: Option<u32>, sql }`;
-`check_invariants(connection, version)` (ST `store.rs:968-976`) is called with the store's `user_version` and
+`INVARIANTS` (ST `store.rs`) becomes a list of `Invariant { check, since, until: Option<u32>, sql }`;
+`check_invariants(connection, version)` (ST `store.rs`) is called with the store's `user_version` and
 skips an entry with `since > version` or `until < version`. Each query must return no row.
 
 | # | Check | Since | Until | SQL (abridged where it repeats today's) |
@@ -1226,17 +1301,17 @@ skips an entry with `since > version` or `until < version`. Each query must retu
 | I2 to I5, I7 | as today | 1 | | unchanged |
 | I6 | relied grant of another agent | 1 | 1 | today's query (`grants` only) |
 | I6b | relied grant of another agent | 2 | | `SELECT 1 FROM requests r, json_each(r.relied_grant_ids) j WHERE NOT EXISTS (SELECT 1 FROM grants g WHERE g.grant_id = j.value AND g.agent_id = r.agent_id) AND NOT EXISTS (SELECT 1 FROM enrollment_grants e WHERE e.grant_id = j.value AND e.agent_id = r.agent_id) LIMIT 1` |
-| I8 | agent row of a never approved enrollment | 2 | | `SELECT 1 FROM agents a JOIN enrollments e ON e.enrollment_id = a.agent_id WHERE json_extract(e.record, '$.approved_at_ms') IS NULL LIMIT 1` |
+| I8 | agent row of a never approved enrollment | 2 | | `SELECT 1 FROM agents a JOIN enrollments e ON e.enrollment_id = a.agent_id WHERE json_extract(e.record, '$.approved_at_ms') IS NULL LIMIT 1`. Also checked at the commit (A.4.4, rulings R-16) |
 | I9 | approved enrollment without its agent | 2 | | `SELECT 1 FROM enrollments e WHERE json_extract(e.record, '$.approved_at_ms') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = e.enrollment_id) LIMIT 1` |
-| I10 | live grant of an agent not approved | 2 | | `SELECT 1 FROM enrollments e WHERE e.state <> 'approved' AND (EXISTS (SELECT 1 FROM grants g WHERE g.agent_id = e.enrollment_id AND g.ended_at_ms IS NULL) OR EXISTS (SELECT 1 FROM enrollment_grants x WHERE x.agent_id = e.enrollment_id AND x.ended_at_ms IS NULL)) LIMIT 1` |
-| I11 | live session of an agent not approved | 2 | | `SELECT 1 FROM sessions s JOIN enrollments e ON e.enrollment_id = s.agent_id WHERE s.ended_at_ms IS NULL AND e.state <> 'approved' LIMIT 1` |
+| I10 | live grant of an agent not approved | 2 | | `SELECT 1 FROM enrollments e WHERE e.state <> 'approved' AND (EXISTS (SELECT 1 FROM grants g WHERE g.agent_id = e.enrollment_id AND g.ended_at_ms IS NULL) OR EXISTS (SELECT 1 FROM enrollment_grants x WHERE x.agent_id = e.enrollment_id AND x.ended_at_ms IS NULL)) LIMIT 1`. Also checked at the commit (A.4.4, rulings R-16) |
+| I11 | live session of an agent not approved | 2 | | `SELECT 1 FROM sessions s JOIN enrollments e ON e.enrollment_id = s.agent_id WHERE s.ended_at_ms IS NULL AND e.state <> 'approved' LIMIT 1`. Also checked at the commit (A.4.4, rulings R-16) |
 | I12 | enrollment state | 2 | | `SELECT 1 FROM enrollments WHERE state NOT IN ('pending', 'approved', 'removed') OR state IS NOT json_extract(record, '$.state') OR public_key IS NOT json_extract(record, '$.public_key') OR revision IS NOT json_extract(record, '$.revision') LIMIT 1` |
 | I13 | enrollment grant shape | 2 | | `SELECT 1 FROM enrollment_grants WHERE json_extract(record, '$.origin.enrollment_id') IS NOT agent_id OR json_extract(record, '$.tools') IS NOT '["fabric_calendar_list"]' OR json_array_length(record, '$.scope.calendars') IS NOT 0 OR json_extract(record, '$.scope.window') IS NOT NULL OR json_extract(record, '$.scope.fields') IS NOT NULL OR json_extract(record, '$.scope.recipients') IS NOT NULL OR json_extract(record, '$.scope.send_updates') IS NOT NULL OR json_extract(record, '$.term.kind') IS NOT 'until_revoked' OR json_extract(record, '$.purpose') IS NOT '' LIMIT 1` |
 | I14 | enrollment grant end | 2 | | `SELECT 1 FROM enrollment_grants WHERE end_reason IS NOT NULL AND end_reason NOT IN ('revoked_by_owner', 'agent_removed') LIMIT 1` |
-| I15 | completed without one release | 2 | | `SELECT 1 FROM requests r WHERE r.state = 'completed' AND NOT EXISTS (SELECT 1 FROM releases x WHERE x.request_id = r.request_id) UNION ALL SELECT 1 FROM releases x JOIN requests r ON r.request_id = x.request_id WHERE r.state <> 'completed' LIMIT 1` |
+| I15 | completed without one release | 2 | | `SELECT 1 FROM requests r WHERE r.state = 'completed' AND NOT EXISTS (SELECT 1 FROM releases x WHERE x.request_id = r.request_id) UNION ALL SELECT 1 FROM releases x JOIN requests r ON r.request_id = x.request_id WHERE r.state <> 'completed' LIMIT 1`. Also checked at the commit (A.4.4, rulings R-16) |
 | I16 | release of another agent | 2 | | `SELECT 1 FROM releases x JOIN requests a ON a.request_id = x.request_id JOIN requests b ON b.request_id = x.subject_request_id WHERE a.agent_id <> x.agent_id OR b.agent_id <> x.agent_id LIMIT 1` |
 | I17 | held result of a non-read | 2 | | `SELECT 1 FROM held_results h JOIN requests r ON r.request_id = h.request_id WHERE json_extract(r.action, '$.tool') NOT IN ('fabric_calendar_availability', 'fabric_calendar_read') OR r.agent_id <> h.agent_id LIMIT 1` |
-| I18 | payload of a purged result | 2 | | `SELECT 1 FROM held_result_payloads p JOIN held_results h ON h.held_result_id = p.held_result_id WHERE h.purged_at_ms IS NOT NULL LIMIT 1` |
+| I18 | payload of a purged result | 2 | | `SELECT 1 FROM held_result_payloads p JOIN held_results h ON h.held_result_id = p.held_result_id WHERE h.purged_at_ms IS NOT NULL LIMIT 1`. Also checked at the commit (A.4.4, rulings R-16) |
 | I19 | read with an effect | 2 | | `SELECT 1 FROM effects WHERE tool IN ('fabric_calendar_list', 'fabric_calendar_availability', 'fabric_calendar_read', 'fabric_request_result') LIMIT 1` |
 | I20 | observation evidence missing | 2 | | `SELECT 1 FROM observations o WHERE o.evidence_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM observation_evidence v WHERE v.evidence_id = o.evidence_id) UNION ALL SELECT 1 FROM effects e WHERE e.evidence_id_after IS NOT NULL AND NOT EXISTS (SELECT 1 FROM observation_evidence v WHERE v.evidence_id = e.evidence_id_after) LIMIT 1` |
 | I21 | effect event of a create | 2 | | `SELECT 1 FROM effects WHERE tool = 'fabric_calendar_propose_create' AND event_id_after IS NOT NULL AND event_id_after IS NOT provider_event_id LIMIT 1` |
@@ -1244,10 +1319,19 @@ skips an entry with `since > version` or `until < version`. Each query must retu
 | I25 | authorization of two attempts | 2 | | `SELECT 1 FROM read_attempts r JOIN attempts a ON a.authorization_id = r.authorization_id LIMIT 1` |
 | I26 | release kind and grants | 2 | | `SELECT 1 FROM releases x JOIN requests s ON s.request_id = x.subject_request_id WHERE (x.kind = 'effect') <> (json_extract(s.action, '$.tool') LIKE 'fabric_calendar_propose_%') OR (x.grant_ids = '[]') <> (x.kind = 'effect') LIMIT 1` |
 | I27 | stored enum text | 2 | | `SELECT 1 FROM held_results WHERE kind NOT IN ('availability', 'events') OR purge_cause NOT IN ('released', 'expired', 'account_disconnected', 'agent_removed') UNION ALL SELECT 1 FROM releases WHERE kind NOT IN ('calendars', 'availability', 'events', 'effect') UNION ALL SELECT 1 FROM read_attempts WHERE outcome NOT IN ('held', 'stopped', 'stale', 'transient', 'rejected', 'no_answer_in_time') UNION ALL SELECT 1 FROM system_proofs WHERE action_kind NOT IN ('refresh', 'reconcile', 'list_calendars') OR prover_kind NOT IN ('isabelle', 'synthetic') UNION ALL SELECT 1 FROM observations WHERE purpose NOT IN ('observe', 'reconcile') OR outcome NOT IN ('found', 'cancelled', 'absent') UNION ALL SELECT 1 FROM effects WHERE notification NOT IN ('sent', 'not_requested', 'unknown') OR resolution_cause NOT IN ('attempt_differs', 'created_found_differs', 'created_found_cancelled', 'found_changed', 'found_gone', 'reads_failed', 'account_disconnected') LIMIT 1`. A NULL column yields no row |
-| I28 | owner's resolution without its cause | 2 | | `SELECT 1 FROM requests r WHERE r.state IN ('needs_owner_resolution', 'resolved_as_applied', 'resolved_as_absent') AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.request_id = r.request_id AND e.resolution_cause IS NOT NULL) LIMIT 1`. It holds on a store written by main, which never drives a request into those states (CORE `service/reducer.rs:196-217`; D.7.6) |
+| I28 | owner's resolution without its cause | 2 | | `SELECT 1 FROM requests r WHERE r.state IN ('needs_owner_resolution', 'resolved_as_applied', 'resolved_as_absent') AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.request_id = r.request_id AND e.resolution_cause IS NOT NULL) LIMIT 1`. It holds on a store written by main, which never drives a request into those states (CORE `service/reducer.rs:196-217`; D.7.6). Also checked at the commit (A.4.4, rulings R-16) |
 
 Not an invariant, on purpose: an unpurged held result without its payload. A backup copy has none (A.7), and the
-reader fails closed. At version 2 the list has 27 entries and 26 apply (I6 is skipped).
+reader fails closed. At version 2 the list has 27 entries and 26 apply (I6 is skipped); 7 apply at version 1
+(I1 to I7).
+
+Step 10 of `Store::open` reads `user_version` before it runs them. A failed read is `Unavailable::Integrity` with
+the check name `user_version` (an I/O failure is `Unavailable::Io`). I2, I3 and I4 have no invariant test: the CHECK
+that a `pending_approval` request has its card, the unique index `sessions_one_live` and the foreign key of
+`grants.session_id`, all of migration 1, with the open's `integrity_check` and `foreign_key_check`, refuse those
+states before the invariants run. Every other invariant has a test (`tests/invariants.rs`). The I27 list of
+`held_results.kind` is the two read kinds of `ReleaseKind`, `availability` and `events` (rulings R-5); every
+other list of I27 equals the `ALL` of its enum, `ProverKind::ALL` included (rulings G-5, R-4).
 
 #### A.4.8 Commit orders the store checks
 
@@ -1265,7 +1349,12 @@ wrote.
 | `request.dispatch` (a read) | `AuthorizationConsumed`, `ReadIntent`, `RequestMoved` `queued -> dispatching` |
 | every move to `needs_owner_resolution` (`request.attempt`, also for the dispatch watchdog; `request.reconcile`, also for the reconcile watchdog; `request.advance`; `system.proof`; `owner.disconnect_google`; D.5) | `ResolutionCauseRecorded` for that request's effect right after that `RequestMoved`, with the cause of D.7.6; `owner.disconnect_google` writes one per request it moves (ruled 2026-11-18 by the lead) |
 
-After a commit that applied any `HeldResultPurged`, the core calls `Store::checkpoint()` (AD13).
+After a commit that applied any `HeldResultPurged`, the core calls `Store::checkpoint()` (AD13). That call is a
+later step. The store keeps a private flag that such a commit sets and a checkpoint that returns `true` clears;
+`Store::close` runs one checkpoint when the flag is set and ignores a busy answer (rulings S-4).
+The broker's quit path drops the store without calling `Store::close`, so this checkpoint does not run there;
+SQLite's own close then checkpoints and removes the WAL. The step that first writes a purge (P5) decides whether
+the quit path calls `Store::close` (rulings R-25).
 
 #### A.4.9 What replay does with a store written by main
 
@@ -1275,7 +1364,7 @@ A store written by main (store version 1) opened by the build of migration 2, in
 1. Step 4 probes `user_version` 1; step 5 passes (1 is not above 2).
 2. Step 8 checks the created store. `verify_chain` accepts it: the version 2 list of types is a superset of the 22
    (ST `ledger.rs:25-48, 291-293`), and `payload_version` stays 1.
-3. Step 9 takes the backup `broker-v1-{store_id}-h{head}-{at_ms}.db` (ST `backup.rs:21-56`), with no delete of held
+3. Step 9 takes the backup `broker-v1-{store_id}-h{head}-{at_ms}.db` (`backup::take`), with no delete of held
    payloads (its version argument is 1, so the copy has no such table, A.7), and verifies it:
    `verify_chain`, then `verify_replay` with the version 2 migration list. The replay database runs migration 1's
    SQL at row 1, sets `user_version` 1, and applies every row with this build's apply. No gate is open (G1 to G9
@@ -1283,11 +1372,12 @@ A store written by main (store version 1) opened by the build of migration 2, in
    version 1 columns (R3). The projection compared is the 17 tables of version 1 in both databases.
 4. Migration 2 runs in one transaction with the row `{SchemaMigrated 1->2}`, dated at least the last commit (W04
    3.6).
-5. Step 10 runs the invariants for version 2: I6 skipped; I15, I19 and I21 read version 1 rows and find none; the rest
-   of I6b and I8 to I26 run on empty tables.
+5. Step 10 runs the invariants for version 2: I6 skipped; I6b, I15, I19, I21, I27 (the columns `notification` and
+   `resolution_cause` of `effects`) and I28 (`requests.state`) read version 1 rows and find none; the rest of I8
+   to I26 run on empty tables.
 
 Later replays of that store (`Store::verify_replay`, and the backup before migration 3) apply the rows before the
-migration row at `user_version` 1, run migration 2's SQL at that row (existing `effects` rows get NULL in the three
+migration row at `user_version` 1, run migration 2's SQL at that row (existing `effects` rows get NULL in the five
 new columns, as the live store did), set `user_version` 2, and apply the later rows with the gates open.
 `verify_replay` of the live store does not run at every open; it runs on the backup before a migration and in
 tests (ST `store.rs:288-297`, `backup.rs:146-171`).
@@ -1417,7 +1507,7 @@ stay as ADR-115 D2 says: `owner_command` on the owner types, none on the others.
 | Content | Where | Named in the ledger by | Deleted |
 |---|---|---|---|
 | A held read result (availability, event details) | `held_result_payloads.content`, its digest beside it | `held_result_id` (random), never a digest (V3) | By the apply of `HeldResultPurged`: at its release (V4), 24 hours after it was stored (`HELD_RESULT_LIFETIME_MS`, the owner's default, P13), at its account's disconnect, at its agent's removal; due rows at start ride `broker.started`. Then `PRAGMA wal_checkpoint(TRUNCATE)` (AD13). In every backup copy that has the table (version 2 and later), before the copy is verified and named (V18) |
-| Observation evidence (the event as the provider returned it, the before-image), at most 1 MiB, the before-image at most 384 KiB (`MAX_EVIDENCE_BYTES`, `MAX_BEFORE_VIEW_BYTES`); an observation whose evidence equals that of the latest found observation of the same account, calendar, event and revision names that row and writes none (D.6.2). The event a V23 attempt returned is kept under the same 1 MiB bound, named by its `EffectEventRecorded`; its view past 384 KiB is sent as null (B.14) | `observation_evidence.content` | `evidence_id` (random) | Never by a disconnect (CD-Q11h); it is kept for good and never deleted. One row may be named by observations of several requests (the dedupe). Kept outside the ledger for size only (REV-store ST3 d) |
+| Observation evidence (the event as the provider returned it, the before-image), at most 1 MiB, the before-image at most 384 KiB (`MAX_EVIDENCE_BYTES`, `MAX_BEFORE_VIEW_BYTES`); an observation whose evidence equals that of the latest found observation of the same account, calendar, event and revision names that row and writes none (D.6.2; read with `latest_found_observation_of_event` and `evidence_digest`). The event a V23 attempt returned is kept under the same 1 MiB bound, named by its `EffectEventRecorded`; its view past 384 KiB is sent as null (B.14) | `observation_evidence.content` | `evidence_id` (random) | Never by a disconnect (CD-Q11h); it is kept for good and never deleted. One row may be named by observations of several requests (the dedupe). Kept outside the ledger for size only (REV-store ST3 d) |
 
 How the purge holds:
 
@@ -1429,11 +1519,11 @@ How the purge holds:
   is plain (ST `key.rs:7`). The `-shm` file holds no content (W04 R12).
 - A backup is taken only before a migration (ST `store.rs:288-292`), at the version found, and one backup serves
   every pending migration. `backup::take` deletes the rows of `held_result_payloads` in the copy when the copy has
-  that table, that is when its version argument (ST `backup.rs:25`) is at least 2; a version 1 copy gets no delete
+  that table, that is when its version argument (of `backup::take`) is at least 2; a version 1 copy gets no delete
   statement (V18). For a version 2 or later copy: on macOS, after `sqlcipher_export('backup')` and before `DETACH`,
-  it runs `PRAGMA backup.secure_delete = ON; DELETE FROM backup.held_result_payloads;` (ST `backup.rs:100-127`);
+  it runs `PRAGMA backup.secure_delete = ON; DELETE FROM backup.held_result_payloads;` (`export` on macOS);
   elsewhere it opens the `VACUUM INTO` copy read-write with the key, sets `secure_delete`, and deletes the rows
-  before `verify` (ST `backup.rs:131-143, 146-171`). The table is not projection, so `verify_replay` of the copy is
+  before `verify` (the `export` off macOS). The table is not projection, so `verify_replay` of the copy is
   unaffected. A backup restored by hand then reads every unpurged held result as not held (OP14). The first backup
   that can hold payloads is the one before migration 3.
 - The copy is never left with payloads. `take` writes it as `<name>.partial`, deletes the payload rows in it,
@@ -1442,6 +1532,11 @@ How the purge holds:
   Today a copy is removed only when `take` returns an error (ST `backup.rs:52-54`) and the next attempt writes a new
   name (the name holds `at_ms`), so a process that died between the export and the delete would otherwise leave a
   copy with payloads that no purge reaches.
+- As built (rulings S-7): off macOS the delete in the copy runs on a connection of its own that does not turn on
+  WAL. After it closes, any `-wal`, `-shm` or `-journal` file beside the `.partial` copy is removed before the
+  rename; on an error the `.partial` file and those files are all removed. That path runs only in the ubuntu and
+  windows CI jobs. On macOS the copy is encrypted, so `a_held_payload_is_gone_after_its_purge` shows there only
+  that the table of the copy is empty.
 - What a key holder still sees after a purge: the `held_results` row (kind, size, times, cause) and the
   `releases` row. They say a result existed, not what it was.
 
@@ -1504,21 +1599,38 @@ holds a version 2 agent, and asserts that its `CommandAnswered` row is there (X3
 records for each fixture the commit, the date, the command, the seed and the row counts. A fixture is never
 regenerated after it merges.
 
+As built in step P3 (rulings F-1 to F-5), in place of the generator described above. The base is `20eb2d8`, so the
+fixtures are `store-v1-2d41210.sql`, `store-v1-20eb2d8.sql` and `store-v1-20eb2d8.macos.db`. The generator is not a
+test of `replay.rs` and does not use `run_sequence`, which gains version 2 writes in this pull request. Each commit
+has its own self-contained generator, with its own copy of the version 1 model, kept as a record that is not
+compiled: `tests/fixtures/write_frozen_store-2d41210.rs.txt` and `tests/fixtures/write_frozen_store-20eb2d8.rs.txt`.
+Each was run once in a scratch worktree of its commit, as an ignored test with `FABRIC_FROZEN_STORE_DIR` naming the
+output directory. It makes no random choice, so there is no seed. A frozen store holds every mutation variant a
+version 1 store can hold, the 18 request states of contract version 2 that main's core reaches (named in the
+generator), and the grant end reasons main's core writes at its commit, so neither `agent_removed` nor
+`result_expired`. Only the `20eb2d8` store holds the answered `pause_agent`; the core test s18 therefore runs on the
+two `20eb2d8` stores only (rulings R-11). `tests/fixtures/README.md` says what each store holds and leaves out, with
+its row counts and checksums. `tests/frozen.rs` opens each fixture with migration 1 alone
+(`Store::open_with_migrations` with `&MIGRATIONS[..1]`), so it stays at version 1 once `SCHEMA_VERSION` is 2; the
+rehearsal opens it with `Store::open`.
+
 #### A.8.2 The rehearsal
 
 | Test | What it shows |
 |---|---|
-| `a_store_written_by_main_migrates_and_replays` (`tests/migration.rs`, one case per fixture) | Opening with the version 2 build takes the version 1 backup `broker-v1-...-h{head}-...` with no delete of held payloads, verifies it, migrates, and `verify_chain`, `verify_replay` and the invariants pass. Every row of the 17 version 1 tables is byte-identical to the fixture, except the three new NULL columns of `effects`. Then a version 2 write (add, prove, approve an agent; end its enrollment grant) and `verify_replay` again, which takes G1 to G3 after the migration row |
+| `a_store_written_by_main_migrates_and_replays` (`tests/migration.rs`, one case per fixture) | Opening with the version 2 build takes the version 1 backup `broker-v1-...-h{head}-...` with no delete of held payloads, verifies it, migrates, and `verify_chain`, `verify_replay` and the invariants pass. Every row of the 17 version 1 tables is byte-identical to the fixture, except the five new NULL columns of `effects`. Then a version 2 write (`owner.add_agent`, `agent.prove_key`, `owner.approve_agent`, then `owner.revoke_grant` of its enrollment grant with `revoked_by_owner`) and `verify_replay` again, which takes G1, G3 and G7 after the migration row; G2 has its own test in `tests/gates.rs` (rulings R-23) |
 | s08 rehearsal (`tests/migration.rs`) | Migration 2 to a test-only version 3 (`WITH_V3`: migrations 1 and 2 and a `rehearsal` table at 3), as today's `WITH_V2` does for 1 to 2 |
 | s09 frozen schema | Migration 1 alone equals `schema-v1.sql`; migrations 1 and 2 on an empty database, and a store made by `Store::open`, equal `schema-v2.sql` |
-| one test per gate G1 to G9 | The branch at version 2, and no change at version 1 (a store opened with `&MIGRATIONS[..1]`); and a replay of one ledger in which rows before and after the migration row take the two sides of the gate |
+| one test per gate G1 to G9 (`tests/gates.rs`) | The branch at version 2, and no change at version 1 (a store opened with `&MIGRATIONS[..1]`); and a replay of one ledger in which rows before and after the migration row take the two sides of the gate. For G9 a row before the migration row cannot take the closed side: a read's effect committed at version 1 makes the migrating open fail I19 (`read with an effect`), and the test shows that refusal. The G9 replay crosses the migration row with change effects only, then a read refused and a change accepted after it. The branches of G4 and G7 that no apply can reach (A.4.5) have no case |
 | `effect_columns_stay_version_1` (unit, `read.rs`) | Pins the text of `EFFECT_COLUMNS` (R3) |
 | `a_held_payload_is_gone_after_its_purge` | After `HeldResultPurged` the payload row is gone, the reader answers None, and a backup copy holds no payload row (on a version 2 store migrated to the test-only version 3) |
 | `a_partial_backup_is_removed_at_the_next_migrating_open` | A `.partial` file left in `backups/` is gone after the next open that migrates |
 | `a_stored_read_commits_and_a_stale_one_is_refused` (unit, `apply.rs`) | `ReadFinished(held)`, `HeldResultStored`, `put_held_payload`, `RequestMoved` in that order commit; `HeldResultStored` after `ReadFinished(stale)` is refused |
 | `a_store_written_by_main_has_no_request_in_applied_after_its_first_start` (core, `crates/fabric-broker-core/tests/`, on the frozen stores; built in step P5a with B.14's recovery, not in step P3) | After the first start of the version 2 core no request is in `applied` (B.14) |
-| commit check | A `HeldResultStored` without `put_held_payload`, and an `ObservationRecorded` naming missing evidence, commit nothing |
-| s18 `a_repeated_pause_agent_on_a_migrated_store_is_answered_from_its_stored_answer` (core, `crates/fabric-broker-core/tests/`, on the frozen stores; step P3) | On the migrated frozen store, a `pause_agent` with the command id and digest of the stored one is answered from the stored answer, with the members schema version 3 added (`enrollment` `approved`, six null), and the broker does not halt (X3-4) |
+| commit check (unit, `apply.rs`) | A `HeldResultStored` without `put_held_payload`, and an `ObservationRecorded` naming missing evidence, commit nothing (`the_commit_check_refuses_a_held_result_without_its_payload`, `the_commit_check_refuses_evidence_that_is_missing_or_not_named`). The five end-of-write checks of rulings R-16: each refused write leaves the ledger head unmoved and the store opens again, and the order of A.4.8 commits: `a_removal_commits_with_the_ends_of_the_agents_grants_and_session` (a), `an_enrolled_agents_row_commits_with_its_approval` (b), `a_release_and_its_requests_completion_commit_together` (c), `an_owners_resolution_commits_with_its_cause` (d), `a_purged_result_keeps_no_payload` (e). The store calls (rulings R-26): `evidence_of_exactly_the_bound_is_put` (exactly `MAX_EVIDENCE_BYTES` commits), `a_second_put_of_one_id_commits_nothing` (the second put poisons the write), `a_busy_checkpoint_answers_false_and_keeps_the_flag` |
+| s16, second scan: `only_the_store_calls_the_purge_and_the_backup_write_the_tables_outside_the_ledger` (`tests/fitness.rs`; rulings R-13, R-26) | Outside its test module, each source file writes `held_result_payloads` and `observation_evidence` with exactly the verbs and tables of A.4.4: `apply.rs` and `backup.rs` delete held payloads, `tx.rs` inserts both, and no other file writes either (the test-only `src/testing.rs` is skipped). A missing write and an extra one both fail. `the_scan_finds_projection_writes_and_ignores_comments` tests the scan itself |
+| readers and backup (rulings R-18, R-19, R-26) | `observations_of_one_time_are_read_in_the_order_written` (unit, `apply.rs`): of two observations at one `observed_at_ms` the one written last is the latest, also after replay and reopen. `a_mismatched_evidence_row_has_no_digest`: `evidence_digest` is None for a row whose content does not match. `the_releases_of_a_subject_are_newest_first_up_to_the_limit`; `a_held_result_is_purged_once_with_its_content` also reads `unpurged_held_results_of_account`. `remove_beside_removes_the_journal_files_beside_a_path` (unit, `backup.rs`); `a_failed_backup_leaves_no_file` names its error. `a_purged_payload_leaves_no_bytes_in_the_store_file` (`tests/migration.rs`): off macOS the store file and any `-wal` or `-journal` beside it hold no byte of a purged payload; on macOS the search needs `sqlite_dbpage`, which this SQLCipher build lacks, so only the live rows are checked and the test states the gap |
+| s18 `a_repeated_pause_agent_on_a_migrated_store_is_answered_from_its_stored_answer` (core, `crates/fabric-broker-core/tests/migrated.rs`; step P3), on the two `20eb2d8` stores only: the text dump on every system, and the SQLCipher file on macOS as `a_repeated_pause_agent_on_the_migrated_encrypted_store_is_answered_from_its_stored_answer`. The `2d41210` store holds no answered `pause_agent` (rulings R-11). The W04 design already has an s18; there this test is c40 (rulings D-4) | On the migrated frozen store, a `pause_agent` with the command id and digest of the stored one is answered from the stored answer, with the members schema version 3 added (`enrollment` `approved`, six null), and the broker does not halt (X3-4). The start writes exactly two ledger rows past the fixture's head of 130: seq 131 `schema.migrated` (1 to 2) and seq 132 `broker.started`, which also recovers run 3, left unfinished |
 
 #### A.8.3 Lists that grow
 
@@ -1572,7 +1684,9 @@ test-only "migration 2" collides with the real one. Each of these changes in the
 | `crates/fabric-storage/tests/fitness.rs:14`, `crates/fabric-storage/tests/replay.rs:30` | 17 tables | 24 (A.8.3) |
 | `crates/fabric-broker-core/tests/faults.rs:311`, `:323-324` | `user_version = 2` as newer | N+1 |
 | `crates/fabric-broker-core/tests/faults.rs:408` | restores `user_version = 1` | `SCHEMA_VERSION` |
-| `apps/fabric-broker/tests/process.rs:1283-1300` (p03) | `TWO` writes a "newer" store of version 2 | a list on `MIGRATIONS` with a test version N+1 |
+| `apps/fabric-broker/tests/process.rs` (p03) | `TWO` writes a "newer" store of version 2 | a list on `MIGRATIONS` with a test version N+1 |
+| ST `apply.rs` `replay_rebuilds_the_projection_and_finds_a_change_made_beside_it` | `StoreFault::Chain` at seq 2 | seq 3 |
+| `crates/fabric-storage/tests/frozen.rs` (the first commit of step P3) | opens each fixture with `Store::open` | opens it with `&MIGRATIONS[..1]` through `Store::open_with_migrations` (`open_frozen` in `tests/common` takes the list), so it stays at version 1 (A.8.1) |
 
 No change needed: ST `lib.rs:131-132` and `crates/fabric-storage/tests/secrecy.rs:104-105` (message texts of an
 arbitrary `NewerSchema`); ST `tx.rs:562` (`SchemaMigrated` is refused outside the runner whatever its numbers).
@@ -1595,7 +1709,7 @@ the binary); the builder searches again in step P3 for pins of `seq = ` and run 
 | ST2 | Accepted with this change | `provider_calendars` in migration 3. `cal-` ids are made by the core and carried in the mutation (R8). Rows never deleted; a lost calendar is `listed: false`. Bound 250 per account, and a list past it fails as a whole (W05 6.2 is fixed to that bound, REV-store ST2 e). Invariant I22 |
 | ST3 | Accepted with this change | In migration 2, not 3 (AD3; AO2, ruled 2026-11-17). Facts in `observations`, keyed by `observation_id` (`proof_reports.proof_id` is not unique, `0001_initial.sql:91`). Raw evidence in `observation_evidence`, named by a random `evidence_id`; its digest only beside it. One evidence table for observe and reconcile reads (V19). Invariant I20. Never purged by a disconnect; outside the ledger for size only. At most 1 MiB for each observation, its before-view at most 384 KiB, and byte-equal evidence of one event at one revision kept once (D.6.2; ruled 2026-11-18 by the lead; owner OD26) |
 | ST4 | Accepted with this change | `held_results`, `held_result_payloads` and `releases` in migration 2, one design for CD-W05 and CD-W06. `released_count` is replaced by `releases` rows. The ledger names a random id, never a digest. A read uses `read_attempts`, not `effects` (G9, I19). Purge: A.7. The 24 h lifetime is the owner's (P13) |
-| ST5 | Accepted with this change | Only `event_id_after`, `revision_after` (P4), `notification` and `evidence_id_after` (V23, B.14), written by `EffectEventRecorded`, read only by `ReadTx::effect_event` and `ReadTx::effect_evidence` (R3), and `resolution_cause` (D.7.6), written by `ResolutionCauseRecorded` and read only by `ReadTx::resolution_cause`. `revision_before`, `confirmed`, `reconcile_reads` and `next_reconcile_at_ms` are dropped (V2) |
+| ST5 | Accepted with this change | Only `event_id_after`, `revision_after` (P4), `notification` and `evidence_id_after` (V23, B.14), written by `EffectEventRecorded`, read by `ReadTx::effect_event` and `ReadTx::effect_evidence` (R3), and `notification` also by the guard of `ResultReleased` with its own query (A.4.3), and `resolution_cause` (D.7.6), written by `ResolutionCauseRecorded` and read only by `ReadTx::resolution_cause`, which the guard of `ResolutionCauseRecorded` uses (rulings R-8). `revision_before`, `confirmed`, `reconcile_reads` and `next_reconcile_at_ms` are dropped (V2) |
 | ST6 | Accepted | No schema change. Two readers, `created_event` and `created_events` (0.5.2), ship in step P3; section D applies DD12's state test. Store note: a later history deletion (CD-Q11h) must keep these rows |
 | ST7 | Not built | Not built (V7): `open_effects` is not widened. The read after an applied change is dropped (the lead's ruling of 2026-11-17, OP5; agreed by the CD-W05 session 2026-11-18, W5-6). A delete is confirmed by the adapter's one GET in the delete's own dispatch order (D.2), which is not a read after an applied change; the theory question is the contract session's |
 | ST8 | Accepted with this change | One list for both packages (A.6), one dated amendment of ADR-115 D2 (A.3). Added beyond W05's list: `timer.result_purge`, `system.proof`, `provider.revoke`, and the CD-W06 types. Existing variants gain no required member (R6) |
@@ -1661,6 +1775,8 @@ the binary); the builder searches again in step P3 for pins of `seq = ` and run 
 - Readers `provider_accounts`, `agent_view`, `unpurged_held_results_of_account`, `unpurged_held_results_of_agent`,
   `next_purge_due_ms`; read types `HeldResultRecord`, `ReadAttemptRecord`, `AgentView`; `SystemProofRecord` gains
   `fence`, `undecided_reason`, `check_theory_text` (0.5.2).
+- Built in step P3: `MAX_EVIDENCE_BYTES` in ST `lib.rs` (rulings S-2); the readers
+  `latest_found_observation_of_event` and `evidence_digest` and the index `observations_event` (rulings S-6).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -2367,8 +2483,9 @@ still moves the worker's bound (I.7 X-4; the lead ruled for the monotonic stamp 
 | anything else (`event` missing on a non-delete with `confirmed` true or without the label `event`, an event on a delete, another id) | | as `NoAnswer` (BD16): `AttemptFinished(outcome_unknown)`, `dispatching -> outcome_unknown`; one audit row `provider_mismatch` with the request id and no content |
 
 `EffectRow` and `AttemptFinished` keep their shapes (they are inside version 1 ledger payloads, J-store effect event
-defect). The columns `event_id_after`, `revision_after`, `notification` are read only by `effect_event` (A.4 and
-A.4.2). The reconcile commit of section D writes `EffectEventRecorded` too when it finds the approved change. The
+defect). The columns `event_id_after`, `revision_after`, `notification` are read by `effect_event` (A.4 and
+A.4.2), and `notification` also by the guard of `ResultReleased`, with its own query (A.4.3). The reconcile
+commit of section D writes `EffectEventRecorded` too when it finds the approved change. The
 event is kept for good: the agent needs it to update or delete what it made, and reconciliation needs it.
 
 A delete has no body. Its `confirmed` comes from one GET of the same event that the adapter makes in the same
@@ -3978,7 +4095,7 @@ The observe answer is handled in one commit, `provider.observation`:
    same transaction (A.4.4). The content is the canonical JSON `{"before": EventView, "raw": text}`, where `raw` is
    the provider's event as UTF-8 text; for a reconcile row it is `{"before": null, "raw": text}`.
    `MAX_BEFORE_VIEW_BYTES` (393 216) bounds the before-view and `MAX_EVIDENCE_BYTES` (1 048 576) the whole, both
-   measured in canonical form before `put_evidence` is called, because a fault there poisons the write (A.4.4).
+   measured in canonical form before `put_evidence` is called, because a refusal there fails the write (A.4.4).
    Past either, the core stores no observation and no evidence. In `validating` the request ends
    `terminal_failure` `invalid_arguments` with the fixed explanation "Google's copy of this event is too large for
    Fabric to keep a record of. Nothing was changed. Make this change in Google Calendar." In
@@ -3989,8 +4106,9 @@ The observe answer is handled in one commit, `provider.observation`:
    is dispatched: no proof runs without a before-image the owner can be shown. The card's attendee list is never cut,
    and `ObservedEvent.attendees` stays complete. A stated limit of version 1 (owner OD26). When the latest found
    observation of the same account, calendar, event and revision has evidence of the same digest, the new
-   `ObservationRecorded` names that `evidence_id` and `put_evidence` is not called (A.4.4, A.7); no ledger payload
-   carries the digest (V3). Ruled 2026-11-18 by the lead.
+   `ObservationRecorded` names that `evidence_id` and `put_evidence` is not called (A.4.4, A.7). The store readers
+   `latest_found_observation_of_event` and `evidence_digest` give that row and its digest (rulings S-6). No ledger
+   payload carries the digest (V3). Ruled 2026-11-18 by the lead.
 3. The move or the proof of D.6.3. When the proof starts, `facts::proof_job` reads, in this same transaction, the
    request's latest `observe` row with outcome `found` and builds `TrustedFacts.event` from its `facts` (today always
    `None`, CORE `service/facts.rs:163`) and the fence from its `revision` (DD5). Facts and fence come from one read.
@@ -5186,7 +5304,7 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 | P0 | In progress: the broker part of schema version 2 (`ProverStatus`, `ProverCause`, `ProofDone.cause`, `undecide()`, the cause in `RequestMoved`), then the duration rule | CORE `ports.rs`, `broker.rs`, `service/{core,pipeline,reducer,requests,tests}.rs`, `owner/{views,tests}.rs`, tests; ST `{apply,ledger,mutation,read,rows,testing,tx}.rs`; BR `prover/{map,mod}.rs`, `shell.rs`, `synthetic.rs`, tests; W04 and PW designs (`git diff --stat origin/main...claude/cd-broker-prover-reasons`); in the duration rule's pull request also `apps/fabric-desktop/README.md`, the two sentences the rule makes untrue (SR-12) | contract schema version 2 (merged, PR 28) | lead |
 | P1 | This design document; documents only. No existing document is edited | the design document only | nothing; runs beside P0 | architect, writers A to E, editor |
 | P2 | Contract schema version 3: PR 36 finished from P1's shapes (section G, P2-1 to P2-43; P2-31 to P2-34 in it, because the owner channel is strict and a member added after version 3 costs a schema version, and the page's resolve screen is needed before step P6; V23; P2-24 asked; P2-35, the agent's client, which step P3 needs; each new value the page words with its sentence, the standing rule of section G) and rebased on P0. TH1 and TH2 with a real Isabelle run may follow as a second pull request; it is needed before P7b | `contracts/desktop/v1/**`, `crates/fabric-desktop-contracts/**`, `isabelle/**` and the policy crate's mirror for TH1; PR 36's hunks in CORE and ST (`git diff --stat origin/main...origin/claude/contract-v3-owner-commands`: `broker.rs`, `owner/{dedup,frames,mod,profiles,tests}.rs`, `service/{agent,facts,grants,pipeline,reducer,requests,sessions,tests}.rs`, ST `apply.rs`, `store.rs`); `Cargo.lock` (PR 36 adds `ed25519-dalek` to the contracts crate) | P0 merged; P1 merged; the lead has re-read DRAFT's diff since `29cdfdf` (I.7 X-3); OD1, OD2 and OD24 answered (2026-11-18, PLAN 15.3) | contract session |
-| P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
+| P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 (c40 in the W04 design, which has its own s18; rulings D-4) in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
 | P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs` | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
 | P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
 | P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 lands here with ct17. Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead) | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id); root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` (the core's release tests, ct30); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
@@ -6020,3 +6138,109 @@ that step's pull request (the standing rule that ED12 cites).
 | W04 10.6, the broker and the trace | "opener from `KeychainKey::product()` or `TestKey`"; the trace's key is `keychain` or `test` | "opener from the Keychain key under the product's names, under the debug names with `keychain-debug`, or `TestKey`"; the trace's key is `keychain`, `keychain-debug` or `test` | P6 |
 | `apps/fabric-desktop/README.md`, the store's table in "The store" and the table in "Identifiers" | one store key item; "the names are open for the owner to confirm" | the product's names as confirmed (W04 Q2); the debug items of a scratch run; and "Fabric Calendar's Keychain items whose service ends in `.debug` come from developer runs with a scratch directory, and those whose service ends in `.test` come from tests the owner runs by hand. Both may be deleted: a scratch store then no longer opens, and an agent of a debug build must pair again. Only the services with neither ending belong to the product." | P6; the token service in P7b |
 | W05 PD12, section 4, CO10 and OQ4; the RUNBOOK | one token service | the CD-W05 session's, as W5-20 asks | GC phase 2; the RUNBOOK before the live run |
+
+### I.14 The lead's rulings for the build of step P3 (2026-11-30)
+
+These are the rulings the lead made on 2026-11-30 while step P3 was built, on points where the design was silent
+or where the build had to depart from it. Where a ruling and the design differ, the ruling wins, and the design was
+corrected in the same pull request to say what was built. The design, the storage crate's fixtures README,
+generator records and source files, and two test files of the core cite them as "ruling X-n" or "rulings X-n".
+The rows are grouped by letter.
+
+**General (G-1 to G-11).** What step P3 builds, and the form of its types, encodings and tests.
+
+| # | Ruling | Where |
+|---|---|---|
+| G-1 | Step P3 builds the store only. A new mutation, reader or type may have no caller in the core. Do not edit `crates/fabric-broker-core`, `apps/fabric-broker` or the contract crate, except the places a stage names | E.2.1 P3, A |
+| G-2 | Follow the design's text for every guard, column and stored form. Do not add a guard the design does not state, and do not leave one out. If the design is silent, take the weaker reading and say so in the report | A.4.3, A.4.4, A.4.5 |
+| G-3 | A refused guard is `StoreFault::Invariant`, as today. Every new mutation variant first checks `schema_at_least(2)` and refuses with `StoreFault::Invariant` on an older store (a store opened with `&MIGRATIONS[..1]` in tests), so it never reaches a missing table | A.4.3, A.4.5 |
+| G-4 | `OPERATION_TYPES` grows to 34 names. The store checks only that a type is in the list. It does not tie a mutation variant to an operation type, and it does not check a type against the store's version. What each commit holds and in which order (A.4.8) is the core's, in later steps, except where A.4.3 states a guard of the store | A.6, A.4.8, A.4.3 |
+| G-5 | Every enum that is stored as text in a column gets `name()`, `ALL` and `of_name()`, as `UndecidedCause` has today. The lists of invariant I27 must equal `ALL`; a unit test checks that | 0.4, A.4.7 I27 |
+| G-6 | Encodings freeze at the merge (R6). Unit tests in `rows.rs` pin, byte for byte, the stored JSON of `ObservedEvent`, of `SystemAction` in its three forms, of `EnrollmentRow` with null Options, of `ReleaseRow`, `HeldResultRow`, `ReadAttemptRow`, `SystemProofRow` or `SystemProofRecord`, `ObservationRow`, and the text of every value of every new enum. Option members are written as null (default serde), also in the new `Mutation` variants | A.2 R6, 0.5.2, A.4.3 |
+| G-7 | Derives for the new types: `Clone`, `Debug`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`, and `Copy` for fieldless enums. `Hash` only where the code needs it | 0.5.2 |
+| G-8 | `ObservedEvent`: the store gets its own copy in `rows.rs` with serde, beside the core's. The core's struct is not touched in this step (its move is step P4). The store's copy has a `Debug` that prints no attendee address, no event id and no revision (counts and lengths only), as the adapter's mirror does (`crates/fabric-google-calendar/src/calendar/mod.rs`, its `ObservedEvent`). R-22 says what the rows that carry an `ObservedEvent` print | 0.5.2 |
+| G-9 | `SystemAction` gets `kind() -> SystemActionKind` | 0.5.2 |
+| G-10 | The five new undecided causes are named `ObservationFailed`, `ObservationTooLarge`, `ResultNotHeld`, `ResultTooLarge` and `ReleaseNotAuthorizable`, appended after `NotStated` in that order, with the stored texts of 0.4.4. `reason_of` in CORE `owner/views.rs` maps `ObservationFailed` to `UndecidedReason::ProviderUnreachable` (P2-7 is merged) and the other four as 0.4.4 says | 0.4.4 |
+| G-11 | Tests go where the pattern already is: guard tests that need only `apply` in the unit tests of `apply.rs` or `tx.rs`; tests that need a whole store in `crates/fabric-storage/tests`. New files there: `gates.rs` (one test per gate G1 to G9), and one file per stage if a stage needs it. No test touches the Keychain: the test key and a temporary directory only | A.4.3, A.8 |
+
+**The store calls and the commit check (S-1 to S-7).** The calls outside `apply`, the bound on evidence, the
+checkpoint, the readers of the dedupe, and the backup.
+
+| # | Ruling | Where |
+|---|---|---|
+| S-1 | sha256 over bytes: `crates/fabric-storage/Cargo.toml` gains `sha2 = "0.10"` (the version the contract crate uses, so no new package enters `Cargo.lock`). The store computes the digest of the content itself and refuses a `Digest` that differs. It uses the contract's `Digest` type and its text form | A.4.4 |
+| S-2 | `pub const MAX_EVIDENCE_BYTES: usize = 1_048_576` lives in the storage crate (exported from `lib.rs`). `put_evidence` refuses content past it. The core re-exports it in a later step. There is no store bound on a held payload beyond what the design states | 0.6, A.4.4, A.12 |
+| S-3 | `put_held_payload` and `put_evidence` go through `usable()` and `fail()` exactly as `apply` does. A refusal that is an `Invariant` inside a live transaction does not poison the write, as today; the commit check then refuses the commit, because the mutation that names the id has no row | A.4.4 |
+| S-4 | `Store::checkpoint` is public, as A.4.4 gives it. The store keeps a private flag that a commit sets when it applied `HeldResultPurged`, and that a checkpoint returning true clears. `Store::close` runs one checkpoint when the flag is set and ignores a busy answer. The core's own call after a purge is a later step | A.4.4, A.4.8 |
+| S-5 | `effect_evidence(&Id)` takes the effect id, as `effect_event` does. `resolution_cause(&Id)` takes the request id, as the design says | 0.5.2 |
+| S-6 | The evidence dedupe of D.6.2 needs two readers the design did not name. Both are built: `latest_found_observation_of_event(&CalendarRef, event_id: &str) -> Option<ObservationRow>`, the latest row by `observed_at_ms` (then `observation_id`) with outcome `found` for that account, calendar and event, of any request and any purpose; and `evidence_digest(&Id) -> Option<Digest>`, the stored digest of an evidence row without its content. Migration 2 gains one index for the first: `CREATE INDEX observations_event ON observations(account_id, calendar_id, event_id, observed_at_ms);`. R-18 later changed the tie to insertion order, and R-19 made `evidence_digest` check the content | 0.5.2, A.4.1, A.12, D.6.2 |
+| S-7 | Backup: the delete of held payloads in a copy uses a connection that does not turn on WAL. After it is closed, any `-wal`, `-shm` or `-journal` file beside the `.partial` name is removed before the rename, and on an error the `.partial` file and those files are all removed | A.7 |
+
+**Guards where section A.4.3 left a question (Q-1 to Q-8).** The answers to the questions the guards of A.4.3 and
+A.4.5 left open.
+
+| # | Ruling | Where |
+|---|---|---|
+| Q-1 | `EnrollmentPut`: `approved_at_ms` never changes once set. `key_proven_at_ms` changes only in a pending to pending move that sets or changes the key; in every other move it equals the previous row's. `removed_at_ms` is set exactly in a move to removed | A.4.3 `EnrollmentPut` |
+| Q-2 | G7 is exactly the two cases the design states. No further refusal | A.4.5 G7 |
+| Q-3 | `HeldResultStored`: when the request names a calendar, `held.account_id` must equal that calendar's account | A.4.3 `HeldResultStored` |
+| Q-4 | `ObservationRecorded`: `revision` is set exactly when the outcome is `found`. `facts` may be set only for `observe` and `found`, and `matches_approved` only for `reconcile` and `found`; either may be null there too | A.4.3 `ObservationRecorded` |
+| Q-5 | `EffectEventRecorded` for a request in `reconciling`: `evidence_id` must be `None`, and the column `evidence_id_after` is left as it is | A.4.3 `EffectEventRecorded` |
+| Q-6 | G1 and G3 may use a crate-private reader that says which table holds a grant | A.4.5, A.4.6 |
+| Q-7 | The refusal text of `GrantInserted` for an enrollment origin becomes: "a grant made by an enrollment approval is stored only by EnrollmentGrantInserted" | A.4.5 `GrantInserted` |
+| Q-8 | Migration 2 adds five columns to `effects`, not three. The rehearsal expects five NULL columns on old rows | A.4.1, A.8.2 |
+
+**Fixtures (F-1 to F-5, stage 1).** The frozen version 1 stores, their generators and their loader.
+
+| # | Ruling | Where |
+|---|---|---|
+| F-1 | Three frozen stores: `store-v1-2d41210.sql` (main before step P0), `store-v1-20eb2d8.sql` (the base of this pull request, the last main commit at store version 1) and `store-v1-20eb2d8.macos.db` (SQLCipher, the test key, made on macOS at the base). They are made by the code of those commits, in the two scratch worktrees `/Users/intel/fabric/.claude/worktrees/frozen-2d41210` and `/Users/intel/fabric/.claude/worktrees/frozen-20eb2d8`, and never by code that knows migration 2 | A.8.1 |
+| F-2 | Each generator is kept as a record that is not compiled: `tests/fixtures/write_frozen_store-2d41210.rs.txt` and `tests/fixtures/write_frozen_store-20eb2d8.rs.txt`. Each is self-contained (its own copy of the version 1 model, not `run_sequence`), because `run_sequence` gains version 2 writes in this pull request. The README in `tests/fixtures` says how each was run: check out the commit, copy the file into `crates/fabric-storage/tests`, run it as an ignored test with `FABRIC_FROZEN_STORE_DIR` set to the output directory | A.8.1 |
+| F-3 | A frozen store holds every mutation variant a version 1 store can hold (the creation row counts for `SchemaMigrated` and `StoreCreated`); every request state of contract version 2 that main's core can reach, named in the generator itself (not by iterating an enum of version 3); every `GrantEndReason` that main's core can write at that commit, so neither `agent_removed` nor `result_expired`; and, at the base only, a stored answer to `pause_agent` in its version 2 form with a command id and params the core test can repeat. The README lists what is left out and why | A.8.1, A.8.2 |
+| F-4 | `.gitattributes` gains "*.db binary" | A.8.1 |
+| F-5 | A loader for tests: load a `.sql` dump into a new store file keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere), or copy the `.macos.db`, then open with `Store::open` and the test key. One copy lives in `crates/fabric-storage/tests/common`, a second in `crates/fabric-broker-core/tests/common` (stage 7) | A.8.1, A.8.2 |
+
+**Documents (D-1 to D-6, stage 7).** Where the amendments land in ADR-115 and W04, their labels, the test ids,
+and what this design corrects.
+
+| # | Ruling | Where |
+|---|---|---|
+| D-1 | W04 3.6: the rule set replaces the replay bullet, not the `payload_version` bullet that step P0 added | A.2 |
+| D-2 | Placement: the ADR-115 "D2, the actor" amendment goes after the actor paragraph below the field table. The two D6 amendments go at the end of D6 | A.3, A.6 |
+| D-3 | Labels. A block the owner accepted on 2026-11-22 (NOV22-LEDGER) lands as "Amendment (2026-11-17, accepted by the owner 2026-11-22)", with its own date where the design gives another. The three blocks he has not seen as questions (ADR-115 D2 the actor, ADR-115 D6, W04 5.3 step 3) land as `Amendment (<its date>, approved by the owner with the merge of the pull request of migration 2)`. Apart from the label, every block lands word for word, the conditional "(40)" sentence included | A.2, A.3, A.6 |
+| D-4 | Test ids: this step's storage tests take the next free s ids of W04, and the new core test takes the next free c id. The phase 2 design calls that core test s18; W04 already has an s18, so W04 uses the new id and the phase 2 design gains a note naming it | A.8.2, E.2.1 |
+| D-5 | W04 9.2 keeps the existing s08 backup tests, one version higher, and gains rows for the new tests by name | A.8.4 |
+| D-6 | The phase 2 design is corrected where these rulings depart from it: the home of `MAX_EVIDENCE_BYTES`, sha2, the checkpoint at close, the two dedupe readers and their index, five columns, the generators as records, what a frozen store holds | 0.5.2, 0.6, A.4.1, A.4.4, A.8.1, A.12 |
+
+**After stages 2 to 6 and the review of the whole change (R-1 to R-26, ruled the night of 2026-11-30).** The
+rulings on what the checks of stages 2 to 6 found (R-1 to R-15) and on what the review of the whole change found
+(R-16 to R-26).
+
+| # | Ruling | Where |
+|---|---|---|
+| R-1 | `EnrollmentPut`: `approved_at_ms` is set exactly in the move pending to approved. Every other move keeps the previous row's value. The guard refuses any other change with the text "an approval time is set exactly at the approval". Reason: a pending or removed row that carries an approval time and has no `agents` row commits today and then fails I9 at the next open, which leaves the store unable to open. A commit that an open invariant will refuse must be refused at the commit | A.4.3 `EnrollmentPut`, A.4.7 I9 |
+| R-2 | `EnrollmentPut`: a key is replaced, never taken away. A move that changes a set key to null is refused with the text "a key is replaced, never taken away". (A.4.3 lets the key change while pending; it names no move that unsets it.) | A.4.3 `EnrollmentPut` |
+| R-3 | `EnrollmentPut`: a new key needs a proof time; the store does not compare that time with the old one (the value is the core's). No code change; the design says so | A.4.3 `EnrollmentPut` |
+| R-4 | `ProverKind` gets `name()`, `ALL` and `of_name()` as the other stored enums have (G-5). The I27 unit test compares the listed prover kinds with `ProverKind::ALL`. A pin test gives each value's stored text | A.4.7 I27, 0.5.2 |
+| R-5 | The I27 list of `held_results.kind` is the two read kinds of `ReleaseKind` (`availability`, `events`). No code change; the design says so | A.4.7 I27 |
+| R-6 | Every `Mutation` variant added by migration 2 gets a byte pin in `ledger.rs`, next to `OLD_PAYLOADS`: one literal payload per variant (eleven), with every Option written as null at least once where the variant has one, and the test decodes each and encodes it again to the same bytes (the form of s18's `old_payloads_decode_and_encode_to_the_same_bytes`). Encodings freeze at the merge (R6, G-6) | A.2 R6, A.4.3 |
+| R-7 | The test gaps the second checks left open are closed where a test can reach them (the list in the working file `stages-open.md`). A guard no test can reach is named in the report, with the reason | A.4.3, A.4.4 |
+| R-8 | The guard of `ResolutionCauseRecorded` may use the reader `ReadTx::resolution_cause`: both are gated at store version 2. No code change; the design sentence "The reader is used by no guard" is corrected | 0.5.2, A.9 |
+| R-9 | The optional points of stage 2's second check (the hand-kept counts in the tests of `SessionEndReason` and `VoidReason`, and `ALL` against the variants) stay as they are: this is the pattern of `UndecidedCause` on main | 0.4.1, 0.4.2 |
+| R-10 | The four enrollment readers are not gated by version. A released build never opens a store below its own version (`Store::open` migrates first); only tests open with a shorter migration list. The design says so | 0.5.2, A.4.6 |
+| R-11 | The core test of the design ("s18") runs on the two 20eb2d8 fixtures only (the text dump everywhere, the encrypted file on macOS), because the 2d41210 fixture holds no stored `pause_agent` answer | A.8.1, A.8.2 |
+| R-12 | Rule R3 cites `EFFECT_COLUMNS` by its file and name, without a line number, in every copy (ADR-115 Open, W04 3.6, phase 2 design A.2 and A.4). This is the one departure from "word for word" of D-3, and the pull request says so | A.2 R3, A.4 |
+| R-13 | The second fitness scan stays under the id s16 (its code comment says "s16, second scan"); the "next free id" of D-4 is for new subjects | A.8.2 |
+| R-14 | Adding the line `CREATE INDEX observations_event ...` inside the SQL block of A.4.1 is allowed: the rule about code blocks forbids rewrapping or changing a line by accident, not a ruled addition | A.4.1 |
+| R-15 | These rulings are recorded in this design as section I.14, because the design, the fixtures README and two test files cite them by label and the working file that held them is not in the repository | I.14 |
+| R-16 | The reason of R-1 is a general rule for every invariant that starts at store version 2: a write whose end state such an invariant would refuse at the next open is refused at the commit. The review found five places where it did not hold. They are closed by checks in `tx::check_commit`, which runs at the end of a write, on the rows the write touched, only at store version 2, and never in replay (so the order inside a write stays free and no ledger row can ever fail one of these checks later). The checks, each named for the invariant it mirrors: (a) I10 and I11: for each `EnrollmentPut` of the write whose enrollment is not `approved` at the end, the agent has no live grant in `grants` or `enrollment_grants` and no live session. Texts: "an agent that is not approved keeps no live grant", "an agent that is not approved keeps no live session". (b) I8: for each `AgentPut` of the write whose id has an `enrollments` row, that enrollment has its approval time at the end. Text: "an enrolled agent's row commits with its approval". (c) I15: for each `ResultReleased` (its releasing request) and each `RequestMoved` to `completed`, the request is `completed` and has its `releases` row at the end. Text: "a release and its request's completion commit together". (d) I28: for each `RequestMoved` to `needs_owner_resolution`, `resolved_as_applied` or `resolved_as_absent`, an effect of the request has its `resolution_cause` at the end. Text: "an owner's resolution commits with its cause". (e) I18: for each `HeldResultStored`, each `HeldResultPurged` and each `put_held_payload` of the write, no payload row exists for a purged held result at the end. Text: "a purged result keeps no payload". With the check that a stored result has its payload, a `HeldResultStored` and a `HeldResultPurged` of one id in one write now fail in every order, as A.4.4 says. Each check gets a test that the write is refused, the ledger head does not move and the store opens again, and a test that the order of A.4.8 still commits | A.4.4, A.4.3, A.4.5 G7, A.4.7, A.8.2 |
+| R-17 | The invariants of version 1 (I1 to I7) keep the guards main has. I5 (an issued authorization of an earlier run) is held by the start's own write, which voids them with its `RunStarted`, as on main. No code change; A.4.4 says so | A.4.4 |
+| R-18 | `latest_observation`, `observations_of` and `latest_found_observation_of_event` break a tie of equal `observed_at_ms` by insertion (`rowid`), not by the random observation id: the row written last is the latest | 0.5.2 |
+| R-19 | `evidence_digest` reads the content and returns the digest only when the content matches it, as the readers `evidence` and `held_payload` do; a mismatched row reads as absent. This keeps the sentence of the ADR-115 D1 amendment true for every reader | 0.5.2 |
+| R-20 | ADR-115 D2 gains one more amendment, which the owner approves with the merge like the three of D-3: "Amendment (2026-11-30, approved by the owner with the merge of the pull request of migration 2). Migration 1 writes one `schema.migrated` row, which also carries the store's creation. Each later migration runs in its own transaction and writes one more. So a store created at schema version 2 starts with two `schema.migrated` rows." It goes right after the sentence it corrects | A.3 |
+| R-21 | The note on the two meanings of R1 to R11 in W04 3.6 moves out of the amendment block, to its own short bullet just before the block, so the block is word for word the ADR's again | A.2 |
+| R-22 | `ObservedEvent`'s redacting `Debug` hides the event's facts. Ids and revisions are not content; the rows that carry them (`ObservationRow`, the mutations, `SystemAction`) derive `Debug` under G-7, as `EffectRow` does on main. Wording only: the doc comment and the G-8 row say this | 0.5.2, I.14 G-8 |
+| R-23 | The rehearsal's replay crosses the migration row with G1, G3 and G7, not "G1 to G3". The comment in `tests/migration.rs` and A.8.2 say so; G2 has its own test in `tests/gates.rs` | A.8.2 |
+| R-24 | The store design is brought up to the code where the review found it stale: 3.4 step 10 (the invariants by version and the check name `user_version`), the status line, a line under the 3.5 heading that points to section A of the phase 2 design for version 2, and the list of 10.2 (`put_held_payload`, `put_evidence`, `Store::checkpoint`, `MAX_EVIDENCE_BYTES`, and a pointer to 0.5.2 for the new rows and readers) | W04 3.4, 3.5, 10.2 |
+| R-25 | The broker's quit path drops the store without calling `Store::close`, so the checkpoint that S-4 puts in `close` does not run there; SQLite's own close then checkpoints and removes the WAL. The step that first writes a purge (P5) decides whether the quit path calls `Store::close`. A.4.8 says so. No code change | A.4.8 |
+| R-26 | The test gaps the review named are closed: a put of exactly `MAX_EVIDENCE_BYTES`; a busy checkpoint that answers false and keeps the flag; a second put of one id; the order and limit of `releases_of_subject`; `unpurged_held_results_of_account`; the second fitness scan compares what each file writes (verb and table, outside its test module) with the exact list of A.4.4; the search for a purged payload's bytes runs where it can find them (off macOS on the file, on macOS through the keyed connection if the build offers `sqlite_dbpage`, else the gap is stated in the test); `remove_beside` has a unit test and the failed-backup test names its error | A.4.4, A.8.2 |

@@ -308,7 +308,7 @@ fn an_unavailable_store_answers_hello_and_refuses_everything_else() {
     let mut h = Harness::new("c25", no_prover());
     let _ = h.quit();
     h.raw()
-        .execute_batch("PRAGMA user_version = 2;")
+        .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
         .expect("mark the store as written by a newer build");
 
     h.advance(1_000);
@@ -320,7 +320,7 @@ fn an_unavailable_store_answers_hello_and_refuses_everything_else() {
     assert_eq!(answer["schema_version"], json!(3));
 
     let message = Unavailable::NewerSchema {
-        found: 2,
+        found: SCHEMA_VERSION + 1,
         supported: SCHEMA_VERSION,
     }
     .message();
@@ -405,7 +405,7 @@ fn an_unavailable_store_answers_hello_and_refuses_everything_else() {
 
     h.kill();
     h.raw()
-        .execute_batch("PRAGMA user_version = 1;")
+        .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .expect("restore the schema version");
     h.verify();
 }

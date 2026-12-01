@@ -20,7 +20,7 @@ use common::{
     seed_agent, seed_meta, unavailable, verify,
 };
 use fabric_storage::{
-    Migration, Mutation, OpenError, Store, TestKey, TxError, Unavailable, WriteTx,
+    Migration, Mutation, OpenError, SCHEMA_VERSION, Store, TestKey, TxError, Unavailable, WriteTx,
 };
 
 /// The environment variable that turns this binary into a child, and names what it does.
@@ -330,11 +330,11 @@ static BROKEN: [Migration; 1] = [Migration {
     sql: "CREATE TABLE half_done (x INTEGER) STRICT; CREATE TABLE half_done (x INTEGER) STRICT;",
 }];
 
-/// The store at `data_dir` opens as a new, verified version-1 store.
+/// The store at `data_dir` opens as a new, verified store of the newest version.
 fn assert_created(data_dir: &Path) {
     let store = open(data_dir, T0 + 10_000);
     let meta = store.read(|r| r.meta()).unwrap();
-    assert_eq!(meta.schema_version, 1);
+    assert_eq!(meta.schema_version, SCHEMA_VERSION);
     assert_eq!(meta.key_kind, fabric_storage::KeyKind::Test);
     verify(&store);
     store.close().unwrap();

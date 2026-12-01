@@ -22,7 +22,7 @@ const DOMAIN: &str = "fabric-broker-ledger-v1\n";
 pub(crate) const PAYLOAD_VERSION: i64 = 1;
 
 /// The operation types of section 4. A row of another type fails verification.
-pub(crate) const OPERATION_TYPES: [&str; 22] = [
+pub(crate) const OPERATION_TYPES: [&str; 34] = [
     "store.created",
     "schema.migrated",
     "broker.started",
@@ -45,10 +45,28 @@ pub(crate) const OPERATION_TYPES: [&str; 22] = [
     "request.authorize",
     "request.dispatch",
     "request.attempt",
+    "owner.add_agent",
+    "owner.approve_agent",
+    "owner.remove_agent",
+    "owner.select_calendars",
+    "owner.resolve_outcome",
+    "agent.prove_key",
+    "request.read",
+    "request.release",
+    "request.reconcile",
+    "system.proof",
+    "provider.observation",
+    "timer.result_purge",
 ];
 
 /// The tables that are not projection: replay neither builds nor compares them.
-pub(crate) const NOT_PROJECTION: [&str; 3] = ["meta", "ledger", "audit"];
+pub(crate) const NOT_PROJECTION: [&str; 5] = [
+    "meta",
+    "ledger",
+    "audit",
+    "held_result_payloads",
+    "observation_evidence",
+];
 
 /// "op-" + 32 lowercase hex from 128 random bits.
 ///
@@ -472,16 +490,23 @@ fn replay_differs(table: &str) -> &'static str {
         "commands" => "replay differs in commands",
         "counters" => "replay differs in counters",
         "effects" => "replay differs in effects",
+        "enrollment_grants" => "replay differs in enrollment_grants",
+        "enrollments" => "replay differs in enrollments",
         "grants" => "replay differs in grants",
+        "held_results" => "replay differs in held_results",
+        "observations" => "replay differs in observations",
         "preferences" => "replay differs in preferences",
         "profile_state" => "replay differs in profile_state",
         "profile_versions" => "replay differs in profile_versions",
         "proof_reports" => "replay differs in proof_reports",
+        "read_attempts" => "replay differs in read_attempts",
         "recipient_set_versions" => "replay differs in recipient_set_versions",
         "recipient_sets" => "replay differs in recipient_sets",
+        "releases" => "replay differs in releases",
         "requests" => "replay differs in requests",
         "runs" => "replay differs in runs",
         "sessions" => "replay differs in sessions",
+        "system_proofs" => "replay differs in system_proofs",
         _ => "replay differs in another table",
     }
 }
@@ -653,12 +678,12 @@ mod tests {
         let store = testing::world(&dir);
         store
             .connection()
-            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 2;")
+            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 3;")
             .unwrap();
         assert_eq!(
             store.verify_chain(),
             Err(StoreFault::Chain {
-                seq: 2,
+                seq: 3,
                 what: "the head in meta"
             })
         );
@@ -673,7 +698,32 @@ mod tests {
             .execute("UPDATE ledger SET causation_id = 'x' WHERE seq = 1", []);
         let delete = store.connection().execute("DELETE FROM ledger", []);
         assert!(update.is_err() && delete.is_err());
-        assert_eq!(store.verify_chain().unwrap(), 1);
+        assert_eq!(store.verify_chain().unwrap(), 2);
+    }
+
+    #[test]
+    fn migration_2_adds_the_twelve_types_of_a6_in_order() {
+        assert_eq!(
+            OPERATION_TYPES[22..],
+            [
+                "owner.add_agent",
+                "owner.approve_agent",
+                "owner.remove_agent",
+                "owner.select_calendars",
+                "owner.resolve_outcome",
+                "agent.prove_key",
+                "request.read",
+                "request.release",
+                "request.reconcile",
+                "system.proof",
+                "provider.observation",
+                "timer.result_purge",
+            ]
+        );
+        assert_eq!(
+            NOT_PROJECTION[3..],
+            ["held_result_payloads", "observation_evidence"]
+        );
     }
 
     #[test]
@@ -799,6 +849,157 @@ mod tests {
                 .unwrap(),
             Some(UndecidedCause::DeadlinePassed)
         );
+    }
+
+    /// One payload of each mutation that migration 2 added (A.4.3), with its operation text, as
+    /// this build writes them. Each was encoded once from a real value and pasted. `Option`
+    /// members are written as `null` (0.5.2); `result_released` and `effect_event_recorded` also have
+    /// the other form of their `Option` members.
+    const NEW_PAYLOADS: [(&str, &str); 13] = [
+        (
+            "enrollment_put",
+            r#"{"mutations":[{"enrollment":{"added_at_ms":1795190400000,"approved_at_ms":null,"client":"claude_code","destination":{"kind":"cloud","processor":"Anthropic"},"enrollment_id":"agent-9","key_proven_at_ms":null,"public_key":null,"registered_name":"New agent","removed_at_ms":null,"revision":1,"state":"pending"},"op":"enrollment_put"}]}"#,
+        ),
+        (
+            "enrollment_grant_inserted",
+            r#"{"mutations":[{"grant":{"agent_id":"agent-9","created_at":"2026-11-20T16:00:00.000Z","ended":null,"grant_id":"grant-9","origin":{"enrollment_id":"agent-9"},"policy":{"profile_id":"careful","version":1},"purpose":"","revision":1,"revocation_epoch":0,"scope":{"calendars":[],"fields":null,"recipients":null,"send_updates":null,"window":null},"term":{"expires_at":null,"kind":"until_revoked"},"tools":["fabric_calendar_list"]},"op":"enrollment_grant_inserted"}]}"#,
+        ),
+        (
+            "result_released",
+            r#"{"mutations":[{"op":"result_released","release":{"agent_id":"agent-1","grant_ids":["grant-1"],"held_result_id":"held-1","kind":"events","proof_id":"proof-2","release_id":"release-1","released_at_ms":1795190400000,"request_id":"request-2","result_digest":null,"subject_request_id":"request-1"}}]}"#,
+        ),
+        (
+            "result_released",
+            r#"{"mutations":[{"op":"result_released","release":{"agent_id":"agent-1","grant_ids":["grant-1"],"held_result_id":null,"kind":"calendars","proof_id":"proof-2","release_id":"release-2","released_at_ms":1795190400000,"request_id":"request-2","result_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","subject_request_id":"request-2"}}]}"#,
+        ),
+        (
+            "held_result_stored",
+            r#"{"mutations":[{"held":{"account_id":"account-1","agent_id":"agent-1","bytes":512,"held_result_id":"held-1","kind":"events","purge_due_at_ms":1795190700000,"request_id":"request-1","stored_at_ms":1795190400000},"op":"held_result_stored"}]}"#,
+        ),
+        (
+            "held_result_purged",
+            r#"{"mutations":[{"at_ms":1795190400000,"cause":"released","held_result_id":"held-1","op":"held_result_purged"}]}"#,
+        ),
+        (
+            "read_intent",
+            r#"{"mutations":[{"attempt":{"authorization_id":"authz-1","number":1,"request_id":"request-1","started_at_ms":1795190400000},"op":"read_intent"}]}"#,
+        ),
+        (
+            "read_finished",
+            r#"{"mutations":[{"finished_at_ms":1795190400000,"number":1,"op":"read_finished","outcome":"held","request_id":"request-1"}]}"#,
+        ),
+        (
+            "effect_event_recorded",
+            r#"{"mutations":[{"at_ms":1795190400000,"effect_id":"effect-1","event":null,"evidence_id":null,"notification":"not_requested","op":"effect_event_recorded"}]}"#,
+        ),
+        (
+            "effect_event_recorded",
+            r#"{"mutations":[{"at_ms":1795190400000,"effect_id":"effect-1","event":{"event_id":"event-1","revision":"\"etag-1\""},"evidence_id":"evidence-1","notification":"sent","op":"effect_event_recorded"}]}"#,
+        ),
+        (
+            "system_proof_recorded",
+            r#"{"mutations":[{"op":"system_proof_recorded","proof":{"account_id":"account-1","action_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","action_kind":"refresh","proof_id":"proof-9","prover_kind":"isabelle","record":{"action":{"calendar":{"account_id":"account-1","calendar_id":"calendar-1"},"kind":"refresh"},"check_theory_text":null,"failing_rule":null,"fence":{"event_revision":null,"pause_epoch":0,"revocation_epoch":0},"outcome":"permit","undecided_reason":null},"recorded_at_ms":1795190400000,"serves_request_id":null}}]}"#,
+        ),
+        (
+            "resolution_cause_recorded",
+            r#"{"mutations":[{"cause":"attempt_differs","effect_id":"effect-1","op":"resolution_cause_recorded"}]}"#,
+        ),
+        (
+            "observation_recorded",
+            r#"{"mutations":[{"observation":{"account_id":"account-1","calendar_id":"calendar-1","event_id":"event-1","evidence_id":null,"facts":null,"matches_approved":null,"observation_id":"obs-1","observed_at_ms":1795190400000,"outcome":"absent","proof_id":"proof-9","purpose":"reconcile","request_id":"request-1","revision":null},"op":"observation_recorded"}]}"#,
+        ),
+    ];
+
+    /// The operation text of a mutation, as serde's tag writes it.
+    fn op_of(mutation: &Mutation) -> String {
+        serde_json::to_value(mutation).unwrap()["op"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The index in `NEW_PAYLOADS` of the payload of a mutation that migration 2 added, or `None`
+    /// for a mutation of store version 1. The match has no wildcard, so a new variant does not
+    /// compile until it is given its place here; a variant of store version 2 is given the index
+    /// of its payload, which the test then checks.
+    fn new_payload_index(mutation: &Mutation) -> Option<usize> {
+        match mutation {
+            Mutation::StoreCreated { .. }
+            | Mutation::SchemaMigrated { .. }
+            | Mutation::RunStarted { .. }
+            | Mutation::RunEnded { .. }
+            | Mutation::CounterRaised { .. }
+            | Mutation::AgentPut { .. }
+            | Mutation::SessionStarted { .. }
+            | Mutation::SessionEnded { .. }
+            | Mutation::ProfileVersionAdded { .. }
+            | Mutation::ProfileStateSet { .. }
+            | Mutation::PreferencesPut { .. }
+            | Mutation::RecipientSetVersionAdded { .. }
+            | Mutation::RecipientSetDeleted { .. }
+            | Mutation::AccountPut { .. }
+            | Mutation::RequestInserted { .. }
+            | Mutation::RequestMoved { .. }
+            | Mutation::RequestScheduled { .. }
+            | Mutation::CardOpened { .. }
+            | Mutation::ApprovalRecorded { .. }
+            | Mutation::ReliedGrantSet { .. }
+            | Mutation::ProofRecorded { .. }
+            | Mutation::GrantInserted { .. }
+            | Mutation::GrantEnded { .. }
+            | Mutation::AuthorizationIssued { .. }
+            | Mutation::AuthorizationConsumed { .. }
+            | Mutation::AuthorizationVoided { .. }
+            | Mutation::EffectReserved { .. }
+            | Mutation::DispatchIntent { .. }
+            | Mutation::AttemptFinished { .. }
+            | Mutation::CommandAnswered { .. } => None,
+            Mutation::EnrollmentPut { .. } => Some(0),
+            Mutation::EnrollmentGrantInserted { .. } => Some(1),
+            Mutation::ResultReleased { release } => Some(if release.held_result_id.is_some() {
+                2
+            } else {
+                3
+            }),
+            Mutation::HeldResultStored { .. } => Some(4),
+            Mutation::HeldResultPurged { .. } => Some(5),
+            Mutation::ReadIntent { .. } => Some(6),
+            Mutation::ReadFinished { .. } => Some(7),
+            Mutation::EffectEventRecorded { event, .. } => {
+                Some(if event.is_none() { 8 } else { 9 })
+            }
+            Mutation::SystemProofRecorded { .. } => Some(10),
+            Mutation::ResolutionCauseRecorded { .. } => Some(11),
+            Mutation::ObservationRecorded { .. } => Some(12),
+        }
+    }
+
+    /// Rulings R-6 and G-6: the encodings of migration 2's mutations freeze at the merge. Each
+    /// payload decodes to one mutation of its operation text and encodes again to the same bytes,
+    /// and every variant that `OLD_PAYLOADS` does not hold has a payload here (`new_payload_index`).
+    #[test]
+    fn new_payloads_decode_and_encode_to_the_same_bytes() {
+        for (op, payload) in NEW_PAYLOADS {
+            let mutations = mutations_of(&row_of(payload)).unwrap();
+            assert_eq!(mutations.len(), 1, "{op}");
+            assert_eq!(op_of(&mutations[0]), op);
+            assert_eq!(payload_text(&mutations).unwrap(), payload);
+        }
+        let old: Vec<String> = OLD_PAYLOADS
+            .iter()
+            .map(|payload| op_of(&mutations_of(&row_of(payload)).unwrap()[0]))
+            .collect();
+        let new: Vec<&str> = NEW_PAYLOADS.iter().map(|(op, _)| *op).collect();
+        assert!(new.iter().all(|op| !old.iter().any(|known| known == op)));
+        // Every variant of migration 2 has its payload, and no old payload is of one.
+        for (index, (op, payload)) in NEW_PAYLOADS.iter().enumerate() {
+            let mutations = mutations_of(&row_of(payload)).unwrap();
+            assert_eq!(new_payload_index(&mutations[0]), Some(index), "{op}");
+        }
+        for payload in OLD_PAYLOADS {
+            let mutations = mutations_of(&row_of(payload)).unwrap();
+            assert_eq!(new_payload_index(&mutations[0]), None, "{payload}");
+        }
     }
 
     /// s21. 3.6: a cause this build does not know, another JSON type, `null`, or a member of a

@@ -13,12 +13,12 @@ use std::path::Path;
 #[cfg(unix)]
 use common::open;
 use common::{T0, TempDir, agent_row, apply_all, hex, new_store, raw, seed_agent, seed_meta};
-#[cfg(unix)]
-use fabric_storage::MIGRATIONS;
 use fabric_storage::{
     KeyError, KeyKind, Migration, Mutation, OpenError, Store, StoreFault, TEST_KEY, TestKey,
     TxError, Unavailable,
 };
+#[cfg(unix)]
+use fabric_storage::{MIGRATIONS, SCHEMA_VERSION};
 
 /// Content that must never reach an error text.
 const MARKER: &str = "FABRIC-W04-SECRET-MARKER-3c9e1d77a0b5";
@@ -73,13 +73,17 @@ fn open_result(
 }
 
 #[cfg(unix)]
-static WITH_V2: [Migration; 2] = [
+static WITH_V3: [Migration; 3] = [
     Migration {
         to: 1,
         sql: MIGRATIONS[0].sql,
     },
     Migration {
         to: 2,
+        sql: MIGRATIONS[1].sql,
+    },
+    Migration {
+        to: 3,
         sql: "CREATE TABLE rehearsal (rehearsal_id INTEGER PRIMARY KEY) STRICT;",
     },
 ];
@@ -228,7 +232,7 @@ fn failures_print_no_key_and_no_content() {
         std::fs::create_dir(&backups).unwrap();
         std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500)).unwrap();
         let before = common::database_bytes(&data);
-        match open_result(&data, Some(&WITH_V2)) {
+        match open_result(&data, Some(&WITH_V3)) {
             Ok(_) => panic!("the migration ran without its backup"),
             Err(error) => {
                 assert_open_error_clean("failed backup", &error);
@@ -245,6 +249,9 @@ fn failures_print_no_key_and_no_content() {
             "a failed backup changed the store file"
         );
         let store = open(&data, T0 + 200_000);
-        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 1);
+        assert_eq!(
+            store.read(|r| r.meta()).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
     }
 }

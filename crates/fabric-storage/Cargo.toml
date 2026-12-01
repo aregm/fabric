@@ -10,6 +10,7 @@ fabric-desktop-contracts = { path = "../fabric-desktop-contracts" }
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 zeroize = "1"
 
 # SQLCipher (CommonCrypto, no OpenSSL) on macOS; plain bundled SQLite elsewhere, where the

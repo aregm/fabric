@@ -1,7 +1,7 @@
 //! The schema versions and their migrations (design 3.5, 3.6).
 
 /// The newest schema version this crate reads and writes.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// One migration: the SQL that takes the schema to version `to`.
 pub struct Migration {
@@ -12,10 +12,16 @@ pub struct Migration {
 }
 
 /// Every migration, in order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    to: 1,
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to: 1,
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    Migration {
+        to: 2,
+        sql: include_str!("../migrations/0002_agents_and_results.sql"),
+    },
+];
 
 /// Checks that a migration list goes 1, 2, 3, ... with no gap.
 pub(crate) fn check_list(migrations: &[Migration]) -> bool {
