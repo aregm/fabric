@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{T0, TempDir, database_bytes, open_frozen, verify};
+#[cfg(target_os = "macos")]
+use common::database_bytes;
+use common::{T0, TempDir, open_frozen, verify};
 use fabric_storage::{KeyKind, MIGRATIONS, Store};
 
 /// A time after every commit of the fixtures.
