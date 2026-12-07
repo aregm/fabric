@@ -7,11 +7,14 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::RetryPolicy;
-use fabric_broker_core::ports::AttemptReport;
+use fabric_broker_core::ports::{
+    AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ReadAnswer, ReadBack,
+    ReadDone, ReconcileDone,
+};
+use fabric_broker_core::{Input, Job, Output, RetryPolicy};
 use fabric_desktop_contracts::Limits;
 use fabric_desktop_contracts::owner::ProofPurpose;
-use fabric_storage::AuthorizationState;
+use fabric_storage::{AuthorizationState, SCHEMA_VERSION};
 use serde_json::json;
 
 /// c05. Design DEF-4, 5.8 and 3.5 (`authorizations`): an authorization from before a restart is
@@ -209,4 +212,114 @@ fn a_backward_clock_step_neither_halts_nor_lowers_time() {
         "the ledger's time went back"
     );
     h.verify();
+}
+
+/// One answer of each of the four provider orders no code makes yet, in order: observe, read,
+/// reconcile, list. `None` is a `Tick`.
+fn provider_answer(which: Option<usize>, now: u64) -> Input {
+    match which {
+        None => Input::Tick,
+        Some(0) => Input::Observed(ObserveDone {
+            order_id: 1,
+            answer: ObserveAnswer::Absent,
+            finished_at_ms: now,
+            account_signal: None,
+        }),
+        Some(1) => Input::ReadDone(ReadDone {
+            order_id: 1,
+            answer: ReadAnswer::Stopped,
+            finished_at_ms: now,
+            account_signal: None,
+        }),
+        Some(2) => Input::Reconciled(ReconcileDone {
+            order_id: 1,
+            read_back: ReadBack::NotFound,
+            finished_at_ms: now,
+            account_signal: None,
+        }),
+        Some(_) => Input::Listed(ListDone {
+            order_id: 1,
+            account_id: id(ACCOUNT),
+            answer: ListAnswer::TooMany,
+            finished_at_ms: now,
+            account_signal: None,
+        }),
+    }
+}
+
+/// What an output holds, without the ids a run draws at random: the number of owner frames
+/// and agent replies, the closed connections, each job's kind with its purpose or attempt,
+/// the stderr lines and whether it halted.
+fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, bool) {
+    let jobs = output
+        .jobs
+        .iter()
+        .map(|job| match job {
+            Job::Prove(p) => format!("prove {:?}", p.purpose),
+            Job::Dispatch(d) => format!("dispatch {} {}", d.order_id, d.attempt),
+            Job::Observe(_) => "observe".to_owned(),
+            Job::Read(_) => "read".to_owned(),
+            Job::Reconcile(_) => "reconcile".to_owned(),
+            Job::List(_) => "list".to_owned(),
+        })
+        .collect();
+    (
+        output.owner.len(),
+        output.agent.len(),
+        output.close.iter().map(|c| c.0).collect(),
+        jobs,
+        output.stderr.clone(),
+        output.halt.is_some(),
+    )
+}
+
+/// R4-15 (design 0.5.4): the core ignores an observe, read, reconcile or list answer. With a
+/// retry due, the input runs the due work a `Tick` at the same time runs and nothing more: the
+/// same ledger head, the same output and the same state. While the store is unavailable each
+/// answers what a `Tick` answers and stores nothing.
+#[test]
+fn a_provider_answer_no_order_asked_for_changes_nothing() {
+    // The normal mode, with a retry due: each run is the same up to the input.
+    let run = |which: Option<usize>| {
+        let mut h = Harness::new("r4-15", isabelle());
+        h.setup();
+        let (request_id, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+        let order = h.dispatch(&fresh, &[&grant]);
+        let _ = h.attempt(
+            &order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert_eq!(h.state(&request_id), "retry_wait");
+        h.advance(RetryPolicy::PLAN.backoff_ms[0]);
+        let input = provider_answer(which, h.now);
+        let output = h.handle(input);
+        let _ = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+        let state = h.state(&request_id);
+        h.kill();
+        (h.ledger_head(), shape(&output), state)
+    };
+    let tick = run(None);
+    for which in 0..4 {
+        assert_eq!(run(Some(which)), tick, "answer {which}");
+    }
+
+    // The unavailable mode.
+    let mut h = Harness::new("r4-15-unavailable", no_prover());
+    let _ = h.quit();
+    h.raw()
+        .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+        .expect("mark the store as written by a newer build");
+    h.advance(1_000);
+    let _ = h.start();
+    assert!(!h.broker().store_ready());
+    let head = h.ledger_head();
+    let tick = shape(&h.tick());
+    for which in 0..4 {
+        let input = provider_answer(Some(which), h.now);
+        assert_eq!(shape(&h.handle(input)), tick, "answer {which}");
+        assert_eq!(h.ledger_head(), head, "answer {which} stored something");
+    }
+    assert!(!h.broker().store_ready());
 }

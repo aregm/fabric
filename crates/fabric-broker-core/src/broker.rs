@@ -135,6 +135,14 @@ pub enum Input {
     ProverHealth(ProverStatus),
     /// Due work only.
     Tick,
+    /// A provider worker's answer to an observe order; the core ignores it.
+    Observed(ObserveDone),
+    /// A provider worker's answer to a read order; the core ignores it.
+    ReadDone(ReadDone),
+    /// A provider worker's answer to a reconcile order; the core ignores it.
+    Reconciled(ReconcileDone),
+    /// A provider worker's answer to a list order; the core ignores it.
+    Listed(ListDone),
 }
 
 /// Work for a worker thread.
@@ -144,6 +152,14 @@ pub enum Job {
     Prove(ProofJob),
     /// An attempt for the provider worker.
     Dispatch(DispatchOrder),
+    /// An observation of one event for the provider worker.
+    Observe(ObserveOrder),
+    /// A read of the calendars an action names for the provider worker.
+    Read(ReadOrder),
+    /// A read back of one changed event for the provider worker.
+    Reconcile(ReconcileOrder),
+    /// A list of one account's calendars for the provider worker.
+    List(ListOrder),
 }
 
 /// What one call to the broker produced.
@@ -256,7 +272,12 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done) => core.attempt_done(done)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
-        Input::Tick => {}
+        // No code makes an observe, read, reconcile or list order yet: an answer changes nothing.
+        Input::Observed(_)
+        | Input::ReadDone(_)
+        | Input::Reconciled(_)
+        | Input::Listed(_)
+        | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -407,6 +428,10 @@ impl Broker {
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
             | Input::Attempt(_)
+            | Input::Observed(_)
+            | Input::ReadDone(_)
+            | Input::Reconciled(_)
+            | Input::Listed(_)
             | Input::ProverHealth(_)
             | Input::Tick => {}
         }

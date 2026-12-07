@@ -1,5 +1,5 @@
 //! The process shell's routing, shared by the executable and the live tests: it writes the
-//! core's frames to stdout, hands proof jobs to the prover and dispatch orders to the provider,
+//! core's frames to stdout, hands proof jobs to the prover and provider orders to the provider,
 //! and feeds their results back to the core as inputs.
 //!
 //! `main.rs` keeps the argument and configuration refusals, `Broker::start`, the channel, the
@@ -32,7 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::{
-    AttemptDone, DispatchOrder, ProofDone, ProofJob, ProverStatus, Provider,
+    AttemptDone, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone,
+    ProofJob, ProverStatus, Provider, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder,
 };
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::{ProofAction, Prover};
@@ -82,6 +83,14 @@ pub enum Event {
     Health(ProverStatus),
     /// The provider's result for one attempt.
     Attempt(Box<AttemptDone>),
+    /// The provider's answer to one observe order.
+    Observed(Box<ObserveDone>),
+    /// The provider's answer to one read order.
+    Read(Box<ReadDone>),
+    /// The provider's answer to one reconcile order.
+    Reconciled(Box<ReconcileDone>),
+    /// The provider's answer to one list order.
+    Listed(Box<ListDone>),
 }
 
 /// The prover the shell attaches (the table of `Plan::of`).
@@ -255,6 +264,10 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Proof(done) => Some(Input::ProofDone(*done)),
         Event::Health(status) => Some(Input::ProverHealth(status)),
         Event::Attempt(done) => Some(Input::Attempt(*done)),
+        Event::Observed(done) => Some(Input::Observed(*done)),
+        Event::Read(done) => Some(Input::ReadDone(*done)),
+        Event::Reconciled(done) => Some(Input::Reconciled(*done)),
+        Event::Listed(done) => Some(Input::Listed(*done)),
         Event::End | Event::Failed(_) => None,
     }
 }
@@ -303,6 +316,9 @@ pub struct Shell<W: Write> {
     /// The raw wall clock time of the last turn's start, from which the next look for a lost
     /// worker is due while a job is out (PW 2.2).
     last_turn_ms: u64,
+    /// The stderr line of each provider order dropped with no provider attached, in order.
+    #[cfg(all(test, debug_assertions))]
+    dropped: Vec<&'static str>,
 }
 
 impl<W: Write> Shell<W> {
@@ -341,6 +357,8 @@ impl<W: Write> Shell<W> {
             handed: Vec::new(),
             prover_lost: false,
             last_turn_ms: 0,
+            #[cfg(all(test, debug_assertions))]
+            dropped: Vec::new(),
         }
     }
 
@@ -369,8 +387,9 @@ impl<W: Write> Shell<W> {
 
     /// Once `broker.store_ready()`: removes what a killed broker left in the prover's work
     /// directory, then starts the Isabelle worker. Hands `Prove` jobs to the prover (with the
-    /// practice observation) and `Dispatch` orders to the provider, each stamped here with
-    /// `Instant::now()`: the provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
+    /// practice observation) and the provider's orders (`Dispatch`, `Observe`, `Read`,
+    /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
+    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -388,21 +407,26 @@ impl<W: Write> Shell<W> {
             self.prover = ProverSlot::Isabelle(spawn_isabelle(*options, self.events.clone()));
         }
         for job in jobs {
-            match job {
-                Job::Prove(job) => self.prove(job),
-                Job::Dispatch(order) => {
-                    let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
-                    match &self.provider {
-                        // The worker lives as long as the shell; a send fails only after it
-                        // panicked. Nothing then ends the attempt before step P5's watchdog.
-                        Some(provider) => {
-                            let _ = provider.send(ProviderJob { order, until });
-                        }
-                        // Nothing ends such a request before step P5's watchdog.
-                        None => eprintln!(
-                            "fabric-broker: a dispatch came with no provider attached; it is not carried out"
-                        ),
-                    }
+            let order = match ProviderOrder::of(job) {
+                Ok(order) => order,
+                Err(job) => {
+                    self.prove(*job);
+                    continue;
+                }
+            };
+            let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
+            match &self.provider {
+                // The worker lives as long as the shell; a send fails only after it
+                // panicked. Nothing then ends the order before step P5's watchdog.
+                Some(provider) => {
+                    let _ = provider.send(ProviderJob { order, until });
+                }
+                // Nothing ends such an order before step P5's watchdog.
+                None => {
+                    let line = order.unattached();
+                    eprintln!("{line}");
+                    #[cfg(all(test, debug_assertions))]
+                    self.dropped.push(line);
                 }
             }
         }
@@ -664,10 +688,59 @@ fn spawn_classifier(mut prover: Box<dyn Prover>, events: SyncSender<Event>) -> S
     jobs
 }
 
+/// One order for the provider worker: a job of the core that the provider carries out.
+enum ProviderOrder {
+    /// An attempt.
+    Dispatch(DispatchOrder),
+    /// An observation of one event.
+    Observe(ObserveOrder),
+    /// A read of the calendars an action names.
+    Read(ReadOrder),
+    /// A read back of one changed event.
+    Reconcile(ReconcileOrder),
+    /// A list of one account's calendars.
+    List(ListOrder),
+}
+
+impl ProviderOrder {
+    /// The provider's order `job` carries; a proof job comes back as it is, boxed.
+    fn of(job: Job) -> Result<ProviderOrder, Box<ProofJob>> {
+        match job {
+            Job::Prove(job) => Err(Box::new(job)),
+            Job::Dispatch(order) => Ok(ProviderOrder::Dispatch(order)),
+            Job::Observe(order) => Ok(ProviderOrder::Observe(order)),
+            Job::Read(order) => Ok(ProviderOrder::Read(order)),
+            Job::Reconcile(order) => Ok(ProviderOrder::Reconcile(order)),
+            Job::List(order) => Ok(ProviderOrder::List(order)),
+        }
+    }
+
+    /// The fixed stderr line for this kind of order when no provider is attached.
+    fn unattached(&self) -> &'static str {
+        match self {
+            ProviderOrder::Dispatch(_) => {
+                "fabric-broker: a dispatch came with no provider attached; it is not carried out"
+            }
+            ProviderOrder::Observe(_) => {
+                "fabric-broker: an observe order came with no provider attached; it is not carried out"
+            }
+            ProviderOrder::Read(_) => {
+                "fabric-broker: a read order came with no provider attached; it is not carried out"
+            }
+            ProviderOrder::Reconcile(_) => {
+                "fabric-broker: a reconcile order came with no provider attached; it is not carried out"
+            }
+            ProviderOrder::List(_) => {
+                "fabric-broker: a list order came with no provider attached; it is not carried out"
+            }
+        }
+    }
+}
+
 /// One order for the provider worker, with the bound `route` stamped on it.
 struct ProviderJob {
     /// The order.
-    order: DispatchOrder,
+    order: ProviderOrder,
     /// The stamp `route` took when the order left `Output.jobs`, plus `PROVIDER_CALL_MS`.
     until: Instant,
 }
@@ -696,14 +769,22 @@ fn spawn_provider(
     jobs
 }
 
-/// The provider worker's work for one job: the provider's answer to `order` under `until`, as
-/// the main loop's event.
+/// The provider worker's work for one job: the answer of the provider's method for the kind of
+/// `order` under `until`, as the main loop's event.
 #[cfg_attr(
     not(debug_assertions),
     allow(dead_code, reason = "only practice runs have a provider")
 )]
-fn carry_out(provider: &mut dyn Provider, order: &DispatchOrder, until: Instant) -> Event {
-    Event::Attempt(Box::new(provider.dispatch(order, until)))
+fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant) -> Event {
+    match order {
+        ProviderOrder::Dispatch(order) => Event::Attempt(Box::new(provider.dispatch(order, until))),
+        ProviderOrder::Observe(order) => Event::Observed(Box::new(provider.observe(order, until))),
+        ProviderOrder::Read(order) => Event::Read(Box::new(provider.read(order, until))),
+        ProviderOrder::Reconcile(order) => {
+            Event::Reconciled(Box::new(provider.reconcile(order, until)))
+        }
+        ProviderOrder::List(order) => Event::Listed(Box::new(provider.list(order, until))),
+    }
 }
 
 #[cfg(test)]
@@ -1659,7 +1740,10 @@ mod tests {
         shell.route(&broker, vec![Job::Dispatch(sent.clone())]);
         let after = Instant::now();
         let job = received.try_recv().expect("the order reached the worker");
-        assert_eq!(job.order, sent);
+        let ProviderOrder::Dispatch(routed) = &job.order else {
+            panic!("a dispatch");
+        };
+        assert_eq!(routed, &sent);
         let bound = Duration::from_millis(PROVIDER_CALL_MS);
         assert!(before + bound <= job.until, "stamped before routing");
         assert!(job.until <= after + bound, "stamped after routing");
@@ -1719,7 +1803,7 @@ mod tests {
         let wait = Duration::from_secs(60);
 
         jobs.send(ProviderJob {
-            order: sent.clone(),
+            order: ProviderOrder::Dispatch(sent.clone()),
             until: Instant::now(),
         })
         .expect("the worker runs");
@@ -1735,7 +1819,7 @@ mod tests {
         assert!(!calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
 
         jobs.send(ProviderJob {
-            order: sent,
+            order: ProviderOrder::Dispatch(sent),
             until: Instant::now() + Duration::from_secs(60),
         })
         .expect("the worker runs");
@@ -1748,5 +1832,305 @@ mod tests {
             done.report
         );
         assert!(calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+    }
+
+    /// One order of each of the provider's five kinds, built by hand for the practice calendar,
+    /// in this order: observe, read, reconcile, list, dispatch. The dispatch deletes the seeded
+    /// foreign event; the others read it, so they go first. Order ids are 1 to 5.
+    #[cfg(debug_assertions)]
+    fn five_jobs() -> Vec<Job> {
+        use crate::practice::FOREIGN_EVENT_ID;
+        use crate::practice::testing::{authorization, id, order, target};
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+        use fabric_broker_core::ports::{OrderProof, SystemAction, system_action_digest};
+        use fabric_desktop_contracts::scalar::ProviderRef;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let system = |action: &SystemAction| OrderProof::System {
+            proof_id: id("proof-1"),
+            action_digest: system_action_digest(action),
+        };
+        let event = ProviderRef::new(FOREIGN_EVENT_ID).expect("a valid reference");
+        let delete: fabric_desktop_contracts::agent::Action =
+            serde_json::from_value(serde_json::json!({
+                "tool": "fabric_calendar_propose_delete",
+                "arguments": {
+                    "account_id": ACCOUNT_ID,
+                    "calendar_id": CALENDAR_ID,
+                    "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+                    "send_updates": "none",
+                    "task": "test"
+                }
+            }))
+            .expect("a valid test action");
+        let availability: fabric_desktop_contracts::agent::Action =
+            serde_json::from_value(serde_json::json!({
+                "tool": "fabric_calendar_availability",
+                "arguments": {
+                    "account_id": ACCOUNT_ID,
+                    "calendar_ids": [CALENDAR_ID],
+                    "window": {
+                        "start": "2026-11-27T00:00:00.000Z",
+                        "end": "2026-11-28T00:00:00.000Z"
+                    },
+                    "task": "test"
+                }
+            }))
+            .expect("a valid test action");
+        let observe = ObserveOrder {
+            order_id: 1,
+            request_id: id("request-o"),
+            target: target(),
+            event_id: event.clone(),
+            fabric_created: false,
+            proof: system(&SystemAction::Refresh {
+                calendar: target().calendar,
+            }),
+            deadline_ms: u64::MAX,
+        };
+        let read = ReadOrder {
+            order_id: 2,
+            request_id: id("request-r"),
+            targets: vec![target()],
+            proof: OrderProof::Agent(authorization("request-r", &availability, true)),
+            action: availability,
+            fabric_created: Vec::new(),
+            still_allowed: Arc::new(AtomicBool::new(true)),
+            deadline_ms: u64::MAX,
+        };
+        let reconcile = ReconcileOrder {
+            order_id: 3,
+            request_id: id("request-c"),
+            effect_id: id("effect-c"),
+            target: target(),
+            event_id: event.clone(),
+            action: delete.clone(),
+            approved_revision: None,
+            proof: system(&SystemAction::Reconcile {
+                calendar: target().calendar,
+                event_id: event,
+            }),
+            deadline_ms: u64::MAX,
+        };
+        let list = ListOrder {
+            order_id: 4,
+            account_id: id(ACCOUNT_ID),
+            proof: system(&SystemAction::ListCalendars {
+                account_id: id(ACCOUNT_ID),
+            }),
+            deadline_ms: u64::MAX,
+        };
+        let mut dispatch = order("request-a", "effect-a", delete);
+        dispatch.order_id = 5;
+        vec![
+            Job::Observe(observe),
+            Job::Read(read),
+            Job::Reconcile(reconcile),
+            Job::List(list),
+            Job::Dispatch(dispatch),
+        ]
+    }
+
+    /// The kind and order id of a provider order.
+    #[cfg(debug_assertions)]
+    fn kind_of(order: &ProviderOrder) -> (&'static str, u64) {
+        match order {
+            ProviderOrder::Dispatch(o) => ("dispatch", o.order_id),
+            ProviderOrder::Observe(o) => ("observe", o.order_id),
+            ProviderOrder::Read(o) => ("read", o.order_id),
+            ProviderOrder::Reconcile(o) => ("reconcile", o.order_id),
+            ProviderOrder::List(o) => ("list", o.order_id),
+        }
+    }
+
+    /// The kind and order id of a provider's answer, as the core's input.
+    #[cfg(debug_assertions)]
+    fn kind_of_input(input: &Input) -> (&'static str, u64) {
+        match input {
+            Input::Attempt(done) => ("dispatch", done.order_id),
+            Input::Observed(done) => ("observe", done.order_id),
+            Input::ReadDone(done) => ("read", done.order_id),
+            Input::Reconciled(done) => ("reconcile", done.order_id),
+            Input::Listed(done) => ("list", done.order_id),
+            _ => panic!("a provider's answer"),
+        }
+    }
+
+    /// True when `input` is row C1's answer: nothing was started.
+    #[cfg(debug_assertions)]
+    fn not_started(input: &Input) -> bool {
+        use fabric_broker_core::ports::{
+            AttemptReport, ListAnswer, ObserveAnswer, ReadAnswer, ReadBack, ReadFailure,
+        };
+        let transient = ReadFailure::Transient {
+            retry_after_ms: None,
+        };
+        match input {
+            Input::Attempt(done) => {
+                done.report
+                    == AttemptReport::Transient {
+                        retry_after_ms: None,
+                    }
+            }
+            Input::Observed(done) => done.answer == ObserveAnswer::Failed(transient),
+            Input::ReadDone(done) => done.answer == ReadAnswer::Failed(transient),
+            Input::Reconciled(done) => done.read_back == ReadBack::Failed(transient),
+            Input::Listed(done) => done.answer == ListAnswer::Failed(transient),
+            _ => false,
+        }
+    }
+
+    /// True when `input` is the answer of an order carried out in time.
+    #[cfg(debug_assertions)]
+    fn carried_out(input: &Input) -> bool {
+        use fabric_broker_core::ports::{
+            AttemptReport, ListAnswer, ObserveAnswer, ReadAnswer, ReadBack,
+        };
+        match input {
+            Input::Attempt(done) => matches!(done.report, AttemptReport::Applied { .. }),
+            Input::Observed(done) => matches!(done.answer, ObserveAnswer::Found { .. }),
+            Input::ReadDone(done) => matches!(done.answer, ReadAnswer::Done { .. }),
+            Input::Reconciled(done) => matches!(done.read_back, ReadBack::Found { .. }),
+            Input::Listed(done) => matches!(done.answer, ListAnswer::Listed(_)),
+            _ => false,
+        }
+    }
+
+    /// o03 (B.13, R4-16, R4-17): `route` stamps each of the provider's five kinds when it
+    /// leaves `Output.jobs`, so the `until` the worker gets lies between the stamps around the
+    /// call plus `PROVIDER_CALL_MS`. An order of each kind whose `until` has passed when the
+    /// worker takes it is not started: row C1's answer, and the practice calendar is unchanged.
+    /// In time, each kind's answer comes back as the matching input.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn each_provider_order_is_stamped_at_routing_and_answers_as_its_input() {
+        use crate::practice::{FOREIGN_EVENT_ID, Faults, PracticeCalendar};
+
+        let dir = TempDir::new("stamp-five");
+        let config = config(&dir.data(), false, None);
+        let plan = Plan::of(&config, 0);
+        let (broker, _) = start(&config, &plan);
+        let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        let (jobs, received) = mpsc::channel::<ProviderJob>();
+        shell.provider = Some(jobs);
+
+        let before = Instant::now();
+        shell.route(&broker, five_jobs());
+        let after = Instant::now();
+        let routed: Vec<ProviderJob> = received.try_iter().collect();
+        let kinds: Vec<(&str, u64)> = routed.iter().map(|job| kind_of(&job.order)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("observe", 1),
+                ("read", 2),
+                ("reconcile", 3),
+                ("list", 4),
+                ("dispatch", 5)
+            ]
+        );
+        let bound = Duration::from_millis(PROVIDER_CALL_MS);
+        for job in &routed {
+            let kind = kind_of(&job.order);
+            assert!(
+                before + bound <= job.until,
+                "{kind:?} stamped before routing"
+            );
+            assert!(job.until <= after + bound, "{kind:?} stamped after routing");
+        }
+
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let mut provider = calendar.provider();
+        for job in &routed {
+            let input = input_of(carry_out(&mut provider, &job.order, Instant::now()))
+                .expect("an answer is an input");
+            assert_eq!(kind_of_input(&input), kind_of(&job.order));
+            assert!(
+                not_started(&input),
+                "{:?} started late",
+                kind_of(&job.order)
+            );
+        }
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("there");
+        assert!(!foreign.deleted);
+        assert_eq!(foreign.revision, "1");
+        assert_eq!(calendar.dispatches(), 1);
+
+        for job in &routed {
+            let input = input_of(carry_out(&mut provider, &job.order, job.until))
+                .expect("an answer is an input");
+            assert_eq!(kind_of_input(&input), kind_of(&job.order));
+            assert!(
+                carried_out(&input),
+                "{:?} not carried out",
+                kind_of(&job.order)
+            );
+        }
+        assert!(calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+    }
+
+    /// R4-16: the worker thread calls the method of each of the five kinds and its answer comes
+    /// back on the main loop's channel as the matching input.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_provider_worker_answers_each_kind_as_its_input() {
+        use crate::practice::{Faults, PracticeCalendar};
+
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let jobs = spawn_provider(Box::new(calendar.provider()), sender);
+        let wait = Duration::from_secs(60);
+        for job in five_jobs() {
+            let Ok(order) = ProviderOrder::of(job) else {
+                panic!("a provider order");
+            };
+            let kind = kind_of(&order);
+            jobs.send(ProviderJob {
+                order,
+                until: Instant::now() + wait,
+            })
+            .expect("the worker runs");
+            let event = events.recv_timeout(wait).expect("an answer");
+            let input = input_of(event).expect("an answer is an input");
+            assert_eq!(kind_of_input(&input), kind);
+            assert!(carried_out(&input), "{kind:?} not carried out");
+        }
+        assert_eq!(calendar.calls(), 5);
+    }
+
+    /// R4-16: with no provider attached, each of the five kinds is dropped: nothing reaches a
+    /// worker or the main loop, and route prints each kind's own fixed stderr line, in order.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn with_no_provider_each_kind_is_dropped() {
+        let dir = TempDir::new("no-provider");
+        let config = config(&dir.data(), false, None);
+        let plan = Plan::of(&config, 0);
+        let (broker, _) = start(&config, &plan);
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        shell.provider = None;
+        shell.route(&broker, five_jobs());
+        assert!(events.try_recv().is_err(), "a dropped order was answered");
+        assert!(shell.pending_results.is_empty());
+
+        let lines: Vec<&'static str> = five_jobs()
+            .into_iter()
+            .map(|job| match ProviderOrder::of(job) {
+                Ok(order) => order.unattached(),
+                Err(_) => panic!("a provider order"),
+            })
+            .collect();
+        let distinct: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
+        assert_eq!(distinct.len(), 5, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| line.starts_with("fabric-broker: ")
+                && line.ends_with("came with no provider attached; it is not carried out")),
+            "{lines:?}"
+        );
+        assert_eq!(shell.dropped, lines);
+        assert!(shell.stop(&events));
     }
 }

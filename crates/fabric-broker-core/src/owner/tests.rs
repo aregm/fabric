@@ -128,7 +128,11 @@ fn jobs(output: &Output) -> Vec<ProofJob> {
         .iter()
         .filter_map(|j| match j {
             Job::Prove(p) => Some(p.clone()),
-            Job::Dispatch(_) => None,
+            Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
         })
         .collect()
 }
@@ -1074,7 +1078,9 @@ fn details_carry_a_reason_only_when_undecided() {
         .iter()
         .find_map(|j| match j {
             Job::Dispatch(order) => Some(order.clone()),
-            Job::Prove(_) => None,
+            Job::Prove(_) | Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_) => {
+                None
+            }
         })
         .expect("a dispatch order");
     let now = run.now;

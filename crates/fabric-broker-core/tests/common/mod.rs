@@ -405,7 +405,11 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
         .iter()
         .filter_map(|j| match j {
             Job::Prove(p) => Some(p.clone()),
-            Job::Dispatch(_) => None,
+            Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
         })
         .collect()
 }
@@ -427,7 +431,9 @@ pub fn dispatches(output: &Output) -> Vec<DispatchOrder> {
         .iter()
         .filter_map(|j| match j {
             Job::Dispatch(d) => Some(d.clone()),
-            Job::Prove(_) => None,
+            Job::Prove(_) | Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_) => {
+                None
+            }
         })
         .collect()
 }

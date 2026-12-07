@@ -344,6 +344,10 @@ impl Core {
                     order.order_id = self.next_order_id;
                     self.outbox.jobs.push(Job::Dispatch(order));
                 }
+                // No code makes these orders; they leave as they are.
+                job @ (Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_)) => {
+                    self.outbox.jobs.push(job);
+                }
             }
         }
     }
