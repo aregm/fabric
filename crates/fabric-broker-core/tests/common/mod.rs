@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, ProofDone, ProofJob,
-    ProverCause, ProverIdentity, ProverKind, ProverStatus,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, OrderProof, ProofDone,
+    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
@@ -26,7 +26,7 @@ use fabric_broker_core::{
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
-    Account, Destination, ProofPurpose, ProofReport, ProverProblem, Ruling,
+    Account, Authorization, Destination, ProofPurpose, ProofReport, ProverProblem, Ruling,
 };
 use fabric_desktop_contracts::scalar::{Explanation, Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
@@ -408,6 +408,15 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
             Job::Dispatch(_) => None,
         })
         .collect()
+}
+
+/// The agent's authorization a dispatch order carries.
+#[must_use]
+pub fn authorization_of(order: &DispatchOrder) -> &Authorization {
+    match &order.proof {
+        OrderProof::Agent(authorization) => authorization,
+        OrderProof::System { .. } => panic!("a dispatch order carries an agent's authorization"),
+    }
 }
 
 /// The dispatch orders in `output`.
@@ -1015,11 +1024,13 @@ impl Harness {
 
     pub fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Output {
         let done = AttemptDone {
+            order_id: order.order_id,
             request_id: order.request_id.clone(),
             effect_id: order.effect_id.clone(),
             attempt: order.attempt,
             report,
             finished_at_ms: self.now,
+            account_signal: None,
         };
         self.handle(Input::Attempt(done))
     }

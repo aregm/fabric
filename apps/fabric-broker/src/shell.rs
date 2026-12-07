@@ -27,7 +27,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
@@ -36,7 +36,7 @@ use fabric_broker_core::ports::{
 };
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::{ProofAction, Prover};
-use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output};
+use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::owner::{ProofPurpose, ProverHealth, ProverProblem};
 use fabric_desktop_contracts::scalar::Id;
 // A release build off macOS has no key source, so `opener` uses none of these.
@@ -282,8 +282,8 @@ pub struct Shell<W: Write> {
     prover: ProverSlot,
     /// The prover's work directory, until the first `route` with the store open removes it.
     stale_work_dir: Option<std::path::PathBuf>,
-    /// The provider worker's orders; `None` when no provider is attached.
-    provider: Option<Sender<DispatchOrder>>,
+    /// The provider worker's jobs; `None` when no provider is attached.
+    provider: Option<Sender<ProviderJob>>,
     /// The practice calendar, for the observation of an update or delete.
     #[cfg(debug_assertions)]
     practice: Option<crate::practice::PracticeCalendar>,
@@ -369,7 +369,8 @@ impl<W: Write> Shell<W> {
 
     /// Once `broker.store_ready()`: removes what a killed broker left in the prover's work
     /// directory, then starts the Isabelle worker. Hands `Prove` jobs to the prover (with the
-    /// practice observation) and `Dispatch` orders to the provider.
+    /// practice observation) and `Dispatch` orders to the provider, each stamped here with
+    /// `Instant::now()`: the provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -389,16 +390,20 @@ impl<W: Write> Shell<W> {
         for job in jobs {
             match job {
                 Job::Prove(job) => self.prove(job),
-                Job::Dispatch(order) => match &self.provider {
-                    // The worker lives as long as the shell; a send fails only after it
-                    // panicked, and the core's provider deadline then ends the attempt.
-                    Some(provider) => {
-                        let _ = provider.send(order);
+                Job::Dispatch(order) => {
+                    let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
+                    match &self.provider {
+                        // The worker lives as long as the shell; a send fails only after it
+                        // panicked. Nothing then ends the attempt before step P5's watchdog.
+                        Some(provider) => {
+                            let _ = provider.send(ProviderJob { order, until });
+                        }
+                        // Nothing ends such a request before step P5's watchdog.
+                        None => eprintln!(
+                            "fabric-broker: a dispatch came with no provider attached; it is not carried out"
+                        ),
                     }
-                    None => eprintln!(
-                        "fabric-broker: a dispatch came with no provider attached; it is not carried out"
-                    ),
-                },
+                }
             }
         }
     }
@@ -659,7 +664,15 @@ fn spawn_classifier(mut prover: Box<dyn Prover>, events: SyncSender<Event>) -> S
     jobs
 }
 
-/// Runs `provider` on its own thread, the same way: orders over an unbounded channel, results
+/// One order for the provider worker, with the bound `route` stamped on it.
+struct ProviderJob {
+    /// The order.
+    order: DispatchOrder,
+    /// The stamp `route` took when the order left `Output.jobs`, plus `PROVIDER_CALL_MS`.
+    until: Instant,
+}
+
+/// Runs `provider` on its own thread, the same way: jobs over an unbounded channel, results
 /// on the main loop's bounded one.
 #[cfg_attr(
     not(debug_assertions),
@@ -668,19 +681,29 @@ fn spawn_classifier(mut prover: Box<dyn Prover>, events: SyncSender<Event>) -> S
 fn spawn_provider(
     mut provider: Box<dyn Provider>,
     events: SyncSender<Event>,
-) -> Sender<DispatchOrder> {
-    let (orders, received) = mpsc::channel::<DispatchOrder>();
+) -> Sender<ProviderJob> {
+    let (jobs, received) = mpsc::channel::<ProviderJob>();
     thread::spawn(move || {
-        for order in received {
+        for job in received {
             if events
-                .send(Event::Attempt(Box::new(provider.dispatch(&order))))
+                .send(carry_out(provider.as_mut(), &job.order, job.until))
                 .is_err()
             {
                 return;
             }
         }
     });
-    orders
+    jobs
+}
+
+/// The provider worker's work for one job: the provider's answer to `order` under `until`, as
+/// the main loop's event.
+#[cfg_attr(
+    not(debug_assertions),
+    allow(dead_code, reason = "only practice runs have a provider")
+)]
+fn carry_out(provider: &mut dyn Provider, order: &DispatchOrder, until: Instant) -> Event {
+    Event::Attempt(Box::new(provider.dispatch(order, until)))
 }
 
 #[cfg(test)]
@@ -1597,5 +1620,133 @@ mod tests {
             assert!(shell.stop(&events));
         }
         assert!(!dir.data().exists());
+    }
+
+    /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the
+    /// `until` the worker gets lies between the stamps around the call plus `PROVIDER_CALL_MS`.
+    /// An order whose `until` has passed when the worker takes it is not started; one in time
+    /// is carried out.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_dispatch_is_stamped_at_routing_and_a_passed_bound_starts_nothing() {
+        use crate::practice::testing::order;
+        use crate::practice::{FOREIGN_EVENT_ID, Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+        use fabric_broker_core::ports::AttemptReport;
+
+        let dir = TempDir::new("stamp");
+        let config = config(&dir.data(), false, None);
+        let plan = Plan::of(&config, 0);
+        let (broker, _) = start(&config, &plan);
+        let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        let (jobs, received) = mpsc::channel::<ProviderJob>();
+        shell.provider = Some(jobs);
+
+        let action = serde_json::from_value(serde_json::json!({
+            "tool": "fabric_calendar_propose_delete",
+            "arguments": {
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+                "send_updates": "none",
+                "task": "test"
+            }
+        }))
+        .expect("a valid test action");
+        let sent = order("request-a", "effect-a", action);
+        let before = Instant::now();
+        shell.route(&broker, vec![Job::Dispatch(sent.clone())]);
+        let after = Instant::now();
+        let job = received.try_recv().expect("the order reached the worker");
+        assert_eq!(job.order, sent);
+        let bound = Duration::from_millis(PROVIDER_CALL_MS);
+        assert!(before + bound <= job.until, "stamped before routing");
+        assert!(job.until <= after + bound, "stamped after routing");
+
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let mut provider = calendar.provider();
+        let Event::Attempt(late) = carry_out(&mut provider, &job.order, Instant::now()) else {
+            panic!("an attempt's answer");
+        };
+        assert_eq!(
+            late.report,
+            AttemptReport::Transient {
+                retry_after_ms: None
+            }
+        );
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("there");
+        assert!(!foreign.deleted);
+        assert_eq!(foreign.revision, "1");
+
+        let Event::Attempt(done) = carry_out(&mut provider, &job.order, job.until) else {
+            panic!("an attempt's answer");
+        };
+        assert!(
+            matches!(done.report, AttemptReport::Applied { .. }),
+            "{:?}",
+            done.report
+        );
+        assert!(calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+    }
+
+    /// o03 (B.13, R4-16, R4-17): the worker thread passes each job's own `until` to the
+    /// provider. A job whose `until` has passed starts nothing; the next one, in time, is
+    /// carried out.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_provider_worker_passes_each_jobs_bound() {
+        use crate::practice::testing::order;
+        use crate::practice::{FOREIGN_EVENT_ID, Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+        use fabric_broker_core::ports::AttemptReport;
+
+        let action = serde_json::from_value(serde_json::json!({
+            "tool": "fabric_calendar_propose_delete",
+            "arguments": {
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+                "send_updates": "none",
+                "task": "test"
+            }
+        }))
+        .expect("a valid test action");
+        let sent = order("request-a", "effect-a", action);
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let jobs = spawn_provider(Box::new(calendar.provider()), sender);
+        let wait = Duration::from_secs(60);
+
+        jobs.send(ProviderJob {
+            order: sent.clone(),
+            until: Instant::now(),
+        })
+        .expect("the worker runs");
+        let Ok(Event::Attempt(late)) = events.recv_timeout(wait) else {
+            panic!("an attempt's answer");
+        };
+        assert_eq!(
+            late.report,
+            AttemptReport::Transient {
+                retry_after_ms: None
+            }
+        );
+        assert!(!calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+
+        jobs.send(ProviderJob {
+            order: sent,
+            until: Instant::now() + Duration::from_secs(60),
+        })
+        .expect("the worker runs");
+        let Ok(Event::Attempt(done)) = events.recv_timeout(wait) else {
+            panic!("an attempt's answer");
+        };
+        assert!(
+            matches!(done.report, AttemptReport::Applied { .. }),
+            "{:?}",
+            done.report
+        );
+        assert!(calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
     }
 }

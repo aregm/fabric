@@ -182,7 +182,12 @@ fn a_one_request_grant_ends_consumed_with_its_request_and_serves_no_other() {
     let order = h.dispatch(&fresh, &[&applied_grant]);
     let _ = h.attempt(
         &order,
-        fabric_broker_core::ports::AttemptReport::Applied { event: None },
+        fabric_broker_core::ports::AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: fabric_broker_core::ports::Notification::NotRequested,
+            returned: None,
+        },
     );
     assert_eq!(h.state(&applied), "applied");
     assert!(h.live_grants().contains(&applied_grant));
@@ -258,9 +263,9 @@ fn an_approval_binds_the_digest_and_the_order_names_one_action() {
     assert_eq!(job.action_digest, action.digest());
     let order = h.dispatch(&job, &[&grant_id]);
     assert_eq!(order.action, action, "the order names another action");
-    assert_eq!(order.authorization.action_digest, action.digest());
-    assert_eq!(order.authorization.request_id.as_str(), request_id);
-    assert_eq!(order.authorization.grant_id.as_str(), grant_id);
+    assert_eq!(authorization_of(&order).action_digest, action.digest());
+    assert_eq!(authorization_of(&order).request_id.as_str(), request_id);
+    assert_eq!(authorization_of(&order).grant_id.as_str(), grant_id);
     assert_eq!(order.attempt, 1);
     h.verify();
 }

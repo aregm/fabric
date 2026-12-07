@@ -720,6 +720,7 @@ mod tests {
     use crate::practice::{Faults, PracticeCalendar};
     use fabric_broker_core::ports::{AttemptReport, Provider};
     use fabric_desktop_contracts::agent::{Action, AgentCall};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_proposal_is_a_valid_create_on_the_synthetic_calendar() {
@@ -870,7 +871,10 @@ mod tests {
         let effect = format!("effect-of-{request_id}");
         let report = calendar
             .provider()
-            .dispatch(&order(request_id, &effect, action_of(call)))
+            .dispatch(
+                &order(request_id, &effect, action_of(call)),
+                Instant::now() + Duration::from_secs(60),
+            )
             .report;
         assert!(
             matches!(report, AttemptReport::Applied { .. }),

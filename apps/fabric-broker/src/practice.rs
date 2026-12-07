@@ -15,10 +15,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use fabric_broker_core::format_timestamp;
 use fabric_broker_core::ports::{
-    AttemptDone, AttemptReport, DispatchOrder, ObservedEvent, Provider,
+    AttemptDone, AttemptReport, CalendarTarget, DispatchOrder, Notification, ObservedEvent,
+    OrderProof, Provider,
 };
 use fabric_desktop_contracts::agent::{self, Action};
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, EventTime, FailureCode};
@@ -242,30 +244,30 @@ impl PracticeCalendar {
         self.state.lock().ok()
     }
 
-    /// PW 4.3: the report of one order, at wall time `now_ms`; the rows below are the rows of
-    /// its table.
-    fn carry_out(&self, order: &DispatchOrder, now_ms: u64) -> AttemptReport {
+    /// The report of one order started before `until`; the rows below are the rows of the
+    /// design's table (E.1.4, PW 4.3). `deadline_ms` is not read: the bound is `until`.
+    fn carry_out(&self, order: &DispatchOrder, until: Instant) -> AttemptReport {
         let Some(mut state) = self.lock() else {
             return AttemptReport::NoAnswer;
         };
         state.dispatches = state.dispatches.saturating_add(1);
-        // Row 1.
-        if now_ms >= order.deadline_ms {
-            return AttemptReport::NoAnswer;
+        // Row C1: nothing is started past `until`.
+        if Instant::now() >= until {
+            return AttemptReport::Transient {
+                retry_after_ms: None,
+            };
         }
-        // Row 2.
+        // Row C2.
         if !holds_together(order) {
             return rejected(FailureCode::ProviderRejected, NOT_TOGETHER);
         }
-        // Row 3.
-        if !is_synthetic(&order.account_id, &order.calendar_id) {
+        // Row C3.
+        if !is_practice_target(&order.target) {
             return rejected(FailureCode::ProviderRejected, ONLY_SYNTHETIC);
         }
         // Row 4.
         if let Some(event) = state.effects.get(&order.effect_id) {
-            return AttemptReport::Applied {
-                event: Some(event.clone()),
-            };
+            return applied(Some(event.clone()));
         }
         // Row 5.
         if !matches!(
@@ -295,9 +297,7 @@ impl PracticeCalendar {
             return AttemptReport::NoAnswer;
         }
         // Row 9.
-        AttemptReport::Applied {
-            event: Some(reference),
-        }
+        applied(Some(reference))
     }
 }
 
@@ -366,11 +366,13 @@ fn live<'s>(state: &'s mut State, event: &EventRef) -> Result<&'s mut Stored, At
     Ok(stored)
 }
 
-/// Whether the order holds together: the authorization is consumed and names this request and
-/// this action, the order names the action's calendar, and a create carries a reserved id that
-/// is a provider reference.
+/// Whether the order holds together: its proof is an agent's authorization, consumed, that
+/// names this request and this action; the order's target names the action's calendar; and a
+/// create carries a reserved id that is a provider reference.
 fn holds_together(order: &DispatchOrder) -> bool {
-    let authorization = &order.authorization;
+    let OrderProof::Agent(authorization) = &order.proof else {
+        return false;
+    };
     if authorization.request_id != order.request_id
         || authorization.action_digest != order.action.digest()
         || authorization.consumed_at.is_none()
@@ -386,7 +388,8 @@ fn holds_together(order: &DispatchOrder) -> bool {
         _ => None,
     };
     if target.is_some_and(|(account, calendar)| {
-        *account != order.account_id || *calendar != order.calendar_id
+        *account != order.target.calendar.account_id
+            || *calendar != order.target.calendar.calendar_id
     }) {
         return false;
     }
@@ -402,6 +405,23 @@ fn holds_together(order: &DispatchOrder) -> bool {
 /// True for the synthetic account's one calendar.
 fn is_synthetic(account_id: &Id, calendar_id: &Id) -> bool {
     account_id.as_str() == ACCOUNT_ID && calendar_id.as_str() == CALENDAR_ID
+}
+
+/// True for the practice calendar's one target: the synthetic account's one calendar, which
+/// the provider names by the same id.
+fn is_practice_target(target: &CalendarTarget) -> bool {
+    is_synthetic(&target.calendar.account_id, &target.calendar.calendar_id)
+        && target.provider_calendar_id == CALENDAR_ID
+}
+
+/// An applied answer: confirmed, with no notice asked and no event returned.
+fn applied(event: Option<EventRef>) -> AttemptReport {
+    AttemptReport::Applied {
+        event,
+        confirmed: true,
+        notification: Notification::NotRequested,
+        returned: None,
+    }
 }
 
 fn rejected(code: FailureCode, text: &'static str) -> AttemptReport {
@@ -429,14 +449,16 @@ pub struct PracticeProvider {
 
 impl Provider for PracticeProvider {
     /// The first check of the order that fails decides; every call counts.
-    fn dispatch(&mut self, order: &DispatchOrder) -> AttemptDone {
-        let report = self.calendar.carry_out(order, crate::shell::now_ms());
+    fn dispatch(&mut self, order: &DispatchOrder, until: Instant) -> AttemptDone {
+        let report = self.calendar.carry_out(order, until);
         AttemptDone {
+            order_id: order.order_id,
             request_id: order.request_id.clone(),
             effect_id: order.effect_id.clone(),
             attempt: order.attempt,
             report,
             finished_at_ms: crate::shell::now_ms(),
+            account_signal: None,
         }
     }
 }
@@ -474,18 +496,31 @@ pub(crate) mod testing {
         decode_record(&bytes).expect("a valid test authorization")
     }
 
+    /// The practice calendar's target, as the core resolves it.
+    pub(crate) fn target() -> CalendarTarget {
+        CalendarTarget {
+            calendar: CalendarRef {
+                account_id: id(ACCOUNT_ID),
+                calendar_id: id(CALENDAR_ID),
+            },
+            provider_calendar_id: CALENDAR_ID.to_owned(),
+            time_zone: IanaZone::new("Etc/UTC").expect("a valid zone"),
+            is_primary: true,
+        }
+    }
+
     /// A consistent order for `action` from request `request`, effect `effect`.
     pub(crate) fn order(request: &str, effect: &str, action: Action) -> DispatchOrder {
         let provider_event_id =
             matches!(action, Action::ProposeCreate(_)).then(|| RESERVED.to_owned());
         DispatchOrder {
+            order_id: 1,
             request_id: id(request),
             effect_id: id(effect),
             attempt: 1,
-            authorization: authorization(request, &action, true),
+            proof: OrderProof::Agent(authorization(request, &action, true)),
             action,
-            account_id: id(ACCOUNT_ID),
-            calendar_id: id(CALENDAR_ID),
+            target: target(),
             provider_event_id,
             deadline_ms: u64::MAX,
         }
@@ -497,6 +532,7 @@ mod tests {
     use super::testing::{RESERVED, authorization, id, order};
     use super::*;
     use serde_json::{Value, json};
+    use std::time::Duration;
 
     const NOW_MS: u64 = 1_795_190_400_123;
 
@@ -574,7 +610,15 @@ mod tests {
                 event_id: ProviderRef::new(event_id).expect("a valid reference"),
                 revision: ProviderRef::new(revision).expect("a valid reference"),
             }),
+            confirmed: true,
+            notification: Notification::NotRequested,
+            returned: None,
         }
+    }
+
+    /// A bound in time: a minute from now.
+    fn in_time() -> Instant {
+        Instant::now() + Duration::from_secs(60)
     }
 
     fn rejection(code: FailureCode, text: &str) -> AttemptReport {
@@ -585,7 +629,7 @@ mod tests {
     }
 
     fn dispatch(calendar: &PracticeCalendar, order: &DispatchOrder) -> AttemptReport {
-        calendar.provider().dispatch(order).report
+        calendar.provider().dispatch(order, in_time()).report
     }
 
     /// A calendar holding the event of request `request-a`, created by effect `effect-a`.
@@ -652,7 +696,7 @@ mod tests {
         let calendar = with_created();
         let mut retry = order("request-a", "effect-a", create());
         retry.attempt = 2;
-        let done = calendar.provider().dispatch(&retry);
+        let done = calendar.provider().dispatch(&retry, in_time());
         assert_eq!(done.attempt, 2);
         assert_eq!(done.report, applied(RESERVED, "1"));
         assert_eq!(calendar.lock().expect("not poisoned").events.len(), 2);
@@ -721,15 +765,22 @@ mod tests {
     fn other_calendars_and_other_tools_are_rejected() {
         let calendar = calendar();
         let mut other = order("request-a", "effect-a", create_on(ACCOUNT_ID, "other"));
-        other.calendar_id = id("other");
+        other.target.calendar.calendar_id = id("other");
         assert_eq!(
             dispatch(&calendar, &other),
             rejection(FailureCode::ProviderRejected, ONLY_SYNTHETIC)
         );
         let mut account = order("request-b", "effect-b", create_on("other", CALENDAR_ID));
-        account.account_id = id("other");
+        account.target.calendar.account_id = id("other");
         assert_eq!(
             dispatch(&calendar, &account),
+            rejection(FailureCode::ProviderRejected, ONLY_SYNTHETIC)
+        );
+        // Row C3 reads Google's id of the calendar too.
+        let mut provider_id = order("request-b", "effect-b", create());
+        provider_id.target.provider_calendar_id = "other".to_owned();
+        assert_eq!(
+            dispatch(&calendar, &provider_id),
             rejection(FailureCode::ProviderRejected, ONLY_SYNTHETIC)
         );
 
@@ -764,14 +815,23 @@ mod tests {
         let not_together = rejection(FailureCode::ProviderRejected, NOT_TOGETHER);
 
         let mut unconsumed = order("request-a", "effect-a", create());
-        unconsumed.authorization = authorization("request-a", &create(), false);
+        unconsumed.proof = OrderProof::Agent(authorization("request-a", &create(), false));
         let mut other_request = order("request-a", "effect-a", create());
-        other_request.authorization = authorization("request-b", &create(), true);
+        other_request.proof = OrderProof::Agent(authorization("request-b", &create(), true));
         let mut other_action = order("request-a", "effect-a", create());
-        other_action.authorization =
-            authorization("request-a", &delete(FOREIGN_EVENT_ID, "1"), true);
+        other_action.proof = OrderProof::Agent(authorization(
+            "request-a",
+            &delete(FOREIGN_EVENT_ID, "1"),
+            true,
+        ));
         let mut other_calendar = order("request-a", "effect-a", create());
-        other_calendar.calendar_id = id("other");
+        other_calendar.target.calendar.calendar_id = id("other");
+        // A system proof does not permit a dispatch.
+        let mut system = order("request-a", "effect-a", create());
+        system.proof = OrderProof::System {
+            proof_id: id("proof-1"),
+            action_digest: create().digest(),
+        };
         let mut no_reserved_id = order("request-a", "effect-a", create());
         no_reserved_id.provider_event_id = None;
         let mut bad_reserved_id = order("request-a", "effect-a", create());
@@ -782,28 +842,58 @@ mod tests {
             other_request,
             other_action,
             other_calendar,
+            system,
             no_reserved_id,
             bad_reserved_id,
         ] {
             assert_eq!(dispatch(&calendar, &order), not_together);
         }
         assert_eq!(calendar.lock().expect("not poisoned").events.len(), 1);
-        assert_eq!(calendar.dispatches(), 6);
+        assert_eq!(calendar.dispatches(), 7);
     }
 
+    /// o02, row C1: the bound is `until`, never `deadline_ms`. A passed `until` answers
+    /// `Transient` and changes nothing although `deadline_ms` is far ahead; an `until` in time
+    /// carries the order out although `deadline_ms` has passed.
     #[test]
-    fn past_the_deadline_is_no_answer_and_no_change() {
+    fn past_until_is_transient_and_no_change_whatever_the_deadline() {
         let calendar = calendar();
-        let mut late = order("request-a", "effect-a", create());
-        late.deadline_ms = 0;
-        assert_eq!(dispatch(&calendar, &late), AttemptReport::NoAnswer);
+        let transient = AttemptReport::Transient {
+            retry_after_ms: None,
+        };
+        let late = order("request-a", "effect-a", create());
+        assert_eq!(late.deadline_ms, u64::MAX);
+        let done = calendar.provider().dispatch(&late, Instant::now());
+        assert_eq!(done.report, transient);
         assert_eq!(calendar.event(RESERVED), None);
         assert_eq!(calendar.dispatches(), 1);
 
-        let mut late_delete = order("request-b", "effect-b", delete(FOREIGN_EVENT_ID, "1"));
-        late_delete.deadline_ms = crate::shell::now_ms();
-        assert_eq!(dispatch(&calendar, &late_delete), AttemptReport::NoAnswer);
-        assert!(!calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+        let late_delete = order("request-b", "effect-b", delete(FOREIGN_EVENT_ID, "1"));
+        let done = calendar.provider().dispatch(&late_delete, Instant::now());
+        assert_eq!(done.report, transient);
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("there");
+        assert!(!foreign.deleted);
+        assert_eq!(foreign.revision, "1");
+
+        let mut past_deadline = order("request-c", "effect-c", create());
+        past_deadline.deadline_ms = 0;
+        assert_eq!(dispatch(&calendar, &past_deadline), applied(RESERVED, "1"));
+        assert_eq!(calendar.dispatches(), 3);
+    }
+
+    /// The answer carries the order's id and the attempt back, and no account signal.
+    #[test]
+    fn the_answer_copies_the_order_id_and_carries_no_account_signal() {
+        let calendar = calendar();
+        let mut create = order("request-a", "effect-a", create());
+        create.order_id = 7;
+        let done = calendar.provider().dispatch(&create, in_time());
+        assert_eq!(done.order_id, 7);
+        assert_eq!(done.request_id, id("request-a"));
+        assert_eq!(done.effect_id, id("effect-a"));
+        assert_eq!(done.attempt, 1);
+        assert_eq!(done.report, applied(RESERVED, "1"));
+        assert_eq!(done.account_signal, None);
     }
 
     #[test]

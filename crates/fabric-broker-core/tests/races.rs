@@ -155,7 +155,7 @@ fn a_revoke_after_handoff_leaves_the_attempt_visible() {
     assert_eq!(attempts[0]["outcome"], Value::Null);
     assert_eq!(
         details["authorization"]["authorization_id"],
-        json!(order.authorization.authorization_id)
+        json!(authorization_of(&order).authorization_id)
     );
     assert_ne!(details["authorization"]["consumed_at"], Value::Null);
     h.verify();

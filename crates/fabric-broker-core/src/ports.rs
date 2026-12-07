@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use fabric_desktop_contracts::agent::{Action, AgentRequest, EventView, ToolResult};
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode};
@@ -247,23 +248,23 @@ pub trait Prover: Send {
 /// One attempt for the provider worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchOrder {
+    /// The order, unique in the run; the answer carries it back.
+    pub order_id: u64,
     /// The request.
     pub request_id: Id,
     /// The effect.
     pub effect_id: Id,
     /// The attempt's number.
     pub attempt: u32,
-    /// Consumed in the committed dispatch-intent transaction.
-    pub authorization: Authorization,
+    /// The agent's authorization, consumed in the committed dispatch-intent transaction.
+    pub proof: OrderProof,
     /// The action to carry out.
     pub action: Action,
-    /// The account it changes.
-    pub account_id: Id,
-    /// The calendar it changes.
-    pub calendar_id: Id,
+    /// The calendar it changes, as the provider must name it.
+    pub target: CalendarTarget,
     /// Stable id for creates, persisted before the first call.
     pub provider_event_id: Option<String>,
-    /// Started + 30_000 (PLAN 5).
+    /// The sending commit's core time plus `PROVIDER_CALL_MS`, for the record.
     pub deadline_ms: u64,
 }
 
@@ -274,6 +275,13 @@ pub enum AttemptReport {
     Applied {
         /// The event changed, if known.
         event: Option<EventRef>,
+        /// True when the event equals the approval after only the provider's named
+        /// normalisations; for a delete, when a read after it found the event gone.
+        confirmed: bool,
+        /// Whether the change asked Google to notify the attendees.
+        notification: Notification,
+        /// The event as Google returned it, for a fitting answer that is not confirmed.
+        returned: Option<ReturnedEvent>,
     },
     /// A failure that may pass.
     Transient {
@@ -294,6 +302,8 @@ pub enum AttemptReport {
 /// The result of one attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptDone {
+    /// The order this answers.
+    pub order_id: u64,
     /// The request.
     pub request_id: Id,
     /// The effect.
@@ -304,12 +314,17 @@ pub struct AttemptDone {
     pub report: AttemptReport,
     /// When it finished.
     pub finished_at_ms: u64,
+    /// What the call learned about the account, if anything.
+    pub account_signal: Option<AccountSignal>,
 }
 
-/// CD-W05 implements and extends (reconcile, revoke token). Runs on a worker thread.
+/// CD-W05 implements it. Runs on a worker thread.
+///
+/// `until` is the shell's monotonic stamp of the job plus `PROVIDER_CALL_MS` (B.13, X23): the
+/// worker starts no order past it and bounds every HTTP call by `until - Instant::now()`.
 pub trait Provider: Send {
     /// Carries out one attempt.
-    fn dispatch(&mut self, order: &DispatchOrder) -> AttemptDone;
+    fn dispatch(&mut self, order: &DispatchOrder, until: Instant) -> AttemptDone;
 }
 
 /// One calendar as the provider must name it. The core resolves it from the store.

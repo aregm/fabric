@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::profiles::expansion;
 use crate::broker::{Attachments, Broker, Input, Job, Output, Seed, SeedAgent, Settings};
 use crate::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, ProofDone, ProofJob, ProverIdentity,
-    ProverStatus,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, Notification, ProofDone, ProofJob,
+    ProverIdentity, ProverStatus,
 };
 use crate::service::core::testing::{self, T0, TempDir};
 
@@ -1079,11 +1079,18 @@ fn details_carry_a_reason_only_when_undecided() {
         .expect("a dispatch order");
     let now = run.now;
     let _ = run.handle(Input::Attempt(AttemptDone {
+        order_id: order.order_id,
         request_id: order.request_id,
         effect_id: order.effect_id,
         attempt: order.attempt,
-        report: AttemptReport::Applied { event: None },
+        report: AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: Notification::NotRequested,
+            returned: None,
+        },
         finished_at_ms: now,
+        account_signal: None,
     }));
     let (failed, _) = run.propose_on("call-5", "cal-unknown");
     let (undecided, output) = run.propose("call-6");

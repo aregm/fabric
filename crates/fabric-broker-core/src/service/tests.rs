@@ -3,11 +3,12 @@
 //! the way `decide_request` writes it, with the service's own helpers.
 
 use fabric_desktop_contracts::agent::AgentRequest;
+use fabric_desktop_contracts::common::CalendarRef;
 use fabric_desktop_contracts::owner::{
-    Account, Approval, Approved, AttemptOutcome, Duration, DurationKind, GrantEndReason,
-    LifecycleStatus, ProofPurpose, ProofReport, Ruling,
+    Account, Approval, Approved, AttemptOutcome, Authorization, Duration, DurationKind,
+    GrantEndReason, LifecycleStatus, ProofPurpose, ProofReport, Ruling,
 };
-use fabric_desktop_contracts::scalar::{Id, Label};
+use fabric_desktop_contracts::scalar::{IanaZone, Id, Label};
 use fabric_desktop_contracts::{Decision, Entry, Frame, RequestState, approval_digest};
 use fabric_storage::{
     Actor, AuthorizationState, Mutation, ProverKind, StoreFault, TxError, UndecidedCause,
@@ -25,7 +26,8 @@ use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{Job, MAX_REPROOFS, PROOF_WATCHDOG_MS, Seed, SeedAgent};
 use crate::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, ProofDone, ProofJob,
+    AgentInput, AttemptDone, AttemptReport, CalendarTarget, ConnectionId, DispatchOrder,
+    OrderProof, ProofDone, ProofJob,
 };
 
 const AGENT: &str = "agent-a";
@@ -193,11 +195,13 @@ impl Run {
 
     fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Outbox {
         let done = AttemptDone {
+            order_id: order.order_id,
             request_id: order.request_id.clone(),
             effect_id: order.effect_id.clone(),
             attempt: order.attempt,
             report,
             finished_at_ms: self.now,
+            account_signal: None,
         };
         self.step(|core| core.attempt_done(done).unwrap())
     }
@@ -301,6 +305,14 @@ fn jobs(out: &Outbox) -> Vec<ProofJob> {
             Job::Dispatch(_) => None,
         })
         .collect()
+}
+
+/// The agent's authorization a dispatch order carries.
+fn authorization_of(order: &DispatchOrder) -> &Authorization {
+    match &order.proof {
+        OrderProof::Agent(authorization) => authorization,
+        OrderProof::System { .. } => panic!("a dispatch order carries an agent's authorization"),
+    }
 }
 
 fn orders(out: &Outbox) -> Vec<DispatchOrder> {
@@ -525,8 +537,8 @@ fn a_fresh_permit_is_authorized_then_handed_off_in_its_own_commit() {
     assert_eq!(orders.len(), 1);
     let order = &orders[0];
     assert_eq!(order.attempt, 1);
-    assert_eq!(order.authorization.grant_id, grant);
-    assert!(order.authorization.consumed_at.is_some());
+    assert_eq!(authorization_of(order).grant_id, grant);
+    assert!(authorization_of(order).consumed_at.is_some());
     assert_eq!(order.provider_event_id.as_ref().map(String::len), Some(26));
     assert_eq!(run.state(&request_id), RequestState::Dispatching);
     let authorization = run
@@ -565,8 +577,8 @@ fn a_transient_attempt_waits_and_the_retry_proves_again_on_the_relied_list() {
     assert_eq!(orders(&out)[0].attempt, 2);
     // A different authorization for the second attempt.
     assert_ne!(
-        orders(&out)[0].authorization.authorization_id,
-        order.authorization.authorization_id
+        authorization_of(&orders(&out)[0]).authorization_id,
+        authorization_of(&order).authorization_id
     );
     run.verify();
 }
@@ -1090,4 +1102,88 @@ fn an_agent_paused_while_queued_voids_the_authorization() {
         Some(VoidReason::AgentPaused)
     );
     assert_voided_on_the_next_step(&mut run, &request_id);
+}
+
+/// D.5 and R4-12: order ids come from one counter of the run, start at 1 and have no gap. A
+/// handoff that voids its authorization sends no order and takes no id.
+#[test]
+fn order_ids_count_from_1_with_no_gap_across_a_voided_handoff() {
+    let mut run = Run::new();
+    run.setup();
+    let first = run.pending();
+    let (grant, fresh) = run.approve(&first, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_eq!(orders(&out).len(), 1);
+    assert_eq!(orders(&out)[0].order_id, 1);
+
+    // A second request sits in `queued`, and a fence change voids its handoff.
+    let second = run.pending();
+    let (grant, fresh) = run.approve(&second, DurationKind::UntilRevoked);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.pump().unwrap();
+    core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+    assert!(orders(&core.take_outbox()).is_empty());
+    assert_eq!(run.state(&second), RequestState::Queued);
+    commit_now(&mut run, "owner.save_group", |tx| {
+        super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch).map(|_| ())
+    });
+    let out = run.tick();
+    assert!(orders(&out).is_empty());
+    let again = job(&out, &second, ProofPurpose::FreshPermit);
+    assert_eq!(
+        run.core()
+            .read(|r| r.latest_authorization_of(&second))
+            .unwrap()
+            .unwrap()
+            .state,
+        AuthorizationState::Voided
+    );
+
+    let out = run.prove(done(&again, "permit", &[&grant]));
+    assert_eq!(orders(&out).len(), 1);
+    assert_eq!(orders(&out)[0].request_id, second);
+    assert_eq!(orders(&out)[0].order_id, 2);
+    run.verify();
+}
+
+/// D.2, D.3, D.4 and R4-13, R4-14: the order carries the authorization consumed in the commit
+/// that sent it as `OrderProof::Agent`, and the practice target of the request's calendar. The
+/// core checks no account id (ED7): the request's account is not the practice account.
+#[test]
+fn the_order_carries_the_consumed_authorization_and_the_practice_target() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let head = run.ledger_head();
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    // Two commits: the authorization, then the handoff that consumes it and sends the order.
+    assert_eq!(run.ledger_head(), head + 2);
+    let order = orders(&out).remove(0);
+    let stored = run
+        .core()
+        .read(|r| r.latest_authorization_of(&request_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, AuthorizationState::Consumed);
+    assert_eq!(order.proof, OrderProof::Agent(stored.authorization.clone()));
+    assert_eq!(
+        stored.authorization.consumed_at,
+        Some(timestamp(i64::try_from(run.now).unwrap()))
+    );
+    assert_eq!(
+        order.target,
+        CalendarTarget {
+            calendar: CalendarRef {
+                account_id: id(ACCOUNT),
+                calendar_id: id(CALENDAR),
+            },
+            provider_calendar_id: CALENDAR.to_owned(),
+            time_zone: IanaZone::new("Etc/UTC").unwrap(),
+            is_primary: true,
+        }
+    );
+    run.verify();
 }

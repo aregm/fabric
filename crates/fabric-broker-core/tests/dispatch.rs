@@ -34,7 +34,7 @@ fn an_authorization_from_before_a_restart_is_never_handed_off() {
     assert_eq!(h.state(&request_id), "outcome_unknown");
     h.kill();
     let authorization = h
-        .read(|r| r.authorization(&order.authorization.authorization_id))
+        .read(|r| r.authorization(&authorization_of(&order).authorization_id))
         .expect("the authorization stays");
     assert_eq!(authorization.state, AuthorizationState::Consumed);
     h.verify();
@@ -62,7 +62,8 @@ fn an_authorization_from_before_a_restart_is_never_handed_off() {
     let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
     let order = h.dispatch(&fresh, &[&grant]);
     assert_ne!(
-        order.authorization.authorization_id, issued.authorization.authorization_id,
+        authorization_of(&order).authorization_id,
+        issued.authorization.authorization_id,
         "the old authorization was handed off"
     );
     h.kill();

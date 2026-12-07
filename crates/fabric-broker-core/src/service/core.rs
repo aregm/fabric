@@ -83,6 +83,8 @@ pub(crate) struct Core {
     pub(in crate::service) prover_health: ProverStatus,
     pub(in crate::service) in_flight: HashMap<u64, InFlight>,
     pub(in crate::service) next_job_id: u64,
+    /// The id of the last provider order of this run; ids start at 1 (D.5).
+    pub(in crate::service) next_order_id: u64,
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
     pub(in crate::service) busy: BusyWindows,
     pub(in crate::service) outbox: Outbox,
@@ -124,6 +126,7 @@ impl Core {
             prover_health,
             in_flight: HashMap::new(),
             next_job_id: 0,
+            next_order_id: 0,
             connections: HashMap::new(),
             busy: BusyWindows::default(),
             outbox: Outbox::default(),
@@ -287,7 +290,8 @@ impl Core {
     }
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, then the jobs, each proof numbered and kept in flight.
+    /// without a session, then the jobs, each proof numbered and kept in flight and each
+    /// provider order numbered.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -335,7 +339,11 @@ impl Core {
                     );
                     self.outbox.jobs.push(Job::Prove(job));
                 }
-                Job::Dispatch(order) => self.outbox.jobs.push(Job::Dispatch(order)),
+                Job::Dispatch(mut order) => {
+                    self.next_order_id += 1;
+                    order.order_id = self.next_order_id;
+                    self.outbox.jobs.push(Job::Dispatch(order));
+                }
             }
         }
     }

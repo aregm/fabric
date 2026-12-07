@@ -4,7 +4,7 @@
 //! outside answer, in one commit; a proof result and an attempt result are each one commit.
 //! Nothing leaves for a worker before the commit that records it returned (7.1).
 
-use fabric_desktop_contracts::common::FailureCode;
+use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
 use fabric_desktop_contracts::owner::{
     ApprovalCard, Attempt, AttemptOutcome, Authorization, Duration, Failure, GrantTerm,
     LifecycleStatus, LifetimeSeconds, ProofOutcome, ProofPurpose, ProofReport, Ruling,
@@ -17,10 +17,10 @@ use fabric_storage::{
 };
 
 use crate::broker::{Attachments, Job, MAX_REPROOFS, PROVIDER_CALL_MS, RetryPolicy};
-use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, ProofDone, ProverCause};
+use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause};
 use crate::service::core::{Core, InFlight};
 use crate::service::grants::grant_is_valid;
-use crate::service::provider::{can_carry_out, has_provider_account};
+use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
@@ -667,13 +667,15 @@ impl Core {
     }
 
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
-    /// consumed and the dispatch intent written, and only after commit does `Job::Dispatch`
-    /// leave. A failed check voids the authorization and proves again (5.7).
+    /// consumed, the dispatch intent written and the order's target resolved (D.3), and only
+    /// after commit does `Job::Dispatch` leave, numbered then. A failed check voids the
+    /// authorization and proves again (5.7).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
         let run_id = self.run_id;
         let prover = self.prover_kind();
+        let attachments = self.attachments.clone();
         let check = self
             .store
             .read(|r| handoff(r, &self.activity, now, run_id, record))?;
@@ -708,14 +710,19 @@ impl Core {
                     .read()
                     .authorization(&authorization_id)?
                     .ok_or(invariant("a consumed authorization stays"))?;
+                let calendar = CalendarRef {
+                    account_id: effect.account_id,
+                    calendar_id: effect.calendar_id,
+                };
+                let target = resolve_target(&tx.read(), &calendar, &attachments)?;
                 cx.after.jobs.push(Job::Dispatch(DispatchOrder {
+                    order_id: 0,
                     request_id: request_id.clone(),
                     effect_id: effect.effect_id,
                     attempt: number,
-                    authorization: consumed.authorization,
+                    proof: OrderProof::Agent(consumed.authorization),
                     action: record.row.action.clone(),
-                    account_id: effect.account_id,
-                    calendar_id: effect.calendar_id,
+                    target,
                     provider_event_id: effect.provider_event_id,
                     deadline_ms: u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS,
                 }));
@@ -786,7 +793,8 @@ impl Core {
     }
 
     /// A provider's result (5.7): one commit (`request.attempt`) that finishes the attempt and
-    /// moves the request. A result for another attempt than the open one is ignored.
+    /// moves the request. A result for another attempt than the open one is ignored. The match
+    /// is by request, effect and attempt; the order id and the account signal are not read.
     pub(crate) fn attempt_done(&mut self, done: AttemptDone) -> Result<(), StoreFault> {
         let policy = self.settings.retry;
         let open = self.store.read(|r| {
@@ -1043,7 +1051,8 @@ fn open_card(
     )
 }
 
-/// Finishes the open attempt and moves the request by the report (5.7).
+/// Finishes the open attempt and moves the request by the report (5.7). Every `Applied` moves
+/// the request to `applied`; `confirmed`, `notification` and `returned` are not read.
 fn finish_attempt(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

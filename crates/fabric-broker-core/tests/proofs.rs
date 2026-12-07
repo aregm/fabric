@@ -460,7 +460,7 @@ fn the_authorization_names_the_first_authorizing_grant_and_the_store_keeps_the_l
     let (grant, fresh) = h.approve(&first, "until_revoked");
 
     let order = h.dispatch(&fresh, &[&second_grant, &grant]);
-    assert_eq!(order.authorization.grant_id.as_str(), second_grant);
+    assert_eq!(authorization_of(&order).grant_id.as_str(), second_grant);
     h.kill();
     let authorization = h
         .read(|r| r.latest_authorization_of(&id(&first)))
