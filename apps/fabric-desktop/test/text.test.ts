@@ -23,7 +23,7 @@ import {
   ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
   MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
   RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
-  RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
+  RETURNED_MISSING, RETURNED_TERMS, SEEN_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
   MORE_SYSTEM_PROOFS, NOTIFICATION_TERM, SYSTEM_PROOFS_HEADING, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, systemProofLine,
   CHANNEL_DOWN, CHANNEL_UP, VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
 } from "../ui/src/text.ts";
@@ -35,7 +35,7 @@ test("an instant is shown in the given zone, with the zone named", () => {
 
 test("the card's facts: who asks, the agent's words marked untrusted, the operation, then who is notified", () => {
   const details = JSON.parse(readFileSync(`${CONTRACT_ROOT}fixtures/messages/accept-owner-response-get-request-details-full-invitation.json`, "utf8")).value.result;
-  const facts = cardFacts(details, { agents: new Map(), accounts: new Map(), zone: "America/Chicago" });
+  const facts = cardFacts(details, { agents: new Map(), accounts: new Map(), zone: "America/Chicago" }, details.request.status.state);
   const terms = facts.map((f) => f.term);
   assert.equal(terms[0], "Who asks");
   assert.equal(terms[1], "Where its data goes");
@@ -133,7 +133,7 @@ test("a scope in words: calendars by name, dates, fields, groups by name, who is
 
 test("the card shows the event as it is now before the change", () => {
   const details = message("accept-owner-response-get-request-details-full-invitation.json").result;
-  const facts = cardFacts(details, { agents: new Map(), accounts: new Map(), zone: "America/Chicago" });
+  const facts = cardFacts(details, { agents: new Map(), accounts: new Map(), zone: "America/Chicago" }, details.request.status.state);
   const terms = facts.map((f) => f.term);
   assert.ok(terms.indexOf("Now: title") < terms.indexOf("Guests after the change"));
   assert.deepEqual(facts.find((f) => f.term === "Now: title")?.values, ["Q1 planning"]);
@@ -186,7 +186,7 @@ const remove = (send_updates: SendUpdates): Action => ({
 
 // The terms from "What it wants to do" on.
 function asked(d: RequestDetails) {
-  const facts = cardFacts(d, NAMES);
+  const facts = cardFacts(d, NAMES, d.request.status.state);
   return facts.slice(facts.findIndex((f) => f.term === "What it wants to do"));
 }
 
@@ -230,7 +230,8 @@ test("an update that changes nothing says so; an answer to one occurrence names 
   assert.ok(answerTerms.indexOf("The event as it is now") < answerTerms.indexOf("Event"));
   assert.deepEqual(answer.find((f) => f.term === "Which occurrence")?.values,
     ["The one planned for Friday, November 27, 2026 at 10:00 AM Central Standard Time"]);
-  const invitation = cardFacts(message("accept-owner-response-get-request-details-full-invitation.json").result, NAMES);
+  const full: RequestDetails = message("accept-owner-response-get-request-details-full-invitation.json").result;
+  const invitation = cardFacts(full, NAMES, full.request.status.state);
   assert.equal(invitation.find((f) => f.term === "The event as it is now"), undefined);
 });
 
@@ -296,7 +297,7 @@ test("no text that a practice run can show names Google", () => {
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
     SESSION_NOTE, UNKNOWN_METHOD, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL,
     // The card for a calendar list, resolving an outcome and the releases.
-    ...[BEFORE_TERMS, RETURNED_TERMS, RELEASE_TEXT, ...Object.values(RESOLUTION_TEXT)].flatMap((words) => Object.values(words)),
+    ...[BEFORE_TERMS, RETURNED_TERMS, SEEN_TERMS, RELEASE_TEXT, ...Object.values(RESOLUTION_TEXT)].flatMap((words) => Object.values(words)),
     CARD_ALL_SELECTED, LIST_SEES_TERM, LIST_SEES, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_LASTING,
     ...DURATION_KINDS.flatMap((p) => DURATION_KINDS.flatMap((d) => listCardLines(p, d))),
     WHY_ASKED_TERM, OWNER_RESOLUTION_REASON_UNKNOWN, ALLOWED_HEADING, RETURNED_HEADING, RETURNED_MISSING, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED,
@@ -345,7 +346,7 @@ test("no text that a practice run can show names Google", () => {
   // The same cards once the request no longer waits: the event as it was before the change.
   cards.push(...cards.map((d) => ({ ...d, request: { ...d.request, revision: 5, status: { state: "applied" as const } } })));
   for (const d of cards) {
-    for (const f of cardFacts(d, NAMES)) if (f.untrusted !== true) texts.push(f.term, ...f.values);
+    for (const f of cardFacts(d, NAMES, d.request.status.state)) if (f.untrusted !== true) texts.push(f.term, ...f.values);
   }
   assert.ok(texts.length > 100);
   for (const t of texts) assert.doesNotMatch(t, /google/i);

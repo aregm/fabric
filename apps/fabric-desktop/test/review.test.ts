@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type {
   EventView, OwnerError, OwnerResolutionReason, ReleaseRecord, Request, RequestDetails, RequestState, Snapshot, SystemProofReport, ToolName,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import { REQUEST_STATES } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { ReviewModel, requestTitle } from "../ui/src/review.ts";
 import {
   MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_RESOLUTION_REASON, RESOLVE_NOTE,
@@ -356,7 +357,7 @@ test("a removed agent's name is followed by (removed) where a request names its 
   const pending = request("pending_approval", 4);
   notice({ kind: "request", request: { ...pending, agent_id: removed.agent_id } });
   host.reply("get_request_details", details({ ...pending, agent_id: removed.agent_id }));
-  assert.deepEqual(cardFacts(entry(model).details!, model.names)[0], { term: "Who asks", values: ["Codex Desktop (old key) (removed)"] });
+  assert.deepEqual(cardFacts(entry(model).details!, model.names, entry(model).details!.request.status.state)[0], { term: "Who asks", values: ["Codex Desktop (old key) (removed)"] });
 });
 
 test("every command and query of the screen sends a valid owner request", async () => {
@@ -771,7 +772,8 @@ test("a details record with no system proof shows no such part, and no word of t
   for (const w of words) assert.doesNotMatch(w, /google/i, w);
 });
 
-// ---- The event before the change: "Now" only while the request waits for a decision ----
+// ---- The event the broker sent: "Now" while the request waits, "Before" where its change is or may be
+// in the calendar, "As Fabric saw it" in every other state ----
 
 const RENAME = {
   tool: "fabric_calendar_propose_update",
@@ -781,38 +783,99 @@ const RENAME = {
   },
 } as const;
 
-test("a pending card says Now; the same request approved, applied or needing the owner says Before, on the closed card and in the details", () => {
+// The states by the words for the event, written out here so that the test does not repeat the table.
+const NOW_STATES: readonly RequestState[] = ["pending_approval"];
+const BEFORE_STATES: readonly RequestState[] = [
+  "dispatching", "applied", "reconciled", "outcome_unknown", "reconciling", "needs_owner_resolution", "resolved_as_applied",
+];
+const SEEN_STATES: readonly RequestState[] = [
+  "received", "validating", "proving_classification", "allowed", "blocked", "undecided", "approved", "denied", "expired", "cancelled",
+  "stale", "proving_fresh_permit", "queued", "retry_wait", "terminal_failure", "absence_confirmed", "resolved_as_absent", "completed",
+];
+
+test("the three lists of states hold every state once", () => {
+  const all = [...NOW_STATES, ...BEFORE_STATES, ...SEEN_STATES];
+  assert.equal(new Set(all).size, all.length);
+  assert.deepEqual([...all].sort(), [...REQUEST_STATES].sort());
+});
+
+test("the event says Now while pending, Before where the change is or may be in the calendar, and As Fabric saw it otherwise, on the closed card and in the details", () => {
   const before: EventView = { ...AFTER, title: "Standup", attendees: [], time: null };
   const withBefore = (r: Request, card: boolean): RequestDetails => {
     const d = details(r);
     return { ...d, card: card ? d.card : null, private: { action: RENAME, before, after: null, warnings: [] } };
   };
-  const terms = (facts: readonly { term: string }[] | undefined) => facts?.map((f) => f.term).filter((t) => /^(Now|Before): title$|^Guests (now|before)$/.test(t));
+  const terms = (facts: readonly { term: string }[] | undefined) =>
+    facts?.map((f) => f.term).filter((t) => /^(Now|Before|As Fabric saw it): title$|^Guests (now|before|as Fabric saw them)$/.test(t));
   const pending = { ...request("pending_approval", 4), tool: "fabric_calendar_propose_update" } as const;
   const s = setup();
   connect(s.host, 1, snapshot(0));
-  assert.deepEqual(terms(cardFacts(withBefore(pending, true), s.model.names)), ["Now: title", "Guests now"]);
-  for (const state of ["approved", "applied", "needs_owner_resolution"] as const) {
-    const r: Request = { ...request(state, 5), tool: "fabric_calendar_propose_update" };
-    assert.deepEqual(terms(cardFacts(withBefore(r, true), s.model.names)), ["Before: title", "Guests before"], `closed card, ${state}`);
-    const o = opened("fabric_calendar_propose_update", null, state, { private: { action: RENAME, before, after: null, warnings: [] } });
-    assert.deepEqual(terms(o.review.details(o.e)?.asked), ["Before: title", "Guests before"], `details, ${state}`);
+  assert.deepEqual(terms(cardFacts(withBefore(pending, true), s.model.names, pending.status.state)), ["Now: title", "Guests now"]);
+  const expected: [readonly RequestState[], string[]][] = [
+    [BEFORE_STATES, ["Before: title", "Guests before"]],
+    [SEEN_STATES, ["As Fabric saw it: title", "Guests as Fabric saw them"]],
+  ];
+  for (const [states, words] of expected) {
+    for (const state of states) {
+      const r: Request = { ...request(state, 5), tool: "fabric_calendar_propose_update" };
+      assert.deepEqual(terms(cardFacts(withBefore(r, true), s.model.names, state)), words, `closed card, ${state}`);
+      const o = opened("fabric_calendar_propose_update", null, state, { private: { action: RENAME, before, after: null, warnings: [] } });
+      assert.deepEqual(terms(o.review.details(o.e)?.asked), words, `details, ${state}`);
+    }
   }
 });
 
-test("an event the broker did not send: as it is now while pending, as it was before the change otherwise", () => {
+test("a closed card words the event by the request's state now, though its details were read while it waited", () => {
+  const before: EventView = { ...AFTER, title: "Standup", attendees: [], time: null };
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const review = new ReviewModel(s.model);
+  const titles = (id: string) => review.cardFacts(entry(s.model, id)).map((f) => f.term).filter((t) => /: title$|^Guests (now|before|as)/.test(t));
+  let sequence = 0;
+  const decide = (id: string, state: RequestState) => {
+    const pending: Request = { ...request("pending_approval", 4, undefined, id), tool: "fabric_calendar_propose_update" };
+    s.host.notice(++sequence, { kind: "request", request: pending });
+    s.host.reply("get_request_details", { ...details(pending), private: { action: RENAME, before, after: null, warnings: [] } });
+    assert.deepEqual(titles(id), ["Now: title", "Guests now"], `${id} while it waits`);
+    const read = count(s.host, "get_request_details");
+    s.host.notice(++sequence, { kind: "request", request: { ...request(state, 5, undefined, id), tool: "fabric_calendar_propose_update" } });
+    assert.equal(count(s.host, "get_request_details"), read, `${id}: not read again while its details are closed`);
+    assert.equal(entry(s.model, id).details?.request.status.state, "pending_approval");
+  };
+  decide("spike-request-1", "denied");
+  assert.deepEqual(titles("spike-request-1"), ["As Fabric saw it: title", "Guests as Fabric saw them"]);
+  assert.equal(review.cardFacts(entry(s.model, "spike-request-1")).some((f) => f.term.startsWith("Now:")), false);
+  decide("spike-request-2", "applied");
+  assert.deepEqual(titles("spike-request-2"), ["Before: title", "Guests before"]);
+});
+
+test("an event with every field, as Fabric saw it, in a blocked request", () => {
+  const before: EventView = {
+    ...AFTER, title: "Standup", location: "Room 4", description: "Weekly.",
+    attendees: [{ email: "owner@example.com", response: "accepted" }],
+  };
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const d = details({ ...request("blocked", 4), tool: "fabric_calendar_propose_update" });
+  const facts = cardFacts({ ...d, private: { action: RENAME, before, after: null, warnings: [] } }, s.model.names, d.request.status.state);
+  assert.deepEqual(facts.map((f) => f.term).filter((t) => t.startsWith("As Fabric saw it") || t.startsWith("Guests as")), [
+    "As Fabric saw it: title", "As Fabric saw it: starts", "As Fabric saw it: ends", "As Fabric saw it: place",
+    "As Fabric saw it: description", "Guests as Fabric saw them",
+  ]);
+});
+
+test("an event the broker did not send: as it is now while pending, as it was before the change where the change is or may be in the calendar, as Fabric saw it otherwise", () => {
   const s = setup();
   connect(s.host, 1, snapshot(0));
   const missing = (state: RequestState) => {
     const d = details({ ...request(state, 4), tool: "fabric_calendar_propose_update" });
-    const f = cardFacts({ ...d, private: { action: RENAME, before: null, after: null, warnings: [] } }, s.model.names);
+    const f = cardFacts({ ...d, private: { action: RENAME, before: null, after: null, warnings: [] } }, s.model.names, state);
     return f.filter((x) => x.term.startsWith("The event as")).map((x) => [x.term, x.values]);
   };
   const sentence = ["The broker did not send it. Only the event's id is shown."];
   assert.deepEqual(missing("pending_approval"), [["The event as it is now", sentence]]);
-  for (const state of ["approved", "applied", "needs_owner_resolution"] as const) {
-    assert.deepEqual(missing(state), [["The event as it was before the change", sentence]], state);
-  }
+  for (const state of BEFORE_STATES) assert.deepEqual(missing(state), [["The event as it was before the change", sentence]], state);
+  for (const state of SEEN_STATES) assert.deepEqual(missing(state), [["The event as Fabric saw it", sentence]], state);
 });
 
 test("an approved calendar list's decision names every selected calendar, by its duration; a denial shows no scope", () => {

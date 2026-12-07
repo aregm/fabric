@@ -10,7 +10,7 @@ import {
   MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
   OWNER_RESOLUTION_REASON_UNKNOWN, RESOLUTION_TEXT, RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED,
   RESOLVE_STALE, RETURNED_MISSING, TERMINAL, UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, WHY_ASKED_TERM, approvalFacts, approvalHolds, askedFacts,
-  attemptFacts, authorizationFacts, comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
+  attemptFacts, authorizationFacts, cardFacts, comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
   systemProofLine,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
@@ -132,6 +132,12 @@ export class ReviewModel {
     return reason === null ? null : `Reason: ${UNDECIDED_REASON[reason]}`;
   }
 
+  // The card's facts. The event's words follow the request's state now, not the state in the details
+  // record: a closed card keeps the record that was read while the request waited.
+  cardFacts(e: Entry): Fact[] {
+    return e.details === null ? [] : cardFacts(e.details, this.model.names, e.request.status.state);
+  }
+
   // Why the card asks, and while it is open when it expires; a closed card says why the owner was asked.
   whyFacts(e: Entry): Fact[] {
     const card = e.details?.card ?? null;
@@ -184,7 +190,7 @@ export class ReviewModel {
         { term: "Account", values: [r.account_id === null ? "None" : names.accounts.get(r.account_id)?.email ?? r.account_id] },
         { term: "Request digest", values: [r.request_digest] },
       ],
-      asked: d.card === null ? askedFacts(d, names) : [], // the card shows them
+      asked: d.card === null ? askedFacts(d, names, e.request.status.state) : [], // the card shows them
       decision: d.approval === null || !approvalHolds(r.status.state) ? [] : approvalFacts(d.approval, names, m.recipientSets),
       proofIds: d.proof_ids,
       authorization: d.authorization === null ? [] : authorizationFacts(d.authorization, z),
