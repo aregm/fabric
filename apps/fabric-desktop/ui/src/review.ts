@@ -7,10 +7,11 @@ import { Commands } from "./commands.ts";
 import type { CommandState } from "./commands.ts";
 import type { Entry, Model } from "./model.ts";
 import {
-  MORE_RELEASES, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, OWNER_CAN_DO, OWNER_RESOLUTION_REASON, OWNER_RESOLUTION_REASON_UNKNOWN, RESOLUTION_TEXT,
-  RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_MISSING, TERMINAL,
-  UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, WHY_ASKED_TERM, approvalFacts, approvalHolds, askedFacts, attemptFacts, authorizationFacts,
-  comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
+  MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
+  OWNER_RESOLUTION_REASON_UNKNOWN, RESOLUTION_TEXT, RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED,
+  RESOLVE_STALE, RETURNED_MISSING, TERMINAL, UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, WHY_ASKED_TERM, approvalFacts, approvalHolds, askedFacts,
+  attemptFacts, authorizationFacts, comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
+  systemProofLine,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -31,7 +32,7 @@ export interface RequestLines {
 
 // The details of a request, in the parts the view shows.
 export interface DetailsParts {
-  readonly general: readonly Fact[]; // received, last change, why it was not decided (undecided only), account, request digest
+  readonly general: readonly Fact[]; // received, last change, why it was not decided (undecided only), emails about the change (when known), account, request digest
   readonly asked: readonly Fact[]; // empty while the approval card shows them
   readonly decision: readonly Fact[]; // empty when nobody decided, or when the request waits again, expired or is stale
   readonly proofIds: readonly string[]; // in the broker's order, newest first
@@ -41,6 +42,8 @@ export interface DetailsParts {
   // For the reason applied_differs, from details read in full: what was allowed and what the calendar
   // returned; `returned` is null with `missing` when Fabric kept no event.
   readonly comparison: { readonly allowed: readonly Fact[]; readonly returned: readonly Fact[] | null; readonly missing: string | null } | null;
+  // What the broker did itself for the request, in the broker's order; null when there is none to show.
+  readonly systemProofs: { readonly lines: readonly string[]; readonly more: string | null } | null;
   // What was released to the agent, in the broker's order; null when the list is not shown.
   readonly releases: { readonly lines: readonly string[]; readonly empty: string | null; readonly more: string | null } | null;
 }
@@ -177,6 +180,7 @@ export class ReviewModel {
         { term: "Received", values: [formatInstant(r.received_at, z)] },
         { term: "Last change", values: [formatInstant(r.updated_at, z)] },
         ...why,
+        ...(d.notification === null ? [] : [{ term: NOTIFICATION_TERM, values: [NOTIFICATION_TEXT[d.notification]] }]),
         { term: "Account", values: [r.account_id === null ? "None" : names.accounts.get(r.account_id)?.email ?? r.account_id] },
         { term: "Request digest", values: [r.request_digest] },
       ],
@@ -191,6 +195,10 @@ export class ReviewModel {
       ],
       comparison: comparison === null ? null
         : { allowed: comparison.allowed, returned: comparison.returned, missing: comparison.returned === null ? RETURNED_MISSING : null },
+      systemProofs: d.system_proofs.length === 0 && !d.more_system_proofs ? null : {
+        lines: d.system_proofs.map((p) => systemProofLine(p, names)),
+        more: d.more_system_proofs ? MORE_SYSTEM_PROOFS : null,
+      },
       releases: !released ? null : {
         lines: d.releases.map((x) => releaseLine(x, z)),
         empty: d.releases.length === 0 ? NO_RELEASE : null,

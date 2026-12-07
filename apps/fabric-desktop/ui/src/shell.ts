@@ -1,6 +1,8 @@
 // The frame around the screens: the header's build line, the attention strip and the Status
 // screen, and the polite live region. Everything is updated in place.
 import type { Account } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
+import { connectionLines } from "./accounts.ts";
+import type { CalendarsView } from "./calendars-view.ts";
 import { button, byId, keyed, make, setDisabled, setText, show, textLine, uid } from "./dom.ts";
 import type { Model } from "./model.ts";
 import { ACTIVITY_LIMIT } from "./model.ts";
@@ -8,7 +10,8 @@ import type { Nav } from "./nav.ts";
 import type { AgentsView } from "./agents-view.ts";
 import type { ReviewView } from "./review-view.ts";
 import {
-  ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, proverCauseText, proverText, storeText,
+  ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, channelCauseText, channelText, connectionText, lastCheckText, proverCauseText,
+  proverText, storeText,
 } from "./status.ts";
 import type { AttentionItem } from "./status.ts";
 import { ACCOUNTS_LINK_LINE, ACCOUNT_TEXT, accountTitle } from "./text.ts";
@@ -26,6 +29,8 @@ interface AccountDom {
   readonly node: HTMLElement;
   readonly heading: HTMLHeadingElement;
   readonly state: HTMLParagraphElement;
+  readonly lines: HTMLDivElement;
+  linesKey: string;
   readonly calendars: HTMLUListElement;
   calendarsKey: string;
 }
@@ -45,6 +50,7 @@ export class Shell {
   private readonly nav: Nav;
   private readonly review: ReviewView;
   private readonly agents: AgentsView;
+  private readonly calendars: CalendarsView;
   private readonly announcer = byId("announcer");
   private readonly strip = byId("attention");
   private readonly stripList = byId("attention-list");
@@ -63,6 +69,8 @@ export class Shell {
   private readonly store: HTMLParagraphElement;
   private readonly prover: HTMLParagraphElement;
   private readonly proverCause: HTMLParagraphElement;
+  private readonly channel: HTMLParagraphElement;
+  private readonly channelCause: HTMLParagraphElement;
   private readonly accountsHeading: HTMLHeadingElement;
   private readonly accountsEmpty: HTMLParagraphElement;
   private readonly accounts: HTMLDivElement;
@@ -70,11 +78,12 @@ export class Shell {
   private readonly activityEmpty: HTMLParagraphElement;
   private readonly activity: HTMLUListElement;
 
-  constructor(model: Model, nav: Nav, review: ReviewView, agents: AgentsView) {
+  constructor(model: Model, nav: Nav, review: ReviewView, agents: AgentsView, calendars: CalendarsView) {
     this.model = model;
     this.nav = nav;
     this.review = review;
     this.agents = agents;
+    this.calendars = calendars;
     const section = byId("status");
 
     const broker = part(section, "Broker");
@@ -104,6 +113,10 @@ export class Shell {
     this.proverCause = make("p");
     this.proverCause.hidden = true;
     part(section, "Rule checker").part.append(this.prover, this.proverCause);
+    this.channel = make("p");
+    this.channelCause = make("p");
+    this.channelCause.hidden = true;
+    part(section, "Agents' programs").part.append(this.channel, this.channelCause);
 
     const accounts = part(section, "Accounts");
     this.accountsHeading = accounts.heading;
@@ -145,6 +158,8 @@ export class Shell {
     setText(this.store, `${storeText(m)}.`);
     setText(this.prover, `${proverText(m)}.`);
     textLine(this.proverCause, proverCauseText(m), this.statusHeading);
+    setText(this.channel, `${channelText(m)}.`);
+    textLine(this.channelCause, channelCauseText(m), this.statusHeading);
 
     const accounts = [...m.accounts.values()];
     keyed(this.accounts, accounts, (a) => a.account_id, () => this.createAccount(), (node, a) => this.updateAccount(node, a), this.accountsHeading);
@@ -194,6 +209,15 @@ export class Shell {
         this.nav.go("agents", () => this.agents.focusFirstCode());
       });
       control = link;
+    } else if (item.action === "accounts") {
+      const link = make("a", "", ATTENTION_LINK.accounts);
+      link.href = "#accounts";
+      const target = item.target ?? "";
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        this.nav.go("accounts", () => this.calendars.focusAccount(target));
+      });
+      control = link;
     }
     if (control !== null) {
       control.setAttribute("aria-describedby", note.id);
@@ -225,9 +249,10 @@ export class Shell {
     heading.id = uid("account");
     node.setAttribute("aria-labelledby", heading.id);
     const state = make("p", "state");
+    const lines = make("div");
     const calendars = make("ul");
-    node.append(heading, state, calendars);
-    this.accountNodes.set(node, { node, heading, state, calendars, calendarsKey: "" });
+    node.append(heading, state, lines, calendars);
+    this.accountNodes.set(node, { node, heading, state, lines, linesKey: "", calendars, calendarsKey: "" });
     return node;
   }
 
@@ -236,6 +261,12 @@ export class Shell {
     if (dom === undefined) return;
     setText(dom.heading, accountTitle(a));
     setText(dom.state, `${ACCOUNT_TEXT[a.state]}.`);
+    const connection = connectionLines(a, this.model.providerAccounts.get(a.account_id) ?? null, this.model.zone);
+    const connectionKey = JSON.stringify(connection);
+    if (connectionKey !== dom.linesKey) {
+      dom.linesKey = connectionKey;
+      dom.lines.replaceChildren(...connection.map((l) => make("p", "", l)));
+    }
     const lines = a.calendars.length === 0 ? ["No calendar is known for this account."] : a.calendars.map(calendarLine);
     const key = JSON.stringify(lines);
     if (key === dom.calendarsKey) return;

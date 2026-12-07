@@ -3,8 +3,8 @@
 import type {
   Account, AccountState, Action, Agent, AgentChannelProblem, AgentChannelState, AgentClient, Approval, Attempt, Authorization,
   CalendarAccess, CalendarRef, Change, ConnectProblem, DurationKind, EventField, EventTime, EventView, Grant, GrantEndReason, GrantTerm,
-  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, RecipientSet, ReleaseKind, ReleaseRecord, Request,
-  RequestDetails, RequestState, Resolution, ResponseStatus, Revocation, Scope, SendUpdates, SystemActionKind, ToolName, UndecidedReason,
+  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, ProviderAccount, RecipientSet, ReleaseKind, ReleaseRecord, Request,
+  RequestDetails, RequestState, Resolution, ResponseStatus, Revocation, Scope, SendUpdates, SystemActionKind, SystemProofReport, ToolName, UndecidedReason,
   Window as TimeWindow,
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { HostState } from "./host.ts";
@@ -163,12 +163,12 @@ const FIELD_TEXT: Record<EventField, string> = {
 };
 
 export const ACCOUNT_TEXT: Record<AccountState, string> = {
-  awaiting_consent: "Waiting for you to finish connecting it",
+  awaiting_consent: "Waiting for you to finish the sign-in in your browser",
   connected: "Connected",
-  consent_denied: "Not connected: access was refused while connecting it",
-  partial_grant: "Connected, but with less access than Fabric needs",
-  cancelled: "Not connected: connecting it was cancelled",
-  account_mismatch: "Not connected: another account was signed in than the one expected",
+  consent_denied: "Not connected: access was refused at the sign-in",
+  partial_grant: "Not connected: the sign-in gave less access than Fabric needs",
+  cancelled: "Not connected: the sign-in did not finish",
+  account_mismatch: "Not connected: the sign-in was with an account that cannot be used here",
   reauthentication_required: "Needs you to sign in again",
   disconnected: "Disconnected",
 };
@@ -201,7 +201,7 @@ export function accountTitle(a: Pick<Account, "account_id" | "email">): string {
 }
 
 // The Status screen's line about connecting accounts: the text before the link, the link, the text after it.
-export const ACCOUNTS_LINK_LINE = ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."] as const;
+export const ACCOUNTS_LINK_LINE = ["Accounts are connected, and their calendars chosen, under ", "Accounts and calendars", "."] as const;
 
 export const PROVER_TEXT: Record<Health["prover"], string> = {
   ready: "Running",
@@ -242,29 +242,29 @@ export const UNDECIDED_REASON: Record<UndecidedReason, string> = {
 };
 export const UNDECIDED_REASON_UNKNOWN = "The broker did not record why.";
 
-// What the broker did itself for a request, by a system proof's action (not shown yet).
+// What the broker did itself for a request, by a system proof's action.
 export const SYSTEM_ACTION_TEXT: Record<SystemActionKind, string> = {
   refresh: "Fabric's own read of the event, to check the request against it",
   reconcile: "Fabric's own read of the event, to learn whether the change was made",
   list_calendars: "Fabric's own read of the account's list of calendars",
 };
 
-// Why the last attempt to connect an account did not finish (not shown yet).
+// Why the last attempt to connect an account did not finish.
 export const CONNECT_PROBLEM_TEXT: Record<ConnectProblem, string> = {
   timed_out: "The sign-in was not finished in the browser in time.",
   superseded: "A newer sign-in replaced this one, or Fabric Calendar quit before it ended.",
-  browser_not_opened: "Fabric could not open your browser for Google's sign-in.",
+  browser_not_opened: "Fabric could not open your browser for Google's sign-in, so the sign-in did not start.",
   google_error: "Google's sign-in ended with an error.",
   client_rejected: "Google does not accept Fabric Calendar as an app that may sign you in. Signing in again will not help until that is repaired.",
   network: "Google could not be reached to finish the sign-in. Check the connection to the internet.",
   identity_check_failed: "Fabric could not make sure which Google account signed in, so it kept nothing from this sign-in.",
-  unexpected_scope: "Google gave Fabric more access than it asked for, so Fabric kept nothing from this sign-in.",
+  unexpected_scope: "Google gave Fabric more access than it asked for, so Fabric kept nothing from this sign-in. If that happens again, remove Fabric Calendar's access in your Google account and then sign in again.",
   no_refresh_token: "Google gave Fabric no way to stay connected, so Fabric kept nothing from this sign-in.",
   token_store: "Fabric could not keep the access in the Keychain, so it kept nothing from this sign-in.",
-  already_an_account: "This Google account is connected already.",
+  already_an_account: "The Google account that signed in is in this list already, so it was not added again. Use its own entry to sign in again.",
 };
 
-// Why the broker's last list of an account's calendars failed (not shown yet).
+// Why the broker's last list of an account's calendars failed.
 export const LIST_PROBLEM_TEXT: Record<ListProblem, string> = {
   too_many_calendars: "This account has more calendars than Fabric can list.",
   too_large: "The list of this account's calendars is larger than Fabric can keep for one account.",
@@ -272,28 +272,63 @@ export const LIST_PROBLEM_TEXT: Record<ListProblem, string> = {
   unreachable: "Google could not be reached, or did not answer in time, when Fabric asked for this account's calendars.",
 };
 
-// Whether Fabric's access to an account was taken back at Google (not shown yet).
+// Whether Fabric's access to an account was taken back at Google.
 export const REVOCATION_TEXT: Record<Revocation, string> = {
-  not_requested: "Google was not asked to end Fabric's access to this account.",
+  not_requested: "Fabric keeps no access to this account. Google was not asked to end the access on its side; you can remove Fabric Calendar's access in your Google account.",
   pending: "Fabric is asking Google to end its access to this account.",
-  revoked: "Google confirmed that Fabric's access to this account has ended.",
-  not_confirmed: "Google did not confirm that Fabric's access to this account has ended. You can remove Fabric Calendar's access yourself in your Google account.",
+  revoked: "Google confirmed that Fabric Calendar's access to this account has ended.",
+  not_confirmed: "Google did not confirm that Fabric Calendar's access to this account has ended. Fabric keeps no access itself; you can remove Fabric Calendar's access in your Google account.",
 };
 
-// Whether the attendees were notified of a change (not shown yet).
+// The permission a sign-in left out, by Google's name of the scope; another name is shown as Google gives it.
+const SCOPE_WORDS: Readonly<Record<string, string>> = {
+  "email": "your email address, which shows you which account is connected",
+  "https://www.googleapis.com/auth/userinfo.email": "your email address, which shows you which account is connected",
+  "https://www.googleapis.com/auth/calendar.calendarlist.readonly": "the list of your calendars",
+  "https://www.googleapis.com/auth/calendar.freebusy": "when you are free or busy",
+  "https://www.googleapis.com/auth/calendar.events": "the events of your calendars, to read and to change them",
+};
+
+export function scopeWords(name: string): string {
+  const words = Object.hasOwn(SCOPE_WORDS, name) ? SCOPE_WORDS[name] : undefined;
+  return words ?? `the permission Google calls ${name}`;
+}
+
+// The line of an account in partial_grant whose missing permission the broker names.
+export function missingScopeText(name: string): string {
+  return `The sign-in ended without a permission Fabric needs: ${scopeWords(name)}. Fabric kept nothing from this sign-in. Sign in again and leave every permission ticked.`;
+}
+
+// What the broker knows about an account's connection, for the activity line: the sentences that
+// apply, joined with a space, or that none applies. The revocation is said only while the account is
+// disconnected, as on the screen (connectionLines in accounts.ts).
+export function providerAccountText(p: ProviderAccount, disconnected: boolean): string {
+  const parts: string[] = [];
+  if (p.last_connect_problem !== null) parts.push(CONNECT_PROBLEM_TEXT[p.last_connect_problem]);
+  if (p.last_list_problem !== null) parts.push(LIST_PROBLEM_TEXT[p.last_list_problem]);
+  if (p.missing_scope !== null) parts.push(missingScopeText(p.missing_scope));
+  if (disconnected && p.revocation !== "not_requested") parts.push(REVOCATION_TEXT[p.revocation]);
+  return parts.length === 0 ? "No problem is recorded." : parts.join(" ");
+}
+
+// Whether the attendees were notified of a change.
 export const NOTIFICATION_TEXT: Record<Notification, string> = {
   sent: "The calendar accepted the change and was asked to send the emails with it.",
   not_requested: "No email was asked for with this change.",
   unknown: "Fabric does not know whether the calendar sent the emails about this change.",
 };
 
-// The state of the agent channel in health (not shown yet).
+// The state of the agent channel in health.
 export const AGENT_CHANNEL_TEXT: Record<AgentChannelState, string> = {
-  listening: "Agents can connect",
-  not_listening: "Agents cannot connect",
+  listening: "Programs of agents can connect",
+  not_listening: "Programs of agents cannot connect in this run",
 };
+// The strip's item and the announcement while the channel is not listening with a named cause,
+// and the announcement when it listens again after that.
+export const CHANNEL_DOWN = "Programs of agents cannot connect.";
+export const CHANNEL_UP = "Programs of agents can connect again.";
 
-// Why the agent channel is not listening (not shown yet).
+// Why the agent channel is not listening.
 export const AGENT_CHANNEL_PROBLEM: Record<AgentChannelProblem, string> = {
   path_too_long: "The path of the file agents connect through is too long.",
   run_dir_unsafe: "The place for the file agents connect through is not a folder that only you can use, so Fabric Calendar does not use it.",
@@ -303,7 +338,7 @@ export const AGENT_CHANNEL_PROBLEM: Record<AgentChannelProblem, string> = {
   bind_failed: "The system did not let Fabric Calendar set up the file agents connect through.",
 };
 
-// Why the broker handed a request to the owner to resolve (contract README, section 7; not shown yet).
+// Why the broker handed a request to the owner to resolve (contract README, section 7).
 export const OWNER_RESOLUTION_REASON: Record<OwnerResolutionReason, string> = {
   applied_differs: "The calendar made the change, but the event it sent back differed from what you allowed.",
   event_changed: "When Fabric checked, the event had changed since you allowed this and did not match it.",
@@ -312,7 +347,7 @@ export const OWNER_RESOLUTION_REASON: Record<OwnerResolutionReason, string> = {
   account_disconnected: "The account was disconnected before Fabric could check whether the change was made.",
 };
 
-// The kind of client the owner named when adding an agent (not shown yet).
+// The kind of client the owner named when adding an agent.
 export const AGENT_CLIENT_TEXT: Record<AgentClient, string> = {
   claude_desktop: "Claude Desktop",
   claude_code: "Claude Code",
@@ -648,6 +683,32 @@ export function releaseLine(r: ReleaseRecord, zone: string): string {
   return `${RELEASE_TEXT[r.kind]}: released at ${formatInstant(r.released_at, zone)}, asked for by request ${r.request_id}`;
 }
 
+// ---- What the broker did itself for a request, and the emails about a change (P2-5, P2-10) ----
+
+// The fact that says whether the emails about an applied change are known to be sent.
+export const NOTIFICATION_TERM = "Emails about this change";
+
+// A system proof has no "Show the proof": the record carries its outcome, and get_proof is not for it.
+export const SYSTEM_PROOFS_HEADING = "Fabric's own reads for this request";
+export const MORE_SYSTEM_PROOFS = "Older reads are not shown.";
+export const SYSTEM_PROOF_OUTCOME: Record<SystemProofReport["outcome"], string> = {
+  permit: "the rules allowed it",
+  need_approval: "the rules did not allow it without an approval, so Fabric did not do it",
+  block: "the rules did not allow it, so Fabric did not do it",
+  undecided: "the rule checker did not decide, so Fabric did not do it",
+};
+export const SYSTEM_PROOF_PROVER: Record<SystemProofReport["prover_kind"], string> = {
+  isabelle: "the rule checker",
+  synthetic: "a test build's stand-in for the rule checker",
+};
+
+export function systemProofLine(p: SystemProofReport, names: Names): string {
+  const a = p.action;
+  const where = a.calendar_id === null ? "" : `, in ${calendarName(names, { account_id: a.account_id, calendar_id: a.calendar_id })}`;
+  return `${SYSTEM_ACTION_TEXT[a.kind]}${where}: ${SYSTEM_PROOF_OUTCOME[p.outcome]}. `
+    + `Checked by ${SYSTEM_PROOF_PROVER[p.prover_kind]} on ${formatInstant(p.recorded_at, names.zone)}; proof ${p.proof_id}.`;
+}
+
 export const SESSION_UNAVAILABLE = "This agent is not connected now, so there is no session to tie the permission to.";
 export const DURATION_NOTE = "Fabric offers a longer permission only where it would also serve later requests. Elsewhere it offers only this request.";
 export const ENDED_REQUESTS_NOTE = "Requests that ended before this window opened are not listed; this build has no way to ask the broker for them.";
@@ -838,7 +899,11 @@ export function agentFacts(a: Agent, zone: string): Fact[] {
 export function changeText(change: Change, names: Names): string {
   switch (change.kind) {
     case "account": return `Account ${change.account.email ?? change.account.account_id}: ${ACCOUNT_TEXT[change.account.state]}`;
-    case "provider_account": return `Account ${accountName(names, change.provider_account.account_id)}: details of its connection changed`;
+    case "provider_account": {
+      const p = change.provider_account;
+      const disconnected = names.accounts.get(p.account_id)?.state === "disconnected";
+      return `Account ${accountName(names, p.account_id)}, its connection: ${providerAccountText(p, disconnected).replace(/\.$/, "")}`;
+    }
     case "agent": return `Agent ${change.agent.registered_name}${change.agent.paused ? " (paused)" : ""}`;
     case "profiles": return "Your permission profiles changed";
     case "recipient_set": return `Group ${change.recipient_set.definition.name} changed`;
@@ -855,7 +920,8 @@ export function changeText(change: Change, names: Names): string {
     case "health": {
       const h = change.health;
       const cause = h.prover === "unavailable" && h.prover_problem !== null ? `, ${PROVER_PROBLEM_SHORT[h.prover_problem]}` : "";
-      return `Rule checker: ${PROVER_TEXT[h.prover]}${cause}. Store: ${STORE_TEXT[h.store]}`;
+      const channel = h.agent_channel_problem === null ? "" : `. ${AGENT_CHANNEL_PROBLEM[h.agent_channel_problem].replace(/\.$/, "")}`;
+      return `Rule checker: ${PROVER_TEXT[h.prover]}${cause}. Store: ${STORE_TEXT[h.store]}. ${AGENT_CHANNEL_TEXT[h.agent_channel]}${channel}`;
     }
     case "snapshot_required": return "The broker asked this app to read everything again";
   }

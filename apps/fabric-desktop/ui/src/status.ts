@@ -1,7 +1,10 @@
 // What needs the owner now, and the facts of the Status screen, in words. Pure: no DOM.
 import type { Calendar } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Model } from "./model.ts";
-import { ACCESS_TEXT, ACCOUNT_TEXT, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, accessLine, bannerText, formatTimeOfDay, proverProblemText } from "./text.ts";
+import {
+  ACCESS_TEXT, ACCOUNT_TEXT, AGENT_CHANNEL_PROBLEM, AGENT_CHANNEL_TEXT, CHANNEL_DOWN, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, accessLine, bannerText,
+  formatTimeOfDay, proverProblemText,
+} from "./text.ts";
 
 export interface AttentionItem {
   readonly key: string;
@@ -9,7 +12,8 @@ export interface AttentionItem {
   readonly title: string;
   readonly text: string;
   readonly detail: string | null;
-  readonly action: "restart" | "retry" | "review" | "resolve" | "agents" | null;
+  readonly action: "restart" | "retry" | "review" | "resolve" | "agents" | "accounts" | null;
+  readonly target?: string; // the account an "accounts" link focuses
 }
 
 // The link of each item that goes to a screen.
@@ -17,17 +21,18 @@ export const ATTENTION_LINK = {
   review: "Review the waiting requests",
   resolve: "Go to the first such request",
   agents: "Go to Agents",
+  accounts: "Go to Accounts and calendars",
 } as const;
 
-const NO_ACCOUNT_CONNECT = "This build cannot connect or reconnect a Google account yet.";
 const ACCOUNT_NEEDS_OWNER = new Set(["reauthentication_required", "consent_denied", "partial_grant", "account_mismatch", "cancelled"]);
+const NOT_KNOWN = "Not known while the broker's current state has not been read";
 
 // Health is what the broker of this run said; it is not shown for an earlier run.
 function currentHealth(m: Model) {
   return m.connection?.name === "connected" && m.healthRun === m.run ? m.health : null;
 }
 
-// In this order: the broker, the sync, the store, the rule checker, the accounts, waiting requests,
+// In this order: the broker, the sync, the store, the rule checker, the agent channel, the accounts, waiting requests,
 // requests the owner must check in the calendar, pending agents whose code waits to be compared.
 export function attention(m: Model): AttentionItem[] {
   const items: AttentionItem[] = [];
@@ -66,11 +71,18 @@ export function attention(m: Model): AttentionItem[] {
       key: "prover", kind: "notice", title: "The rule checker is starting.", text: "Requests wait until it is ready.", detail: null, action: null,
     });
   }
-  for (const a of m.accounts.values()) {
-    if (!ACCOUNT_NEEDS_OWNER.has(a.state)) continue;
+  // Only with a named cause: without one the channel is not available in this run at all (SR-15).
+  if (health?.agent_channel === "not_listening" && health.agent_channel_problem !== null) {
     items.push({
-      key: `account-${a.account_id}`, kind: "problem", title: `${a.email ?? "An account"}: ${ACCOUNT_TEXT[a.state]}.`,
-      text: NO_ACCOUNT_CONNECT, detail: a.email === null ? `Account ${a.account_id}` : null, action: null,
+      key: "channel", kind: "problem", title: CHANNEL_DOWN, text: AGENT_CHANNEL_PROBLEM[health.agent_channel_problem], detail: null, action: null,
+    });
+  }
+  for (const a of m.accounts.values()) {
+    const waiting = a.state === "awaiting_consent";
+    if (!waiting && !ACCOUNT_NEEDS_OWNER.has(a.state)) continue;
+    items.push({
+      key: `account-${a.account_id}`, kind: waiting ? "notice" : "problem", title: `${a.email ?? "An account"}: ${ACCOUNT_TEXT[a.state]}.`,
+      text: "", detail: a.email === null ? `Account ${a.account_id}` : null, action: "accounts", target: a.account_id,
     });
   }
   let waiting = 0;
@@ -128,12 +140,24 @@ export function buildLine(m: Model): string {
 
 export function storeText(m: Model): string {
   const h = currentHealth(m);
-  return h === null ? "Not known while the broker's current state has not been read" : STORE_TEXT[h.store];
+  return h === null ? NOT_KNOWN : STORE_TEXT[h.store];
 }
 
 export function proverText(m: Model): string {
   const h = currentHealth(m);
-  return h === null ? "Not known while the broker's current state has not been read" : PROVER_TEXT[h.prover];
+  return h === null ? NOT_KNOWN : PROVER_TEXT[h.prover];
+}
+
+// Whether programs of agents can connect, for the Status screen's part "Agents' programs".
+export function channelText(m: Model): string {
+  const h = currentHealth(m);
+  return h === null ? NOT_KNOWN : AGENT_CHANNEL_TEXT[h.agent_channel];
+}
+
+// Why the agent channel is not listening, when the broker names a cause; null otherwise.
+export function channelCauseText(m: Model): string | null {
+  const p = currentHealth(m)?.agent_channel_problem ?? null;
+  return p === null ? null : AGENT_CHANNEL_PROBLEM[p];
 }
 
 // Why the rule checker is not running, for the Status screen; null while it is not "unavailable".

@@ -33,17 +33,18 @@ if (host === null) {
   });
   const review = new ReviewView(model);
   const agents = new AgentsView(model);
+  const calendars = new CalendarsView(model);
   const screens: Record<ScreenId, { render(): void } | null> = {
     review,
     permissions: new ProfilesView(model),
     agents,
-    accounts: new CalendarsView(model),
+    accounts: calendars,
     contacts: new GroupsView(model),
     preferences: new PreferencesView(model),
     status: null, // the shell renders the Status screen
   };
   const nav = new Nav((id) => screens[id]?.render());
-  shell = new Shell(model, nav, review, agents);
+  shell = new Shell(model, nav, review, agents, calendars);
   render = () => {
     shell?.render();
     screens[nav.current]?.render();
