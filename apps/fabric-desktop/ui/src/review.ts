@@ -33,7 +33,7 @@ export interface RequestLines {
 export interface DetailsParts {
   readonly general: readonly Fact[]; // received, last change, why it was not decided (undecided only), account, request digest
   readonly asked: readonly Fact[]; // empty while the approval card shows them
-  readonly decision: readonly Fact[]; // empty when nobody decided, or when the request waits again or expired
+  readonly decision: readonly Fact[]; // empty when nobody decided, or when the request waits again, expired or is stale
   readonly proofIds: readonly string[]; // in the broker's order, newest first
   readonly authorization: readonly Fact[]; // empty when there is none
   readonly attempts: readonly { readonly number: number; readonly facts: readonly Fact[]; readonly proofId: string }[];

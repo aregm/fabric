@@ -659,6 +659,7 @@ test("removed agents: the count, newest removal first, the open requests, what e
   // A request of the removed agent still open, and one that ended; a permission of it that ended.
   notice({ kind: "request", request: { ...request("dispatching", 3, undefined, "request-old-1"), agent_id: REMOVED } });
   notice({ kind: "request", request: { ...request("cancelled", 3, undefined, "request-old-2"), agent_id: REMOVED } });
+  notice({ kind: "request", request: { ...request("cancelled", 3, undefined, "request-old-3"), agent_id: REMOVED, tool: "fabric_calendar_list", account_id: null } });
   const g = RICH.grants.find((x) => x.grant_id === "grant-4");
   assert.ok(g !== undefined);
   notice({ kind: "grant", grant: { ...g, grant_id: "grant-old", agent_id: REMOVED, revision: 2, ended: { at: "2026-11-20T15:58:02.000Z", reason: "agent_removed" } } });
@@ -667,6 +668,7 @@ test("removed agents: the count, newest removal first, the open requests, what e
   assert.deepEqual(r?.open, ["Create an event: Being sent to the calendar."]);
   assert.deepEqual(r?.ended, [
     "Create an event: Cancelled.",
+    "See the names of your calendars: Ended without releasing the list of your calendars to the agent.",
     "Permission: Create an event, for one request. Ended Friday, November 20, 2026 at 9:58 AM Central Standard Time. The agent was removed.",
   ]);
   // A second removal comes first.

@@ -132,6 +132,15 @@ test("the details of a request that waits again show no decision of an earlier r
   assert.deepEqual(review.details(entry(model))?.decision.find((f) => f.term === "Decision")?.values, ["You allowed it"]);
 });
 
+test("the details of a stale request show no decision: the approval may be on an earlier card", () => {
+  const { host, model, review, notice } = live();
+  const stale = request("stale", 6);
+  notice({ kind: "request", request: stale });
+  review.toggleDetails("spike-request-1");
+  host.reply("get_request_details", { ...details(stale), approval: APPLIED.approval });
+  assert.deepEqual(review.details(entry(model))?.decision, []);
+});
+
 test("a failed request shows its reason; redacted details say that the broker did not send them", () => {
   const { host, model, review, notice } = live();
   notice({ kind: "request", request: FAILED.request });

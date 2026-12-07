@@ -8,8 +8,8 @@ import type {
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
-  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STATE_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
-  durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle,
+  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
+  durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
 } from "./text.ts";
 import type { Names } from "./text.ts";
 
@@ -340,7 +340,7 @@ export class Model {
     if (decided !== null) return { kind: "closed", text: decided };
     if (!e.available) return { kind: "closed", text: "The broker no longer lists this request, so it cannot be decided here." };
     if (e.request.status.state !== "pending_approval") {
-      return { kind: "closed", text: `This request is no longer waiting for you: ${STATE_TEXT[e.request.status.state]}.` };
+      return { kind: "closed", text: `This request is no longer waiting for you: ${stateText(e.request.status.state, e.request.tool)}.` };
     }
     if (this.connection?.name !== "connected") {
       return { kind: "waiting", text: "The broker is not running. When it runs again, this request is read again before you can decide." };
@@ -396,7 +396,7 @@ export class Model {
   }
 
   // The owner's decision of the request's current round; null when there is none. An approval of a
-  // request that waits again or expired is of an earlier round.
+  // request that waits again or expired is of an earlier round; a stale request's may be on an earlier card.
   decisionText(e: Entry): string | null {
     const a = e.approval;
     if (a === null || !approvalHolds(e.request.status.state)) return null;
@@ -606,7 +606,7 @@ export class Model {
       e.requestRun = this.run;
       e.available = true;
     }
-    // Pending again, or expired waiting: an earlier decision no longer holds, and a new round starts from the shortest duration.
+    // Pending again, expired waiting or stale: an earlier decision no longer holds, and a new round starts from the shortest duration.
     if (!approvalHolds(r.status.state)) {
       if (e.approval !== null) e.duration = "one_request";
       e.approval = null;
@@ -661,7 +661,8 @@ export class Model {
       if (d.request.revision >= e.request.revision) e.request = d.request;
       if (TERMINAL[e.request.status.state]) e.available = true; // it ended; the broker lists only open ones
       // The broker is the authority on whether it is decided. An approval in the details of a request
-      // that waits again or expired is of an earlier round and is not its decision.
+      // that waits again or expired is of an earlier round, and a stale request's may be on an earlier
+      // card; neither is its decision.
       e.approval = approvalHolds(e.request.status.state) ? d.approval : null;
       if (d.request.status.state === "undecided") e.undecided = { reason: d.undecided_reason };
       if (this.needsRead(e)) return this.readDetails(e); // a newer revision arrived meanwhile

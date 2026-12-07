@@ -1,4 +1,5 @@
-//! The agent's key, its file store in debug builds, and the pairing code (W06 5.3, 5.4).
+//! The agent's key and its file store in debug builds (W06 5.4). The pairing code and the
+//! handshake text are the contract's (`fabric_desktop_contracts::handshake`, W06 14.1 B1).
 //!
 //! The key is Ed25519. Its 32-byte seed comes from the system's random source and is held in
 //! `Zeroizing` memory; `ed25519_dalek::SigningKey` wipes its own copy when dropped. The public
@@ -7,12 +8,15 @@
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest as _, Sha256};
+use fabric_desktop_contracts::handshake;
+use fabric_desktop_contracts::scalar::{PairingCode, PublicKey, Signature};
 
-/// The domain of the pairing code (W06 5.3).
-pub const PAIRING_DOMAIN: &str = "fabric-desktop/1\nagent_key\n";
+use crate::mcp::render::BridgeFault;
 
-/// An agent's signing key.
+/// An agent's signing key. It is made on the heap ([`AgentKey::from_seed`] returns it boxed),
+/// so that afterwards only the pointer moves; `SigningKey` wipes it when it is dropped (W06
+/// 14.1 B10). The copies `ed25519_dalek` makes while it builds the key from the seed, and the
+/// moves before it reaches the heap, are on a stack and cannot be wiped.
 pub struct AgentKey {
     signing: SigningKey,
 }
@@ -24,33 +28,35 @@ impl fmt::Debug for AgentKey {
 }
 
 impl AgentKey {
-    /// The key of a seed.
+    /// The key of a seed, on the heap.
     #[must_use]
-    pub fn from_seed(seed: &[u8; 32]) -> AgentKey {
-        AgentKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Box<AgentKey> {
+        Box::new(AgentKey {
             signing: SigningKey::from_bytes(seed),
-        }
+        })
     }
 
     /// `ed25519:` and the 32-byte public key in 64 lowercase hexadecimal digits.
     #[must_use]
-    pub fn public_key_text(&self) -> String {
-        format!(
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey::new(format!(
             "ed25519:{}",
             crate::hex(&self.signing.verifying_key().to_bytes())
-        )
+        ))
+        .unwrap_or_else(|_| unreachable!("64 lowercase hexadecimal digits make a public key"))
     }
 
-    /// The pairing code of this key.
+    /// The pairing code of this key, by the contract's rule (W06 5.3).
     #[must_use]
-    pub fn pairing_code(&self) -> String {
-        pairing_code(&self.public_key_text())
+    pub fn pairing_code(&self) -> PairingCode {
+        handshake::pairing_code(&self.public_key())
     }
 
-    /// The Ed25519 signature of `message` in 128 lowercase hexadecimal digits.
+    /// The Ed25519 signature of `message`.
     #[must_use]
-    pub fn sign_hex(&self, message: &[u8]) -> String {
-        crate::hex(&self.signing.sign(message).to_bytes())
+    pub fn sign(&self, message: &[u8]) -> Signature {
+        Signature::new(crate::hex(&self.signing.sign(message).to_bytes()))
+            .unwrap_or_else(|_| unreachable!("128 lowercase hexadecimal digits make a signature"))
     }
 
     /// The 32-byte public key.
@@ -60,35 +66,11 @@ impl AgentKey {
     }
 }
 
-/// The pairing code of a public key text: the first 12 hexadecimal digits, in capitals, of
-/// `SHA-256(PAIRING_DOMAIN + public_key_text)`, in three groups of four (W06 5.3).
-#[must_use]
-pub fn pairing_code(public_key_text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PAIRING_DOMAIN.as_bytes());
-    hasher.update(public_key_text.as_bytes());
-    let digits = crate::hex(&hasher.finalize()[..6]).to_ascii_uppercase();
-    format!("{}-{}-{}", &digits[0..4], &digits[4..8], &digits[8..12])
-}
-
-/// Whether `text` has the pairing code's form `XXXX-XXXX-XXXX` in uppercase hexadecimal.
-#[must_use]
-pub fn is_pairing_code(text: &str) -> bool {
-    let b = text.as_bytes();
-    b.len() == 14
-        && b.iter().enumerate().all(|(i, &c)| {
-            if i == 4 || i == 9 {
-                c == b'-'
-            } else {
-                c.is_ascii_digit() || (b'A'..=b'F').contains(&c)
-            }
-        })
-}
-
-/// Why a key could not be had. Every message is fixed: none repeats a file's content.
+/// Why a key could not be had. Every message is fixed: none repeats a file's content, and of
+/// the Keychain only a status number is kept (W06 14.1 B8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyError {
-    /// This build has no key store (W06 5.4: the Keychain store comes in phase 2).
+    /// This system has no key store (W06 14.1 B7).
     NoStore,
     /// The system's random source failed.
     Random,
@@ -110,6 +92,16 @@ pub enum KeyError {
     FileChanged,
     /// Reading or writing failed.
     Io,
+    /// The thread that reads the key could not be started (W06 14.1 B11).
+    Start,
+    /// The Keychain answered that the owner denied the request (W06 14.1 B8).
+    Refused { status: i32 },
+    /// The Keychain cannot ask the owner now (W06 14.1 B8).
+    Locked { status: i32 },
+    /// Any other Keychain status.
+    Failed { status: i32 },
+    /// The Keychain item does not hold 32 bytes; it is never replaced.
+    ItemLength,
 }
 
 impl KeyError {
@@ -117,7 +109,7 @@ impl KeyError {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            KeyError::NoStore => "no key store in this build",
+            KeyError::NoStore => "no key store on this system",
             KeyError::Random => "the random source failed",
             KeyError::DirectoryMissing => "the key directory is not a directory",
             KeyError::DirectoryMode => "the key directory's mode is not 0700",
@@ -128,17 +120,59 @@ impl KeyError {
             KeyError::FileMalformed => "the key file is malformed",
             KeyError::FileChanged => "the key file changed while it was read",
             KeyError::Io => "the key file could not be read or written",
+            KeyError::Start => "the key could not be read: no thread could be started",
+            KeyError::Refused { .. } => "the keychain refused: the request was denied",
+            KeyError::Locked { .. } => "the keychain cannot ask the owner now",
+            KeyError::Failed { .. } => "the keychain failed",
+            KeyError::ItemLength => "the keychain item does not hold 32 bytes",
+        }
+    }
+
+    /// The Keychain's status number, if the failure came from it.
+    #[must_use]
+    pub const fn status(self) -> Option<i32> {
+        match self {
+            KeyError::Refused { status }
+            | KeyError::Locked { status }
+            | KeyError::Failed { status } => Some(status),
+            _ => None,
+        }
+    }
+
+    /// The fixed words and, for the Keychain, the status number: the whole stderr reason.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self.status() {
+            Some(status) => format!("{} (status {status})", self.as_str()),
+            None => self.as_str().to_owned(),
+        }
+    }
+
+    /// The bridge's fault for this failure (W06 14.3).
+    #[must_use]
+    pub const fn fault(self) -> BridgeFault {
+        match self {
+            KeyError::Refused { .. } => BridgeFault::KeyRefused,
+            KeyError::Locked { .. } => BridgeFault::KeyLocked,
+            _ => BridgeFault::Key,
         }
     }
 }
 
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.describe())
     }
 }
 
 impl std::error::Error for KeyError {}
+
+/// A new 32-byte seed from the system's random source, in memory that is wiped.
+pub fn new_seed() -> Result<zeroize::Zeroizing<[u8; 32]>, KeyError> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut()).map_err(|_| KeyError::Random)?;
+    Ok(seed)
+}
 
 /// The key file store of debug builds with `--key-dir` (W06 5.4).
 #[cfg(unix)]
@@ -151,19 +185,13 @@ pub mod file {
     use fabric_desktop_contracts::scalar::Id;
     use zeroize::Zeroizing;
 
-    use super::{AgentKey, KeyError};
+    use super::{AgentKey, KeyError, new_seed};
 
     /// The lowercase hexadecimal digits, indexed by nibble.
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
     /// A key file's bytes: 64 lowercase hexadecimal digits and a line feed.
     const FILE_BYTES: usize = 65;
-
-    fn new_seed() -> Result<Zeroizing<[u8; 32]>, KeyError> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| KeyError::Random)?;
-        Ok(seed)
-    }
 
     /// The file's bytes for `seed`, built in place with no temporary copy.
     fn encode_seed(seed: &[u8; 32]) -> Zeroizing<[u8; FILE_BYTES]> {
@@ -194,7 +222,7 @@ pub mod file {
 
         /// The key of `id`: the stored one, or a new one when there is none. Only "there is
         /// no key" leads to a new key; any other failure is an error (W06 5.4).
-        pub fn load_or_create(&self, id: &Id) -> Result<AgentKey, KeyError> {
+        pub fn load_or_create(&self, id: &Id) -> Result<Box<AgentKey>, KeyError> {
             self.check_directory()?;
             match self.load(id)? {
                 Some(key) => Ok(key),
@@ -222,7 +250,7 @@ pub mod file {
         }
 
         /// Reads the stored key, or `None` when there is no file.
-        fn load(&self, id: &Id) -> Result<Option<AgentKey>, KeyError> {
+        fn load(&self, id: &Id) -> Result<Option<Box<AgentKey>>, KeyError> {
             let path = self.path(id);
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
@@ -254,7 +282,7 @@ pub mod file {
         /// Stores `seed` as the key of `id` without replacing: a temporary file of mode 0600 in
         /// the directory, linked to its name. When the name exists, another maker won the race,
         /// and the stored key is read instead (W06 5.4).
-        pub fn store_new(&self, id: &Id, seed: &[u8; 32]) -> Result<AgentKey, KeyError> {
+        pub fn store_new(&self, id: &Id, seed: &[u8; 32]) -> Result<Box<AgentKey>, KeyError> {
             self.check_directory()?;
             let suffix = crate::random_128().ok_or(KeyError::Random)?;
             let temporary = self
@@ -327,23 +355,23 @@ pub mod file {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
 
     // k02: the pairing code of a fixed key, twelve digits in three groups.
     #[test]
     fn k02_pairing_code() {
         let key = AgentKey::from_seed(&[7u8; 32]);
-        let text = key.public_key_text();
-        assert!(text.starts_with("ed25519:"));
-        assert_eq!(text.len(), 8 + 64);
+        let text = key.public_key();
+        assert!(text.as_str().starts_with("ed25519:"));
+        assert_eq!(text.as_str().len(), 8 + 64);
         let code = key.pairing_code();
-        assert!(is_pairing_code(&code), "{code}");
         // Recomputed by hand from the rule of W06 5.3.
         let mut h = Sha256::new();
         h.update(b"fabric-desktop/1\nagent_key\n");
-        h.update(text.as_bytes());
+        h.update(text.as_str().as_bytes());
         let full = crate::hex(&h.finalize()).to_ascii_uppercase();
         assert_eq!(
-            code,
+            code.as_str(),
             format!("{}-{}-{}", &full[0..4], &full[4..8], &full[8..12])
         );
         assert_ne!(code, AgentKey::from_seed(&[8u8; 32]).pairing_code());
@@ -354,11 +382,22 @@ mod tests {
             0x1c, 0xae, 0x7f, 0x60,
         ]);
         assert_eq!(
-            rfc.public_key_text(),
+            rfc.public_key().as_str(),
             "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         );
-        assert!(!is_pairing_code("ab12-CD34-EF56"));
-        assert!(!is_pairing_code("AB12CD34EF56"));
+        // A Keychain failure keeps only its status number.
+        let refused = KeyError::Refused { status: -128 };
+        assert_eq!(
+            refused.describe(),
+            "the keychain refused: the request was denied (status -128)"
+        );
+        assert_eq!(refused.fault(), BridgeFault::KeyRefused);
+        assert_eq!(
+            KeyError::Locked { status: -25308 }.fault(),
+            BridgeFault::KeyLocked
+        );
+        assert_eq!(KeyError::ItemLength.fault(), BridgeFault::Key);
+        assert_eq!(KeyError::Io.describe(), KeyError::Io.as_str());
     }
 
     // k03: a key file is made 0600 in a 0700 directory and read back; a link, a file others
@@ -394,13 +433,13 @@ mod tests {
         assert_eq!(meta.mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(&path).unwrap().len(), 65);
         let again = store.load_or_create(&id).unwrap();
-        assert_eq!(made.public_key_text(), again.public_key_text());
+        assert_eq!(made.public_key(), again.public_key());
         // No temporary file is left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A second maker that loses the race reads the stored key.
         let other = store.store_new(&id, &[9u8; 32]).unwrap();
-        assert_eq!(other.public_key_text(), made.public_key_text());
+        assert_eq!(other.public_key(), made.public_key());
 
         // Two makers at once end with one key.
         let race = Id::new("agent-race").unwrap();
@@ -412,11 +451,11 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    store.load_or_create(&race).unwrap().public_key_text()
+                    store.load_or_create(&race).unwrap().public_key()
                 })
             })
             .collect();
-        let keys: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let keys: Vec<PublicKey> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(keys[0], keys[1]);
 
         // A file others can read is refused.

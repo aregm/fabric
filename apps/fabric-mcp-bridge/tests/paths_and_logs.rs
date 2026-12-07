@@ -51,8 +51,11 @@ fn p11_paths_with_spaces() {
     assert!(!view.is_error, "{view:?}; stderr: {}", bridge.stderr_text());
     assert_eq!(view.outcome("fabric_calendar_list"), &outcome);
 
-    // The key in the spaced key directory is the one the code command reads.
-    let key = broker.connections()[0].hello.as_ref().expect("hello")["public_key"]
+    // The key in the spaced key directory is the one the code command reads. Design 14.2:
+    // connection 0 ended before its first frame; connection 1 is the handshake connection.
+    broker.wait_ended_before_first_frame(0);
+    assert_eq!(broker.connections().len(), 2);
+    let key = broker.connections()[1].hello.as_ref().expect("hello")["public_key"]
         .as_str()
         .expect("key")
         .to_owned();

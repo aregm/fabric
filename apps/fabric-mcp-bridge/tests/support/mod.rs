@@ -15,6 +15,58 @@ use serde_json::{Map, Value, json};
 /// The enrollment id every test uses (design 2.2: a contract `Id`).
 pub const AGENT: &str = "agent-0123456789abcdef0123456789abcdef";
 
+/// The sentence that begins the first block of every tool result while a connection whose
+/// proof said `practice: true` is up, with its one space (design 14.1 B3).
+pub const PRACTICE: &str =
+    "Practice run: changes go to a practice calendar in memory; nothing real changes. ";
+
+/// Every file and directory under `root`, `root` excluded, sorted.
+pub fn entries_under(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read =
+            std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+        for entry in read {
+            let path = entry.expect("a directory entry").path();
+            let kind = std::fs::symlink_metadata(&path).expect("metadata");
+            if kind.is_dir() {
+                stack.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Runs the bridge with `args`, `HOME` set to `home` and stdin empty, and returns its output.
+/// Only for command lines that read no key: one that exits 64, `--version`, `config`, and
+/// `code --key-dir` (design 14.1 B14).
+pub fn run_bridge(home: &std::path::Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(client::bridge_exe())
+        .args(args)
+        .env("HOME", home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the bridge")
+}
+
+/// Checks a wrong command line: exit 64, nothing on stdout, and on stderr a line
+/// `fabric-mcp-bridge: ` that names `reason` (design 2.2, 2.4). The usage line that follows it
+/// is not checked here: it carries no such prefix (reported to the builder).
+pub fn assert_usage_error(output: &std::process::Output, reason: &str) {
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("fabric-mcp-bridge: ") && l.contains(reason)),
+        "stderr does not name {reason:?}:\n{stderr}"
+    );
+}
+
 /// The directory of the contract's message fixtures.
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/desktop/v1/fixtures/messages")

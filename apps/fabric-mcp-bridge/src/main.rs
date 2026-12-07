@@ -4,7 +4,8 @@
 //! bounded lines, a thread per connection reads the broker's frames, and one loop owns the
 //! `Bridge` and does all writing. End of input is exit 0; a panic prints one fixed line and is
 //! exit 70 (W06 2.4). stdout carries only JSON-RPC lines; stderr only fixed words, ids, tool
-//! names, state names and error codes (A25).
+//! names, state names, error codes and status numbers (A25). The key store is opened on a
+//! thread of its own, and only after a connect showed a listener (W06 14.1 B9, B11).
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use fabric_desktop_contracts::scalar::Id;
 use fabric_mcp_bridge::bridge::{Bridge, Effect, Event};
 use fabric_mcp_bridge::broker::frames::{Line, LineReader};
+use fabric_mcp_bridge::broker::path::installed_socket_path;
 use fabric_mcp_bridge::cli::{self, Command, Seams};
 use fabric_mcp_bridge::config_text::{self, DebugPaths, PathRule};
 use fabric_mcp_bridge::{NAME, VERSION};
@@ -36,6 +38,14 @@ enum Input {
         generation: u64,
         line: Option<Line>,
     },
+    /// The result of a read of the key (W06 14.2 step 4).
+    #[cfg(unix)]
+    Key(
+        Result<
+            Box<fabric_mcp_bridge::broker::key::AgentKey>,
+            fabric_mcp_bridge::broker::key::KeyError,
+        >,
+    ),
 }
 
 /// The bound of the loop's input channel: a reader thread waits rather than queue without
@@ -60,7 +70,12 @@ fn main() -> ExitCode {
         let _ = writeln!(io::stderr(), "{NAME}: internal fault");
         std::process::exit(EXIT_PANIC);
     }));
-    let command = match cli::parse(std::env::args_os().skip(1), cfg!(debug_assertions)) {
+    let installed = installed_socket_path(std::env::var_os("HOME").as_deref()).ok();
+    let command = match cli::parse(
+        std::env::args_os().skip(1),
+        cfg!(debug_assertions),
+        installed.as_deref(),
+    ) {
         Ok(command) => command,
         Err(error) => {
             log(error.as_str());
@@ -68,12 +83,20 @@ fn main() -> ExitCode {
             return ExitCode::from(error.exit_code());
         }
     };
+    // The installed-socket check of B6 again, after links and `..` are resolved.
+    if cli::key_dir_reaches_installed(&command, installed.as_deref()) {
+        let error = cli::CliError::KeyDirInstalled;
+        log(error.as_str());
+        let _ = writeln!(io::stderr(), "{}", cli::USAGE);
+        return ExitCode::from(error.exit_code());
+    }
     match command {
         Command::Version => print_out(&format!("{NAME} {VERSION}\n")),
         Command::Code {
             enrollment,
+            socket,
             key_dir,
-        } => print_code(&enrollment, key_dir),
+        } => print_code(&enrollment, socket, key_dir),
         Command::Config {
             client,
             enrollment,
@@ -83,25 +106,76 @@ fn main() -> ExitCode {
     }
 }
 
+/// `code` (W06 5.3, 14.1 B12). With `--key-dir` it reads the key file and uses no socket.
+/// Without it, it first connects to the socket and closes that connection without a frame;
+/// when nothing listens it prints one line to stderr and no code. Only then is the Keychain
+/// store opened.
 #[cfg(unix)]
-fn print_code(enrollment: &Id, key_dir: Option<std::path::PathBuf>) -> ExitCode {
-    use fabric_mcp_bridge::broker::key::KeyError;
+fn print_code(
+    enrollment: &Id,
+    socket: Option<std::path::PathBuf>,
+    key_dir: Option<std::path::PathBuf>,
+) -> ExitCode {
     use fabric_mcp_bridge::broker::key::file::FileKeyStore;
+    use fabric_mcp_bridge::broker::socket::first_connect;
     let result = match key_dir {
         Some(dir) => FileKeyStore::new(dir).load_or_create(enrollment),
-        None => Err(KeyError::NoStore),
+        None => {
+            let path = match socket
+                .ok_or(())
+                .or_else(|()| installed_socket_path(std::env::var_os("HOME").as_deref()))
+            {
+                Ok(path) => path,
+                Err(e) => {
+                    log(&format!("Fabric Calendar is not running: {}", e.as_str()));
+                    return ExitCode::from(EXIT_FAILED);
+                }
+            };
+            let listening = match first_connect(&path) {
+                Ok(listening) => listening,
+                Err(e) => {
+                    log(&format!("Fabric Calendar is not running: {}", e.as_str()));
+                    return ExitCode::from(EXIT_FAILED);
+                }
+            };
+            keychain_key(enrollment, listening)
+        }
     };
     match result {
-        Ok(key) => print_out(&format!("{}\n", key.pairing_code())),
+        Ok(key) => print_out(&format!("{}\n", key.pairing_code().as_str())),
         Err(e) => {
-            log(e.as_str());
+            log(&e.describe());
             ExitCode::from(EXIT_FAILED)
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn keychain_key(
+    enrollment: &Id,
+    listening: fabric_mcp_bridge::broker::socket::Listening,
+) -> Result<Box<fabric_mcp_bridge::broker::key::AgentKey>, fabric_mcp_bridge::broker::key::KeyError>
+{
+    use fabric_mcp_bridge::broker::keychain::{service, system::KeychainStore};
+    KeychainStore::new(listening, service(cfg!(debug_assertions))).load_or_create(enrollment)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn keychain_key(
+    _enrollment: &Id,
+    listening: fabric_mcp_bridge::broker::socket::Listening,
+) -> Result<Box<fabric_mcp_bridge::broker::key::AgentKey>, fabric_mcp_bridge::broker::key::KeyError>
+{
+    let _used = listening;
+    Err(fabric_mcp_bridge::broker::key::KeyError::NoStore)
+}
+
 #[cfg(not(unix))]
-fn print_code(_enrollment: &Id, _key_dir: Option<std::path::PathBuf>) -> ExitCode {
+fn print_code(
+    _enrollment: &Id,
+    _socket: Option<std::path::PathBuf>,
+    _key_dir: Option<std::path::PathBuf>,
+) -> ExitCode {
     log("no key store on this system");
     ExitCode::from(EXIT_FAILED)
 }
@@ -117,16 +191,19 @@ fn print_config(client: config_text::Client, enrollment: &Id, seams: Option<&Sea
     };
     let extras = match seams {
         None => None,
-        Some(s) => match (s.socket.to_str(), s.key_dir.to_str()) {
-            (Some(socket), Some(key_dir)) => Some(DebugPaths {
-                socket: socket.to_owned(),
-                key_dir: key_dir.to_owned(),
-            }),
-            _ => {
-                log("--socket or --key-dir is not UTF-8");
-                return ExitCode::from(EXIT_FAILED);
+        Some(s) => {
+            let key_dir = s.key_dir.as_ref().map(|k| k.to_str());
+            match (s.socket.to_str(), key_dir) {
+                (Some(socket), None | Some(Some(_))) => Some(DebugPaths {
+                    socket: socket.to_owned(),
+                    key_dir: key_dir.flatten().map(str::to_owned),
+                }),
+                _ => {
+                    log("--socket or --key-dir is not UTF-8");
+                    return ExitCode::from(EXIT_FAILED);
+                }
             }
-        },
+        }
     };
     let rule = PathRule {
         debug_build: cfg!(debug_assertions),
@@ -167,61 +244,119 @@ mod net {
     use std::io::BufReader;
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
     use std::sync::mpsc::SyncSender;
     use std::thread;
     use std::time::Instant;
 
     use fabric_desktop_contracts::scalar::Id;
-    use fabric_mcp_bridge::bridge::ConnectOutcome;
-    use fabric_mcp_bridge::broker::frames::{Line, LineReader};
-    use fabric_mcp_bridge::broker::key::file::FileKeyStore;
-    use fabric_mcp_bridge::broker::socket::{
-        Connector, TimedReader, WRITE_LIMIT, installed_socket_path, write_before,
+    use fabric_mcp_bridge::bridge::{ConnectOutcome, Event};
+    use fabric_mcp_bridge::broker::dialer::{
+        Dial, Dialer, KeySource, NotStarted, ReadJob, StartRead,
     };
+    use fabric_mcp_bridge::broker::frames::{Line, LineReader};
+    use fabric_mcp_bridge::broker::key::{AgentKey, KeyError};
+    use fabric_mcp_bridge::broker::path::installed_socket_path;
+    use fabric_mcp_bridge::broker::socket::{TimedReader, WRITE_LIMIT, write_before};
     use fabric_mcp_bridge::cli::Seams;
 
     use super::Input;
 
     pub struct Net {
-        connector: Connector,
+        dialer: Dialer,
         writer: Option<UnixStream>,
         generation: u64,
         current: Option<u64>,
     }
 
+    /// The key store of this system without `--key-dir` (W06 14.1 B7).
+    fn system_keys() -> KeySource {
+        #[cfg(target_os = "macos")]
+        {
+            KeySource::Keychain {
+                service: fabric_mcp_bridge::broker::keychain::service(cfg!(debug_assertions)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            KeySource::None
+        }
+    }
+
+    /// Runs a read of the key on a thread of its own and hands its result to the loop
+    /// (W06 14.1 B11).
+    struct OnThread {
+        events: SyncSender<Input>,
+    }
+
+    impl StartRead for OnThread {
+        fn start(&mut self, job: ReadJob) -> Result<(), NotStarted> {
+            let events = self.events.clone();
+            thread::Builder::new()
+                .name("key".to_owned())
+                .spawn(move || {
+                    let _ = events.send(Input::Key(job.run()));
+                })
+                .map(|_| ())
+                .map_err(|_| NotStarted)
+        }
+    }
+
     impl Net {
         pub fn new(enrollment: Id, seams: Option<Seams>) -> Net {
             let (socket, keys) = match seams {
-                Some(s) => (Ok(s.socket), Some(FileKeyStore::new(s.key_dir))),
-                // The Keychain store comes in phase 2 (W06 5.4): no key store yet.
+                Some(Seams {
+                    socket,
+                    key_dir: Some(dir),
+                }) => (Ok(socket), KeySource::Dir(dir)),
+                Some(Seams {
+                    socket,
+                    key_dir: None,
+                }) => (Ok(socket), system_keys()),
                 None => (
                     installed_socket_path(std::env::var_os("HOME").as_deref()),
-                    None,
+                    system_keys(),
                 ),
             };
             Net {
-                connector: Connector {
-                    enrollment,
-                    socket,
-                    keys,
-                },
+                dialer: Dialer::new(enrollment, socket, Arc::new(keys), cfg!(debug_assertions)),
                 writer: None,
                 generation: 0,
                 current: None,
             }
         }
 
-        pub fn connect(&mut self, events: &SyncSender<Input>) -> ConnectOutcome {
+        /// The next step of W06 14.2; `None` when a read of the key was started or runs.
+        pub fn connect(
+            &mut self,
+            events: &SyncSender<Input>,
+            now_ms: u64,
+        ) -> Option<ConnectOutcome> {
             self.close();
-            let (outcome, connection) = self.connector.connect();
-            if let Some(connection) = connection {
-                self.generation += 1;
-                let generation = self.generation;
-                self.current = Some(generation);
-                self.writer = Some(connection.writer);
-                spawn_reader(connection.reader, generation, events.clone());
+            let mut start = OnThread {
+                events: events.clone(),
+            };
+            match self.dialer.connect(now_ms, &mut start) {
+                Dial::Later => None,
+                Dial::Done(outcome, connection) => {
+                    if let Some(connection) = connection {
+                        self.generation += 1;
+                        let generation = self.generation;
+                        self.current = Some(generation);
+                        self.writer = Some(connection.writer);
+                        spawn_reader(connection.reader, generation, events.clone());
+                    }
+                    Some(outcome)
+                }
             }
-            outcome
+        }
+
+        /// The result of a read of the key, as the bridge's event.
+        pub fn key_read(&mut self, result: Result<Box<AgentKey>, KeyError>, now_ms: u64) -> Event {
+            match self.dialer.key_read(result, now_ms) {
+                None => Event::KeyCame,
+                Some(outcome) => Event::Connected(outcome),
+            }
         }
 
         /// Writes a whole frame line within [`WRITE_LIMIT`]; false when it did not finish or
@@ -288,8 +423,12 @@ mod net {
             Net
         }
 
-        pub fn connect(&mut self, _events: &SyncSender<Input>) -> ConnectOutcome {
-            not_running("not supported on this system")
+        pub fn connect(
+            &mut self,
+            _events: &SyncSender<Input>,
+            _now_ms: u64,
+        ) -> Option<ConnectOutcome> {
+            Some(not_running("not supported on this system"))
         }
 
         pub fn send(&mut self, _line: &str) -> bool {
@@ -322,6 +461,10 @@ fn serve(enrollment: Id, seams: Option<Seams>) -> ExitCode {
             // End of input, or stdin can no longer be read: the client is gone (W06 2.3).
             Ok(Input::Client(Line::End) | Input::ClientFailed) => return ExitCode::SUCCESS,
             #[cfg(unix)]
+            // The time after the receive, which can block for minutes: a refusal is
+            // remembered for 60 s from when it came (W06 14.1 B10).
+            Ok(Input::Key(result)) => net.key_read(result, millis(start)),
+            #[cfg(unix)]
             Ok(Input::Broker { generation, line }) => {
                 if !net.is_current(generation) {
                     continue;
@@ -352,7 +495,11 @@ fn serve(enrollment: Id, seams: Option<Seams>) -> ExitCode {
                             queue.push_back(Event::BrokerWriteFailed);
                         }
                     }
-                    Effect::Connect => queue.push_back(Event::Connected(net.connect(&sender))),
+                    Effect::Connect => {
+                        if let Some(outcome) = net.connect(&sender, millis(start)) {
+                            queue.push_back(Event::Connected(outcome));
+                        }
+                    }
                     Effect::Close => net.close(),
                     Effect::Log(line) => {
                         let _ = writeln!(io::stderr(), "{line}");

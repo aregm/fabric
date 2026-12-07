@@ -6,8 +6,9 @@
 
 use std::io::{self, BufRead};
 
-use fabric_desktop_contracts::agent::{AgentRequest, AgentResponse};
+use fabric_desktop_contracts::agent::{AgentCall, AgentCancelParams, AgentRequest, AgentResponse};
 use fabric_desktop_contracts::common::ToolName;
+use fabric_desktop_contracts::scalar::Id;
 use fabric_desktop_contracts::{Entry, Frame, PROTOCOL, Refusal, canonical, decode};
 use serde_json::{Value, json};
 
@@ -104,6 +105,19 @@ pub fn request(call_id: &str, tool: ToolName, params: Value) -> Result<AgentRequ
 #[must_use]
 pub fn request_line(request: &AgentRequest) -> String {
     Frame::AgentRequest(request.clone()).to_line()
+}
+
+/// The `agent_cancel` line for the call whose frame id is `call_id`, under the frame id
+/// `cancel_id` (W06 14.1 B5), with its line feed.
+#[must_use]
+pub fn cancel_line(cancel_id: &Id, call_id: &Id) -> String {
+    Frame::AgentRequest(AgentRequest {
+        id: cancel_id.clone(),
+        call: AgentCall::Cancel(AgentCancelParams {
+            call_id: call_id.clone(),
+        }),
+    })
+    .to_line()
 }
 
 /// Reads one frame from the broker as an agent response.

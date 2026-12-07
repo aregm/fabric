@@ -4,9 +4,10 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   ACCOUNT_STATES, AGENT_CHANNEL_PROBLEMS, AGENT_CHANNEL_STATES, AGENT_CLIENTS, CALENDAR_ACCESS, CONNECT_PROBLEMS, DURATION_KINDS, GRANT_END_REASONS,
-  LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REVOCATIONS, SYSTEM_ACTION_KINDS, UNDECIDED_REASONS,
+  LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REQUEST_STATES, REVOCATIONS, SYSTEM_ACTION_KINDS, TOOL_NAMES,
+  UNDECIDED_REASONS,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { Action, Grant, ProofReport, RecipientSet, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import * as agentWords from "../ui/src/agents.ts";
 import * as calendarWords from "../ui/src/calendars.ts";
@@ -21,7 +22,7 @@ import {
   MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
   RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
   RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
-  VERDICT_TEXT, bannerText, cardFacts, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, termText,
+  VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
 } from "../ui/src/text.ts";
 import { assertValid, details, request } from "./support.ts";
 
@@ -86,6 +87,13 @@ test("a permission's heading: the operations, then how long it lasts; a session'
   assert.equal(GRANT_END_TEXT.session_disconnected, "The agent's session ended: the agent disconnected, or another copy of its program connected in its place.");
   assert.deepEqual(AGENTS_LINK_LINE.join(""), "Each agent, its Pause control and the permissions you gave it are under Agents.");
   assert.equal(requestStateLine(request("dispatching", 3)), "Create an event: Being sent to the calendar.");
+});
+
+test("a request's state line words the state by the request's tool", () => {
+  const list: Request = { ...request("completed", 6), tool: "fabric_calendar_list", account_id: null };
+  assert.equal(requestStateLine(list),
+    "See the names of your calendars: Done: the list of your selected calendars was released to the agent.");
+  assert.equal(requestStateLine(request("applied", 6)), `Create an event: ${STATE_TEXT.applied}.`);
 });
 
 test("each grant term in words", () => {
@@ -243,6 +251,7 @@ test("no text that a practice run can show names Google", () => {
     ...(["calendars", "availability", "events", "effect"] as const).map((kind) => releaseLine({
       release_id: "release-1", request_id: "request-1", kind, proof_id: "proof-1", grant_ids: [], released_at: "2026-11-20T16:00:00.000Z",
     }, "America/Chicago")),
+    ...REQUEST_STATES.flatMap((s) => TOOL_NAMES.map((t) => stateText(s, t))),
   ];
   // The Agents screen: every constant, and every sentence made from an agent of each program and destination.
   for (const value of Object.values(agentWords)) {
@@ -273,6 +282,36 @@ test("no text that a practice run can show names Google", () => {
   }
   assert.ok(texts.length > 100);
   for (const t of texts) assert.doesNotMatch(t, /google/i);
+});
+
+test("a state in words by tool: the tool's own words where the state needs them, the state's words otherwise", () => {
+  const availability = "Done: Fabric looked up when you are free or busy. The agent gets what was found only through a separate request for the result, listed on its own";
+  const read = "Done: Fabric read the events asked for. The agent gets what was read only through a separate request for the result, listed on its own";
+  const own: Record<string, string> = {
+    "completed fabric_calendar_list": "Done: the list of your selected calendars was released to the agent",
+    "completed fabric_request_result": "Done: the result was released to the agent",
+    "applied fabric_calendar_availability": availability,
+    "reconciled fabric_calendar_availability": availability,
+    "applied fabric_calendar_read": read,
+    "reconciled fabric_calendar_read": read,
+    "cancelled fabric_calendar_list": "Ended without releasing the list of your calendars to the agent",
+    "cancelled fabric_request_result": "Ended without releasing the result to the agent",
+  };
+  let found = 0;
+  for (const state of REQUEST_STATES) {
+    for (const tool of TOOL_NAMES) {
+      const words = own[`${state} ${tool}`];
+      if (words !== undefined) found += 1;
+      assert.equal(stateText(state, tool), words ?? STATE_TEXT[state], `${state} ${tool}`);
+    }
+  }
+  assert.equal(found, 8);
+});
+
+test("the activity line of a request says its state by its tool", () => {
+  const { change } = message("accept-owner-notice-request-completed.json");
+  assert.equal(changeText(change, NAMES),
+    "See the names of your calendars, from An agent this app does not know (agent-claude-desktop): Done: the list of your selected calendars was released to the agent");
 });
 
 test("a configuration error: the app's settings or the installation", () => {

@@ -1,16 +1,19 @@
 #![cfg(all(unix, debug_assertions))]
-//! Process tests p03 to p06 of design 10.2: request states and broker errors as the agent
-//! sees them (design 3.7).
+//! Process tests p03 to p06 of design 10.2 and p22 of design 14.5: request states and broker
+//! errors as the agent sees them (design 3.7), and the practice run (design 14.1 B3).
 
 mod support;
 
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::broker::{Enrollment, Reply, StandIn};
+use support::broker::{Answer, Enrollment, Reply, StandIn};
 use support::client::{Bridge, result_of};
 use support::scratch::Scratch;
-use support::{AGENT, create_arguments, fixture_error, fixture_outcome, plain_outcome, tool_view};
+use support::{
+    AGENT, PRACTICE, create_arguments, fixture_error, fixture_outcome, pairing_codes,
+    plain_outcome, tool_view,
+};
 
 // p03: a create answered pending_approval after the stand-in holds its answer; a later status
 // call answers applied.
@@ -223,4 +226,123 @@ fn p06_undecided_prover_unavailable_busy() {
         "design A11 and 3.7: no retry"
     );
     broker.assert_clean();
+}
+
+/// The first blocks of three results made while an approved connection is up (a result, a
+/// pending approval, a broker error), then of a call whose connection the stand-in closes,
+/// with the stand-in answering `practice`; and the stderr of the run.
+fn approved_run(practice: bool) -> (Vec<String>, String, String) {
+    let scratch = Scratch::new();
+    let broker = StandIn::start(&scratch, Enrollment::Approved);
+    broker.set_practice(practice);
+    broker.script(Reply::outcome(
+        "fabric_calendar_list",
+        fixture_outcome("accept-agent-response-calendars"),
+    ));
+    broker.script(Reply::outcome(
+        "fabric_calendar_propose_create",
+        fixture_outcome("accept-agent-response-pending-approval"),
+    ));
+    broker.script(Reply::error(
+        "fabric_calendar_list",
+        fixture_error("accept-agent-response-error-prover-unavailable"),
+    ));
+    broker.script(Reply::new("fabric_calendar_list", Answer::Close));
+    let mut bridge = Bridge::start(&scratch, AGENT);
+
+    let mut up = Vec::new();
+    let response = bridge.call_modern(json!(1), "fabric_calendar_list", json!({}));
+    up.push(tool_view(result_of(&response)).guidance);
+    let response = bridge.call_modern(
+        json!(2),
+        "fabric_calendar_propose_create",
+        create_arguments("P"),
+    );
+    up.push(tool_view(result_of(&response)).guidance);
+    let response = bridge.call_modern(json!(3), "fabric_calendar_list", json!({}));
+    up.push(tool_view(result_of(&response)).guidance);
+
+    // The stand-in closes the connection with the call in flight: broker_not_running, made
+    // when no connection is up.
+    let response = bridge.call_modern(json!(4), "fabric_calendar_list", json!({}));
+    let view = tool_view(result_of(&response));
+    assert_eq!(
+        view.error_code("fabric_calendar_list"),
+        "broker_not_running"
+    );
+    let after = view.guidance;
+
+    let connections = broker.connections();
+    assert_eq!(connections.len(), 2, "{connections:?}");
+    assert_eq!(connections[1].practice, Some(practice));
+    bridge.close_stdin();
+    assert!(bridge.wait_exit(Duration::from_secs(10)).is_some());
+    broker.assert_clean();
+    (up, after, bridge.stderr_text())
+}
+
+/// The first block of the pending answer, with the stand-in answering `practice`.
+fn pending_answer(practice: bool) -> String {
+    let scratch = Scratch::new();
+    let broker = StandIn::start(&scratch, Enrollment::Pending);
+    broker.set_practice(practice);
+    let mut bridge = Bridge::start(&scratch, AGENT);
+    let response = bridge.call_modern(json!(1), "fabric_calendar_list", json!({}));
+    let view = tool_view(result_of(&response));
+    assert_eq!(view.error_code("fabric_calendar_list"), "not_permitted");
+    assert_eq!(broker.connections()[1].practice, Some(practice));
+    view.guidance
+}
+
+// p22 (design 14.5, 14.1 B3): the stand-in answers practice: true: every result begins with
+// the sentence; with pending too; with practice: false none does.
+#[test]
+fn p22_practice_run_sentence() {
+    let (real, real_after, real_stderr) = approved_run(false);
+    let (practice, practice_after, practice_stderr) = approved_run(true);
+
+    for guidance in real.iter().chain([&real_after]) {
+        assert!(
+            !guidance.contains("Practice run"),
+            "practice: false: {guidance}"
+        );
+    }
+    assert_eq!(practice.len(), real.len());
+    for (with, without) in practice.iter().zip(&real) {
+        assert_eq!(
+            with,
+            &format!("{PRACTICE}{without}"),
+            "the sentence, one space, then the usual wording"
+        );
+    }
+    assert_eq!(
+        practice_after, real_after,
+        "design 14.1 B3: no sentence on an answer made when the connection ended"
+    );
+    assert!(
+        practice_stderr
+            .lines()
+            .any(|l| l == "fabric-mcp-bridge: connected, practice run"),
+        "{practice_stderr}"
+    );
+    assert!(
+        !real_stderr.contains("practice run"),
+        "practice: false is no practice run:\n{real_stderr}"
+    );
+
+    // The pending answer.
+    let pending = pending_answer(true);
+    let rest = pending
+        .strip_prefix(PRACTICE)
+        .unwrap_or_else(|| panic!("the pending answer of a practice proof: {pending}"));
+    assert!(
+        rest.starts_with("This agent waits for the owner's approval"),
+        "{rest}"
+    );
+    assert_eq!(pairing_codes(rest).len(), 1, "{rest}");
+    let pending = pending_answer(false);
+    assert!(
+        pending.starts_with("This agent waits for the owner's approval"),
+        "{pending}"
+    );
 }

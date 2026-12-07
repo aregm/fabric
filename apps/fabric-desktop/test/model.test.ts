@@ -857,3 +857,70 @@ test("a calendar list's card says what the agent would see and that it covers ev
   const create = cardFacts(details(request("pending_approval", 4), "until_revoked"), other.names);
   assert.equal(create.some((f) => f.term === "What the agent would see"), false);
 });
+
+test("a stale request whose details still carry an approval is closed as no longer waiting, without a decision", () => {
+  const { host, model } = live();
+  const stale = request("stale", 6);
+  host.notice(1, { kind: "request", request: stale });
+  model.openDetails("spike-request-1", true);
+  const approval = {
+    decision: "approve", command_id: "earlier-command", decided_at: RECEIVED_AT, approval_digest: DIGEST_B,
+    scope: details(stale).card?.scope, duration: { kind: "one_request" }, effective_request_digest: DIGEST_A, grant_id: "spike-grant-1",
+  } as const;
+  host.reply("get_request_details", { ...details(stale), approval });
+  const e = entry(model);
+  assert.equal(e.approval, null, "the approval may be on an earlier card than the one shown");
+  assert.equal(model.decisionText(e), null);
+  assert.deepEqual(model.cardStatus(e), {
+    kind: "closed", text: "This request is no longer waiting for you: Not done: something changed after the request was made, so it is out of date.",
+  });
+});
+
+test("an approval the entry held is dropped when the request becomes stale", () => {
+  const { host, model } = pendingCard();
+  model.decide("spike-request-1", "approve");
+  const approved = request("approved", 5);
+  host.reply("decide_request", {
+    commit_sequence: 3, request: approved,
+    approval: {
+      decision: "approve", command_id: host.last("decide_request").id, decided_at: RECEIVED_AT, approval_digest: DIGEST_B,
+      scope: details(approved).card?.scope, duration: { kind: "one_request" }, effective_request_digest: DIGEST_A, grant_id: "spike-grant-1",
+    },
+  });
+  const e = entry(model);
+  assert.notEqual(e.approval, null);
+  host.notice(2, { kind: "request", request: request("stale", 6) });
+  assert.equal(e.approval, null);
+  assert.equal(model.decisionText(e), null);
+});
+
+// A calendar list in this state, with details valid by the contract.
+function listRequest(state: "cancelled" | "completed", revision: number) {
+  const r = { ...request(state, revision), tool: "fabric_calendar_list" as const, account_id: null };
+  const d = { ...details(r), private: { action: { tool: "fabric_calendar_list" as const, arguments: {} }, before: null, after: null, warnings: [] } };
+  return { r, d };
+}
+
+test("an allowed calendar list that ended cancelled still shows its decision", () => {
+  const { host, model } = live();
+  const { r, d } = listRequest("cancelled", 6);
+  host.notice(1, { kind: "request", request: r });
+  model.openDetails("spike-request-1", true);
+  const approval = {
+    decision: "approve", command_id: "list-command", decided_at: RECEIVED_AT, approval_digest: DIGEST_B,
+    scope: d.card?.scope, duration: { kind: "one_request" }, effective_request_digest: DIGEST_A, grant_id: "spike-grant-1",
+  } as const;
+  host.reply("get_request_details", { ...d, approval });
+  assert.equal(model.decisionText(entry(model)), "You allowed this, for this one request.");
+});
+
+test("a card that is no longer waiting says the state by the request's tool", () => {
+  const { host, model } = live();
+  const { r, d } = listRequest("completed", 6);
+  host.notice(1, { kind: "request", request: r });
+  model.openDetails("spike-request-1", true);
+  host.reply("get_request_details", d);
+  assert.deepEqual(model.cardStatus(entry(model)), {
+    kind: "closed", text: "This request is no longer waiting for you: Done: the list of your selected calendars was released to the agent.",
+  });
+});

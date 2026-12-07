@@ -6,9 +6,9 @@
 //! relays each tool call as one `agent_request` frame to the running broker over its Unix socket
 //! (W06 4). Comments such as `(W06 3.4)` or `(A12)` cite sections and decisions of the design.
 //!
-//! Everything but the socket and the key file has no platform code and is public here, so it
-//! builds and is used on every system (W06 9). On a system without Unix sockets every tool call
-//! answers `broker_not_running`.
+//! Everything but the socket, the key file and the dialer has no platform code and is public
+//! here, so it builds and is used on every system (W06 9); the Keychain's own calls exist only
+//! on macOS. On a system without Unix sockets every tool call answers `broker_not_running`.
 
 pub mod bridge;
 pub mod cli;
@@ -22,11 +22,15 @@ pub mod mcp {
     pub mod tools;
 }
 
-/// The broker side: frames, the provisional handshake, the key and the socket.
+/// The broker side: frames, the handshake, the key and its stores, the socket and the dialer.
 pub mod broker {
+    #[cfg(unix)]
+    pub mod dialer;
     pub mod frames;
     pub mod handshake;
     pub mod key;
+    pub mod keychain;
+    pub mod path;
     #[cfg(unix)]
     pub mod socket;
 }
