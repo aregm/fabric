@@ -45,14 +45,14 @@ Abbreviations (paths relative to the repository root):
 | PD2 | No Cargo features, no test seam in release | The endpoints are Google's fixed hosts. A loopback endpoint set exists only under `cfg(debug_assertions)`, only for `127.0.0.1`, and a broker may use it only with the test key source | W04 D11: CI builds with `--all-features`; a release broker can never be pointed at another host, and a debug broker with real tokens cannot either. |
 | PD3 | HTTP client | `reqwest` 0.13, blocking, no default features; TLS through the operating system (`native-tls`) on macOS and Windows only; HTTP/1.1, a connection of its own per request, no redirects, no proxy, no compression, a deadline on every call. Behind one private module (`http`), so the choice can change without touching callers | It is already locked for the demo with the same TLS split, so the lock file gains no HTTP crate. Workers are threads (W04 5.1), so the calls are blocking. Open: OQ7. |
 | PD4 | The identity token is checked in full | Signature (RS256, key by `kid` from Google's key set), issuer, audience, expiry, issue time, nonce, subject. Verification only, with the RustCrypto `rsa` crate | PLAN 10.1 asks for the signature. G-DOC allows skipping it for a token read straight from Google over TLS; the plan is stricter and wins. Open: OQ6. |
-| PD5 | One sign-in at a time | A new `connect_google` ends a sign-in that is still waiting (`cancelled`) | One loopback listener, one verifier in memory, nothing to mix up. Open: OQ12. |
+| PD5 | One sign-in at a time | A new `connect_google` ends a sign-in that is still waiting (`cancelled`) | One loopback listener, one verifier in memory, nothing to mix up. OQ12 is settled: fail closed (owner decision OD13, PLAN 15.5). |
 | PD6 | The loopback listener | `127.0.0.1` on a port the system picks; redirect `http://127.0.0.1:<port>`; lives at most 300 s; only time, a supersede, or the one request with the right `state` ends it; a fixed page, nothing echoed | PLAN 10.1 (bounded lifetime, single use). G-DOC: loopback is the supported redirect for desktop apps. Open: OQ2. |
 | PD7 | The broker opens the browser | `/usr/bin/open <url>`, one argument, built by the adapter. The page never sees the address | The contract's `connect_google` result carries no address, and the webview keeps no capability to open one (PLAN 4.3). Open: OQ10; RK12; LV10. |
 | PD8 | A partial grant keeps no token | A missing permission: nothing is stored; state `partial_grant` | PLAN 14: no false connected state. G-DOC: installed apps cannot add scopes later, so the next attempt starts from zero anyway. Open: OQ3. |
 | PD9 | More permission than asked is refused | A token whose scopes go beyond the five requested ones is not stored | PLAN 10.2: never the blanket or the ACL scope. The broker must not hold more than it shows. |
 | PD10 | Identity is the subject | An account is its Google subject (`sub`); one record per subject, for good. Its verified address is required, so the owner sees what connected, but it is display only. Reconnecting an account under another subject, and adding a subject that a record already has, are `account_mismatch` | PLAN 10.1, S01; G-DOC: `sub` is "never reused", the address "could change". |
 | PD11 | Only the refresh token is stored | In the token store, one item per account. Access tokens live in memory. Client secret, verifier, state, nonce and codes are never written anywhere | The least that survives a restart. A backup of the store holds no token (W04 3.6). |
-| PD12 | Token store | A trait with a Keychain implementation (phase 2, macOS) and an in-memory double (phase 1). Keychain service `ai.paracels.fabric.calendar.google`, account `refresh-token-v1.<account id>`, this Mac only. With the test key source the broker uses the in-memory double | PLAN 12 (a distinct Keychain service), PLAN 10.1 (never exported to another Mac). No session may touch the Keychain. Open: OQ4. |
+| PD12 | Token store | A trait with a Keychain implementation (phase 2, macOS) and an in-memory double (phase 1). The Keychain store takes its service when it is constructed and does not choose it by the build: the broker passes `ai.paracels.fabric.calendar.google`, or `ai.paracels.fabric.calendar.google.debug` for the key source `keychain-debug` (the lead's decision ED14). The account is `refresh-token-v1.<account id>` under either service, this Mac only. With the test key source the broker uses the in-memory double | PLAN 12 (a distinct Keychain service), PLAN 10.1 (never exported to another Mac). A debug run with its own data directory keeps its tokens apart from an installed build's, so its clean-up is "delete every item of the debug service". No session may touch the Keychain. Open: OQ4. |
 | PD13 | One changing request per order | A dispatch order makes at most one request that can change Google (POST, PATCH, DELETE). The adapter never sends it twice. Reads before it are allowed | PLAN 5 (a fresh proof per retry): every repeat is a new order from the core. |
 | PD14 | Every change of an existing event is conditional | PATCH and DELETE always carry `If-Match` with the one revision the approval names, never a wildcard | PLAN 10.3. A change that can notify therefore cannot be applied twice. |
 | PD15 | PATCH, not get-then-PUT | Field edits, attendee changes and answers are PATCH requests with only the approved members | PLAN 10.3 "preserve untouched fields": PATCH cannot drop a field the adapter does not model. LV3 confirms it, with get-then-PUT as the fallback. Open: OQ11. |
@@ -66,10 +66,10 @@ Abbreviations (paths relative to the repository root):
 | PD23 | Reads are bounded and never cut silently | A read that does not fit its bounds (2 500 events, 768 KiB of result, 2 000 attendees of one event), or whose attendee list Google cut, fails with "ask for a shorter window". A free/busy answer with an error for any calendar fails as a whole. A calendar list past 250 fails | PLAN 5 R04 bounds a read; a cut answer shown as whole would be a wrong answer. The contract's result has no "incomplete" member (V3-7). |
 | PD24 | Fields are cut twice | A read asks Google only for the members the granted fields need (`fields=`), and the adapter builds the result from the granted fields only, whatever Google returned | PLAN 7 (field minimization); the second cut does not depend on the first. |
 | PD25 | Texts that do not fit the contract | A title, place or description longer than the contract's bound is cut at the bound. An attendee address the contract cannot hold is left out of a read, but makes an observation fail | A read may show less; a check of who is notified may never miss a recipient. RK8; OQ15. |
-| PD26 | A fifth access role | Google's `writerWithoutPrivateAccess` is shown as `reader` and is not writable, until the contract names it | The contract has four roles (V3-1). G-DOC: this role sees private events without their details, exactly as `reader` does, and may also write. `reader` is therefore a true statement of part of what the account may do; `writer` would claim a view of private events it does not have. An unknown role is never read upward (PLAN 2.3: never broaden silently). The cost: such a calendar cannot be changed through Fabric until schema version 3. |
+| PD26 | A fifth access role | Google's `writerWithoutPrivateAccess` is the contract's `writer_without_private_access` (schema version 3) and is not writable through Fabric | G-DOC: this role sees private events without their details, exactly as `reader` does, and may also write. Until schema version 3 named it the adapter showed it as `reader`. The owner decided that it is read only in version 1 (OD27, PLAN 15.5), so `writable` stays `owner` or `writer`. An unknown role is never read upward (PLAN 2.3: never broaden silently). The cost: such a calendar cannot be changed through Fabric. |
 | PD27 | No error text from Google or from a library is shown or stored | Explanations are fixed sentences of the adapter. Google's `reason` is read against a closed list; its `message` is dropped. No error of the HTTP, JSON, URL or RSA library is ever formatted | W04 D37; a server message is untrusted text, and library errors print addresses and values. |
-| PD28 | Held read results | Kept in the encrypted store outside the ledger's payload, released only by a `Disclose` proof, purged on release of a one-request read, on disconnect, and after 24 h | W04 D33; CR 8; PLAN 9.2. Open: OQ5. The lead's store design decides the form (ST4, CO5). |
-| PD29 | Every Calendar call has a proof | The provider worker carries out only orders that name the proof that permits them: an agent's fresh permit, or a system proof for the broker's own reads | PLAN 1 and C05. The theory lacks one system action (TH1). Open: OQ9. |
+| PD28 | Held read results | Kept in the encrypted store outside the ledger's payload, released only by a `Disclose` proof, purged on release of a one-request read, on disconnect, and after 24 h | W04 D33; CR 8; PLAN 9.2. OQ5 is answered: 24 hours, fetched once (OD3, PLAN 15.5). The lead's store design decides the form (ST4, CO5). |
+| PD29 | Every Calendar call has a proof | The provider worker carries out only orders that name the proof that permits them: an agent's fresh permit, or a system proof for the broker's own reads | PLAN 1 and C05. The theory lacks one system action (TH1). OQ9 is answered: "Yes, proven" (OD7, PLAN 15.5). |
 | PD30 | ADR-111 and ADR-113 | Written as Proposed with this design | `docs/architecture.md` 19: the broker settles their subjects before `CD-G5`; CD-W04 did the same with ADR-115. |
 | PD31 | The account's own entry exists only on its primary calendar | An attendee entry marked `self` is the account's own only on the account's primary calendar. Elsewhere there is no invitation to answer and no own response | G-DOC: `self` marks the calendar the copy is on, not who is signed in. Without this rule Fabric would answer another person's invitation on a calendar that person shared. |
 | PD32 | Ids are checked before they reach a URL or a header | An event id must be letters, digits and underscores; a revision one quoted entity tag; a calendar id comes only from the list. Anything else makes no request (5.3) | An agent writes these. `..` as an event id would be folded into the path of another Calendar method, and `If-Match: *` forces a change through. |
@@ -363,7 +363,7 @@ decision, not the flow's (for a reconnect the core forgets it, unless the same a
 Every other reconnect of an account that was `connected` and that ends in anything but `Connected` leaves it not
 connected, and its old token is deleted with its cached access token (`Forget`): the owner asked to change the connection and
 it did not succeed, so the broker stops and holds no credential for an account it does not use (fail closed;
-OQ12). The next successful `connect_google` restores it. Grants of the account that have not ended stay; they are
+OQ12, settled by OD13). The next successful `connect_google` restores it. Grants of the account that have not ended stay; they are
 usable again only when the account is `connected` again, which is always the owner's own act.
 
 A new connect (`account_id: null`) whose subject is already an account ends `AccountMismatch` for the new record
@@ -425,14 +425,17 @@ pub enum TokenStoreError { Refused, Locked, Failed { status: i32 } }           /
 - `MemoryTokenStore` (phase 1, and every run with `FABRIC_BROKER_KEY_SOURCE=test`): a map behind a mutex, shared by
   the sign-in worker and the provider worker. Its tokens end with the process, so after a restart every account of
   a test run is `reauthentication_required`. That is what a test of that state needs.
-- `KeychainTokenStore` (phase 2, macOS only): one generic password per account. Service
-  `ai.paracels.fabric.calendar.google`, account `refresh-token-v1.<account id>`; the value is the refresh token's
+- `KeychainTokenStore` (phase 2, macOS only): one generic password per account. It takes its service when it is
+  constructed and does not choose it by the build (PD12): the broker passes `ai.paracels.fabric.calendar.google`,
+  or `ai.paracels.fabric.calendar.google.debug` for the key source `keychain-debug`; the crate offers both names
+  as constants. The account is `refresh-token-v1.<account id>` under either; the value is the refresh token's
   bytes. The account id is the broker's, never the address. The item stays on this Mac: it is not synchronized
   through iCloud and not readable before the first unlock (PLAN 10.1: a refresh token is never exported to another
   Mac); the exact attributes are set with phase 2 and checked in LV9. Status mapping as W04 3.2: item not found is
   `None`; `errSecUserCanceled` and `errSecAuthFailed` are `Refused`; `errSecInteractionNotAllowed` is `Locked`;
   any other status is `Failed`. Its one real test is `#[ignore]`d, uses the service
-  `ai.paracels.fabric.calendar.google.test` and is the owner's manual check (LV9). It is not written in phase 1.
+  `ai.paracels.fabric.calendar.google.test` and is a round trip the owner may run by hand. It is not LV9: LV9 is
+  the live run's check on the debug service (15.3).
 - `AccessCache`: account id to `(access token, end time)`, memory only, shared the same way.
 - `forget(account)` removes the account from the token store and from `AccessCache` in one step. `AuthLost`, a
   failed reconnect and `disconnect_google` all go through it, so no access token outlives its refresh token. A
@@ -474,7 +477,8 @@ token and revocation endpoints, so that one wrong call cannot send a token to th
 The addresses are the ones G-DOC's discovery document shows. They are constants: the discovery document is not
 read at run time, so no answer of a server can move a token to another host. If Google changes an address the
 broker stops working with a clear error and needs an update; that is the safe direction. The loopback set exists
-for tests; a broker may use it only with the test key source, never with the Keychain (CO10).
+for tests; a broker may use it only with the test key source, never with either Keychain key source (`keychain`
+or `keychain-debug`; CO10).
 
 ### 5.2 Rules of `http`
 
@@ -546,11 +550,12 @@ calendar there is no own entry: no invitation to answer, no own response to show
 
 `GET /users/me/calendarList?maxResults=250&minAccessRole=freeBusyReader&showHidden=true[&pageToken=..]`, page after
 page (Google may fill a page with fewer than it was asked for). More than 250 calendars in all, or more than 20
-pages, fails the listing (PD23, ST2); a cut list would look like lost calendars (CO7). Both fail with
-`provider_rejected` and one fixed sentence, "This account has more calendars than Fabric can list.", which names no
-number because the page bound can end a list of fewer than 250. The listing is the core's own order (PO5, CO7), so
-the sentence is the core's to show to the owner; no agent's result carries it (CO13). Deleted entries are not asked
-for. Hidden ones are: hiding a calendar in Google's page is a display choice and takes no access away.
+pages, fails the listing as a whole (PD23, ST2); a cut list would look like lost calendars (CO7). Both are one
+value of their own, `CalendarListing::TooMany`, with no entry, which the port carries as `ListAnswer::TooMany`
+(the lead's ruling of 2026-11-18, W5-17). It is not a refusal with a sentence: the listing is the core's own
+order (PO5, CO7), the core records it as `too_many_calendars`, and the page has its own words. No agent's result
+carries it (CO13). Deleted entries are not asked for. Hidden ones are: hiding a calendar in Google's page is a
+display choice and takes no access away.
 
 Result per entry: Google's `id` (5.3); the name (`summaryOverride`, else `summary`, cut to 200 characters, "(no
 name)" when empty); `primary`; `timeZone`; the access role:
@@ -559,7 +564,7 @@ name)" when empty); `primary`; `timeZone`; the access role:
 |---|---|---|
 | `owner` | `owner` | yes |
 | `writer` | `writer` | yes |
-| `writerWithoutPrivateAccess` | `reader` (PD26, until V3-1) | no |
+| `writerWithoutPrivateAccess` | `writer_without_private_access` (PD26, V3-1) | no (OD27) |
 | `reader` | `reader` | no |
 | `freeBusyReader` | `free_busy_reader` | no |
 | anything else | the entry is left out | |
@@ -957,7 +962,8 @@ What the core must do is a request to the lead (CO5, ST4). The proposal:
    now (`releasing_a_read_needs_its_authority`).
 4. Only a fresh permit on that `Disclose` releases the result, in that request's tool outcome. The release is
    recorded; a one-request grant is then used, and its held result is purged.
-5. A held result is purged also when its account is disconnected, and 24 h after it was stored (OQ5).
+5. A held result is purged also when its account is disconnected, and 24 h after it was stored (OQ5, answered by
+   OD3).
 
 This needs four changes to CD-W04 as built, all the lead's (CO14):
 
@@ -1023,7 +1029,7 @@ lives in ST1, beside the contract's `Account` record, not inside it.
 | ST7 | Open effects | `ReadTx::open_effects` must also return a change that is `applied` and not yet `reconciled`, if a read after a change is kept (section 7): THEORY authorizes `System_reconcile` only for a pending effect |
 | ST8 | Mutations and operation types | For each row above, and for `owner.connect_google`, `provider.connect`, `provider.calendars`, `provider.observation`, `provider.auth_lost`, `request.read`, `request.release`, `request.reconcile` |
 | ST9 | A backup still holds no token | True by ST1 |
-| ST10 | Budget of the snapshot | Accounts are not in W04's D38 budget (R24). An account with 250 calendars is about 60 KiB of snapshot. How many accounts fit is the lead's arithmetic and the owner's question (OQ14) |
+| ST10 | Budget of the snapshot | Accounts are not in W04's D38 budget (R24). An account with 250 calendars is about 60 KiB of snapshot. How many accounts fit is the lead's arithmetic; the owner decided that only the space limits it (OQ14, answered by OD4): each account reserves 96 KiB of the 720 KiB budget, about 250 calendars |
 | ST11 | Rehearsal | The migration run on an encrypted fixture of the version before it, with a verified backup, as W04 s08 does for its rehearsal (PLAN 14 "upgrade encrypted fixture database"). W04 R22 (replay is not version-aware) must be settled first; ST1 to ST5 only add |
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -1041,7 +1047,7 @@ lives in ST1, beside the contract's `Account` record, not inside it.
 | CO7 | Calendar list (PO5): at connect, at each start, on `AccessChanged`, and before the owner chooses calendars. A lost calendar or a lower role is a reduction: `revocation_epoch` + 1, the grants that name it end `authority_reduced`, its waiting cards go `stale` (PLAN 10.2: "ACL downgrade must stop writes and stale approvals"). `CalendarFact.writable` stays "owner or writer" (PD26) |
 | CO8 | Reconciliation: `outcome_unknown -> reconciling` at `earliest_read_ms`; system proof; reconcile order; `reconcile::decide`; `ReadAgain` waits 60 s; a failed read repeats by 6.11, then `needs_owner_resolution`. `applied -> reconciled` as section 7. While the account is `reauthentication_required` its open effects wait; they are reconciled when it is `connected` again (THEORY blocks `System_reconcile` on an account that is not connected) |
 | CO9 | System proofs: `FactActor::System`; the system actions of THEORY and TH1; their digest (W04 CCR-14); a proof job without an agent request (the calendar list at connect has none), and with no authorizing grant, which D17 sends to `undecided` today; 6.11 for the retries of reads and jobs |
-| CO10 | Configuration: one more broker variable for the client file's path in development, and a debug-only one that points the broker at a loopback port for process tests against FAKE, accepted only with the test key source (W04 D27 lists the names the broker accepts). In a release the client id and secret are part of the package (CD-W11). The token store follows the key source: Keychain with `keychain`, memory with `test` |
+| CO10 | Configuration: one more broker variable for the client file's path in development, and a debug-only one that points the broker at a loopback port for process tests against FAKE, accepted only with the test key source (W04 D27 lists the names the broker accepts). In a release the client id and secret are part of the package (CD-W11). The token store follows the key source: the Keychain under the product's service with `keychain`, the Keychain under the debug service with `keychain-debug` (PD12; the lead's decision ED14), memory with `test`. The loopback variable stays accepted only with `test` |
 | CO11 | `AuthLost`: the account becomes `reauthentication_required`, `revocation_epoch` + 1; nothing is dispatched for it until it is `connected` again. `AuthLost(ClientRejected)` is recorded so the page can say that signing in again will not help (V3-2) |
 | CO12 | A card that waits while its event changes: PLAN S03 wants the approval disabled then. Proposal: observe again when the owner opens the card's details, and at most every 10 minutes while it waits; another revision moves the request `pending_approval -> stale`. May be deferred: a stale approval is caught after the decision in any case (CO6) |
 | CO13 | `fabric_calendar_list` is answered from the store (the selected calendars of ST2, with `agent_drafts`), after its proof, with no provider call |
@@ -1070,7 +1076,7 @@ Schema version 3:
 
 | # | What | Why |
 |---|---|---|
-| V3-1 | `calendar_access`: a fifth value for Google's `writerWithoutPrivateAccess` (may write; sees private events without details). Until the contract has it the broker shows such a calendar as `reader` and does not write to it | PD26; G-DOC |
+| V3-1 | `calendar_access`: a fifth value for Google's `writerWithoutPrivateAccess` (may write; sees private events without details). Schema version 3 has it as `writer_without_private_access`, and the adapter maps the role to it; Fabric does not write to such a calendar (OD27) | PD26; G-DOC |
 | V3-2 | Why a connection attempt ended, owner only: a closed list (`timed_out`, `superseded`, `browser_not_opened`, `google_error`, `client_rejected`, `network`, `identity_check_failed`, `unexpected_scope`, `no_refresh_token`, `token_store`, `already_an_account`), for `partial_grant` which permission was missing, and when a connection is due to end (`refresh_token_ends_at`) | The eight states say what, not why; the page cannot tell the owner what to do next. Same pattern as `prover_problem` |
 | V3-3 | Whether Google confirmed the revocation at a disconnect: `not_requested`, `pending`, `revoked`, `not_confirmed`. Not in the command's result: the command answers after its commit, and the call to Google comes after | 3.9; PLAN 9.1 "offer explicit provider token revocation"; PLAN 5 (100 ms) |
 | V3-4 | In a request's details: whether the notifications of an applied change are known to be sent | PLAN 11: "display that uncertainty" |
@@ -1085,7 +1091,7 @@ Rule theory (same owner):
 
 | # | What | Why |
 |---|---|---|
-| TH1 | A system action for listing an account's calendars, authorized when the account is connected | PD29: `System_refresh` needs a selected calendar, and at connect none is selected. Open: OQ9 |
+| TH1 | A system action for listing an account's calendars, authorized when the account is connected | PD29: `System_refresh` needs a selected calendar, and at connect none is selected. OQ9 is answered: the list needs a proof (OD7) |
 | TH2 | Confirm in the theory's text what `ev_invitation` and `ev_attendees` mean on a calendar that is not the account's own (6.1, 6.5): no invitation there, and the calendar's owner counts among the attendees | PD31 |
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -1259,7 +1265,7 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV6 | A calendar shared with "make changes": create and edit there; lower the role and see the write refused; each of the five roles as the list reports it (PD26) |
 | LV7 | A real invitation reaches the owner's mailbox for `all`, and what `externalOnly` and `none` do; an answer with the whole attendee list is accepted from an attendee, changes only the own entry and tells the organizer (FA6) |
 | LV8 | Real recurring events as occurrences, with the offset of the zone asked for; a real all-day event; free/busy over several calendars and how long a window may be (FA8, FA12) |
-| LV9 | The Keychain item: created, read after a restart, deleted at disconnect; not synchronized; the prompt after a rebuild |
+| LV9 | The Keychain item, on the debug service `ai.paracels.fabric.calendar.google.debug`: created, read after a restart, deleted at disconnect; not synchronized; the prompt after a rebuild. After the disconnect no item of the debug service remains, and none appeared under the product's service |
 | LV10 | `/usr/bin/open` from the broker as the host starts it; the loopback redirect in Safari and in Chrome; what another user's `ps` shows of the address |
 | LV11 | Real rate-limit answers, if they can be provoked safely (FA10) |
 | LV12 | The five scopes are enough for every call of section 6 and none is unused: the calendar list with `calendar.calendarlist.readonly`, free/busy with `calendar.freebusy` (it does not accept `calendar.events`), every events call with `calendar.events`. This is the scope freeze of PLAN 10.2 |
@@ -1269,6 +1275,34 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV16 | The bytes of one event with 1 000 and with 2 000 attendees as Google returns it, and whether `prettyPrint=false` makes the answer smaller (the evidence limit of 18.7 point 3) |
 | LV17 | An all-day event next to the window in a calendar at `Pacific/Kiritimati` and in one at `Pacific/Pago_Pago`: what Google returns for the window, against the widening of 18.7 point 4 |
 | LV18 | Which members of an event Google rewrites on an insert or a PATCH (a description stored as HTML, trailing white space, another spelling of a zone): each one found becomes a named entry of the comparison's list, with a test against FAKE (18.7 point 2; FA7) |
+
+**How the live run is set up and cleaned up** (the lead's rulings of 2026-11-30: decisions ED13 and ED14 and rows
+LK5 to LK12 of I.13 of its phase 2 design; requests W5-19 and W5-20). RUNBOOK gains these steps before the run.
+
+1. The run uses a debug build with a data directory of its own. The owner starts it with
+   `FABRIC_DESKTOP_DATA_DIR` set and without `FABRIC_BROKER_KEY_SOURCE` (owner decision OD23). The host then gives
+   the broker the key source `keychain-debug`: the store's key is kept under the service
+   `ai.paracels.fabric.calendar.store.debug` and Google's tokens under `ai.paracels.fabric.calendar.google.debug`.
+2. The same start names the rule prover and the client file, because with a directory of its own the host looks
+   for nothing installed: `FABRIC_BROKER_ISABELLE_HOME`, `FABRIC_BROKER_ISABELLE_USER_HOME`,
+   `FABRIC_BROKER_RULES_DIR`, and `FABRIC_BROKER_GOOGLE_CLIENT_FILE` (a path; no session reads the file).
+3. The directory's path is at most 81 bytes, so that `<dir>/broker/run/agent.sock` fits the limit of a socket
+   path. It is not the application's data directory and not inside it; the debug host refuses that.
+4. Every request of the run comes from one real client through the MCP bridge. The synthetic agent is refused
+   with a Keychain key source, and the owner channel creates no agent request. The lead named rows 3, 4, 5, 11
+   and 12 of 15.2 for this, the rows that need an approved change. The steps say it for every row an agent's
+   request stands behind, so also the answer to an invitation (13) and the reads of rows 7, 10 and 15; that
+   reading is this session's.
+5. The client is started from the debug configuration text, which names `--socket` alone. No key file is made.
+   The owner allows one Keychain dialog for the debug bridge at the first tool call, and compares the pairing
+   code on the Agents screen with the one in the agent's first answer before approving.
+6. Clean-up, in this order: disconnect the Google account in the page, so that its token item leaves the
+   Keychain; remove the agent; quit the debug build; delete in Keychain Access every item of the services
+   `ai.paracels.fabric.calendar.store.debug`, `ai.paracels.fabric.calendar.google.debug` and
+   `ai.paracels.fabric.calendar.bridge.debug`; remove the data directory last.
+7. Proposed by this session and not ruled: disconnect at the end with the choice that also ends the sign-in at
+   Google, so that a token item left behind by a run that stopped badly holds a token Google no longer accepts.
+   In testing mode Google ends a refresh token after seven days in any case (RUNBOOK 7).
 
 ### 15.4 Results as they stand
 
@@ -1417,33 +1451,39 @@ The code and this design run on the default after each.
   and `calendar.events.freebusy` is an alternative to `calendar.freebusy`, not to `calendar.events`.
 - OQ2 How long may a sign-in wait for the browser? Default: 300 s.
 - OQ3 A partial grant keeps no token and asks to connect again. Or run with what was granted? Default: no token.
-- OQ4 Keychain names: service `ai.paracels.fabric.calendar.google`, account `refresh-token-v1.<account id>`.
-  Default: these.
-- OQ5 How long is a read result held when nobody fetches it? Default: 24 h, and never past its one release or its
-  account's disconnect.
+- OQ4 Keychain names: service `ai.paracels.fabric.calendar.google`, account `refresh-token-v1.<account id>`; for a
+  debug run with its own data directory the service `ai.paracels.fabric.calendar.google.debug` (the lead's
+  decision ED14). Default: these.
 - OQ6 Checking the identity token's signature adds the `rsa` crate and what it needs (RK10). Google would allow
   leaving the check out; the plan asks for it. Default: check.
 - OQ7 The HTTP client: `reqwest`, already in the lock file, or a smaller blocking client that adds crates. Default:
   `reqwest`.
-- OQ9 Is the calendar list at connect a broker action that needs a proof (TH1), or part of the owner's own command?
-  Default: it needs a proof, so that no Calendar call exists without one. Then an account cannot be set up while
-  the rule prover is not running.
 - OQ10 The broker opens the system browser itself. Default: yes.
 - OQ11 PATCH with `If-Match`, pending LV3. Default: PATCH.
-- OQ12 A reconnect that does not succeed, or that another `connect_google` supersedes, leaves an account that was
-  working not connected, with its token deleted. Or leave it as it was? Default: not connected (fail closed).
 - OQ13 Should an event Fabric creates forbid its guests to invite others (`guestsCanInviteOthers: false`)? It is a
   member the agent did not ask for and the owner did not see. Default: Google's default, unchanged.
-- OQ14 How many accounts and calendars? The snapshot must fit one frame (W04 D38, R24). Default: 250 calendars per
-  account. With no cap a sixth account of that size would pass the frame limit, so the lead sets a budget past
-  which `connect_google` is refused, and puts it to you (18.5).
 - OQ15 A before-image longer than the contract's bounds is shown cut (RK8). Or refuse to change such an event?
   Default: cut.
-- OQ16 A disconnect while a change of that account is still unconfirmed ends it as "needs your look". Or warn
-  before disconnecting? Default: no warning.
 
 Answered: OQ8, the client switch "Use this client for an AI-powered agent" (RUNBOOK 6.3). The owner decided on
 2026-11-17, for the development client: "Yes, leave it off". A release client is not decided.
+
+Answered on 2026-11-30 with the lead's phase 2 design (its section E.3; the record is PLAN 15.5). Each answer is
+the default this design ran on:
+
+- OQ5 (OD3): a read result that nobody fetches is held 24 hours, and it is fetched once. It never outlives its
+  one release or its account's disconnect.
+- OQ9 (OD7, "Yes, proven"): the calendar list at connect is a broker action that needs a proof (TH1), and so
+  does every other read the broker makes on its own. The one exception stays: a change's own single read of its
+  target event, under the approval it already used. An account cannot be set up while the rule prover is not
+  running.
+- OQ12 (OD13): a reconnect that does not succeed leaves an account that was working not connected, with its
+  token deleted (fail closed). The owner accepted signing in again, and the page explains it; he was told of the
+  deleted token with that decision, not asked about it on its own.
+- OQ14 (OD4): no fixed number of accounts. Only the space limits it: each account reserves 96 KiB of the
+  720 KiB budget of the snapshot, about 250 calendars, and past the budget `connect_google` is refused.
+- OQ16 (OD22): a disconnect while a change of that account is still unconfirmed gives no warning; the change
+  ends as "needs your look".
 
 ### 18.3 Not checked
 
@@ -1481,7 +1521,7 @@ document. What it changes here:
 - ST3 and ST4 keep content outside the ledger, which touches ADR-115 D1 and D7, and ST8 adds operation types,
   which touches D2. Both need the owner. ST7 changes what the theory calls a pending effect; that goes to the
   contract session.
-- OQ14: see there.
+- OQ14: answered by the owner on 2026-11-30 (OD4; 18.2).
 
 ### 18.6 The lead's phase 2 design (pull request 43, 2026-11-17)
 
