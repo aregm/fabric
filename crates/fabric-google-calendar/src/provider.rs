@@ -43,9 +43,11 @@ use crate::calendar::{
 };
 use crate::http::ids::{CalendarId, ReservedEventId};
 use crate::http::{Deadline, Transport};
+use crate::link::LinkParts;
+use crate::oauth::GoogleAccess;
 use crate::outcome::{ChangeOutcome, Notification, ReadFailure, Sentence, SideResult};
 use crate::reconcile::{Effect, ReadBack};
-use crate::tokens::{AccessTokens, AuthLostCause};
+use crate::tokens::{AccessTokens, AuthLostCause, TokenStore};
 use crate::translate::access_text;
 
 /// The Google Calendar provider of the broker core (phase 2 design D.2). Runs on the provider
@@ -299,6 +301,21 @@ impl GoogleProvider {
             google: Google::new(Arc::clone(&transport), tokens),
             transport,
         }
+    }
+
+    /// Over the same token store and access cache as the account link (phase 2 design D.2,
+    /// D.8.3): the port asks for one token store and access-token cache, and an unlink must
+    /// reach the provider's cached token. The access tokens are [`GoogleAccess`] over `parts`.
+    #[must_use]
+    pub fn over<S: TokenStore + Clone + 'static>(parts: &LinkParts<S>) -> GoogleProvider {
+        let access = GoogleAccess::new(
+            Arc::clone(&parts.transport),
+            Arc::clone(&parts.client),
+            parts.store.clone(),
+            parts.cache.clone(),
+            Arc::clone(&parts.clock),
+        );
+        GoogleProvider::new(Arc::clone(&parts.transport), Box::new(access))
     }
 
     /// [`Provider::read`] with the order's flag read through `still_allowed`, before each page

@@ -40,6 +40,7 @@ pub mod client;
 pub mod clock;
 pub mod endpoints;
 pub mod http;
+pub mod link;
 pub mod oauth;
 pub mod outcome;
 pub mod provider;
@@ -60,6 +61,7 @@ pub use clock::{Clock, SharedClock, SystemClock};
 pub use endpoints::{Endpoint, Endpoints, Scheme, Service};
 pub use http::Deadline;
 pub use http::ids::{CalendarId, EventId, IdError, ReservedEventId, Revision};
+pub use link::{GoogleLink, LinkParts, QuitMark};
 pub use outcome::{
     ChangeOutcome, ChangeReport, Differs, Notification, ReadFailure, RetryDecision, RetryPolicy,
     SideResult, next_attempt,
@@ -69,5 +71,5 @@ pub use reconcile::{Effect, ReadBack, Verdict};
 pub use secret::Secret;
 pub use tokens::{
     AccessCache, AccessFailure, AccessTokens, AuthLostCause, MemoryTokenStore, TokenStore,
-    TokenStoreError, forget,
+    TokenStoreError, forget, token_ref,
 };

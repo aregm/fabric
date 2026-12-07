@@ -929,6 +929,56 @@ fn a_refresh_answered_invalid_grant_signals_auth_lost() {
     assert_eq!(rig.token_requests("refresh_token"), 1);
 }
 
+/// The provider and the link share the token store and the access cache (phase 2 design
+/// D.8.3, last paragraph): after an unlink with no revocation, a dispatch of the account answers
+/// `account_authentication_required` with the signal `AuthLost(GrantEnded)`, and no Calendar
+/// request is sent.
+#[test]
+fn after_an_unlink_the_provider_over_the_same_parts_sends_nothing() {
+    use fabric_broker_core::ports::AccountLink;
+    use fabric_google_calendar::oauth::RecordingBrowser;
+    use fabric_google_calendar::{GoogleLink, LinkParts, SharedClock};
+    use oauth_common::{Rig, account};
+    let rig = Rig::new();
+    rig.connect(1, fabric_google_fake::Decision::allow());
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_some());
+    let clock: SharedClock = Arc::new(rig.clock.clone());
+    let parts = LinkParts {
+        transport: Arc::clone(&rig.transport),
+        client: Arc::clone(&rig.client),
+        clock,
+        store: rig.store.clone(),
+        cache: rig.cache.clone(),
+    };
+    let mut provider = GoogleProvider::over(&parts);
+    let (_sign_in, mut unlink) = GoogleLink::handles(parts, Box::new(RecordingBrowser::new()));
+    assert_eq!(unlink.unlink(&account(1), false), None);
+    let target = CalendarTarget {
+        calendar: CalendarRef {
+            account_id: account(1),
+            calendar_id: id("cal-1"),
+        },
+        provider_id: fabric_google_calendar::CalendarId::new("ann@example.com").expect("an id"),
+        time_zone: IanaZone::new(ZONE).expect("a zone"),
+        primary: true,
+    };
+    let order = dispatch_order(&target, create(&target), Some(reserved(8)));
+    let done = provider.dispatch(&order, in_time());
+    let AttemptReport::Rejected { code, .. } = done.report else {
+        panic!("rejected, not {:?}", done.report);
+    };
+    assert_eq!(code, FailureCode::AccountAuthenticationRequired);
+    assert_eq!(
+        done.account_signal,
+        Some(AccountSignal {
+            account_id: account(1),
+            kind: AccountSignalKind::AuthLost(ports::AuthLostCause::GrantEnded),
+        })
+    );
+    assert!(rig.fake.log().calendar().is_empty(), "no Calendar request");
+    assert_eq!(rig.token_requests("refresh_token"), 0, "no refresh either");
+}
+
 /// A 403 that is not `insufficientPermissions` signals `AccessChanged` beside the refusal.
 #[test]
 fn a_403_of_another_reason_signals_access_changed() {

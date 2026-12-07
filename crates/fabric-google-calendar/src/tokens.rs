@@ -282,6 +282,14 @@ pub trait AccessTokens: Send {
     fn drop_cached(&mut self, account: &Id);
 }
 
+/// The name of an account's stored token: `refresh-token-v1.<account id>` (section 4, PD12,
+/// OQ4). The one function that builds it: the account link gives it as the token reference of
+/// a sign-in, and the Keychain store names its item with it.
+#[must_use]
+pub fn token_ref(account: &Id) -> String {
+    format!("refresh-token-v1.{}", account.as_str())
+}
+
 /// Removes the account from the token store and from the cache in one step (section 4):
 /// `AuthLost`, a failed reconnect and `disconnect_google` all go through it. The cached access
 /// token is dropped first and always, so it never outlives the refresh token even when the
@@ -491,6 +499,14 @@ mod tests {
         assert!(!ran, "no rotated refresh token is written");
         assert!(cache.get_valid(&a, 0, 0).is_none());
         assert!(store.read(&a).expect("read").is_none());
+    }
+
+    #[test]
+    fn the_token_reference_is_the_versioned_name_of_the_account() {
+        assert_eq!(
+            token_ref(&account(1)),
+            "refresh-token-v1.account-00000000000000000000000000000001"
+        );
     }
 
     #[test]
