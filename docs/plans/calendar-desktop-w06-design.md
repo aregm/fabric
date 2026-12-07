@@ -1124,6 +1124,196 @@ bridge.
 
 ---------------------------------------------------------------------------------------------------------------------
 
+## 14. Phase 2 of the bridge (2026-12-06)
+
+Phase 2 is built from `main` at 99362f6. Schema version 3, the lead's phase 2 design (P2D,
+`docs/plans/calendar-desktop-phase2-design.md`) and its rulings ED13 and ED14 are merged there. Phase 2 changes
+only `apps/fabric-mcp-bridge`, `Cargo.lock` and this document. The real broker still has no listener (P2D step
+P6), so every test still runs against the stand-in. Where a sentence of sections 0 to 13 differed from this
+section, it is amended in place and points here.
+
+What it carries: P2D section H.3, requests W6-1 to W6-5, W6-7 and W6-10, and the row "Bridge phase 2" of P2D
+E.2.1. W6-6 and W6-9 are reviews of the lead's step P6 and come later. W6-8 needs nothing built here.
+
+Two independent readers critiqued this section before anything was built from it (14.8).
+
+### 14.1 Decisions
+
+| # | Topic | Decision | Reason |
+|---|---|---|---|
+| B1 | The handshake's types | The bridge's own `broker/handshake.rs` goes. The two frames are the contract's `AgentRequest` with `AgentCall::Hello` and `AgentCall::Prove`; an answer is read as the contract's `AgentResponse`; the signed text is `handshake::handshake_text` and the code is `handshake::pairing_code`. The bridge keeps only the Ed25519 signing | W6-7. One definition of the frames; the phase 1 reader refused the required member `practice` |
+| B2 | Reading a handshake answer | An answer counts only when it carries the id the bridge sent and is one of these. To the hello: `Hello`, or an error `unsupported_schema_version` or `internal`. To the proof: `Prove`, or an error `not_permitted`, `busy` or `internal`. A hello answer whose `schema_version` is not the bridge's is `unsupported_schema_version`. Every other frame, an error with no id among them, is the bridge's fault `HandshakeAnswer`. A connection that closes or stays silent until the 5 s have passed is `broker_not_running` for the waiting calls, and the next call connects again. After `pending` the bridge closes the connection itself; the broker closes it too | W6-1, P2D C.15.3. These are the answers P2D C.6.3 and C.6.4 give; an error of another kind at this point is not one the broker sends |
+| B3 | `practice` | The answer to `agent_prove` carries `practice`. While a connection whose proof said `practice: true` is up, the first block of every tool result begins with the fixed sentence "Practice run: changes go to a practice calendar in memory; nothing real changes." and a space. The answer "this agent waits for the owner's approval" of such a proof begins with it too. An answer made while no connection is up has no such sentence, and that includes the `broker_not_running` given to the calls of a connection that just ended. A release build treats `practice: true` as the fault `HandshakeAnswer` | W6-2. A release broker never answers true (P2D C.6.4). Whoever listens on the socket is not authenticated (T4), so a release bridge does not let that listener tell the agent that nothing real changes |
+| B4 | Words | (a) `applied` and `reconciled` with no result: "Fabric Calendar has carried out the request; call fabric_request_result with this request id for its result." (b) `completed` with no result: "The request is complete." (c) A result is present: "The result follows." (d) `not_permitted` answered in the handshake: "Fabric Calendar does not accept this agent. Its code is AB12-CD34-EF56. The owner can look in Fabric Calendar, Agents, or wait a minute and call again." (e) `busy` answered in the handshake gets the sentence a call's `busy` gets. (f) `internal` answered in the handshake: "Fabric Calendar had a fault when the bridge connected. Nothing was sent to it. Try again in a little while." (g) `needs_owner_resolution`: "Fabric Calendar cannot settle this change itself: it may not have reached the calendar, or it reached it in a form that differs from what was approved. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later." (h) `pending_approval` as the answer to `fabric_calendar_list`: "The owner must approve in Fabric Calendar. This request itself gives no list. Ask the owner, then call fabric_calendar_list again. The card expires at …" (i) `undecided` as the answer to `fabric_request_result`: the sentence for `undecided`, and then "To get the result, make the read again; the owner may then be asked." `not_permitted` answered to a call keeps its sentence. `prover_unavailable` is relayed and never retried | (a) to (e): W6-1, W6-3, W6-4, W6-5, in the ruled words. (f): no tool frame was sent, so "it may have been recorded" would be false. (g): the state is also reached when Google applied a change that differs (CR section 9). (h): no approval gives the list to the request on the card (CR section 10). (i): a release that needs the owner ends `undecided` and the agent reads again (CR section 8). (g), (h) and (i) are this session's words, not ruled |
+| B5 | Cancel | When the client cancels a call whose frame was sent, the bridge removes the call as before and sends `agent_cancel` with `{call_id}`, the frame id of that call, under a frame id of its own (`cancel-` and 32 hexadecimal digits). The answer `{held}` is written to stderr and shown to nobody; so is an error answer. A cancel answer or error whose id the bridge does not know, a late one among them, is written to stderr and dropped, as a tool answer for no call is; it never ends the connection. At most 16 cancels wait for their answer; when 16 wait, or the random source fails, no cancel is sent for that call. A waiting cancel is forgotten after 30 s, and all are forgotten when the connection ends. A call that still waited for the connection is removed and nothing is sent | P2D request P2-30. This is the message R14 waited for. A connection is dropped only when its frames can no longer be trusted (2.5), and a late answer is not that |
+| B6 | The flags of a debug build | Serving and `config`: no flag, `--socket` alone, or `--socket` with `--key-dir`. `--key-dir` alone is a wrong command line (exit 64). `code`: no flag, `--socket` alone, or `--key-dir` alone; both together are a wrong command line. `--key-dir` together with a `--socket` that is the installed socket's path is a wrong command line. A release build refuses both flags (exit 64), as before | W6-10, P2D I.13 LK1. `--socket` says where the broker is and `--key-dir` where the key is; a debug broker with the Keychain key source needs the first without the second. A key in a file must not reach an installed broker |
+| B7 | Which key store | With `--key-dir`: the key file of 5.4. Without it, on macOS: the Keychain, service `ai.paracels.fabric.calendar.bridge`, and `ai.paracels.fabric.calendar.bridge.debug` in a debug build; the account is the agent's id; the value is the 32 bytes of the seed. Without it on another system there is no key store: a tool call answers `broker_not_running` with the reason on stderr, as in phase 1. The service is chosen by the build alone, by one function that a test reads | 5.4; ED14 (P2D I.13 LK9) changes nothing here |
+| B8 | The Keychain calls | Those of `crates/fabric-storage/src/keychain.rs`, through `security-framework` 3, which the lock file already holds: the default keychain, `find_generic_password` to read, `add_generic_password` to add. Only "there is no item" (-25300) leads to a new key. Adding an item that exists fails (-25299) and replaces nothing; the bridge then reads once more and uses the stored key. An item that is not 32 bytes is a fault and is never replaced. Every other status is a fault of one of three kinds: refused (the owner denied, -128 or -25293), cannot ask (-25308), or failed. Only the status number reaches stderr. The seed is copied into memory that is wiped; the framework's own copy cannot be wiped. Reading, adding and "read again" sit behind two small operations, so the lost race is tested without the Keychain | 5.4. The same calls as the store's key. No new crate |
+| B9 | The socket before the key | Serving opens a key store only after a connect showed that something of this user listened at the socket's path at that moment. At first use the bridge connects, closes that connection without a frame, opens the key store, and connects again for the handshake (14.2). A missing, wrong or stale socket therefore ends as `broker_not_running`, with no pairing code, no key file made and no Keychain item read or made. The connect says nothing about who listens (T4), and it can be old by the time a dialog is answered; the order keeps the bridge from touching a key when nothing is there, and adds no protection beyond that | W6-10, P2D I.13 LK4. A stale socket file passes the file checks of 4.2, so only a connect shows a listener. The broker's 5 s for a handshake run from accept (P2D C.9.7), and a Keychain dialog can stay open longer, so the key store is never opened while that clock runs |
+| B10 | The key in memory | Once read, the key stays in the bridge's memory for the life of the process, in one place on the heap that is wiped when it is dropped. A failed read keeps no key, and the next call tries again; a refusal by the owner is remembered for 60 s, and calls in that time are answered `KeyRefused` with no connect and no read | Otherwise every reconnect would repeat the two connects, and with the Keychain perhaps the dialog. Without the 60 s an agent that calls in a loop would raise one dialog after another. The cost: the seed is in memory for hours, not milliseconds (T8) |
+| B11 | The key store off the loop | The key store is opened on a thread of its own, one at a time; a thread that cannot be started is the fault `Key`. The loop goes on answering MCP requests meanwhile (A5). A call waits at most 20 s for the connection, and that time counts in the loop's next deadline; then the call is answered `KeyWait` and the wait for the key goes on. When the key comes and a call waits, the bridge connects; when none waits, it does not, and the next call connects with the key in memory | A Keychain dialog waits for the owner as long as he likes. 20 s for the key, 5 s for the handshake and 30 s for the answer stay under a client's 60 s for a tool call while the loop is not held up. A session is started only for a call |
+| B12 | `code` | Without `--key-dir`, `code` first connects to the socket, the one `--socket` names or the installed one, and closes that connection without a frame. When nothing listens it prints one line to stderr, no code, and exits 1. Then it opens the Keychain store and prints the code. With `--key-dir` it reads the key file as before and uses no socket | W6-10, point 6. `code` never reads or makes a Keychain item where nothing listens |
+| B13 | `DebugPaths` | `socket` and an optional `key_dir`. `config_text` keeps its signature and writes `--socket` alone when there is no key directory, for all three clients. The words of the Claude Code shell line carry their kind (a flag, the id, a path) and are no longer quoted by position | W6-10, point 4. P2D step P6 builds the broker's `debug_paths` on this type |
+| B14 | Tests and the Keychain | No test and no session opens the Keychain. One test does and is `#[ignore]` with its reason; the owner runs it, and it uses a service of its own that ends in `.test`. Three things keep the others away from it. The Keychain store can be made only from a value that a successful connect gives; that value cannot be copied and is used up by the read. Steps 1 to 5 of 14.2 are one type in the library, tested with a key store that records its calls. And a process test that starts a bridge without `--key-dir` is compiled only where there is no Keychain (not on macOS), so on a Mac no such test exists, and on Linux a wrong order shows as another reason on stderr | The owner's standing limit. A process test cannot look into the Keychain, so the order is shown inside the process (b10) |
+
+### 14.2 The connection, step by step
+
+One type in the library, the dialer, holds the socket's path (or why there is none), the key source (a key
+directory, the Keychain, or none), the key once it was read, whether a read is running, and until when a refusal
+is remembered. `Effect::Connect` asks it for the next step. It is given the way to start the read, so a test runs
+it without a thread.
+
+1. No socket path (no `HOME`): `broker_not_running`, with the reason on stderr.
+2. The key is in memory: go to step 5.
+3. A refusal is remembered: `KeyRefused`. A read is running: nothing more is done; step 4's answer will come.
+4. The first connect: the file checks of 4.2 and a connect by the relative name.
+   - It fails: `broker_not_running`, with no pairing code. No key store was opened.
+   - It succeeds: that connection is closed without a frame. With no key store on this system the answer is
+     `broker_not_running` (B7). Otherwise a thread opens the key store and reads the key, or makes it when there
+     is none (5.4). Its result comes back to the loop as an input.
+   - The read failed: the waiting calls get the bridge's fault for that kind of failure (14.3). No key is kept.
+   - The read gave the key: it is kept. If a call waits, go to step 5; if none waits, the link is down again.
+5. The handshake connect: the file checks and the connect again, `agent_hello`, `agent_prove`, all within 5 s
+   (4.4, B2). Its outcome is `Event::Connected`, as in phase 1, now with `practice`.
+
+A call that arrives while the link is connecting waits, with a time of its own: 20 s after it arrived it is
+answered `KeyWait` (B11) and removed. The link stays connecting, no second connect is asked for, and calls that
+arrive later wait in the same way. The 16 calls in flight of 2.5 count waiting calls too.
+
+What the broker sees: at the first use of each bridge process, and again after a failed read, one connection that
+ends before its first frame, then the connection with the handshake. That first connection takes one of the 8
+handshake places and one of the 32 connections for a moment (P2D C.9.2). When they are all taken the broker closes
+it and counts `too_many` with no agent; the bridge has still seen a listener and reads the key, and the handshake
+then ends as `broker_not_running`. Otherwise P2D C.9.4 ends it at end of input and counts nothing, and before a
+hello no failure names an agent (P2D C.6.5). On macOS 27 a listener still reads the peer's user id after the peer
+has closed, before or after accept (measured on 2026-12-06 with `LOCAL_PEERCRED`), so the broker's peer check does
+not count it either.
+
+### 14.3 The bridge's own faults (3.7)
+
+All are answered as `internal` with the bridge's own first block, and say that nothing was sent to Fabric
+Calendar.
+
+| Fault | When | First block |
+|---|---|---|
+| `Key` (phase 1) | the key file or the Keychain item could not be read, stored or understood, or the read could not be started | as phase 1 |
+| `KeyRefused` | the Keychain answered that the owner denied the request, and for 60 s after that | "The bridge had a fault: macOS did not let it read this agent's key, because the request was denied. Nothing was sent to Fabric Calendar. Wait a minute and call again; the Mac then asks the owner again." |
+| `KeyLocked` | the Keychain cannot ask the owner now (it is locked, or the bridge runs where no dialog can be shown) | "The bridge had a fault: the Mac's keychain is locked or cannot ask the owner now, so this agent's key could not be read. Nothing was sent to Fabric Calendar. After the owner unlocks the keychain, call again." |
+| `KeyWait` | a call waited 20 s and the key had not come (B11) | "The bridge is still waiting for macOS to let it read this agent's key. Nothing was sent to Fabric Calendar. The owner may see a dialog on the Mac; after he answers it, call again." |
+
+### 14.4 The Keychain item
+
+- One generic password in the default (login) keychain per agent id. Items of that keychain are not synchronized
+  by iCloud. They are in the Mac's backups and move with a migration to another Mac.
+- Only the default keychain is searched. If the owner makes another keychain the default, the bridge finds no
+  item there and makes a new key; the agent must then pair again (T15).
+- What is expected, and not checked in phase 2: for a new agent the Mac asks nothing, because the bridge finds no
+  item and adds its own. A dialog that asks to let the bridge read an item at the first use of a new agent means
+  that an item for that id was already there, made by another program or an earlier build; the owner should deny
+  it and look. After a debug bridge was built again the Mac may ask, because a debug build is signed anew at every
+  build. Which program may read the item is settled for the release at CD-W11 (Q3). P2D I.13 LK8 tells the owner
+  to allow one dialog at the first tool call; this section asks the lead to bring that sentence in line.
+- After a live run the owner deletes the items of the debug service (P2D I.13 LK8). Every agent of a debug bridge
+  must then pair again, because its next key is a new one.
+
+### 14.5 Tests (section 10)
+
+Unit tests added, in the source files:
+
+| Id | Unit | Shows |
+|---|---|---|
+| a01 (more) | `cli` | serving and `config` with `--socket` alone are accepted in a debug build; `--key-dir` alone is refused; `code` takes its three forms and refuses both flags together; `--key-dir` with the installed socket's path is refused; a release build refuses every form with a flag |
+| c03 | `config_text` | the text with `--socket` alone, for the three clients: it holds `--socket` and its path once, no `--key-dir`, and parses back to the same path (JSON, TOML and the shell line) |
+| h01 | the handshake | the two frames are the contract's and round-trip through `AgentRequest`; the signature over the values of the contract's fixture `handshake.json` equals the fixture's (k04 and k01's checks move here) |
+| h02 | the handshake | each answer of B2, for the hello and for the proof: the right variant and id; another id; another variant; each accepted error; an error of another kind; an error with no id; a schema version that differs; `practice` true and false; `practice: true` in a release build (the build is a parameter) |
+| k05 | the Keychain store | the mapping of a status to "no item", "exists", refused, cannot ask or failed; with a store of two operations that a test supplies: no item makes a key; an item is read; an add that finds an item reads once more and uses the stored key; an item of another length is a fault and nothing is added. It opens nothing |
+| k06 | the Keychain store | `#[ignore]`: makes or reads one item of the service `ai.paracels.fabric.calendar.bridge.test` under a fixed id, reads it again and gets the same key, and is refused when it adds again. Opens the macOS Keychain; the owner runs it. It leaves its item, as the store's own test does |
+| k07 | the Keychain store | the service's name for a release and for a debug build (the build is a parameter) |
+| b10 | the dialer | with a listener in a scratch directory and a key store that records its calls: no listener calls the store never and answers with no pairing code; a listener sees one connection end before a frame, then the store is called once, then the handshake comes on a second connection; a later connect calls the store not at all; a read that fails keeps no key and the next connect reads again; a refusal answers `KeyRefused` for 60 s with no connect; while a read runs a second connect starts none; a key that comes when no call waits starts no connection |
+| b11 | `Bridge` | a call that waits for the connection has its 20 s in `next_deadline`; at 20 s it is answered `KeyWait`; the link stays connecting and no second connect is asked for; a later outcome brings the link up; sixteen waiting calls are the bound and the seventeenth is refused |
+| b12 | `Bridge` | a cancelled sent call sends `agent_cancel` with that call's id; `{held: true}`, `{held: false}` and an error are logged and answer nobody; a cancel answer with an unknown id is dropped and the connection stays; one that comes after its cancel was forgotten is dropped and the connection stays; a cancelled waiting call sends nothing; the seventeenth waiting cancel is not sent; waiting cancels are forgotten when the connection ends, and their 30 s are in `next_deadline` |
+| b13 | `Bridge` | `practice`: the first block begins with the sentence while the connection is up, on the pending answer too, and not on the answers given when the connection ended |
+| r04 | `render` | the sentences of B4 (d) to (i), with and without a code; r01 holds the 26 states with the sentences of B4 (a), (b) and (g) |
+
+Process tests (the real binary, Unix, debug builds). The stand-in answers `agent_prove` with the contract's
+`practice` member, answers `agent_cancel` as its script says, and records a connection that ended before its first
+frame as one. Every test below passes `--key-dir` unless it says otherwise.
+
+| Id | Shows |
+|---|---|
+| p19 | not on macOS (B14): `--socket` alone at a path where nothing exists answers `broker_not_running` with no pairing code; stderr gives the socket's reason and not the key store's; no file is made anywhere in the scratch directory |
+| p20 | `--socket` with `--key-dir` at a path where nothing exists: `broker_not_running`, no pairing code and no key file (B9) |
+| p21 | the first tool call makes two connections: the stand-in sees one end before any frame, then the handshake on the second; a second call uses the same connection |
+| p22 | the stand-in answers `practice: true`: every result begins with the sentence; with `pending` too; with `practice: false` none does |
+| p23 | a cancelled call: the stand-in receives `agent_cancel` with that call's frame id, and the client gets no response for the call |
+| p24 | `code --key-dir` prints the code as before; `code` with both flags is exit 64; not on macOS: `code --socket` at a path where nothing exists is exit 1 with no code |
+| p25 | `config --socket` alone prints a text with `--socket` and no `--key-dir` for each client; `--key-dir` alone is exit 64 |
+
+Tests of phase 1 that change, because the first connection is now the one that ends before a frame and because a
+cancel now reaches the broker. Each names the connection it means; none filters the first one away.
+
+| Test | Change |
+|---|---|
+| p01, p08, p11, p16 | the handshake is on the second connection; the count of connections is one more |
+| p09, p14 | three connections where there were two; the wait for "the first connection closed" names the handshake connection |
+| p10 | both halves name the handshake connection |
+| p17 | the stand-in's script answers the `agent_cancel` that the cancelled call now sends |
+| a01 | the lines that refused `--socket` alone move to the accepted forms |
+| k01, k04 | `broker/handshake.rs` is gone: their checks are h01 and h02 |
+
+### 14.6 What phase 2 does not check
+
+- Every real client, as in phase 1 (10.4).
+- The real broker: it has no listener until P2D step P6. The handshake, the cancel and `practice` are shown
+  against the stand-in and against the contract's own types and fixtures only.
+- The Keychain. No session opened it. The store's code is compiled and its rules are tested with a stand-in for
+  its two operations; whether an item is made, read and refused to be replaced is the owner's test k06. The path
+  of `code` and of a tool call that ends in a Keychain item is run by nobody but the owner. Whether and when a
+  dialog appears, what a locked keychain does, and which program may read the item need a live run (Q3).
+- p19 and the last part of p24 on a Mac: they run in CI on Linux only (B14).
+- A release build of the bridge.
+
+### 14.7 Risks and threats added, and one closed
+
+| # | Risk | State |
+|---|---|---|
+| R14 | A call cancelled just after its result was released, or an answer lost on the way | Closed for version 1 by the owner on 2026-11-30 (plan 15.5, OD17): accepted, the agent reads again. The cancel of B5 removes the common case. It stays for a cancel that is not sent (16 wait, or no random value) |
+| R15 | A Keychain dialog that nobody answers leaves the key read waiting for as long as the bridge runs. Calls are answered `KeyWait` after 20 s each | Accepted: the sentence tells the agent what the owner must do |
+| R16 | Two debug builds of the bridge share the debug service, so the clean-up after a live run removes the keys of every debug agent | Stated for the owner in P2D I.13 LK8 |
+| R17 | With a dialog that stays open more than 20 s the agent's first answer is `KeyWait` and carries no pairing code; P2D I.13 LK8 has the owner compare the code with "the agent's first answer" | The code is in the first answer after the connection: told to the lead |
+| T4 (more) | Same-user software that listens at the socket's path can relay the handshake and change the answer. In a debug build it can so make the bridge say "Practice run" above results of a real broker | A release build refuses `practice: true` (B3). A debug build is for the owner's own runs |
+| T8 (more) | The seed is in the bridge's memory for the life of the process (B10). Same-user software that can read the memory of a debug build reads it without the Keychain | Accepted with B10; a release build's protection is CD-W11's |
+
+### 14.8 The critique of this section
+
+Two readers of another session's making read the first draft of this section against the code, the contract and
+P2D, one for security and concurrency and one for agreement with the contract and the broker's design. What they
+changed:
+
+- A call that waited for the key could wait for ever, because the loop's next deadline counted only sent calls.
+  B11 and b11 now state it.
+- A cancel answer that came late would have ended the connection. B5 now drops it like any answer for no call.
+- The race for a new Keychain item was reported as a fault: the status "exists" was among the failures. B8 names
+  it and reads again.
+- "No test opens the Keychain" was a habit, not a mechanism. B14 gives three mechanisms, and p19 runs only where
+  there is no Keychain.
+- `practice` came from a listener nobody authenticated: a release build now refuses it (B3).
+- The first draft had the owner expect a dialog at first use. For a new agent none is expected, and one would mean
+  a planted item (14.4).
+- B2 took any error at the handshake; it now names the errors of each step, and `internal` there has a sentence of
+  its own.
+- A denial would have raised a new dialog at every call: it is remembered for 60 s (B10).
+- A key that arrived when no call waited would have started a session: it starts none (B11).
+- Words: `needs_owner_resolution`, a list that waits for approval, a release that ends `undecided` (B4 g to i).
+- The first draft said the earlier sections were amended and had amended none; the tests of phase 1 that change
+  were not named. Both are done.
+
+Not taken: nothing was left out. Two points are the lead's and are told to him: the sentence of P2D I.13 LK8 on
+the dialog and on "the agent's first answer", and P2D C.10's list of what the broker inherits from the bridge's
+library, which now also has `security-framework` on macOS (already in the lock file).
+
+---------------------------------------------------------------------------------------------------------------------
+
 ## Appendix A. Evidence for the protocol revisions and the clients (2026-11-17)
 
 Read from the specification:
