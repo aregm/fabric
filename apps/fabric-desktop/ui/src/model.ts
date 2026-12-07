@@ -8,8 +8,8 @@ import type {
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
-  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, OPERATION, STATE_TEXT, STORE_PROBLEM, TERMINAL, agentName, approvalHolds, changeText,
-  durationWithin, lastingCoversText, proverProblemText,
+  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STATE_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
+  durationWithin, lastingCoversText, proverProblemText, requestTitle,
 } from "./text.ts";
 import type { Names } from "./text.ts";
 
@@ -104,7 +104,7 @@ export class Model {
   healthRun = -1; // the run whose snapshot last set `health`
   profiles: Profiles | null = null;
   preferences: Preferences | null = null;
-  agents = new Map<string, Agent>();
+  agents = new Map<string, Agent>(); // pending, approved and removed ones: a removed agent's record stays
   accounts = new Map<string, Account>();
   recipientSets = new Map<string, RecipientSet>();
   readonly grants = new Map<string, Grant>(); // live ones, and those that ended while this window was open
@@ -351,9 +351,11 @@ export class Model {
     return { kind: "ready" };
   }
 
-  // Whether the request's agent has a live session to tie a "session" permission to.
+  // Whether the request's agent has a live session to tie a "session" permission to. Only an
+  // approved agent has one; a pending or removed agent's record says so too, but is not trusted for it.
   sessionAvailable(e: Entry): boolean {
-    return (this.agents.get(e.request.agent_id)?.session ?? null) !== null;
+    const a = this.agents.get(e.request.agent_id);
+    return a !== undefined && a.enrollment === "approved" && a.session !== null;
   }
 
   // The duration a decision sends: the owner's choice, but "session" falls back to "one_request"
@@ -647,7 +649,7 @@ export class Model {
       if (this.needsRead(e)) return this.readDetails(e); // a newer revision arrived meanwhile
       if (this.needsReason(e)) this.readReason(e); // it became undecided meanwhile
       if (d.card === null || d.request.status.state !== "pending_approval") return;
-      const what = `${OPERATION[d.request.tool]}, from ${agentName(this.names, d.request.agent_id)}`;
+      const what = requestTitle(this.names, d.request);
       if (before === null || before.card === null) this.deps.announce(`A request needs your decision: ${what}.`);
       else if (e.changed) this.deps.announce(`A request changed and needs your decision again: ${what}.`);
       else if (this.cardStatus(e).kind === "ready") this.deps.announce(`You can decide again: ${what}.`);

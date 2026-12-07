@@ -8,8 +8,11 @@ import {
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Action, Grant, ProofReport, RecipientSet, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
+import * as agentWords from "../ui/src/agents.ts";
+import { approvalAllows, destinationNotice } from "../ui/src/agents.ts";
 import {
-  ACCESS_TEXT, ACCOUNT_TEXT, AGENT_CHANNEL_PROBLEM, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
+  ACCESS_TEXT, ACCOUNT_TEXT, AGENTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, NO_APPROVED_AGENT,
+  SESSION_NOTE, UNKNOWN_METHOD, grantTitle, requestStateLine, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
   DURATIONS, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, GRANT_END_TEXT, LIST_PROBLEM_TEXT, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
   PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
@@ -66,6 +69,18 @@ test("every grant end reason, proof outcome and purpose, rule verdict and attemp
   }
   assert.deepEqual([PROOF_OUTCOME.permit, PROOF_OUTCOME.need_approval, PROOF_OUTCOME.block, PROOF_OUTCOME.undecided],
     ["Allowed", "Needs your approval", "Blocked", "Not decided"]);
+});
+
+test("a permission's heading: the operations, then how long it lasts; a session's end in its new words", () => {
+  const rich: Snapshot = message("accept-owner-response-get-snapshot-rich.json").result;
+  assert.deepEqual(rich.grants.map((g) => grantTitle(g)), [
+    "Create an event, for one request",
+    "Read the details of events; Read the result of an earlier request, until this agent's current session ends",
+    "Change who is invited to an event; Change an event, until you take it back",
+  ]);
+  assert.equal(GRANT_END_TEXT.session_disconnected, "The agent's session ended: the agent disconnected, or another copy of its program connected in its place.");
+  assert.deepEqual(AGENTS_LINK_LINE.join(""), "Each agent, its Pause control and the permissions you gave it are under Agents.");
+  assert.equal(requestStateLine(request("dispatching", 3)), "Create an event: Being sent to the calendar.");
 });
 
 test("each grant term in words", () => {
@@ -211,7 +226,21 @@ test("no text that a practice run can show names Google", () => {
     ].flatMap((words) => Object.values(words)),
     PROVER_PROBLEM_UNKNOWN, UNDECIDED_REASON_UNKNOWN, DURATION_ONLY, DURATION_NOTE,
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
+    SESSION_NOTE, UNKNOWN_METHOD, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL,
   ];
+  // The Agents screen: every constant, and every sentence made from an agent of each program and destination.
+  for (const value of Object.values(agentWords)) {
+    if (typeof value === "string") texts.push(value);
+    else if (typeof value === "object" && value !== null) texts.push(...Object.values(value as Record<string, unknown>).filter((v): v is string => typeof v === "string"));
+  }
+  const rich: Snapshot = message("accept-owner-response-get-snapshot-rich.json").result;
+  for (const a of rich.agents) {
+    const name = agentWords.clientName(a);
+    texts.push(...approvalAllows(a), destinationNotice(a), agentWords.showTextLabel(name), agentWords.hideTextLabel(name),
+      agentWords.textLabel(name), agentWords.pasteLine(name), agentWords.addedText(a.registered_name), agentWords.approvedText(a.registered_name),
+      agentWords.removeQuestion(a.registered_name), agentWords.bridgeCommand(a.agent_id), agentWords.removedHeading(2, 1));
+  }
+  for (const g of rich.grants) texts.push(grantTitle(g));
   const create = details(request("pending_approval", 4));
   const cards = [create, ...(["all", "external_only", "none"] as const).flatMap((u) => [waiting(moveTime(u)), waiting(remove(u))])];
   for (const d of cards) {

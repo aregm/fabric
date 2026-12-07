@@ -1,15 +1,16 @@
-// The Review screen (plan S03, S05): requests, the permissions the owner gave, and the agents. Every
+// The Review screen (plan S03, S05): requests, and pausing or resuming all agents. Each agent and the
+// permissions given to it are on the Agents screen (agents-view.ts). Every
 // node is made once and updated in place, so focus and a screen reader's place survive updates; a
 // request's article never moves. Broker and agent text goes in with textContent only. What is
 // disabled and which words are shown is decided in review.ts and model.ts; this file only shows it.
-import type { Agent, DurationKind, Grant } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { DurationKind } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { button, byId, keyed, make, renderFacts, setDisabled, setText, show, textLine, uid } from "./dom.ts";
 import type { Entry, Model } from "./model.ts";
 import { ReviewModel, requestTitle } from "./review.ts";
 import type { DetailsParts } from "./review.ts";
 import {
-  DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, REVOKE_NOTE, SESSION_UNAVAILABLE, STATE_TEXT,
-  cardFacts, grantTitle,
+  AGENTS_LINK_LINE, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, SESSION_NOTE, SESSION_UNAVAILABLE, STATE_TEXT,
+  cardFacts,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -112,6 +113,7 @@ interface RequestDom {
   readonly radioName: string;
   readonly only: HTMLParagraphElement; // the single line of a card that offers one duration
   readonly sessionReason: HTMLParagraphElement;
+  readonly sessionNote: HTMLParagraphElement;
   readonly covers: HTMLParagraphElement; // what a lasting choice covers
   readonly why: FactsDom;
   readonly whyProof: ProofDom;
@@ -125,21 +127,10 @@ interface RequestDom {
   readonly details: DetailsDom;
 }
 
-interface ItemDom {
-  readonly heading: HTMLHeadingElement;
-  readonly state: HTMLParagraphElement;
-  readonly facts: FactsDom;
-  readonly actions: HTMLDivElement;
-  readonly button: { readonly node: HTMLButtonElement; readonly visible: HTMLSpanElement; readonly hidden: HTMLSpanElement };
-  readonly reason: HTMLParagraphElement;
-  readonly note: HTMLParagraphElement;
-}
-
 export class ReviewView {
   private readonly cards = new Map<string, RequestDom>();
   private readonly proofNodes = new WeakMap<HTMLElement, ProofDom>();
   private readonly attemptNodes = new WeakMap<HTMLElement, { readonly facts: FactsDom; readonly title: HTMLHeadingElement; readonly proof: ProofDom }>();
-  private readonly itemNodes = new WeakMap<HTMLElement, ItemDom>();
   private count = 0;
   private readonly model: Model;
   private readonly review: ReviewModel;
@@ -147,12 +138,7 @@ export class ReviewView {
   private readonly counts: HTMLParagraphElement;
   private readonly empty: HTMLParagraphElement;
   private readonly list: HTMLDivElement;
-  private readonly grantsHeading: HTMLHeadingElement;
-  private readonly grantsEmpty: HTMLParagraphElement;
-  private readonly grantList: HTMLDivElement;
   private readonly agentsHeading: HTMLHeadingElement;
-  private readonly agentsEmpty: HTMLParagraphElement;
-  private readonly agentList: HTMLDivElement;
   private readonly pauseAll: HTMLButtonElement;
   private readonly resumeAll: HTMLButtonElement;
   private readonly allReason: HTMLParagraphElement;
@@ -170,12 +156,6 @@ export class ReviewView {
     this.list = make("div", "list");
     requests.part.append(this.counts, make("p", "note", ENDED_REQUESTS_NOTE), this.empty, this.list);
 
-    const grants = part(section, "Permissions you gave");
-    this.grantsHeading = grants.heading;
-    this.grantsEmpty = make("p", "", "No permission is in force.");
-    this.grantList = make("div", "list");
-    grants.part.append(make("p", "note", REVOKE_NOTE), this.grantsEmpty, this.grantList);
-
     const agents = part(section, "Agents");
     this.agentsHeading = agents.heading;
     this.allReason = make("p", "note");
@@ -186,9 +166,12 @@ export class ReviewView {
     const all = make("div", "actions");
     for (const b of [this.pauseAll, this.resumeAll]) b.setAttribute("aria-describedby", this.allReason.id);
     all.append(this.pauseAll, this.resumeAll, this.allReason);
-    this.agentsEmpty = make("p", "", "No agent is registered. Connecting an agent is not in this build.");
-    this.agentList = make("div", "list");
-    agents.part.append(make("p", "note", PAUSE_NOTE), all, this.allNote, this.agentsEmpty, this.agentList);
+    const [before, linkText, after] = AGENTS_LINK_LINE;
+    const link = make("a", "", linkText);
+    link.href = "#agents";
+    const line = make("p", "", before);
+    line.append(link, after);
+    agents.part.append(line, make("p", "note", PAUSE_NOTE), all, this.allNote);
   }
 
   render(): void {
@@ -202,14 +185,14 @@ export class ReviewView {
     }
     setText(this.counts, this.review.countsText());
     show(this.empty, this.model.requests.size === 0, this.heading);
-    this.renderGrants();
-    this.renderAgents();
+    this.renderAllAgents();
   }
 
-  // Moves focus to the heading of the first request that waits for a decision.
-  focusFirstWaiting(): boolean {
+  // Moves focus to the heading of the first request in this state (waiting for a decision, or for
+  // the owner to check the calendar).
+  focusFirst(state: "pending_approval" | "needs_owner_resolution"): boolean {
     for (const e of this.model.requests.values()) {
-      if (e.request.status.state !== "pending_approval") continue;
+      if (!e.available || e.request.status.state !== state) continue;
       const dom = this.cards.get(e.request.request_id);
       if (dom === undefined) continue;
       dom.heading.focus();
@@ -305,6 +288,7 @@ export class ReviewView {
       if (session.disabled !== disabled) session.disabled = disabled;
     }
     textLine(dom.sessionReason, offered.includes("session") && !sessionOk ? SESSION_UNAVAILABLE : null, dom.heading);
+    show(dom.sessionNote, offered.includes("session") && !single, dom.heading);
     textLine(dom.covers, open ? m.lastingCovers(e) : null, dom.heading);
     show(dom.changed, status.kind === "changed", dom.heading);
     if (status.kind === "changed") setText(dom.changedText, status.text);
@@ -413,10 +397,13 @@ export class ReviewView {
     const only = make("p");
     const sessionReason = make("p", "note");
     sessionReason.id = uid("session-reason");
+    const sessionNote = make("p", "note", SESSION_NOTE);
+    sessionNote.id = uid("session-note");
+    sessionNote.hidden = true;
     // Part of the choice, not small print.
     const covers = make("p");
     covers.id = `request-${n}-covers`;
-    fieldset.append(durations, only, sessionReason, covers, make("p", "note", DURATION_NOTE));
+    fieldset.append(durations, only, sessionReason, sessionNote, covers, make("p", "note", DURATION_NOTE));
     const why = facts();
     const whyProof = this.createProof(`${id}:why`);
     const changed = make("div", "changed");
@@ -445,7 +432,7 @@ export class ReviewView {
     this.list.append(article);
     const dom: RequestDom = {
       article, heading, state, ruling, rulingProof, reason, help, delay, note, card, facts: cardFactsDom, fieldset, durations,
-      radios: new Map(), radioName: `request-${n}-duration`, only, sessionReason, covers, why, whyProof, changed, changedText, controls,
+      radios: new Map(), radioName: `request-${n}-duration`, only, sessionReason, sessionNote, covers, why, whyProof, changed, changedText, controls,
       deny, allow, status, outcome, details,
     };
     this.cards.set(id, dom);
@@ -463,90 +450,19 @@ export class ReviewView {
     radio.name = dom.radioName;
     radio.value = kind;
     radio.addEventListener("change", () => this.model.chooseDuration(id, kind));
-    if (kind === "session") radio.setAttribute("aria-describedby", dom.sessionReason.id);
+    if (kind === "session") radio.setAttribute("aria-describedby", `${dom.sessionReason.id} ${dom.sessionNote.id}`);
     label.append(radio, ` ${DURATION_TEXT[kind]}`);
     dom.radios.set(kind, radio);
     return label;
   }
 
-  // ---- Permissions and agents ----
+  // ---- All agents ----
 
-  private createItem(onPress: (node: HTMLElement) => void, text: string): HTMLElement {
-    const node = make("article", "item");
-    const heading = make("h4");
-    heading.id = uid("item");
-    heading.tabIndex = -1;
-    node.setAttribute("aria-labelledby", heading.id);
-    const state = make("p", "state");
-    const f = facts();
-    const reason = make("p", "note");
-    reason.id = uid("item-reason");
-    const b = namedButton(text, () => onPress(node));
-    b.node.setAttribute("aria-describedby", reason.id);
-    const actions = make("div", "actions");
-    actions.append(b.node, reason);
-    const note = make("p", "problem");
-    node.append(heading, state, f.list, actions, note);
-    this.itemNodes.set(node, { heading, state, facts: f, actions, button: b, reason, note });
-    return node;
-  }
-
-  private renderGrants(): void {
-    const grants = this.review.grants();
-    const focused = [...this.grantList.children].find((c) => c.contains(document.activeElement)) as HTMLElement | undefined;
-    keyed(this.grantList, grants, (g) => g.grant_id, () => this.createItem((node) => {
-      const grantId = node.dataset["grant"];
-      if (grantId !== undefined) this.review.revoke(grantId);
-    }, "Take back the permission"), (node, g) => this.updateGrant(node, g), this.grantsHeading);
-    // A grant that ended moves below the live ones; focus stays in it or goes to its heading.
-    if (focused !== undefined && focused.isConnected && !focused.contains(document.activeElement)) {
-      this.itemNodes.get(focused)?.heading.focus();
-    }
-    show(this.grantsEmpty, !grants.some((g) => g.ended === null), this.grantsHeading);
-  }
-
-  private updateGrant(node: HTMLElement, g: Grant): void {
-    const dom = this.itemNodes.get(node);
-    if (dom === undefined) return;
-    node.dataset["grant"] = g.grant_id;
-    const title = grantTitle(g, this.model.names);
-    setText(dom.heading, title);
-    setText(dom.state, g.ended === null ? "In force." : "Ended while this window was open.");
-    setFacts(dom.facts, this.review.grantFacts(g));
-    show(dom.actions, g.ended === null, dom.heading);
-    setText(dom.button.hidden, ` of ${title}`);
-    const blocked = this.review.revokeBlocked(g.grant_id);
-    setDisabled(dom.button.node, blocked !== null);
-    setText(dom.reason, blocked ?? "");
-    textLine(dom.note, this.review.revokeState(g.grant_id)?.note ?? null, dom.heading);
-  }
-
-  private renderAgents(): void {
-    const agents = [...this.model.agents.values()];
-    keyed(this.agentList, agents, (a) => a.agent_id, () => this.createItem((node) => {
-      const agent = this.model.agents.get(node.dataset["agent"] ?? "");
-      if (agent !== undefined) this.review.pause(agent.agent_id, !agent.paused);
-    }, "Pause"), (node, a) => this.updateAgent(node, a), this.agentsHeading);
-    show(this.agentsEmpty, agents.length === 0, this.agentsHeading);
-    const blocked = this.review.pauseBlocked(null);
+  private renderAllAgents(): void {
+    const blocked = this.review.pauseAllBlocked();
     setDisabled(this.pauseAll, blocked !== null);
     setDisabled(this.resumeAll, blocked !== null);
     setText(this.allReason, blocked ?? "");
-    textLine(this.allNote, this.review.agentState(null)?.note ?? null, this.agentsHeading);
-  }
-
-  private updateAgent(node: HTMLElement, a: Agent): void {
-    const dom = this.itemNodes.get(node);
-    if (dom === undefined) return;
-    node.dataset["agent"] = a.agent_id;
-    setText(dom.heading, a.registered_name);
-    setText(dom.state, a.paused ? "Paused." : a.session === null ? "Not connected." : "Connected.");
-    setFacts(dom.facts, this.review.agentFacts(a));
-    setText(dom.button.visible, a.paused ? "Resume" : "Pause");
-    setText(dom.button.hidden, ` ${a.registered_name}`);
-    const blocked = this.review.pauseBlocked(a.agent_id);
-    setDisabled(dom.button.node, blocked !== null);
-    setText(dom.reason, blocked ?? "");
-    textLine(dom.note, this.review.agentState(a.agent_id)?.note ?? null, dom.heading);
+    textLine(this.allNote, this.review.pauseAllState()?.note ?? null, this.agentsHeading);
   }
 }

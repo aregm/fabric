@@ -599,6 +599,24 @@ test("without a live session of the agent, the session duration is not taken and
   assert.equal(model.duration(e), "session", "with a live session again, the choice holds");
 });
 
+test("only an approved agent's session counts; a removed agent's card names it as removed", () => {
+  const { host, model, announced } = live();
+  const pending = request("pending_approval", 4);
+  host.notice(1, { kind: "request", request: pending });
+  host.reply("get_request_details", details(pending, "until_revoked"));
+  const e = entry(model);
+  assert.equal(model.sessionAvailable(e), true);
+  // A record that says removed is not trusted for its session.
+  host.notice(2, { kind: "agent", agent: { ...AGENT, revision: 2, enrollment: "removed", removed_at: RECEIVED_AT } });
+  assert.equal(model.sessionAvailable(e), false);
+  host.notice(3, { kind: "agent", agent: { ...AGENT, revision: 3, enrollment: "pending", approved_at: null } });
+  assert.equal(model.sessionAvailable(e), false);
+  host.notice(4, { kind: "agent", agent: { ...AGENT, revision: 4, enrollment: "removed", removed_at: RECEIVED_AT, session: null } });
+  host.notice(5, { kind: "request", request: request("pending_approval", 5, DIGEST_B) });
+  host.reply("get_request_details", details(request("pending_approval", 5, DIGEST_B)));
+  assert.equal(announced.at(-1), "A request changed and needs your decision again: Create an event, from Synthetic agent (spike) (removed).");
+});
+
 test("a card says so when the broker's state could not be read, and is ready again after a new sync", () => {
   const { host, model } = pendingCard();
   model.refresh();

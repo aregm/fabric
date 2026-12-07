@@ -1,10 +1,11 @@
 // The Review screen's model (review.ts) against the fake host: requests and their details, proofs,
-// taking a permission back, pausing and resuming agents. No browser, no DOM.
+// pausing and resuming all agents. Each agent and its permissions are tested in agents.test.ts. No
+// browser, no DOM.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { OwnerError, Request, RequestDetails, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import { ReviewModel } from "../ui/src/review.ts";
-import { NO_PROOF, UNDECIDED_REASON } from "../ui/src/text.ts";
+import { ReviewModel, requestTitle } from "../ui/src/review.ts";
+import { NO_APPROVED_AGENT, NO_PROOF, UNDECIDED_REASON, cardFacts } from "../ui/src/text.ts";
 import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
@@ -12,7 +13,6 @@ const result = (name: string): any => fixture(name).result;
 const BLOCKED: Request = fixture("accept-owner-notice-request-blocked.json").change.request;
 const APPLIED: RequestDetails = result("accept-owner-response-get-request-details-applied-create.json");
 const FAILED: RequestDetails = result("accept-owner-response-get-request-details-terminal-failure.json");
-const CONFLICT: OwnerError = fixture("accept-owner-response-error-conflict.json").error; // current_revision 8
 const NOT_FOUND: OwnerError = fixture("accept-owner-response-error-not-found.json").error;
 // request-30 of agent-claude-desktop, revision 3, undecided, redacted; one per recorded reason.
 const UNDECIDED = (reason: string): RequestDetails => result(`accept-owner-response-get-request-details-undecided-${reason}.json`);
@@ -275,128 +275,56 @@ test("the counts of the requests", () => {
   assert.equal(review.countsText(), "1 waits for your decision, 1 in progress, 2 ended while this window was open.");
 });
 
-test("revoke: the frame, in flight once, success announced and the grant kept as ended", () => {
-  const { host, model, review, announced, notice } = live();
-  assert.equal(review.revokeBlocked("grant-6"), null);
-  assert.equal(review.revoke("grant-6"), true);
-  assert.deepEqual(host.last("revoke_grant").params, { grant_id: "grant-6", expected_revision: 2 });
-  assert.equal(review.revokeBlocked("grant-6"), "Taking it back…");
-  assert.equal(review.revoke("grant-6"), false, "not sent twice");
-  assert.equal(count(host, "revoke_grant"), 1);
-  const revoked = result("accept-owner-response-revoke-grant.json");
-  notice({ kind: "grant", grant: revoked.grant });
-  host.reply("revoke_grant", revoked);
-  assert.deepEqual(announced, ["You took back the permission of Claude Desktop."]);
-  assert.equal(review.revokeState("grant-6")?.inFlight, false);
-  assert.deepEqual(review.grants().map((g) => g.grant_id), ["grant-4", "grant-5", "grant-6"], "the ended one stays, after the live ones");
-  assert.equal(model.grants.get("grant-6")?.ended?.reason, "revoked_by_owner");
-  assert.equal(review.revoke("grant-6"), false, "an ended grant has no button");
-  const facts = review.grantFacts(revoked.grant);
-  assert.deepEqual(facts.map((f) => f.term).filter((t) => /^(What it|How long)/.test(t)), ["What it allowed", "How long it was given for"]);
-  assert.deepEqual(facts.find((f) => f.term === "Given for request")?.values, ["request-9"], "a request the page does not hold: its id");
-  const live6 = review.grantFacts({ ...revoked.grant, ended: null, origin: { ...revoked.grant.origin, request_id: "request-17" } });
-  assert.deepEqual(live6.map((f) => f.term).filter((t) => /^(What it|How long)/.test(t)), ["What it may do", "How long it lasts"]);
-  assert.deepEqual(live6.find((f) => f.term === "Given for request")?.values,
-    ["Change who is invited to an event, from Claude Desktop (request request-17)"]);
-  assert.match(facts.find((f) => f.term === "Ended")?.values[0] ?? "", /You took it back\.$/);
-  assert.deepEqual(facts.find((f) => f.term === "Given under")?.values, ["The profile Assistant hours, version 2"]);
-  assert.deepEqual(facts.find((f) => f.term === "How long it was given for")?.values, ["Until you take it back. It has no end date."]);
-  assert.deepEqual(facts.find((f) => f.term === "Groups")?.values, ["Team", "Family (Google contacts)"]);
-  assert.equal(facts[0]?.untrusted, true);
-});
-
-test("revoke: a conflict changed nothing and the page reads the current state", () => {
-  const { host, review, announced } = live();
-  review.revoke("grant-5");
-  host.fail("revoke_grant", CONFLICT);
-  assert.equal(review.revokeState("grant-5")?.note, "This permission changed just now, so nothing was taken back. Look at it again, then try again.");
-  assert.equal(announced.at(-1), review.revokeState("grant-5")?.note);
-  assert.equal(host.methods().at(-1), "get_snapshot");
-});
-
-test("revoke: no answer says it is not known, and the retry is the same command", async () => {
-  const { host, review } = live();
-  host.refusal = { kind: "io", detail: "broken pipe" };
-  review.revoke("grant-4");
-  const first = host.last("revoke_grant").id;
-  await flush();
-  assert.match(review.revokeState("grant-4")?.note ?? "", /^It is not known whether the permission was taken back\. Taking it back again is safe\./);
-  host.refusal = null;
-  review.revoke("grant-4");
-  assert.equal(host.last("revoke_grant").id, first);
-  host.error("revoke_grant", "internal");
-  assert.equal(review.revokeState("grant-4")?.note, "The broker did not take the permission back: Refused by the test.");
-});
-
-test("revoke and pause are not sent while the broker is not ready", () => {
+test("pause all is not sent while the broker is not ready", () => {
   const { host, model, review } = live();
   host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
   const sent = host.raw.length;
-  assert.equal(review.revokeBlocked("grant-6"), model.notReadyText);
-  assert.equal(review.pauseBlocked("agent-claude-code"), "Not available while the broker is not running.");
-  assert.equal(review.revoke("grant-6"), false);
-  assert.equal(review.pause("agent-claude-code", true), false);
+  assert.equal(review.pauseAllBlocked(), model.notReadyText);
+  assert.equal(review.pauseAllBlocked(), "Not available while the broker is not running.");
   assert.equal(review.pauseAll(true), false);
   assert.equal(host.raw.length, sent);
 });
 
-test("pause and resume one agent, pause and resume all: the frames and the announcements", () => {
-  const { host, review, announced, notice } = live();
-  const one = result("accept-owner-response-pause-agent-one.json");
-  assert.equal(review.pause("agent-claude-code", true), true);
-  assert.deepEqual(host.last("pause_agent").params, { target: { kind: "agent", agent_id: "agent-claude-code", expected_revision: 5 }, paused: true });
-  assert.equal(review.pauseBlocked("agent-claude-code"), "Sending…");
-  assert.equal(review.pause("agent-claude-code", true), false);
-  notice({ kind: "agent", agent: one.agents[0] });
-  host.reply("pause_agent", one);
-  assert.equal(announced.at(-1), "Claude Code is paused.");
-  review.pause("agent-claude-code", false);
-  assert.deepEqual(host.last("pause_agent").params, { target: { kind: "agent", agent_id: "agent-claude-code", expected_revision: 6 }, paused: false });
-  host.reply("pause_agent", { commit_sequence: 1, agents: [{ ...one.agents[0], revision: 7, paused: false }] });
-  assert.equal(announced.at(-1), "Claude Code can work again.");
+test("pause and resume all: the frames and the announcements", () => {
+  const { host, review, announced } = live();
   review.pauseAll(true);
   assert.deepEqual(host.last("pause_agent").params, { target: { kind: "all_agents" }, paused: true });
-  assert.equal(review.pauseBlocked(null), "Sending…");
+  assert.equal(review.pauseAllBlocked(), "Sending…");
+  assert.equal(review.pauseAll(true), false, "not sent twice");
   host.reply("pause_agent", result("accept-owner-response-pause-all-agents.json"));
   assert.equal(announced.at(-1), "All agents are paused.");
   review.pauseAll(false);
   assert.deepEqual(host.last("pause_agent").params, { target: { kind: "all_agents" }, paused: false });
   host.reply("pause_agent", result("accept-owner-response-pause-all-agents.json"));
   assert.equal(announced.at(-1), "All agents can work again.");
+  review.pauseAll(true);
+  host.error("pause_agent", "internal");
+  assert.equal(review.pauseAllState()?.note, "The broker did not pause the agents: Refused by the test.");
 });
 
-test("pause: a conflict changed nothing; the page refreshes only when it does not hold the newer record", () => {
-  const { host, review, notice, model } = live();
-  review.pause("agent-claude-code", true);
-  host.fail("pause_agent", CONFLICT);
-  assert.equal(review.agentState("agent-claude-code")?.note, "This agent's record changed just now, so nothing was paused. Try again.");
-  assert.equal(host.methods().at(-1), "get_snapshot");
-  host.reply("get_snapshot", RICH);
-  host.reply("subscribe", { cursor: RICH.cursor });
-  assert.equal(model.ready, true);
-  // The newer record arrived as a notice before the answer: no refresh.
-  review.pause("agent-ollama", false);
-  const agent = RICH.agents.find((a) => a.agent_id === "agent-ollama");
-  assert.ok(agent !== undefined);
-  notice({ kind: "agent", agent: { ...agent, revision: 8, paused: true } });
-  const sent = host.raw.length;
-  host.fail("pause_agent", CONFLICT);
-  assert.equal(host.raw.length, sent);
-  assert.equal(review.agentState("agent-ollama")?.note, "This agent's record changed just now, so nothing was resumed. Try again.");
+test("pause all needs an approved agent: pending and removed ones do not count", () => {
+  const { model, review, notice } = live();
+  for (const a of RICH.agents) {
+    if (a.enrollment === "approved") notice({ kind: "agent", agent: { ...a, revision: a.revision + 1, enrollment: "removed", removed_at: "2026-11-20T16:10:00.000Z", session: null } });
+  }
+  assert.deepEqual([...model.agents.values()].map((a) => a.enrollment).sort(), ["pending", "removed", "removed", "removed", "removed", "removed"]);
+  assert.equal(review.pauseAllBlocked(), NO_APPROVED_AGENT);
+  assert.equal(review.pauseAll(true), false);
 });
 
-test("an agent's facts in words", () => {
-  const { model, review } = live();
-  const facts = (id: string) => {
-    const a = model.agents.get(id);
-    assert.ok(a !== undefined);
-    return Object.fromEntries(review.agentFacts(a).map((f) => [f.term, f.values[0]]));
-  };
-  assert.deepEqual(facts("agent-codex-desktop"), {
-    "Where its data goes": "Leaves this computer: OpenAI", Connected: "Not connected", "Last call": "None since the broker started",
-    Paused: "Yes: it can do nothing until you resume it",
-  });
-  assert.match(facts("agent-claude-code").Connected ?? "", /^Since Friday, November 20, 2026/);
+test("a removed agent's name is followed by (removed) where a request names its agent", () => {
+  const { host, model, notice } = live();
+  const removed = RICH.agents.find((a) => a.enrollment === "removed");
+  assert.ok(removed !== undefined);
+  notice({ kind: "request", request: { ...BLOCKED, agent_id: removed.agent_id } });
+  const e = entry(model, "request-22");
+  assert.equal(requestTitle(model, e), "Change an event, from Codex Desktop (old key) (removed)");
+  assert.equal(model.activity.at(-1)?.text, "Change an event, from Codex Desktop (old key) (removed): Blocked by a rule (rule recurring_mutation_unsupported)");
+  assert.equal(requestTitle(model, entry(model, "request-17")), "Change who is invited to an event, from Claude Desktop");
+  const pending = request("pending_approval", 4);
+  notice({ kind: "request", request: { ...pending, agent_id: removed.agent_id } });
+  host.reply("get_request_details", details({ ...pending, agent_id: removed.agent_id }));
+  assert.deepEqual(cardFacts(entry(model).details!, model.names)[0], { term: "Who asks", values: ["Codex Desktop (old key) (removed)"] });
 });
 
 test("every command and query of the screen sends a valid owner request", async () => {
@@ -406,16 +334,14 @@ test("every command and query of the screen sends a valid owner request", async 
   review.toggleDetails("request-22");
   model.chooseDuration("request-17", "until_revoked");
   model.decide("request-17", "approve");
-  review.revoke("grant-6");
-  review.pause("agent-claude-code", true);
   review.pauseAll(false);
   host.refusal = { kind: "io", detail: "broken pipe" };
-  review.revoke("grant-5");
+  review.pauseAll(true);
   await flush();
   host.refusal = null;
-  review.revoke("grant-5");
+  review.pauseAll(true);
   assert.deepEqual(new Set(host.methods()), new Set([
-    "hello", "get_snapshot", "subscribe", "get_request_details", "get_proof", "decide_request", "revoke_grant", "pause_agent",
+    "hello", "get_snapshot", "subscribe", "get_request_details", "get_proof", "decide_request", "pause_agent",
   ]));
   assertRequestsValid(host);
 });

@@ -3,7 +3,7 @@
 import type {
   Account, AccountState, Action, Agent, AgentChannelProblem, AgentChannelState, AgentClient, Approval, Attempt, Authorization,
   CalendarAccess, CalendarRef, Change, ConnectProblem, DurationKind, EventField, EventTime, EventView, Grant, GrantEndReason, GrantTerm,
-  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, RecipientSet, RequestDetails, RequestState,
+  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, RecipientSet, Request, RequestDetails, RequestState,
   ResponseStatus, Revocation, Scope, SendUpdates, SystemActionKind, ToolName, UndecidedReason, Window as TimeWindow,
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { HostState } from "./host.ts";
@@ -305,6 +305,22 @@ export function agentName(names: Names, agentId: string): string {
   return names.agents.get(agentId)?.registered_name ?? `An agent this app does not know (${agentId})`;
 }
 
+// The agent of a request. A removed agent's record stays, so its requests can still name it.
+export function requestAgentName(names: Names, agentId: string): string {
+  const name = agentName(names, agentId);
+  return names.agents.get(agentId)?.enrollment === "removed" ? `${name} (removed)` : name;
+}
+
+// One line for a request under its agent: "<operation>: <the state's words>.".
+export function requestStateLine(r: Request): string {
+  return `${OPERATION[r.tool]}: ${STATE_TEXT[r.status.state]}.`;
+}
+
+// A request in a heading or an announcement: "<operation>, from <agent>".
+export function requestTitle(names: Names, r: Request): string {
+  return `${OPERATION[r.tool]}, from ${requestAgentName(names, r.agent_id)}`;
+}
+
 export function accountName(names: Names, accountId: string): string {
   return names.accounts.get(accountId)?.email ?? accountId;
 }
@@ -427,7 +443,7 @@ export function destinationText(agent: Agent | undefined): string {
 // The facts of an approval card, in reading order up to "who is notified".
 export function cardFacts(details: RequestDetails, names: Names): Fact[] {
   return [
-    { term: "Who asks", values: [agentName(names, details.request.agent_id)] },
+    { term: "Who asks", values: [requestAgentName(names, details.request.agent_id)] },
     { term: "Where its data goes", values: [destinationText(names.agents.get(details.request.agent_id))] },
     ...askedFacts(details, names),
   ];
@@ -467,6 +483,13 @@ export const ENDED_REQUESTS_NOTE = "Requests that ended before this window opene
 export const REVOKE_NOTE = "Taking a permission back stops calls that have not been sent yet. It cannot undo what the calendar already accepted, and a call already on its way may still arrive.";
 export const PAUSE_NOTE = "A paused agent can do nothing. Resuming does not bring back a permission you took back or one that ended with an earlier session.";
 export const NO_PROOF = "The broker has no proof report under this id.";
+// Beside every session permission and the session choice of a card.
+export const SESSION_NOTE = "A session ends when the agent's program closes or quits, when 30 minutes pass without a call, when Fabric Calendar quits or restarts, when another copy of the program connects as this agent, or when the agent is removed. Until then the permission covers every chat in that program.";
+// What every command of schema version 3 shows while the broker answers it unknown_method.
+export const UNKNOWN_METHOD = "The broker of this build does not know this command yet, so nothing was done.";
+// The Review screen's line about the Agents screen: the text before the link, the link, the text after it.
+export const AGENTS_LINK_LINE = ["Each agent, its Pause control and the permissions you gave it are under ", "Agents", "."] as const;
+export const NO_APPROVED_AGENT = "No agent is approved.";
 
 export const GRANT_END_TEXT: Record<GrantEndReason, string> = {
   // The broker gives this reason whether or not the request was carried out (CD-W04 design, CCR-8).
@@ -475,7 +498,7 @@ export const GRANT_END_TEXT: Record<GrantEndReason, string> = {
   account_disconnected: "The Google account was disconnected.",
   authority_reduced: "Something it depended on changed, for example a group it names gained someone, so it no longer holds.",
   agent_removed: "The agent was removed.",
-  session_disconnected: "The agent's session ended because the agent disconnected.",
+  session_disconnected: "The agent's session ended: the agent disconnected, or another copy of its program connected in its place.",
   session_idle_timeout: "The agent's session ended after a long time without activity.",
   app_quit: "The agent's session ended because the app was quit.",
   broker_restart: "The agent's session ended because the broker restarted.",
@@ -583,24 +606,38 @@ export function attemptFacts(a: Attempt, zone: string): Fact[] {
   ];
 }
 
-// The heading of a permission: "<agent>: <operations>".
-export function grantTitle(g: Grant, names: Names): string {
-  return `${agentName(names, g.agent_id)}: ${g.tools.map((t) => OPERATION[t]).join("; ")}`;
+const TERM_HEADING: Record<GrantTerm["kind"], string> = {
+  one_request: "for one request",
+  session: "until this agent's current session ends",
+  until_revoked: "until you take it back",
+};
+
+// The heading of a permission under its agent: "<operations>, <how long it lasts>".
+export function grantTitle(g: Grant): string {
+  return `${g.tools.map((t) => OPERATION[t]).join("; ")}, ${TERM_HEADING[g.term.kind]}`;
 }
 
-// A permission: the agent's purpose (untrusted), the operations, the scope, how long it lasts, when
-// and under which profile it was given, the request it came from, and when and why it ended.
-// `origin` names the request it was given for.
-export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, RecipientSet>, profile: string, origin: string): Fact[] {
+export const ALL_SELECTED_CALENDARS = "Every calendar you have selected, also those you select later";
+export const GIVEN_AT_APPROVAL = "When you approved this agent";
+
+// A permission: the agent's purpose (untrusted; left out when empty), the operations, the scope, how
+// long it lasts, when and under which profile it was given, the request it came from, and when and
+// why it ended. `origin` names the request it was given for; null for the approval of the agent.
+export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, RecipientSet>, profile: string, origin: string | null): Fact[] {
   const over = g.ended !== null;
+  const given = formatInstant(g.created_at, names.zone);
+  // A scope that names no calendar covers the calendar list's every selected calendar.
+  const scope = scopeFacts(g.scope, names, groups)
+    .map((f) => (f.term === "Calendars" && f.values.length === 0 ? { ...f, values: [ALL_SELECTED_CALENDARS] } : f));
   const facts: Fact[] = [
-    { term: "Its purpose, in the agent's own words (not checked by Fabric)", values: [g.purpose], untrusted: true },
+    ...(g.purpose === "" ? [] : [{ term: "Its purpose, in the agent's own words (not checked by Fabric)", values: [g.purpose], untrusted: true }]),
     { term: over ? "What it allowed" : "What it may do", values: g.tools.map((t) => OPERATION[t]) },
-    ...scopeFacts(g.scope, names, groups),
+    ...scope,
     { term: over ? "How long it was given for" : "How long it lasts", values: [termText(g.term, agentName(names, g.agent_id))] },
-    { term: "Given", values: [formatInstant(g.created_at, names.zone)] },
+    // The approval's permission names no request: when it was given and how, under one term.
+    { term: "Given", values: origin === null ? [given, GIVEN_AT_APPROVAL] : [given] },
     { term: "Given under", values: [`${profile}, version ${g.policy.version}`] },
-    { term: "Given for request", values: [origin] },
+    ...(origin === null ? [] : [{ term: "Given for request", values: [origin] }]),
   ];
   if (g.ended !== null) facts.push({ term: "Ended", values: [`${formatInstant(g.ended.at, names.zone)}. ${GRANT_END_TEXT[g.ended.reason]}`] });
   return facts;
@@ -629,7 +666,7 @@ export function changeText(change: Change, names: Names): string {
     case "request": {
       const r = change.request;
       const rule = r.status.state === "blocked" ? ` (rule ${r.status.denial.rule})` : "";
-      return `${OPERATION[r.tool]}, from ${agentName(names, r.agent_id)}: ${STATE_TEXT[r.status.state]}${rule}`;
+      return `${requestTitle(names, r)}: ${STATE_TEXT[r.status.state]}${rule}`;
     }
     case "grant": return change.grant.ended === null
       ? `Permission given to ${agentName(names, change.grant.agent_id)}`
