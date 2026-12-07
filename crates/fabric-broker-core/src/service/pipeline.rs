@@ -16,9 +16,11 @@ use fabric_storage::{
     ProverKind, ReadTx, Reproofs, RequestRecord, StoreFault, UndecidedCause, VoidReason, WriteTx,
 };
 
-use crate::broker::{Attachments, Job, MAX_REPROOFS, PROVIDER_CALL_MS, RetryPolicy};
+use crate::broker::{
+    Attachments, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROVIDER_CALL_MS, RetryPolicy,
+};
 use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause};
-use crate::service::core::{Core, InFlight};
+use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
@@ -121,6 +123,43 @@ pub(crate) fn reproof(reproofs: Reproofs, purpose: ProofPurpose) -> Option<Repro
     }
     *count += 1;
     Some(next)
+}
+
+/// True when an order whose `deadline_ms` is `order_deadline_ms` is past its watchdog at
+/// `now_ms` (B.13, D.5): from `order_deadline_ms + ORDER_WATCHDOG_MARGIN_MS` on, the due time
+/// its sending commit gave the request.
+#[must_use]
+pub(crate) fn order_overdue(order_deadline_ms: u64, now_ms: u64) -> bool {
+    now_ms >= order_deadline_ms.saturating_add(ORDER_WATCHDOG_MARGIN_MS)
+}
+
+/// The due time of a request whose order has `order_deadline_ms`: the order's watchdog.
+fn order_watchdog_ms(order_deadline_ms: u64) -> Result<i64, StoreFault> {
+    i64::try_from(order_deadline_ms.saturating_add(ORDER_WATCHDOG_MARGIN_MS))
+        .map_err(|_| invariant("a watchdog time fits"))
+}
+
+/// A dispatch with no answer (B.13, D.5): its open attempt finishes `outcome_unknown` and the
+/// request moves from `dispatching` to `outcome_unknown` with no due time.
+fn no_answer(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, request_id: &Id) -> Result<(), StoreFault> {
+    let effect = tx
+        .read()
+        .effect_of(request_id)?
+        .ok_or(invariant("a dispatching request has its effect"))?;
+    let open = tx
+        .read()
+        .attempts(&effect.effect_id)?
+        .last()
+        .is_some_and(|a| a.attempt.outcome.is_none());
+    if open {
+        tx.apply(Mutation::AttemptFinished {
+            effect_id: effect.effect_id,
+            number: effect.attempts_started,
+            finished_at_ms: cx.now_ms,
+            outcome: AttemptOutcome::OutcomeUnknown,
+        })?;
+    }
+    advance(tx, cx, request_id, Event::Unknown, None, None)
 }
 
 /// When a transient failure may be retried (5.7, D16): the due time of the retry, or
@@ -401,7 +440,7 @@ pub(crate) fn start_proof(
         due_at_ms: Some(deadline + 1),
         reproofs,
     })?;
-    cx.after.jobs.push(Job::Prove(job));
+    cx.after.job(Job::Prove(job));
     Ok(())
 }
 
@@ -660,6 +699,39 @@ impl Core {
                 })
             }
             RequestState::Queued => self.dispatch(&record),
+            RequestState::Dispatching => {
+                let order = self
+                    .orders
+                    .iter()
+                    .find(|(_, o)| o.kind == OrderKind::Dispatch && o.request_id == request_id)
+                    .map(|(order_id, o)| (*order_id, o.deadline_ms));
+                match order {
+                    Some((_, deadline))
+                        if !order_overdue(deadline, u64::try_from(now).unwrap_or(0)) =>
+                    {
+                        let due = order_watchdog_ms(deadline)?;
+                        let meta =
+                            self.meta("request.advance", Actor::broker(), Some(&request_id), None);
+                        self.commit(meta, |tx, _| {
+                            tx.apply(Mutation::RequestScheduled {
+                                request_id: request_id.clone(),
+                                due_at_ms: Some(due),
+                                reproofs: record.reproofs,
+                            })
+                        })
+                    }
+                    order => {
+                        // The watchdog: a late answer is then ignored by its order id. A due
+                        // request with no order in flight is ended the same way.
+                        if let Some((order_id, _)) = order {
+                            self.orders.remove(&order_id);
+                        }
+                        let meta =
+                            self.meta("request.attempt", Actor::broker(), Some(&request_id), None);
+                        self.commit(meta, |tx, cx| no_answer(tx, cx, &request_id))
+                    }
+                }
+            }
             _ => {
                 // Nothing in W04 is due in any other state.
                 let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
@@ -675,9 +747,9 @@ impl Core {
     }
 
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
-    /// consumed, the dispatch intent written and the order's target resolved (D.3), and only
-    /// after commit does `Job::Dispatch` leave, numbered then. A failed check voids the
-    /// authorization and proves again (5.7).
+    /// consumed, the dispatch intent written, the order's target resolved (D.3) and the request
+    /// made due at the order's watchdog; only after commit does `Job::Dispatch` leave, numbered
+    /// and kept in flight then. A failed check voids the authorization and proves again (5.7).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
@@ -713,7 +785,9 @@ impl Core {
                         },
                     },
                 })?;
-                advance(tx, cx, &request_id, Event::Dispatch, None, None)?;
+                let deadline_ms = u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS;
+                let due = order_watchdog_ms(deadline_ms)?;
+                advance(tx, cx, &request_id, Event::Dispatch, None, Some(due))?;
                 let consumed = tx
                     .read()
                     .authorization(&authorization_id)?
@@ -723,7 +797,7 @@ impl Core {
                     calendar_id: effect.calendar_id,
                 };
                 let target = resolve_target(&tx.read(), &calendar, &attachments)?;
-                cx.after.jobs.push(Job::Dispatch(DispatchOrder {
+                let order = Job::Dispatch(DispatchOrder {
                     order_id: 0,
                     request_id: request_id.clone(),
                     effect_id: effect.effect_id,
@@ -732,8 +806,9 @@ impl Core {
                     action: record.row.action.clone(),
                     target,
                     provider_event_id: effect.provider_event_id,
-                    deadline_ms: u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS,
-                }));
+                    deadline_ms,
+                });
+                cx.after.order(order, RequestState::Dispatching);
                 Ok(())
             }
             Handoff::Void(authorization, reason) => {
@@ -801,21 +876,40 @@ impl Core {
     }
 
     /// A provider's result (5.7): one commit (`request.attempt`) that finishes the attempt and
-    /// moves the request. A result for another attempt than the open one is ignored. The match
-    /// is by request, effect and attempt; the order id and the account signal are not read.
+    /// moves the request. The answer is matched by its order id among the dispatches in flight
+    /// (D.5), and the matched order leaves them; an answer that matches none is ignored and not
+    /// recorded. A matched answer is ignored too when its request is no longer in the state the
+    /// order expects, or when its request, effect, account or attempt number is not the open
+    /// attempt's. The account signal is not read.
     pub(crate) fn attempt_done(&mut self, done: AttemptDone) -> Result<(), StoreFault> {
+        let matched = self
+            .orders
+            .get(&done.order_id)
+            .is_some_and(|o| o.kind == OrderKind::Dispatch);
+        if !matched {
+            return Ok(());
+        }
+        let Some(order) = self.orders.remove(&done.order_id) else {
+            return Ok(());
+        };
+        if order.request_id != done.request_id {
+            return Ok(());
+        }
         let policy = self.settings.retry;
         let open = self.store.read(|r| {
-            let Some(record) = r.request(&done.request_id)? else {
+            let Some(record) = r.request(&order.request_id)? else {
                 return Ok(None);
             };
-            if record.row.request.status.state() != RequestState::Dispatching {
+            if record.row.request.status.state() != order.expects {
                 return Ok(None);
             }
-            let Some(effect) = r.effect_of(&done.request_id)? else {
+            let Some(effect) = r.effect_of(&order.request_id)? else {
                 return Ok(None);
             };
-            if effect.effect_id != done.effect_id || effect.attempts_started != done.attempt {
+            if effect.effect_id != done.effect_id
+                || effect.attempts_started != done.attempt
+                || effect.account_id != order.account_id
+            {
                 return Ok(None);
             }
             let unfinished = r

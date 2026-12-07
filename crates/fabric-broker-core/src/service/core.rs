@@ -5,9 +5,10 @@
 //! is applied only after it returned. Notices, jobs, agent replies and stderr lines of the
 //! service's own steps collect in an outbox the broker drains after each call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 
+use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::{
     AgentChannelHealth, Change, Health, OwnerNotice, ProofPurpose, ProverProblem, StoreHealth,
 };
@@ -21,7 +22,7 @@ use crate::broker::{Attachments, Job, Opener, Settings};
 use crate::ports::{AgentReply, ConnectionId, ProverStatus};
 use crate::service::clock::Clock;
 use crate::service::limits::BusyWindows;
-use crate::service::{Activity, AfterCommit, Cx};
+use crate::service::{Activity, AfterCommit, Cx, Handed};
 
 /// The most steps one pump takes; each step commits, so this only bounds a fault of the pump.
 const PUMP_STEPS: usize = 10_000;
@@ -51,6 +52,31 @@ pub(crate) struct InFlight {
     pub(crate) action_digest: Digest,
     /// The ids of the job's `facts.grants`: the only ids a result may name (5.7, D17).
     pub(crate) grant_ids: Vec<Id>,
+}
+
+/// The kind of a provider order in flight: an answer is matched by its order id and its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderKind {
+    /// A dispatch of a change (`Job::Dispatch`).
+    Dispatch,
+}
+
+/// A provider order handed out and not answered (memory only, B.13, D.5). After a restart
+/// none is in flight.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderInFlight {
+    /// The order's kind.
+    pub(crate) kind: OrderKind,
+    /// The request the order serves.
+    pub(crate) request_id: Id,
+    /// The state the request was in when the order was sent: an answer that finds it in
+    /// another state is ignored.
+    pub(crate) expects: RequestState,
+    /// The account the order acts on.
+    pub(crate) account_id: Id,
+    /// The sending commit's time plus `PROVIDER_CALL_MS`, on the core clock: the watchdog ends
+    /// the order at this plus `ORDER_WATCHDOG_MARGIN_MS`.
+    pub(crate) deadline_ms: u64,
 }
 
 /// An agent connection of this run and the session it opened.
@@ -85,6 +111,8 @@ pub(crate) struct Core {
     pub(in crate::service) next_job_id: u64,
     /// The id of the last provider order of this run; ids start at 1 (D.5).
     pub(in crate::service) next_order_id: u64,
+    /// The provider orders handed out and not answered, by order id (B.13, D.5).
+    pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
     pub(in crate::service) busy: BusyWindows,
     pub(in crate::service) outbox: Outbox,
@@ -127,6 +155,7 @@ impl Core {
             in_flight: HashMap::new(),
             next_job_id: 0,
             next_order_id: 0,
+            orders: BTreeMap::new(),
             connections: HashMap::new(),
             busy: BusyWindows::default(),
             outbox: Outbox::default(),
@@ -291,7 +320,7 @@ impl Core {
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
     /// without a session, then the jobs, each proof numbered and kept in flight and each
-    /// provider order numbered.
+    /// dispatch numbered and kept in flight with the state its commit handed over.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -315,7 +344,7 @@ impl Core {
             self.connections.remove(&connection);
             self.outbox.close.push(connection);
         }
-        for job in jobs {
+        for Handed { job, expects } in jobs {
             match job {
                 Job::Prove(mut job) => {
                     self.next_job_id += 1;
@@ -348,6 +377,18 @@ impl Core {
                 Job::Dispatch(mut order) => {
                     self.next_order_id += 1;
                     order.order_id = self.next_order_id;
+                    if let Some(expects) = expects {
+                        self.orders.insert(
+                            order.order_id,
+                            OrderInFlight {
+                                kind: OrderKind::Dispatch,
+                                request_id: order.request_id.clone(),
+                                expects,
+                                account_id: order.target.calendar.account_id.clone(),
+                                deadline_ms: order.deadline_ms,
+                            },
+                        );
+                    }
                     self.outbox.jobs.push(Job::Dispatch(order));
                 }
                 // No code makes these four kinds of order; one leaves as it is, unnumbered.

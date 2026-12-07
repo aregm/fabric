@@ -20,9 +20,11 @@ pub const PROOF_WATCHDOG_MS: u64 = 35_000;
 /// Re-proofs per purpose over a request's life.
 pub const MAX_REPROOFS: u32 = 3;
 /// The bound of a provider call: an order's `deadline_ms` is the sending commit's time plus
-/// this, and the shell bounds a provider call by its stamp plus this. Nothing ends a request
-/// whose order gets no answer.
+/// this, and the shell bounds a provider call by its stamp plus this.
 pub const PROVIDER_CALL_MS: u64 = 30_000;
+/// How long past its `deadline_ms` the core waits for an order's answer before its watchdog
+/// ends the order.
+pub const ORDER_WATCHDOG_MARGIN_MS: u64 = 5_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.

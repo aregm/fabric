@@ -99,7 +99,8 @@ impl Core {
 
     /// End of input (5.8): one `broker.quit` transaction ends the live sessions and their
     /// session grants (`app_quit`), writes the open `busy` windows and ends the run cleanly. No
-    /// job begins after it; `dispatching` effects are left for the next start.
+    /// job begins after it and no answer is matched: the proofs and the orders in flight are
+    /// forgotten; `dispatching` effects are left for the next start.
     pub(crate) fn quit(&mut self) -> Result<(), StoreFault> {
         let windows = self.busy.take(self.now, true);
         let run_id = self.run_id;
@@ -120,6 +121,7 @@ impl Core {
         let open: Vec<_> = self.connections.drain().map(|(c, _)| c).collect();
         self.outbox.close.extend(open);
         self.in_flight.clear();
+        self.orders.clear();
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ use fabric_desktop_contracts::agent::AgentRequest;
 use fabric_desktop_contracts::common::CalendarRef;
 use fabric_desktop_contracts::owner::{
     Account, Approval, Approved, AttemptOutcome, Authorization, Duration, DurationKind,
-    GrantEndReason, LifecycleStatus, ProofPurpose, ProofReport, Ruling,
+    GrantEndReason, LifecycleStatus, OwnerNotice, ProofPurpose, ProofReport, Ruling,
 };
 use fabric_desktop_contracts::scalar::{IanaZone, Id, Label};
 use fabric_desktop_contracts::{Decision, Entry, Frame, RequestState, approval_digest};
@@ -24,10 +24,13 @@ use super::reducer::Event;
 use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
-use crate::broker::{Job, MAX_REPROOFS, PROOF_WATCHDOG_MS, Seed, SeedAgent};
+use crate::broker::{
+    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, Seed,
+    SeedAgent,
+};
 use crate::ports::{
-    AgentInput, AttemptDone, AttemptReport, CalendarTarget, ConnectionId, DispatchOrder,
-    OrderProof, ProofDone, ProofJob,
+    AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
+    DispatchOrder, Notification, OrderProof, ProofDone, ProofJob,
 };
 
 const AGENT: &str = "agent-a";
@@ -1395,4 +1398,294 @@ fn the_order_carries_the_consumed_authorization_and_the_practice_target() {
         }
     );
     run.verify();
+}
+
+/// What an outbox holds, comparable: its notices, the kinds of its jobs, its agent replies, the
+/// connections it closes and its lines for stderr.
+#[allow(clippy::type_complexity, reason = "a test's shape of an outbox")]
+fn outbox_shape(
+    out: &Outbox,
+) -> (
+    Vec<OwnerNotice>,
+    Vec<&'static str>,
+    Vec<AgentReply>,
+    Vec<ConnectionId>,
+    Vec<String>,
+) {
+    let jobs = out
+        .jobs
+        .iter()
+        .map(|j| match j {
+            Job::Prove(_) => "prove",
+            Job::ProveSystem(_) => "prove_system",
+            Job::Dispatch(_) => "dispatch",
+            Job::Observe(_) => "observe",
+            Job::Read(_) => "read",
+            Job::Reconcile(_) => "reconcile",
+            Job::List(_) => "list",
+        })
+        .collect();
+    (
+        out.notices.clone(),
+        jobs,
+        out.agent.clone(),
+        out.close.clone(),
+        out.stderr.clone(),
+    )
+}
+
+/// The request's due time.
+fn due_of(run: &mut Run, request_id: &Id) -> Option<i64> {
+    run.core()
+        .read(|r| r.request(request_id))
+        .unwrap()
+        .expect("the request")
+        .due_at_ms
+}
+
+/// The outcomes of the request's attempts, in order.
+fn attempt_outcomes(run: &mut Run, request_id: &Id) -> Vec<Option<AttemptOutcome>> {
+    run.core()
+        .read(|r| {
+            let effect = r.effect_of(request_id)?.expect("the effect");
+            r.attempts(&effect.effect_id)
+        })
+        .unwrap()
+        .into_iter()
+        .map(|a| a.attempt.outcome)
+        .collect()
+}
+
+/// A confirmed `Applied` with no event.
+fn applied() -> AttemptReport {
+    AttemptReport::Applied {
+        event: None,
+        confirmed: true,
+        notification: Notification::NotRequested,
+        returned: None,
+    }
+}
+
+/// o01. B.13, D.5 and R5-17 to R5-20: an order whose answer is withheld is ended by its
+/// watchdog at `deadline_ms + ORDER_WATCHDOG_MARGIN_MS` and not one millisecond before, in one
+/// commit; the late answer is then ignored and stores nothing. One part per kind of order.
+#[test]
+fn every_order_kind_is_watched_and_a_late_answer_is_ignored() {
+    a_dispatch_is_watched();
+}
+
+/// The dispatch of o01: the sending commit makes the request due at the watchdog; there the
+/// open attempt finishes `outcome_unknown` and the request moves to `outcome_unknown` with no
+/// due time, in one ledger row, and the pump does not repeat it.
+fn a_dispatch_is_watched() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+    assert_eq!(order.deadline_ms, run.now + PROVIDER_CALL_MS);
+    let watchdog = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(watchdog).unwrap())
+    );
+
+    // One millisecond before the watchdog the order still waits.
+    run.now = watchdog - 1;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head, "the watchdog fired early");
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+
+    // At the watchdog: one ledger row, and nothing more on the next tick.
+    run.now = watchdog;
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "the watchdog sent a job");
+    assert_eq!(run.ledger_head(), head + 1, "one watchdog writes one row");
+    assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
+    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        attempt_outcomes(&mut run, &request_id),
+        vec![Some(AttemptOutcome::OutcomeUnknown)]
+    );
+    assert!(run.core().orders.is_empty(), "the watchdog kept the order");
+    let _ = run.tick();
+    assert_eq!(run.ledger_head(), head + 1, "the watchdog repeated");
+
+    // The late answer is ignored and stores nothing.
+    let out = run.attempt(&order, applied());
+    assert!(out.jobs.is_empty());
+    assert!(out.notices.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "a late answer was recorded");
+    assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
+    assert_eq!(
+        attempt_outcomes(&mut run, &request_id),
+        vec![Some(AttemptOutcome::OutcomeUnknown)]
+    );
+    run.verify();
+}
+
+/// D.5 and R5-19: a dispatch answer is matched by its order id. An answer whose order id is not
+/// in flight changes nothing a `Tick` at the same time does not; the order's own answer then
+/// still finishes its attempt, and the same answer again is ignored.
+#[test]
+fn an_answer_is_matched_by_its_order_id() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+
+    // The same answer under another order id: its request, effect and attempt are the open ones.
+    let head = run.ledger_head();
+    let tick = run.tick();
+    assert_eq!(run.ledger_head(), head);
+    let stray = DispatchOrder {
+        order_id: order.order_id + 1,
+        ..order.clone()
+    };
+    let out = run.attempt(&stray, applied());
+    assert_eq!(outbox_shape(&out), outbox_shape(&tick));
+    assert_eq!(
+        run.ledger_head(),
+        head,
+        "an answer of no order was recorded"
+    );
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    assert_eq!(attempt_outcomes(&mut run, &request_id), vec![None]);
+
+    // The order's own answer.
+    let _ = run.attempt(&order, applied());
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(run.state(&request_id), RequestState::Applied);
+    assert_eq!(
+        attempt_outcomes(&mut run, &request_id),
+        vec![Some(AttemptOutcome::Applied)]
+    );
+
+    // It left the orders in flight: the same answer again is ignored.
+    let _ = run.attempt(&order, applied());
+    assert_eq!(
+        run.ledger_head(),
+        head + 1,
+        "an answered order was matched again"
+    );
+    run.verify();
+}
+
+/// R5-20: a `dispatching` request that falls due with no order in flight (here, the orders of
+/// this run were forgotten) is ended as the watchdog ends it, in one `request.attempt` commit.
+#[test]
+fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+    run.core().orders.clear();
+    run.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
+    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        attempt_outcomes(&mut run, &request_id),
+        vec![Some(AttemptOutcome::OutcomeUnknown)]
+    );
+    let _ = run.attempt(&order, applied());
+    assert_eq!(
+        run.ledger_head(),
+        head + 1,
+        "an answer of no order was recorded"
+    );
+    run.verify();
+}
+
+/// R5-20: a `dispatching` request that falls due before its order is overdue is made due again
+/// at the order's watchdog, in one `request.advance` row; the order stays in flight and its
+/// answer still finishes the attempt.
+#[test]
+fn an_early_due_dispatch_is_rescheduled_to_its_watchdog() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).unwrap();
+    let reproofs = run
+        .core()
+        .read(|r| r.request(&request_id))
+        .unwrap()
+        .expect("the request")
+        .reproofs;
+    let early = i64::try_from(run.now).unwrap();
+    commit_as(
+        &mut run,
+        "request.advance",
+        Actor::broker(),
+        Some(&request_id),
+        |tx| {
+            tx.apply(Mutation::RequestScheduled {
+                request_id: request_id.clone(),
+                due_at_ms: Some(early),
+                reproofs,
+            })
+        },
+    );
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(watchdog));
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    assert_eq!(
+        run.core().orders.len(),
+        1,
+        "the reschedule dropped the order"
+    );
+    let _ = run.tick();
+    assert_eq!(run.ledger_head(), head + 1, "the reschedule repeated");
+
+    let _ = run.attempt(&order, applied());
+    assert_eq!(run.state(&request_id), RequestState::Applied);
+    assert_eq!(
+        attempt_outcomes(&mut run, &request_id),
+        vec![Some(AttemptOutcome::Applied)]
+    );
+    run.verify();
+}
+
+/// R5-17: quit forgets the orders in flight; no answer is matched after it.
+#[test]
+fn quit_forgets_the_orders_in_flight() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_eq!(orders(&out).len(), 1);
+    assert_eq!(run.core().orders.len(), 1);
+    run.core().quit().unwrap();
+    assert!(run.core().orders.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    run.verify();
+}
+
+/// B.13 and R5-18: the boundary of the order watchdog: an order is overdue from its deadline
+/// plus the margin on, and never before.
+#[test]
+fn an_order_is_overdue_from_its_deadline_plus_the_margin() {
+    use super::pipeline::order_overdue;
+    assert!(!order_overdue(1_000, 1_000));
+    assert!(!order_overdue(1_000, 1_000 + ORDER_WATCHDOG_MARGIN_MS - 1));
+    assert!(order_overdue(1_000, 1_000 + ORDER_WATCHDOG_MARGIN_MS));
+    assert!(order_overdue(1_000, u64::MAX));
+    assert!(!order_overdue(u64::MAX, u64::MAX - 1));
 }
