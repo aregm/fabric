@@ -2,8 +2,9 @@
 //!
 //! Only the refresh token is stored, one item per account, in a [`TokenStore`]. Access tokens
 //! live in memory in an [`AccessCache`]. [`forget`] removes an account from both in one step,
-//! so no access token outlives its refresh token. The Keychain store is phase 2 and is not in
-//! this crate yet.
+//! so no access token outlives its refresh token. [`MemoryTokenStore`] keeps the tokens in
+//! memory; on macOS the Keychain store (`keychain::KeychainTokenStore`) keeps them in the
+//! Keychain. Both name an account's item by [`token_ref`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -63,7 +64,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The in-memory token store of phase 1 and of every run with the test key source (section 4).
+/// The in-memory token store of every run with the test key source, and of the tests (section 4).
 /// Clones share one map, so the sign-in worker and the provider worker see the same tokens.
 /// Its tokens end with the process.
 #[derive(Clone, Default)]

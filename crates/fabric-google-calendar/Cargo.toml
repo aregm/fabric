@@ -7,8 +7,9 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23"
-# The provider port only: `src/provider.rs` names `fabric_broker_core::ports` and nothing else of
-# it (design 2.1; phase 2 design D.2, the lead's ruling on X21; tests/fitness.rs).
+# The provider port only: `src/provider.rs` and `src/link.rs` name `fabric_broker_core::ports`
+# and nothing else of it (design 2.1; phase 2 design D.2, the lead's ruling on X21;
+# tests/fitness.rs).
 fabric-broker-core = { path = "../fabric-broker-core" }
 fabric-desktop-contracts = { path = "../fabric-desktop-contracts" }
 getrandom = "0.3"
@@ -26,6 +27,10 @@ zeroize = "1"
 # Windows. Elsewhere the adapter can reach only the loopback double of its tests (design 2.1).
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+
+# The Keychain token store (section 4, PD12, W5-20): the SecItem functions of `passwords` only.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [dev-dependencies]
 fabric-google-fake = { path = "../fabric-google-fake" }

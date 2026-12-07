@@ -42,6 +42,8 @@ pub mod url;
 pub use access::GoogleAccess;
 #[cfg(debug_assertions)]
 pub use flow::RecordingBrowser;
+#[cfg(target_os = "macos")]
+pub use flow::SystemBrowser;
 pub use flow::{
     BrowserNotOpened, BrowserOpener, CancelReason, ConnectJob, ConnectOutcome, Flow, PendingFlow,
     Supersede,
