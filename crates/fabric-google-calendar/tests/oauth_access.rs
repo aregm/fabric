@@ -40,7 +40,7 @@ fn g14_a_cached_token_is_used_and_one_near_its_end_is_refreshed_before_the_call(
         .get_valid(&account(1), rig.clock.now_ms(), 0)
         .expect("cached");
     let token = access
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     assert_eq!(token.expose(), cached.expose());
     assert_eq!(rig.token_requests("refresh_token"), 0);
@@ -48,12 +48,12 @@ fn g14_a_cached_token_is_used_and_one_near_its_end_is_refreshed_before_the_call(
     // 3599 s of life: with 61 s left it is used, with 60 s left it is refreshed (3.8).
     rig.advance_ms((3599 - 61) * 1000);
     let same = access
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     assert_eq!(same.expose(), cached.expose(), "61 s left is enough");
     rig.advance_ms(1000);
     let fresh = access
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     assert_ne!(fresh.expose(), cached.expose());
     assert_eq!(rig.token_requests("refresh_token"), 1);
@@ -82,7 +82,7 @@ fn g14_a_401_from_a_calendar_call_drops_the_cached_token_and_the_next_call_refre
     let rig = connected();
     let mut access = rig.access();
     let token = access
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     rig.fake.arm(Fault::on(
         "GET",
@@ -105,7 +105,7 @@ fn g14_a_401_from_a_calendar_call_drops_the_cached_token_and_the_next_call_refre
             .is_none()
     );
     let fresh = access
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     assert_ne!(fresh.expose(), token.expose());
     assert_eq!(rig.token_requests("refresh_token"), 1);
@@ -150,7 +150,9 @@ fn g14_a_refusal_of_the_refresh_token_is_auth_lost_and_forgets_the_account() {
         );
         rig.fake.arm(refresh_fault(action));
         assert_eq!(
-            access.access_token(&account(1), rig.deadline()).err(),
+            access
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(AccessFailure::AuthLost(cause)),
             "{label}"
         );
@@ -175,12 +177,44 @@ fn g14_a_new_refresh_token_in_the_answer_replaces_the_stored_one() {
         TokenFault::RotateRefreshToken,
     )));
     rig.access()
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     let new = rig.store.token(&account(1)).expect("stored");
     assert_ne!(new, old);
     assert!(rig.fake.with_state(|s| s.refresh_token_valid(&new)));
     assert!(!rig.fake.with_state(|s| s.refresh_token_valid(&old)));
+    rig.check_log();
+}
+
+/// Section 4: a forget after a refresh that rotated the refresh token removes the rotated
+/// token from the store and the access token from the cache (the delete runs under the cache's
+/// lock, `AccessCache::forget_with`).
+#[test]
+fn g14_a_forget_after_a_rotating_refresh_leaves_nothing_for_the_account() {
+    let rig = connected();
+    let old = rig.store.token(&account(1)).expect("stored");
+    rig.cache.drop_account(&account(1));
+    rig.fake.arm(refresh_fault(FaultAction::Token(
+        TokenFault::RotateRefreshToken,
+    )));
+    let token = rig
+        .access()
+        .access_token(&account(1), rig.deadline().into())
+        .expect("a token");
+    let rotated = rig
+        .store
+        .token(&account(1))
+        .expect("the rotated token is stored");
+    assert_ne!(rotated, old);
+    assert!(
+        rig.cache
+            .get_valid(&account(1), rig.clock.now_ms(), 0)
+            .is_some_and(|cached| cached.expose() == token.expose())
+    );
+
+    forget(&mut rig.store.clone(), &rig.cache, &account(1)).expect("forget");
+    assert!(rig.store.token(&account(1)).is_none());
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
     rig.check_log();
 }
 
@@ -199,7 +233,9 @@ fn g14_other_scopes_in_a_refresh_answer_are_auth_lost() {
                 scope.to_owned(),
             ))));
         assert_eq!(
-            rig.access().access_token(&account(1), rig.deadline()).err(),
+            rig.access()
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(AccessFailure::AuthLost(AuthLostCause::GrantEnded))
         );
         assert!(rig.store.token(&account(1)).is_none());
@@ -225,7 +261,9 @@ fn g14_any_other_answer_or_none_is_transient_and_keeps_the_stored_token() {
         rig.cache.drop_account(&account(1));
         rig.fake.arm(refresh_fault(action));
         assert_eq!(
-            rig.access().access_token(&account(1), rig.deadline()).err(),
+            rig.access()
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(AccessFailure::Transient),
             "{label}"
         );
@@ -238,7 +276,9 @@ fn g14_any_other_answer_or_none_is_transient_and_keeps_the_stored_token() {
 fn g14_no_stored_refresh_token_is_auth_lost_and_sends_nothing() {
     let rig = Rig::new();
     assert_eq!(
-        rig.access().access_token(&account(1), rig.deadline()).err(),
+        rig.access()
+            .access_token(&account(1), rig.deadline().into())
+            .err(),
         Some(AccessFailure::AuthLost(AuthLostCause::GrantEnded))
     );
     assert!(rig.fake.log().is_empty());
@@ -325,7 +365,9 @@ fn g17_token_store_failures_are_transient_when_locked_and_rejected_otherwise_and
     ] {
         store.fail_with(Some(error));
         assert_eq!(
-            access.access_token(&account(1), rig.deadline()).err(),
+            access
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(expected)
         );
         assert!(rig.fake.log().is_empty(), "the fake saw no request");
@@ -390,7 +432,9 @@ fn g14_a_refresh_under_way_when_the_account_is_forgotten_stores_nothing_and_is_a
         rig.fake.arm(fault);
         let writes = rig.store.writes();
         assert_eq!(
-            rig.access().access_token(&account(1), rig.deadline()).err(),
+            rig.access()
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(AccessFailure::AuthLost(AuthLostCause::GrantEnded)),
             "rotate {rotate}"
         );
@@ -419,7 +463,7 @@ fn g14_a_401_drop_during_a_refresh_is_not_a_forget_and_the_refresh_keeps_its_tok
     })));
     let token = rig
         .access()
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("a token");
     assert_eq!(
         rig.cache
@@ -450,7 +494,9 @@ fn g14_a_refresh_answer_with_a_token_that_cannot_go_in_a_header_is_transient_and
             ))));
         let writes = rig.store.writes();
         assert_eq!(
-            rig.access().access_token(&account(1), rig.deadline()).err(),
+            rig.access()
+                .access_token(&account(1), rig.deadline().into())
+                .err(),
             Some(AccessFailure::Transient),
             "{label}"
         );
@@ -473,7 +519,7 @@ fn g14_a_rotated_refresh_token_that_cannot_be_stored_still_gives_the_access_toke
     let writes = rig.store.writes();
     let token = rig
         .access()
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("the call goes on");
     assert_eq!(rig.store.writes(), writes + 1, "the write was tried");
     assert!(

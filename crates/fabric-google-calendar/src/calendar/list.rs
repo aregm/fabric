@@ -4,7 +4,7 @@ use fabric_desktop_contracts::scalar::Id;
 use serde_json::Value;
 
 use super::{CalendarListEntry, CalendarListing, Google, ReadAnswer};
-use crate::http::{BodyBound, Method, Request, Target};
+use crate::http::{BodyBound, Deadline, Method, Request, Target};
 use crate::outcome::{ReadFailure, ReadKind};
 use crate::translate::calendar_list_item;
 
@@ -25,9 +25,10 @@ impl Google {
     pub fn list_calendars(
         &mut self,
         account: &Id,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<CalendarListing, ReadFailure> {
-        let token = self.read_token(account, deadline_ms)?;
+        let deadline = deadline.into();
+        let token = self.read_token(account, deadline)?;
         let mut entries = Vec::new();
         let mut seen = 0usize;
         let mut page_token: Option<String> = None;
@@ -40,7 +41,7 @@ impl Google {
                 request = request.query("pageToken", next);
             }
             let ReadAnswer::Body(body) =
-                self.send_read(account, &token, request, deadline_ms, ReadKind::Calendar)?
+                self.send_read(account, &token, request, deadline, ReadKind::Calendar)?
             else {
                 // `ReadKind::Calendar` never answers `Absent`.
                 return Err(ReadFailure::transient());

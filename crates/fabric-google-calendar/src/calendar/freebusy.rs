@@ -6,7 +6,7 @@ use fabric_desktop_contracts::scalar::{AnyList, Id};
 use serde_json::{Value, json};
 
 use super::{CalendarTarget, Google, ReadAnswer, check_targets};
-use crate::http::{BodyBound, Method, Request, Target};
+use crate::http::{BodyBound, Deadline, Method, Request, Target};
 use crate::outcome::{ReadFailure, ReadKind, Sentence};
 use crate::time::{format_timestamp, parse_rfc3339_ms};
 
@@ -24,8 +24,9 @@ impl Google {
         account: &Id,
         targets: &[CalendarTarget],
         window: &Window,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<ToolResult, ReadFailure> {
+        let deadline = deadline.into();
         if targets.is_empty() || targets.len() > MAX_FREE_BUSY_CALENDARS {
             return Err(ReadFailure::rejected(
                 FailureCode::InvalidArguments,
@@ -57,9 +58,9 @@ impl Google {
         else {
             return Err(ReadFailure::transient());
         };
-        let token = self.read_token(account, deadline_ms)?;
+        let token = self.read_token(account, deadline)?;
         let ReadAnswer::Body(answer) =
-            self.send_read(account, &token, request, deadline_ms, ReadKind::Calendar)?
+            self.send_read(account, &token, request, deadline, ReadKind::Calendar)?
         else {
             return Err(ReadFailure::transient());
         };

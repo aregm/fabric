@@ -39,7 +39,7 @@ use fabric_desktop_contracts::scalar::{Date, Email, IanaZone, Id, Label, Provide
 use serde_json::Value;
 
 use crate::http::ids::CalendarId;
-use crate::http::{Answer, Exchange, Request, Transport};
+use crate::http::{Answer, Deadline, Exchange, Request, Transport};
 use crate::outcome::{
     ReadFailure, ReadKind, ReadRefusal, Refusal, Sentence, read_access_failure, read_refusal,
 };
@@ -356,10 +356,10 @@ impl Google {
     pub(crate) fn read_token(
         &mut self,
         account: &Id,
-        deadline_ms: u64,
+        deadline: Deadline,
     ) -> Result<Secret, ReadFailure> {
         self.tokens
-            .access_token(account, deadline_ms)
+            .access_token(account, deadline)
             .map_err(read_access_failure)
     }
 
@@ -370,10 +370,10 @@ impl Google {
         account: &Id,
         token: &Secret,
         request: Request,
-        deadline_ms: u64,
+        deadline: Deadline,
         kind: ReadKind,
     ) -> Result<ReadAnswer, ReadFailure> {
-        self.send_read_keeping(account, token, request, deadline_ms, kind, false)
+        self.send_read_keeping(account, token, request, deadline, kind, false)
             .map(|(answer, _)| answer)
     }
 
@@ -385,14 +385,14 @@ impl Google {
         account: &Id,
         token: &Secret,
         request: Request,
-        deadline_ms: u64,
+        deadline: Deadline,
         kind: ReadKind,
         keep_raw: bool,
     ) -> Result<(ReadAnswer, Option<Vec<u8>>), ReadFailure> {
         let Ok(request) = request.bearer(token) else {
             return Err(ReadFailure::transient());
         };
-        let answer = match self.transport.send(request, deadline_ms) {
+        let answer = match self.transport.send(request, deadline) {
             Exchange::NothingSent(_) | Exchange::SentUnanswered(_) => {
                 return Err(ReadFailure::transient());
             }

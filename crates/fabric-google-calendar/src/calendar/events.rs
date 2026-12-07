@@ -10,7 +10,7 @@ use super::{
     check_targets,
 };
 use crate::http::ids::EventId;
-use crate::http::{BodyBound, Method, Request, Target};
+use crate::http::{BodyBound, Deadline, Method, Request, Target};
 use crate::outcome::{ReadFailure, ReadKind, Sentence};
 use crate::reconcile::{Effect, ReadBack};
 use crate::secret::Secret;
@@ -64,7 +64,7 @@ impl Google {
         token: &Secret,
         target: &CalendarTarget,
         event_id: &EventId,
-        deadline_ms: u64,
+        deadline: Deadline,
         keep_raw: bool,
     ) -> Result<EventRead, ReadFailure> {
         let request = Request::new(
@@ -77,7 +77,7 @@ impl Google {
             account,
             token,
             request,
-            deadline_ms,
+            deadline,
             ReadKind::Event,
             keep_raw,
         )? {
@@ -116,9 +116,10 @@ impl Google {
         &mut self,
         account: &Id,
         query: &EventsQuery,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
         still_allowed: &dyn Fn() -> bool,
     ) -> Result<EventsRead, ReadFailure> {
+        let deadline = deadline.into();
         if query.targets.is_empty()
             || query.targets.len() > super::freebusy::MAX_FREE_BUSY_CALENDARS
         {
@@ -130,7 +131,7 @@ impl Google {
         check_targets(account, &query.targets.iter().collect::<Vec<_>>())?;
         let granted = Granted::of(&query.fields);
         let fields = granted.fields_param();
-        let token = self.read_token(account, deadline_ms)?;
+        let token = self.read_token(account, deadline)?;
         let mut events = Vec::new();
         let mut spans = Vec::new();
         let mut bytes = 0usize;
@@ -157,7 +158,7 @@ impl Google {
                     request = request.query("pageToken", next);
                 }
                 let ReadAnswer::Body(body) =
-                    self.send_read(account, &token, request, deadline_ms, ReadKind::Calendar)?
+                    self.send_read(account, &token, request, deadline, ReadKind::Calendar)?
                 else {
                     return Err(ReadFailure::transient());
                 };
@@ -229,13 +230,14 @@ impl Google {
         target: &CalendarTarget,
         event_id: &str,
         fabric_created: bool,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<Observed, ReadFailure> {
+        let deadline = deadline.into();
         check_targets(account, &[target])?;
         let event_id = EventId::new(event_id).map_err(|_| event_id_form())?;
-        let token = self.read_token(account, deadline_ms)?;
+        let token = self.read_token(account, deadline)?;
         let (event, evidence) =
-            match self.get_event(account, &token, target, &event_id, deadline_ms, true)? {
+            match self.get_event(account, &token, target, &event_id, deadline, true)? {
                 EventRead::Absent => return Ok(Observed::Absent),
                 EventRead::Event(event, _) if event.cancelled => return Ok(Observed::Absent),
                 EventRead::Event(event, raw) => (*event, raw.unwrap_or_default()),
@@ -267,12 +269,13 @@ impl Google {
         account: &Id,
         target: &CalendarTarget,
         effect: &Effect,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<ReadBack, ReadFailure> {
+        let deadline = deadline.into();
         let ids = check_effect(account, target, effect)
             .map_err(|sentence| ReadFailure::rejected(FailureCode::InvalidArguments, sentence))?;
-        let token = self.read_token(account, deadline_ms)?;
-        match self.get_event(account, &token, target, &ids.event_id, deadline_ms, true)? {
+        let token = self.read_token(account, deadline)?;
+        match self.get_event(account, &token, target, &ids.event_id, deadline, true)? {
             EventRead::Absent => Ok(ReadBack::NotFound),
             EventRead::Event(event, _) if event.cancelled => Ok(ReadBack::Cancelled),
             EventRead::Event(event, raw) => {

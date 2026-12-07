@@ -28,7 +28,7 @@ use fabric_desktop_contracts::scalar::Id;
 
 use crate::client::ClientConfig;
 use crate::clock::SharedClock;
-use crate::http::{BodyBound, Method, Request, Target, Transport};
+use crate::http::{BodyBound, Deadline, Method, Request, Target, Transport};
 use crate::secret::Secret;
 use crate::tokens::{
     AccessCache, AccessFailure, AccessTokens, AuthLostCause, TokenStore, TokenStoreError, forget,
@@ -98,7 +98,7 @@ impl<S: TokenStore> GoogleAccess<S> {
 }
 
 impl<S: TokenStore> AccessTokens for GoogleAccess<S> {
-    fn access_token(&mut self, account: &Id, deadline_ms: u64) -> Result<Secret, AccessFailure> {
+    fn access_token(&mut self, account: &Id, deadline: Deadline) -> Result<Secret, AccessFailure> {
         if let Some(token) = self
             .cache
             .get_valid(account, self.clock.now_ms(), MARGIN_MS)
@@ -124,8 +124,7 @@ impl<S: TokenStore> AccessTokens for GoogleAccess<S> {
                 ("client_secret", self.client.client_secret().expose()),
             ])
             .map_err(|_| AccessFailure::Transient)?;
-        let answer = match exchange::read_token_exchange(self.transport.send(request, deadline_ms))
-        {
+        let answer = match exchange::read_token_exchange(self.transport.send(request, deadline)) {
             Ok(answer) => answer,
             Err(AnswerProblem::Error(
                 OAuthError::InvalidGrant | OAuthError::AdminPolicyEnforced,

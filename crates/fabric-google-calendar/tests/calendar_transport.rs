@@ -10,7 +10,7 @@ mod common;
 
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calendar_common::{
     Person, World, ZONE, create, delete, event_ref, invitation, no_changes, put, query, reserved,
@@ -20,7 +20,9 @@ use fabric_desktop_contracts::agent::{Action, ProposedResponse};
 use fabric_desktop_contracts::common::{EventField, FailureCode, SendUpdates};
 use fabric_desktop_contracts::scalar::EventTitle;
 use fabric_google_calendar::calendar::{CalendarTarget, ChangeOrder, Google, Observed};
-use fabric_google_calendar::http::Transport;
+use fabric_google_calendar::http::{
+    BodyBound, Deadline, Exchange, Method, NotSentReason, Request, Target, Transport,
+};
 use fabric_google_calendar::outcome::{ChangeOutcome, ChangeReport, ReadFailure, SideResult};
 use fabric_google_calendar::reconcile::Effect;
 use fabric_google_calendar::{AccessFailure, AuthLostCause, Clock, Endpoints, TokenStoreError};
@@ -358,6 +360,50 @@ fn a_call_without_a_token_makes_no_request_and_follows_3_8() {
     }
     world.tokens.fail_with(None);
     assert!(world.fake.log().is_empty(), "no request without a token");
+    world.check_log();
+}
+
+/// The order's bound on the monotonic clock (phase 2 design B.13; W5-2): a bound already
+/// reached is nothing sent, and fewer than 10 s left of it when a change is due is Transient
+/// with no changing request (6.10). A bound with time left is sent.
+#[test]
+fn a_monotonic_bound_is_read_when_each_request_is_due() {
+    let (mut world, alice) = World::with_alice();
+    let p = alice.primary.clone();
+    let (id, etag) = meeting(&world, &p, "meeting1");
+
+    // The transport alone, against the fake: a passed bound sends nothing.
+    let transport = Transport::new(
+        Endpoints::loopback(world.fake.port()),
+        Arc::new(world.clock.clone()),
+    )
+    .expect("a transport");
+    let request = Request::new(Method::Get, Target::CalendarList, BodyBound::Large);
+    let result = transport.send(request, Deadline::Until(Instant::now()));
+    assert!(
+        matches!(result, Exchange::NothingSent(NotSentReason::DeadlinePassed)),
+        "{result:?}"
+    );
+    assert!(world.fake.log().is_empty(), "the fake saw no request");
+
+    // Five seconds left for a change: Transient, nothing changing sent.
+    let order = ChangeOrder::new(retitle(&p, &id, &etag), None, 1);
+    let until = Instant::now() + Duration::from_secs(5);
+    let report = world.as_account(&alice, |g| g.change(&alice.id, &p, &order, until));
+    assert_eq!(report.outcome, ChangeOutcome::transient());
+    assert!(world.fake.log().calendar_changes().is_empty());
+    assert!(world.fake.log().is_empty());
+
+    // A bound in time: the read and the change are sent.
+    let until = Instant::now() + Duration::from_secs(60);
+    let read = world.as_account(&alice, |g| g.observe(&alice.id, &p, &id, false, until));
+    assert!(matches!(read, Ok(Observed::Found { .. })), "{read:?}");
+    let report = world.as_account(&alice, |g| g.change(&alice.id, &p, &order, until));
+    assert!(
+        matches!(report.outcome, ChangeOutcome::Applied { .. }),
+        "{report:?}"
+    );
+    assert_eq!(world.fake.log().calendar_changes().len(), 1);
     world.check_log();
 }
 

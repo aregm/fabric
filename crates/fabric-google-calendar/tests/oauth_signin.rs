@@ -278,7 +278,11 @@ fn g06_a_reconnect_as_another_subject_is_account_mismatch_writes_nothing_and_for
         fabric_google_calendar::AccessCache::new(),
         std::sync::Arc::new(rig.clock.clone()),
     );
-    assert!(separate.access_token(&account(9), rig.deadline()).is_ok());
+    assert!(
+        separate
+            .access_token(&account(9), rig.deadline().into())
+            .is_ok()
+    );
     rig.check_log();
 }
 
@@ -304,7 +308,7 @@ fn g06_a_new_connect_as_a_subject_some_record_has_is_account_mismatch_and_the_ex
     rig.cache.drop_account(&account(1));
     let before = rig.token_requests("refresh_token");
     rig.access()
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("the existing account still refreshes");
     assert_eq!(rig.token_requests("refresh_token"), before + 1);
     assert!(rig.fake.log().revocations().is_empty());
@@ -540,7 +544,7 @@ fn g06_a_superseded_reconnect_never_deletes_the_token_of_the_flow_that_supersede
     rig.cache.drop_token(&account(1));
     let before = rig.token_requests("refresh_token");
     rig.access()
-        .access_token(&account(1), rig.deadline())
+        .access_token(&account(1), rig.deadline().into())
         .expect("B's token refreshes");
     assert_eq!(rig.token_requests("refresh_token"), before + 1);
     assert!(rig.fake.log().revocations().is_empty());

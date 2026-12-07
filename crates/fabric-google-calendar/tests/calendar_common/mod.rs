@@ -24,7 +24,7 @@ use fabric_desktop_contracts::scalar::{
     Task, Timestamp,
 };
 use fabric_google_calendar::calendar::{CalendarTarget, EventsQuery, Google};
-use fabric_google_calendar::http::Transport;
+use fabric_google_calendar::http::{Deadline, Transport};
 use fabric_google_calendar::{
     AccessFailure, AccessTokens, CalendarId, Clock, Endpoints, ManualClock, Secret,
 };
@@ -103,7 +103,7 @@ impl TestTokens {
 }
 
 impl AccessTokens for TestTokens {
-    fn access_token(&mut self, account: &Id, _deadline_ms: u64) -> Result<Secret, AccessFailure> {
+    fn access_token(&mut self, account: &Id, _deadline: Deadline) -> Result<Secret, AccessFailure> {
         let mut inner = self.0.lock().expect("unpoisoned");
         inner.calls += 1;
         if let Some(failure) = inner.failure {

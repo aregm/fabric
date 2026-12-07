@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use fabric_desktop_contracts::scalar::Id;
 
+use crate::http::Deadline;
 use crate::secret::Secret;
 
 /// Why the token store failed. Fixed labels only (section 4).
@@ -118,8 +119,8 @@ impl fmt::Debug for MemoryTokenStore {
 /// Access tokens in memory: account id to the token and the time it ends, in Unix ms (3.8,
 /// section 4). Clones share one map.
 ///
-/// Each account also has a generation, which [`AccessCache::drop_account`] (and so
-/// [`forget`]) raises. A refresh reads it before it reads the refresh token, and keeps what
+/// Each account also has a generation, which [`AccessCache::drop_account`] and [`forget`]
+/// raise. A refresh reads it before it reads the refresh token, and keeps what
 /// the refresh returned only when it is unchanged: a refresh that was under way when the
 /// account was forgotten stores nothing (section 4).
 #[derive(Clone, Default)]
@@ -137,6 +138,13 @@ struct CacheInner {
 impl CacheInner {
     fn generation(&self, account: &Id) -> u64 {
         self.generations.get(account).copied().unwrap_or(0)
+    }
+
+    /// Drops the account's access token and raises its generation.
+    fn forget(&mut self, account: &Id) {
+        self.tokens.remove(account);
+        let generation = self.generation(account).wrapping_add(1);
+        self.generations.insert(account.clone(), generation);
     }
 }
 
@@ -164,13 +172,32 @@ impl AccessCache {
     }
 
     /// Forgets the account in the cache: drops its access token and raises its generation, so
-    /// that a refresh under way for it stores nothing when it returns (section 4). [`forget`]
-    /// calls it.
+    /// that a refresh under way for it stores nothing when it returns (section 4). The refresh
+    /// uses it when no refresh token is stored; [`forget`] uses
+    /// `AccessCache::forget_with`.
     pub fn drop_account(&self, account: &Id) {
+        lock(&self.inner).forget(account);
+    }
+
+    /// Forgets the account in the cache and runs `delete` in the same section under the cache's
+    /// lock: the access token is dropped, the generation raised, then `delete` runs, and its
+    /// answer is given. The cached token is dropped whatever `delete` answers (section 4).
+    ///
+    /// With the provider worker on another thread, a refresh could otherwise read the
+    /// generation after the cache was forgotten and the refresh token before it was deleted,
+    /// and then write a rotated refresh token after the delete. Under the lock, a refresh that
+    /// read the generation before keeps nothing ([`AccessCache::put_if_current`] finds another
+    /// generation and runs nothing), and one that reads it after finds no stored token. The
+    /// lock order is the one `put_if_current` has: the cache's lock, then the store. `delete`
+    /// must not call the cache: its lock is not re-entrant.
+    pub(crate) fn forget_with(
+        &self,
+        account: &Id,
+        delete: impl FnOnce() -> Result<(), TokenStoreError>,
+    ) -> Result<(), TokenStoreError> {
         let mut inner = lock(&self.inner);
-        inner.tokens.remove(account);
-        let generation = inner.generation(account).wrapping_add(1);
-        inner.generations.insert(account.clone(), generation);
+        inner.forget(account);
+        delete()
     }
 
     /// Drops the account's access token only, after a 401 from a Calendar call (3.8). This is
@@ -248,8 +275,8 @@ pub enum AccessFailure {
 /// it with fixed tokens.
 pub trait AccessTokens: Send {
     /// The account's access token, valid for at least 60 s more, refreshed when needed. One
-    /// refresh attempt at most, inside `deadline_ms` (Unix ms).
-    fn access_token(&mut self, account: &Id, deadline_ms: u64) -> Result<Secret, AccessFailure>;
+    /// refresh attempt at most, inside `deadline`.
+    fn access_token(&mut self, account: &Id, deadline: Deadline) -> Result<Secret, AccessFailure>;
     /// Drops the account's cached access token, after a 401 from a Calendar call (3.8). This
     /// is not a forget: the stored refresh token stays.
     fn drop_cached(&mut self, account: &Id);
@@ -258,15 +285,16 @@ pub trait AccessTokens: Send {
 /// Removes the account from the token store and from the cache in one step (section 4):
 /// `AuthLost`, a failed reconnect and `disconnect_google` all go through it. The cached access
 /// token is dropped first and always, so it never outlives the refresh token even when the
-/// store fails; the store's error is returned. The account's generation is raised
-/// ([`AccessCache::drop_account`]), so a refresh under way stores nothing when it returns.
+/// store fails; the store's error is returned. The account's generation is raised and the
+/// store's delete runs in the same section under the cache's lock
+/// (`AccessCache::forget_with`), so a refresh under way stores nothing when it returns, not
+/// even a rotated refresh token.
 pub fn forget(
     store: &mut dyn TokenStore,
     cache: &AccessCache,
     account: &Id,
 ) -> Result<(), TokenStoreError> {
-    cache.drop_account(account);
-    store.delete(account)
+    cache.forget_with(account, || store.delete(account))
 }
 
 #[cfg(test)]
@@ -406,6 +434,63 @@ mod tests {
         assert!(cache.get_valid(&a, 0, 0).is_none());
         // Another account is not touched.
         assert_eq!(cache.generation(&account(10)), 0);
+    }
+
+    /// A store whose `delete` checks that the cache's lock is held while it runs. It never
+    /// calls the cache: the lock is not re-entrant.
+    struct LockChecking {
+        cache: AccessCache,
+        deletes: u32,
+    }
+
+    impl TokenStore for LockChecking {
+        fn read(&self, _: &Id) -> Result<Option<Secret>, TokenStoreError> {
+            Ok(None)
+        }
+        fn write(&mut self, _: &Id, _: &Secret) -> Result<(), TokenStoreError> {
+            Ok(())
+        }
+        fn delete(&mut self, _: &Id) -> Result<(), TokenStoreError> {
+            assert!(
+                self.cache.inner.try_lock().is_err(),
+                "the delete runs under the cache's lock"
+            );
+            self.deletes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forget_deletes_from_the_store_under_the_cache_lock() {
+        let cache = AccessCache::new();
+        let a = account(11);
+        cache.put(&a, Secret::from("t"), u64::MAX);
+        let before = cache.generation(&a);
+        let mut store = LockChecking {
+            cache: cache.clone(),
+            deletes: 0,
+        };
+        forget(&mut store, &cache, &a).expect("forget");
+        assert_eq!(store.deletes, 1);
+        assert!(cache.inner.try_lock().is_ok(), "the lock is released after");
+        assert!(cache.get_valid(&a, 0, 0).is_none());
+        assert_ne!(cache.generation(&a), before);
+    }
+
+    #[test]
+    fn a_put_with_a_generation_read_before_a_forget_keeps_nothing_and_runs_nothing() {
+        let mut store = MemoryTokenStore::new();
+        let cache = AccessCache::new();
+        let a = account(12);
+        store.write(&a, &Secret::from("1//old")).expect("write");
+        // A refresh reads the generation, then the account is forgotten.
+        let generation = cache.generation(&a);
+        forget(&mut store, &cache, &a).expect("forget");
+        let mut ran = false;
+        assert!(!cache.put_if_current(&a, generation, Secret::from("t"), u64::MAX, || ran = true));
+        assert!(!ran, "no rotated refresh token is written");
+        assert!(cache.get_valid(&a, 0, 0).is_none());
+        assert!(store.read(&a).expect("read").is_none());
     }
 
     #[test]

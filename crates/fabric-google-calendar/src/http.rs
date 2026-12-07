@@ -78,7 +78,7 @@ pub mod ids;
 
 use std::fmt;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use zeroize::Zeroizing;
@@ -99,6 +99,51 @@ pub const CONNECT_LIMIT_MS: u64 = 10_000;
 
 /// The bound of an error answer (any status other than 2xx), whatever the request's bound.
 pub const ERROR_ANSWER_LIMIT: usize = 64 * 1024;
+
+/// When the calls of one order must be over (5.2, 6.10).
+///
+/// An order of the broker core's port carries a monotonic instant; a wall clock that goes back
+/// after the order was sent would move a wall-clock bound (phase 2 design B.13). So the instant
+/// is kept as it is and every call is bounded by what is left of it when the call is sent;
+/// it is never turned into Unix milliseconds. The sign-in and the revocation, which are not
+/// orders, keep Unix milliseconds on the transport's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deadline {
+    /// Unix milliseconds on the transport's clock.
+    At(u64),
+    /// A monotonic instant: the port's `until` (phase 2 design B.13).
+    Until(Instant),
+}
+
+impl Deadline {
+    /// The milliseconds left, read now; `None` when none is left. `now_ms` is the transport's
+    /// clock, read by the caller; `Until` reads `Instant::now()` itself. Less than one
+    /// millisecond left is none.
+    #[must_use]
+    pub fn remaining_ms(self, now_ms: u64) -> Option<u64> {
+        let left = match self {
+            Deadline::At(deadline_ms) => deadline_ms.saturating_sub(now_ms),
+            Deadline::Until(until) => until
+                .checked_duration_since(Instant::now())
+                .map_or(0, |left| {
+                    u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+                }),
+        };
+        (left > 0).then_some(left)
+    }
+}
+
+impl From<u64> for Deadline {
+    fn from(deadline_ms: u64) -> Deadline {
+        Deadline::At(deadline_ms)
+    }
+}
+
+impl From<Instant> for Deadline {
+    fn from(until: Instant) -> Deadline {
+        Deadline::Until(until)
+    }
+}
 
 /// The HTTP methods the adapter uses (section 6, 3.4, 3.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,10 +828,11 @@ impl Transport {
         url
     }
 
-    /// Sends `request` once, with the deadline `deadline_ms` (Unix ms on the transport's clock)
-    /// cut to now + 30 s, and returns one of the three results of 5.2. Never repeats.
-    pub fn send(&self, request: Request, deadline_ms: u64) -> Exchange {
-        let Some(remaining) = call_budget_ms(self.clock.now_ms(), deadline_ms) else {
+    /// Sends `request` once, with what is left of `deadline` when it is sent ([`Deadline`]: Unix
+    /// ms on the transport's clock, or a monotonic instant) cut to 30 s, and returns one of the
+    /// three results of 5.2. Never repeats.
+    pub fn send(&self, request: Request, deadline: impl Into<Deadline>) -> Exchange {
+        let Some(remaining) = call_budget_ms(self.clock.now_ms(), deadline.into()) else {
             return Exchange::NothingSent(NotSentReason::DeadlinePassed);
         };
 
@@ -846,8 +892,10 @@ impl fmt::Debug for Transport {
 
 /// The time a call may take: the earlier of the deadline and now + 30 s, as a duration from
 /// now (5.2). `None` when the deadline has passed.
-fn call_budget_ms(now_ms: u64, deadline_ms: u64) -> Option<u64> {
-    (deadline_ms > now_ms).then(|| (deadline_ms - now_ms).min(CALL_LIMIT_MS))
+fn call_budget_ms(now_ms: u64, deadline: Deadline) -> Option<u64> {
+    deadline
+        .remaining_ms(now_ms)
+        .map(|left| left.min(CALL_LIMIT_MS))
 }
 
 /// The split of the module text: a connect-phase error is nothing sent, every other error is
@@ -1128,12 +1176,45 @@ mod tests {
 
     #[test]
     fn the_call_budget_is_the_earlier_of_the_deadline_and_30_seconds() {
-        assert_eq!(call_budget_ms(1_000, 1_000), None);
-        assert_eq!(call_budget_ms(1_000, 999), None);
-        assert_eq!(call_budget_ms(1_000, 1_001), Some(1));
-        assert_eq!(call_budget_ms(1_000, 31_000), Some(30_000));
-        assert_eq!(call_budget_ms(1_000, u64::MAX), Some(30_000));
+        assert_eq!(call_budget_ms(1_000, Deadline::At(1_000)), None);
+        assert_eq!(call_budget_ms(1_000, Deadline::At(999)), None);
+        assert_eq!(call_budget_ms(1_000, Deadline::At(1_001)), Some(1));
+        assert_eq!(call_budget_ms(1_000, Deadline::At(31_000)), Some(30_000));
+        assert_eq!(call_budget_ms(1_000, Deadline::At(u64::MAX)), Some(30_000));
+        assert_eq!(call_budget_ms(1_000, Deadline::Until(Instant::now())), None);
+        assert_eq!(
+            call_budget_ms(
+                1_000,
+                Deadline::Until(Instant::now() + Duration::from_secs(60))
+            ),
+            Some(30_000)
+        );
         assert_eq!(CONNECT_LIMIT_MS, 10_000);
+    }
+
+    #[test]
+    fn the_milliseconds_left_of_a_unix_deadline_are_read_against_the_given_clock() {
+        assert_eq!(Deadline::At(5_000).remaining_ms(4_000), Some(1_000));
+        assert_eq!(Deadline::At(5_000).remaining_ms(4_999), Some(1));
+        assert_eq!(Deadline::At(5_000).remaining_ms(5_000), None);
+        assert_eq!(Deadline::At(5_000).remaining_ms(6_000), None);
+        assert_eq!(Deadline::from(5_000_u64), Deadline::At(5_000));
+    }
+
+    #[test]
+    fn the_milliseconds_left_of_a_monotonic_deadline_are_read_against_now() {
+        assert_eq!(Deadline::Until(Instant::now()).remaining_ms(0), None);
+        let left = Deadline::Until(Instant::now() + Duration::from_secs(60))
+            .remaining_ms(0)
+            .expect("time left");
+        assert!((59_000..=60_000).contains(&left), "{left}");
+        // The transport's clock does not move a monotonic bound.
+        let left = Deadline::Until(Instant::now() + Duration::from_secs(60))
+            .remaining_ms(u64::MAX)
+            .expect("time left");
+        assert!((59_000..=60_000).contains(&left), "{left}");
+        let until = Instant::now();
+        assert_eq!(Deadline::from(until), Deadline::Until(until));
     }
 
     #[test]
