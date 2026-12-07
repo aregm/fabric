@@ -42,6 +42,7 @@ pub mod endpoints;
 pub mod http;
 pub mod oauth;
 pub mod outcome;
+pub mod provider;
 pub mod reconcile;
 pub mod secret;
 pub mod time;
@@ -57,11 +58,13 @@ pub use client::{ClientConfig, ClientFileError, ClientFileProblem};
 pub use clock::ManualClock;
 pub use clock::{Clock, SharedClock, SystemClock};
 pub use endpoints::{Endpoint, Endpoints, Scheme, Service};
+pub use http::Deadline;
 pub use http::ids::{CalendarId, EventId, IdError, ReservedEventId, Revision};
 pub use outcome::{
     ChangeOutcome, ChangeReport, Differs, Notification, ReadFailure, RetryDecision, RetryPolicy,
     SideResult, next_attempt,
 };
+pub use provider::GoogleProvider;
 pub use reconcile::{Effect, ReadBack, Verdict};
 pub use secret::Secret;
 pub use tokens::{

@@ -112,6 +112,23 @@ impl Effect {
         send != SendUpdates::None
     }
 
+    /// The event the action names, as its text: the approved event, or for an answer to one
+    /// occurrence its instance; `None` for a create, whose event is the reserved id, and for an
+    /// action that changes no calendar. The provider compares it with a reconcile order's event
+    /// (phase 2 design D.4).
+    pub(crate) fn event_reference(&self) -> Option<&ProviderRef> {
+        match &self.action {
+            Action::ProposeUpdate(a) => Some(&a.event.event_id),
+            Action::ProposeInvitation(a) => Some(&a.event.event_id),
+            Action::ProposeDelete(a) => Some(&a.event.event_id),
+            Action::ProposeResponse(a) => Some(match &a.target {
+                ResponseTarget::Event(event) => &event.event_id,
+                ResponseTarget::Occurrence(occurrence) => &occurrence.instance_id,
+            }),
+            _ => None,
+        }
+    }
+
     /// The broker's account and calendar the action names; `None` for an action that changes
     /// no calendar.
     #[must_use]

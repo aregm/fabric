@@ -558,6 +558,7 @@ name = "fabric-google-calendar"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "fabric-broker-core",
  "fabric-desktop-contracts",
  "fabric-google-fake",
  "getrandom 0.3.4",

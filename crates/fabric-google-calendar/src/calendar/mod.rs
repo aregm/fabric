@@ -210,8 +210,8 @@ impl fmt::Debug for EventsRead {
     }
 }
 
-/// The observation of one event (6.5). It mirrors `ObservedEvent` of the broker core's ports,
-/// which this crate does not depend on (PD1).
+/// The observation of one event (6.5). It mirrors `ObservedEvent` of the broker core's port, to
+/// which the provider maps it member by member (phase 2 design D.2).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObservedEvent {
     /// The event's calendar (the broker's reference).

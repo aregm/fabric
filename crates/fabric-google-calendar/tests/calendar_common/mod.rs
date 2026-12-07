@@ -239,6 +239,16 @@ impl World {
         result
     }
 
+    /// Runs `operation`, which calls the adapter through another handle (the provider of the
+    /// broker core's port), as `person`'s call and records which requests it made.
+    pub fn as_account_on<R>(&mut self, person: &Person, operation: impl FnOnce() -> R) -> R {
+        let start = self.fake.log().len();
+        let result = operation();
+        let end = self.fake.log().len();
+        self.segments.push((start, end, person.subject.clone()));
+        result
+    }
+
     /// The requests a call made: the log from `start` on.
     pub fn log_since(&self, start: usize) -> Vec<fabric_google_fake::LoggedRequest> {
         self.fake.log().entries()[start..].to_vec()

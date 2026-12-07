@@ -6,6 +6,11 @@
 //! - `fabric-google-fake` may appear only under `[dev-dependencies]`, in this crate and in every
 //!   other workspace member.
 //! - `fabric-google-fake` itself depends on no `fabric-*` crate except the contract crate.
+//! - In the adapter's sources the broker core is reached only through its port (the lead's
+//!   ruling on X21, phase 2 design D.2): no file names the store crate, every name of the core
+//!   crate is followed by `::ports`, and only the provider and the link (`src/provider.rs`,
+//!   `src/link.rs` and the files under `src/provider/` and `src/link/`) name it at all. The
+//!   manifest may name the core; the store comes with it and is never a direct dependency.
 
 use std::path::{Path, PathBuf};
 
@@ -218,4 +223,132 @@ fn the_manifest_scan_reads_every_dependency_form_and_its_section() {
             .any(|d| d.name == "name" || d.name == "workspace" || d.name == "version"),
         "{deps:?}"
     );
+}
+
+/// The store crate's name as code writes it.
+const STORE_IN_CODE: &str = "fabric_storage";
+/// The core crate's name as code writes it.
+const CORE_IN_CODE: &str = "fabric_broker_core";
+/// What must follow every name of the core crate.
+const PORT_PATH: &str = "::ports";
+
+/// Every `.rs` file under `dir`, with its path relative to `base` written with `/`.
+fn sources_under(base: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            sources_under(base, &path, found);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let relative = path
+                .strip_prefix(base)
+                .expect("under the base")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            found.push((relative, text));
+        }
+    }
+}
+
+/// Whether a file (its path relative to `src/`) may name the core crate: the provider and the
+/// link only.
+fn may_name_the_core(relative: &str) -> bool {
+    matches!(relative, "provider.rs" | "link.rs")
+        || relative.starts_with("provider/")
+        || relative.starts_with("link/")
+}
+
+/// What is wrong with one source file under the rules of the module text; empty when nothing.
+fn port_problems(relative: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if text.contains(STORE_IN_CODE) {
+        problems.push(format!("{relative} names the store crate"));
+    }
+    let mut named = false;
+    for (at, _) in text.match_indices(CORE_IN_CODE) {
+        named = true;
+        let rest = &text[at + CORE_IN_CODE.len()..];
+        let through_port = rest.strip_prefix(PORT_PATH).is_some_and(|after| {
+            !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        });
+        if !through_port {
+            problems.push(format!(
+                "{relative} names the core crate other than through its port"
+            ));
+        }
+    }
+    if named && !may_name_the_core(relative) {
+        problems.push(format!(
+            "{relative} names the core crate; only the provider and the link may"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_adapter_reaches_the_broker_core_only_through_its_port() {
+    let src = root().join("crates/fabric-google-calendar/src");
+    let mut sources = Vec::new();
+    sources_under(&src, &src, &mut sources);
+    assert!(
+        sources.iter().any(|(relative, _)| relative == "lib.rs")
+            && sources
+                .iter()
+                .any(|(relative, _)| relative == "calendar/mod.rs"),
+        "the scan read the sources, nested ones too"
+    );
+    let provider = sources
+        .iter()
+        .find(|(relative, _)| relative == "provider.rs")
+        .expect("the provider's source");
+    assert!(
+        provider.1.contains(&format!("{CORE_IN_CODE}{PORT_PATH}")),
+        "the provider names the port"
+    );
+    let problems: Vec<String> = sources
+        .iter()
+        .flat_map(|(relative, text)| port_problems(relative, text))
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The source scan itself, on texts of each kind.
+#[test]
+fn the_source_scan_finds_each_way_of_naming_the_store_or_the_core() {
+    let port = format!("use {CORE_IN_CODE}{PORT_PATH}::Provider;");
+    assert!(port_problems("provider.rs", &port).is_empty());
+    assert!(port_problems("provider/map.rs", &port).is_empty());
+    assert!(port_problems("link.rs", &port).is_empty());
+    assert!(port_problems("link/registry.rs", &port).is_empty());
+    assert!(port_problems("lib.rs", "pub mod provider;").is_empty());
+    for (relative, text, problems) in [
+        ("calendar/mod.rs", port.clone(), 1),
+        ("providers.rs", port.clone(), 1),
+        (
+            "provider.rs",
+            format!("use {CORE_IN_CODE}::service::Core;"),
+            1,
+        ),
+        ("provider.rs", format!("use {CORE_IN_CODE}{PORT_PATH}x;"), 1),
+        ("provider.rs", format!("/// [`{CORE_IN_CODE}`]"), 1),
+        ("tokens.rs", format!("/// [`{CORE_IN_CODE}`]"), 2),
+        ("provider.rs", format!("use {STORE_IN_CODE}::rows;"), 1),
+        ("tokens.rs", format!("/// see {STORE_IN_CODE}"), 1),
+    ] {
+        assert_eq!(
+            port_problems(relative, &text).len(),
+            problems,
+            "{relative}: {text}"
+        );
+    }
 }

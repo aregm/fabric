@@ -73,12 +73,14 @@ pub enum Differs {
     OtherAttendee,
     /// The original start of an occurrence (CD-Q05b).
     OriginalStart,
-    /// The event Google returned is cancelled and its revision can be held, so the event is
-    /// named (18.7 point 2).
+    /// The event Google returned is cancelled (18.7 point 2), whether or not its revision can
+    /// be held; a cancelled event whose revision cannot be held answers this and
+    /// [`Differs::Event`] (W5-12).
     Status,
     /// The event Google returned, or its revision, cannot be read or held (18.7 point 2). Always
     /// among the labels when no event is named after a create, an update, an invitation or a
-    /// response, and the only label when the body cannot be read as an event.
+    /// response, beside every other member that differs (W5-12); the only label when the body
+    /// cannot be read as an event.
     Event,
 }
 
@@ -372,6 +374,9 @@ pub enum Sentence {
     /// An order whose action does not change a calendar, or names another account or calendar
     /// than its target.
     OrderMismatch,
+    /// An order of the broker core's port whose proof does not hold: of the wrong kind, for
+    /// another request or action, or not consumed (phase 2 design D.4, E.1.4 row C2).
+    OrderProof,
     /// An order with no calendar, or more than 50, for a read (6.3).
     CalendarCount,
     /// An event that Google gave in a form the adapter cannot read: well-formed JSON that is
@@ -397,7 +402,7 @@ pub enum Sentence {
 
 impl Sentence {
     /// Every sentence, for the tests.
-    pub const ALL: [Sentence; 33] = [
+    pub const ALL: [Sentence; 34] = [
         Sentence::InvalidRequest,
         Sentence::SignInEnded,
         Sentence::ClientRejected,
@@ -422,6 +427,7 @@ impl Sentence {
         Sentence::ReservedIdForm,
         Sentence::RevisionForm,
         Sentence::OrderMismatch,
+        Sentence::OrderProof,
         Sentence::CalendarCount,
         Sentence::EventUnreadable,
         Sentence::TimeUnreadable,
@@ -471,6 +477,7 @@ impl Sentence {
             Sentence::ReservedIdForm => "The reserved event id is not of the form Google accepts.",
             Sentence::RevisionForm => "The revision is not one entity tag.",
             Sentence::OrderMismatch => "The order does not fit its calendar.",
+            Sentence::OrderProof => "The order does not match its proof.",
             Sentence::CalendarCount => "A read names 1 to 50 calendars.",
             Sentence::EventUnreadable => "Google gave the event in a form Fabric cannot read.",
             Sentence::TimeUnreadable => "The time in the request cannot be read.",

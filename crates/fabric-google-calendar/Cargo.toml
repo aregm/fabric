@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23"
+# The provider port only: `src/provider.rs` names `fabric_broker_core::ports` and nothing else of
+# it (design 2.1; phase 2 design D.2, the lead's ruling on X21; tests/fitness.rs).
+fabric-broker-core = { path = "../fabric-broker-core" }
 fabric-desktop-contracts = { path = "../fabric-desktop-contracts" }
 getrandom = "0.3"
 # Blocking calls on a worker thread (CD-W05 design PD3). No default features: no redirect
