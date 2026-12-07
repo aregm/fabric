@@ -16,6 +16,9 @@ Google's documentation on that date. Section 9 says, step by step, what Google's
 Google changes its console often: where a label on your screen differs from this document, trust the screen and tell
 the session what differed.
 
+Added 2026-12-07: section 12, how you start the live run of gate `CD-G2b` and how you clean up after it. Those
+steps are yours too. They were ruled on 2026-11-30 and are here so that they are in one place before the run.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. What you have at the end
@@ -298,8 +301,8 @@ These do not change what you do. They are recorded here because they came out of
 design takes them up.
 
 - Google now has a fifth access role on a shared calendar, `writerWithoutPrivateAccess` ("Make changes (see private
-  events as free/busy)"). The contract `fabric-desktop/1` knows four. Until it has a fifth, the design shows such a
-  calendar as read-only and never writes to it.
+  events as free/busy)"). The contract `fabric-desktop/1` has had a value for it since schema version 3. Fabric
+  Calendar shows such a calendar with that access and never writes to it (your decision OD27: read only).
 - Google marks one attendee of an event as `self`. The mark names the calendar the event copy is on, not the
   account that is signed in. So on a calendar another person shared, the marked attendee is that person. The
   design answers invitations only on an account's own main calendar.
@@ -323,3 +326,114 @@ Tell the session two things, and nothing more:
 
 The test accounts' addresses, the project ID and the client ID are not secrets, but they do not need to be in the
 repository or in a chat.
+
+---------------------------------------------------------------------------------------------------------------------
+
+## 12. The live run for gate `CD-G2b`: how you start it and how you clean up
+
+The live run is the first time Fabric Calendar talks to the real Google, with test accounts A and B. It is
+yours: you are at the Mac, and a session stands by and reads what you tell it. A session never starts this run,
+never signs in, and never touches the Keychain.
+
+It can take place only when the parts it needs are merged: the broker's Google part, the screens for accounts
+and calendars, and the bridge for an AI client. The session tells you when that is so, and confirms the exact
+start command then. The steps below are already decided (the lead's rulings of 2026-11-30: decisions ED13 and
+ED14 and rows LK5 to LK12 of its phase 2 design; your decision OD23).
+
+### 12.1 What the run uses, and why
+
+- **A debug build with a data folder of its own.** An installed Fabric Calendar, if there is one, is not touched.
+- **Keychain items under debug names.** Because the build is a debug build and has its own folder, it keeps its
+  secrets under three Keychain services that an installed build never uses:
+
+  | Keychain service | Holds |
+  |---|---|
+  | `ai.paracels.fabric.calendar.store.debug` | the key of the run's encrypted store |
+  | `ai.paracels.fabric.calendar.google.debug` | the sign-ins of test accounts A and B (one item per account) |
+  | `ai.paracels.fabric.calendar.bridge.debug` | the key of the AI client's bridge |
+
+  So the clean-up is simple: delete every item of these three services.
+- **One real AI client**, connected through Fabric's bridge. Every request of the run comes from it. Which client
+  it is, you choose at the run.
+
+### 12.2 Before you start
+
+1. Sections 1 to 8 are done, and the client file is where step 6.5 put it.
+2. The rule checker (Isabelle) is installed in the checkout, as for the practice run (`apps/fabric-desktop/README.md`,
+   "The practice run").
+3. Choose a **new, empty folder** for the run's data, for example `$HOME/fc-live`.
+   - Its full path is at most 81 bytes long. A longer one does not leave room for the path of the socket the AI
+     client connects to.
+   - It is not the application's own data folder and not inside it. The debug build refuses that.
+
+### 12.3 Start
+
+Start the debug build from the checkout's root as the practice run does, with these differences:
+
+- `FABRIC_DESKTOP_DATA_DIR` is the folder of 12.2.
+- **`FABRIC_BROKER_KEY_SOURCE` is not set**, and neither is `FABRIC_BROKER_SYNTHETIC_AGENT`. With a folder of its
+  own and no test key, the build uses the Keychain under the debug names.
+- The three rule checker variables are set as in the practice run: `FABRIC_BROKER_ISABELLE_HOME`,
+  `FABRIC_BROKER_ISABELLE_USER_HOME`, `FABRIC_BROKER_RULES_DIR`. With a folder of its own the build otherwise looks
+  for an installed rule checker in that folder and finds none.
+- `FABRIC_BROKER_GOOGLE_CLIENT_FILE` is the path of the client file.
+
+As ruled, the command has this form. The session confirms it against the README before the run:
+
+```sh
+D="$HOME/fc-live" && mkdir -p "$D"
+FABRIC_DESKTOP_DATA_DIR="$D" \
+FABRIC_BROKER_ISABELLE_HOME="$PWD/.tooling/isabelle/Isabelle2025-2" \
+FABRIC_BROKER_ISABELLE_USER_HOME="$PWD/.tooling/isabelle/home" \
+FABRIC_BROKER_RULES_DIR="$PWD/isabelle" \
+FABRIC_BROKER_GOOGLE_CLIENT_FILE="$HOME/.fabric-calendar-dev/google-oauth-client.json" \
+  "target/debug/bundle/macos/Fabric Calendar.app/Contents/MacOS/fabric-desktop"
+```
+
+If macOS shows a Keychain dialog for the store's key, allow it. It can appear when the debug build was rebuilt
+since it made the key.
+
+### 12.4 Connect the AI client
+
+1. On the Agents screen, add the agent and copy its configuration text. In this run the text names only
+   `--socket`; no key file is made.
+2. Start the AI client with that text.
+3. At the client's first tool call macOS shows **one Keychain dialog** for the debug bridge. Allow it.
+4. The agent's first answer shows a pairing code, and so does the Agents screen. **Compare the two. Approve the
+   agent only when they are the same.**
+
+### 12.5 The run
+
+Connect test accounts A and B on the Accounts and calendars screen, then go through the checks the session
+gives you (the rows of gate `CD-G2b` and the live checks LV1 to LV18 of the CD-W05 design, section 15). Every
+request an agent stands behind comes from the client of 12.4.
+
+Tell the session what you saw at each step, in words. Do not paste a token, the content of the client file, or
+anything the Keychain shows.
+
+### 12.6 Clean up, in this order
+
+1. **Disconnect each Google account** on the Accounts and calendars screen. This removes its sign-in from the
+   Keychain. If the page offers to end the sign-in at Google too, choose it: a sign-in that was left behind by
+   mistake is then one Google no longer accepts. (That choice is the session's suggestion, not a ruling.)
+2. **Remove the agent** on the Agents screen.
+3. **Quit** the debug build.
+4. Open **Keychain Access** and search for `ai.paracels.fabric.calendar`. Delete every item of the three
+   services of 12.1. Then look once more:
+   - no item of `ai.paracels.fabric.calendar.google.debug` is left; after step 1 there should have been none;
+   - no item appeared under `ai.paracels.fabric.calendar.google` or `ai.paracels.fabric.calendar.store`, the names
+     of an installed build. If you have an installed Fabric Calendar, its own items there are expected: leave them.
+5. **Remove the data folder last.**
+
+The order matters. The sign-ins of the test accounts live in the Keychain, not in the folder. If the folder goes
+first, nothing can disconnect the accounts any more, and their sign-ins stay in the Keychain until you delete
+them by hand in step 4. In testing mode Google ends such a sign-in after seven days in any case (section 7).
+
+### 12.7 When the run is over
+
+Tell the session:
+
+1. Which checks you went through, and what you saw at each.
+2. Any step of this section that differed from what happened.
+3. That the clean-up of 12.6 is done, and whether step 4 found anything it should not have.
+
