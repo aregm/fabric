@@ -620,7 +620,7 @@ export const NO_RELEASE = "No release of this result is recorded.";
 export const MORE_RELEASES = "Older releases are not shown.";
 
 export function releaseLine(r: ReleaseRecord, zone: string): string {
-  return `${RELEASE_TEXT[r.kind]} released at ${formatInstant(r.released_at, zone)}, asked for by request ${r.request_id}`;
+  return `${RELEASE_TEXT[r.kind]}: released at ${formatInstant(r.released_at, zone)}, asked for by request ${r.request_id}`;
 }
 
 export const SESSION_UNAVAILABLE = "This agent is not connected now, so there is no session to tie the permission to.";

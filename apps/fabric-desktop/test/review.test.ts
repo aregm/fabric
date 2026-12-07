@@ -616,10 +616,10 @@ test("releases: one line per record in the order the broker sent them, each kind
   const o = opened("fabric_calendar_propose_create", null, "applied", { releases: records });
   assert.deepEqual(o.review.details(o.e)?.releases, {
     lines: [
-      "The list of calendars released at Friday, November 20, 2026 at 10:03 AM Central Standard Time, asked for by request request-3",
-      "When you are free or busy released at Friday, November 20, 2026 at 10:01 AM Central Standard Time, asked for by request request-1",
-      "The events that were read released at Friday, November 20, 2026 at 10:04 AM Central Standard Time, asked for by request request-4",
-      "How the change went released at Friday, November 20, 2026 at 10:02 AM Central Standard Time, asked for by request request-2",
+      "The list of calendars: released at Friday, November 20, 2026 at 10:03 AM Central Standard Time, asked for by request request-3",
+      "When you are free or busy: released at Friday, November 20, 2026 at 10:01 AM Central Standard Time, asked for by request request-1",
+      "The events that were read: released at Friday, November 20, 2026 at 10:04 AM Central Standard Time, asked for by request request-4",
+      "How the change went: released at Friday, November 20, 2026 at 10:02 AM Central Standard Time, asked for by request request-2",
     ],
     empty: null,
     more: null,
@@ -651,7 +651,7 @@ test("older releases left out add one line under the list", () => {
   review.toggleDetails("request-25");
   host.reply("get_request_details", d);
   const releases = review.details(entry(model, "request-25"))?.releases;
-  assert.deepEqual(releases?.lines, ["How the change went released at Friday, November 20, 2026 at 10:05 AM Central Standard Time, asked for by request request-25"]);
+  assert.deepEqual(releases?.lines, ["How the change went: released at Friday, November 20, 2026 at 10:05 AM Central Standard Time, asked for by request request-25"]);
   assert.equal(releases?.more, MORE_RELEASES);
   assert.equal(MORE_RELEASES, "Older releases are not shown.");
 });
