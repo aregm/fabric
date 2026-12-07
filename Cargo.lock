@@ -587,6 +587,7 @@ dependencies = [
  "fabric-desktop-contracts",
  "getrandom 0.3.4",
  "rustix",
+ "security-framework",
  "serde_json",
  "sha2 0.10.9",
  "zeroize",

@@ -4,8 +4,14 @@
 //!
 //! It listens on `<scratch>/run/agent.sock` (mode 0600 in a directory of mode 0700), answers
 //! `agent_hello` with a fresh nonce, verifies the Ed25519 signature of `agent_prove` over the
-//! signed text of 4.4, and then reads every line with the contract's
-//! `decode(Entry::AgentRequest, ...)` and answers from a script of contract values.
+//! signed text of 4.4, answers it with the contract's `enrollment` and `practice` (design 14.1
+//! B3), and then reads every line with the contract's `decode(Entry::AgentRequest, ...)` and
+//! answers from a script of contract values. The two handshake frames are read by its own
+//! checks and by the contract's reader (design 14.1 B1); every answer it writes is first read
+//! by the contract's `decode(Entry::AgentResponse, ...)`.
+//!
+//! Phase 2 (design 14.5): a connection that ends before its first frame is recorded as exactly
+//! that, and `agent_cancel` is recorded and answered from a script of its own.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -17,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use fabric_desktop_contracts::agent::AgentCall;
 use fabric_desktop_contracts::{
     Entry, Frame, PROTOCOL, SCHEMA_VERSION, canonical, decode, parse_strict,
 };
@@ -61,6 +68,49 @@ pub struct Reply {
     pub close_after: bool,
 }
 
+/// What the stand-in answers to one `agent_cancel` (design 14.1 B5, 14.5).
+#[derive(Clone, Debug)]
+pub enum CancelAnswer {
+    /// Answer with `result: {"held": <bool>}`.
+    Held(bool),
+    /// Answer with `error`: a contract agent error.
+    Error(Value),
+    /// Never answer.
+    Never,
+}
+
+impl CancelAnswer {
+    /// An error answer, checked with the contract's reader.
+    pub fn error(error: Value) -> CancelAnswer {
+        let answer = CancelAnswer::Error(error);
+        if let Some(frame) = answer.frame("cancel-check") {
+            assert_response(&frame);
+        }
+        answer
+    }
+
+    fn frame(&self, id: &str) -> Option<Value> {
+        match self {
+            CancelAnswer::Held(held) => Some(response_frame(
+                id,
+                "agent_cancel",
+                "result",
+                &json!({"held": held}),
+            )),
+            CancelAnswer::Error(error) => Some(response_frame(id, "agent_cancel", "error", error)),
+            CancelAnswer::Never => None,
+        }
+    }
+}
+
+/// Panics unless `frame` is a contract `agent_response`.
+fn assert_response(frame: &Value) {
+    let line = canonical(frame);
+    if let Err(refusal) = decode(Entry::AgentResponse, line.as_bytes()) {
+        panic!("the stand-in's answer is not a contract agent_response ({refusal}): {line}");
+    }
+}
+
 /// Wraps an answer in a response frame with a placeholder id and checks it with the
 /// contract's own reader, so that the stand-in never sends what the contract refuses.
 fn check_answer(tool: &str, answer: &Answer) {
@@ -69,10 +119,7 @@ fn check_answer(tool: &str, answer: &Answer) {
         Answer::Error(v) => response_frame("call-check", tool, "error", v),
         _ => return,
     };
-    let line = canonical(&frame);
-    if let Err(refusal) = decode(Entry::AgentResponse, line.as_bytes()) {
-        panic!("the stand-in's answer is not a contract agent_response ({refusal}): {line}");
-    }
+    assert_response(&frame);
 }
 
 fn response_frame(id: &str, method: &str, member: &str, value: &Value) -> Value {
@@ -120,6 +167,11 @@ impl Reply {
 /// One connection as the stand-in saw it.
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
+    /// The connection ended before a single byte of its first frame arrived (design 14.2: the
+    /// first connect of a bridge process, closed without a frame).
+    pub ended_before_first_frame: bool,
+    /// What the stand-in answered as `practice` at `agent_prove`.
+    pub practice: Option<bool>,
     /// The `params` of `agent_hello`, as received.
     pub hello: Option<Value>,
     /// The raw `agent_hello` and `agent_prove` frames.
@@ -137,6 +189,23 @@ pub struct Connection {
     pub refused: Vec<String>,
     /// Whether the stand-in saw the end of the connection (read end or its own close).
     pub closed: bool,
+    /// Whether the stand-in itself closed it (set before it closes). A connection that is
+    /// `closed` and not this was closed by the bridge.
+    pub closed_by_stand_in: bool,
+}
+
+/// One `agent_cancel` the stand-in received (design 14.1 B5).
+#[derive(Clone, Debug)]
+pub struct CancelReceived {
+    pub connection: usize,
+    /// The line as received.
+    pub line: String,
+    /// The frame's id.
+    pub id: String,
+    /// `params.call_id`.
+    pub call_id: String,
+    /// What the stand-in answered.
+    pub answer: CancelAnswer,
 }
 
 /// One decoded call.
@@ -154,7 +223,12 @@ pub struct Received {
 #[derive(Default)]
 struct State {
     enrollment: Option<Enrollment>,
+    /// The `practice` member of every `agent_prove` answer.
+    practice: bool,
     script: VecDeque<Reply>,
+    /// The answers to `agent_cancel`, in order of arrival.
+    cancel_script: VecDeque<CancelAnswer>,
+    cancels: Vec<CancelReceived>,
     connections: Vec<Connection>,
     received: Vec<Received>,
     /// Tools whose answer has been written, in order.
@@ -277,6 +351,51 @@ impl StandIn {
 
     pub fn set_enrollment(&self, enrollment: Enrollment) {
         self.shared.lock().enrollment = Some(enrollment);
+    }
+
+    /// The `practice` member of every later `agent_prove` answer (false by default).
+    pub fn set_practice(&self, practice: bool) {
+        self.shared.lock().practice = practice;
+    }
+
+    /// Adds the answer to the next `agent_cancel` that arrives. A cancel with no script entry
+    /// is unscripted, gets no answer and fails `assert_clean`.
+    pub fn script_cancel(&self, answer: CancelAnswer) {
+        self.shared.lock().cancel_script.push_back(answer);
+    }
+
+    pub fn cancels(&self) -> Vec<CancelReceived> {
+        self.shared.lock().cancels.clone()
+    }
+
+    /// Waits until connection `index` has ended before its first frame (design 14.2).
+    pub fn wait_ended_before_first_frame(&self, index: usize) {
+        self.wait_until(
+            &format!("connection {index} end before its first frame"),
+            Duration::from_secs(5),
+            |c, _| c.get(index).is_some_and(|c| c.ended_before_first_frame),
+        );
+        let c = &self.connections()[index];
+        assert!(
+            c.hello_frame.is_none() && c.lines_after_handshake.is_empty(),
+            "connection {index} carried a frame: {c:?}"
+        );
+    }
+
+    /// Waits until `count` cancels have arrived.
+    pub fn wait_cancels(&self, count: usize, within: Duration) -> Vec<CancelReceived> {
+        let deadline = Instant::now() + within;
+        loop {
+            let cancels = self.cancels();
+            if cancels.len() >= count {
+                return cancels;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in did not see {count} cancels within {within:?}: {cancels:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn connections(&self) -> Vec<Connection> {
@@ -433,15 +552,32 @@ fn update(shared: &Shared, index: usize, f: impl FnOnce(&mut Connection)) {
 fn fail(shared: &Shared, index: usize, writer: &Writer, why: String) {
     update(shared, index, |c| {
         c.handshake_failure = Some(why);
+        c.closed_by_stand_in = true;
         c.closed = true;
     });
     close(writer);
 }
 
+/// Writes an answer after checking it with the contract's reader.
+fn write_answer(writer: &Writer, frame: &Value) {
+    assert_response(frame);
+    write_line(writer, frame);
+}
+
+/// Reads a handshake line with the contract's reader and returns its call.
+fn contract_call(line: &[u8]) -> Result<AgentCall, String> {
+    match decode(Entry::AgentRequest, line) {
+        Ok(Frame::AgentRequest(request)) => Ok(request.call),
+        Ok(other) => Err(format!("not an agent request: {other:?}")),
+        Err(refusal) => Err(format!("the contract refuses it: {refusal}")),
+    }
+}
+
 fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .expect("read timeout");
+    // macOS refuses the option (EINVAL) on a socket whose peer closed before the accept, as
+    // the first connection of design 14.2 may have. Such a socket reads its end at once, so
+    // the thread still notices it without the timeout.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let mut lines = Lines {
         reader: BufReader::new(stream),
@@ -450,7 +586,15 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
 
     // agent_hello
     let Some(line) = lines.next(shared) else {
-        update(shared, index, |c| c.closed = true);
+        let nothing = lines.buf.is_empty();
+        update(shared, index, |c| {
+            if nothing {
+                c.ended_before_first_frame = true;
+            } else {
+                c.handshake_failure = Some("ended inside the first frame".into());
+            }
+            c.closed = true;
+        });
         return;
     };
     let hello = match parse_strict(&line) {
@@ -481,6 +625,7 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
         || hello["protocol"] != json!(PROTOCOL)
         || hello["method"] != json!("agent_hello")
         || !is_frame_id(&hello["id"], "hello-")
+        || !matches!(contract_call(&line), Ok(AgentCall::Hello(_)))
     {
         return fail(
             shared,
@@ -516,7 +661,7 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
     }
     update(shared, index, |c| c.hello = Some(params.clone()));
     let broker_nonce = nonce();
-    write_line(
+    write_answer(
         &writer,
         &json!({
             "protocol": PROTOCOL,
@@ -548,7 +693,10 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
         && is_frame_id(&prove["id"], "prove-")
         && prove["params"].as_object().is_some_and(|o| o.len() == 1);
     let signature = prove["params"]["signature"].as_str().unwrap_or_default();
-    if !prove_ok || !is_lower_hex(signature, 128) {
+    if !prove_ok
+        || !is_lower_hex(signature, 128)
+        || !matches!(contract_call(&line), Ok(AgentCall::Prove(_)))
+    {
         return fail(
             shared,
             index,
@@ -565,22 +713,33 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
             .ok()
     })()
     .is_some();
-    let decided = if verified {
-        shared.lock().enrollment.unwrap_or(Enrollment::NotPermitted)
-    } else {
-        Enrollment::NotPermitted
+    let (decided, practice) = {
+        let state = shared.lock();
+        let decided = if verified {
+            state.enrollment.unwrap_or(Enrollment::NotPermitted)
+        } else {
+            Enrollment::NotPermitted
+        };
+        (decided, state.practice)
     };
     update(shared, index, |c| {
         c.signature_ok = Some(verified);
         c.enrollment = Some(decided);
+        if decided != Enrollment::NotPermitted {
+            c.practice = Some(practice);
+        }
     });
     let mut answer = json!({"protocol": PROTOCOL, "id": prove["id"], "method": "agent_prove"});
     match decided {
-        Enrollment::Approved => answer["result"] = json!({"enrollment": "approved"}),
-        Enrollment::Pending => answer["result"] = json!({"enrollment": "pending"}),
+        Enrollment::Approved => {
+            answer["result"] = json!({"enrollment": "approved", "practice": practice});
+        }
+        Enrollment::Pending => {
+            answer["result"] = json!({"enrollment": "pending", "practice": practice});
+        }
         Enrollment::NotPermitted => answer["error"] = not_permitted_error(),
     }
-    write_line(&writer, &answer);
+    write_answer(&writer, &answer);
 
     // Every later line.
     while let Some(line) = lines.next(shared) {
@@ -601,6 +760,22 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
             }
         };
         let raw = parse_strict(&line).expect("decoded frames are strict JSON");
+        if let Frame::AgentRequest(request) = &frame {
+            match &request.call {
+                AgentCall::Cancel(params) => {
+                    on_cancel(shared, index, &writer, &text, &raw, params.call_id.as_str());
+                    continue;
+                }
+                AgentCall::Hello(_) | AgentCall::Prove(_) => {
+                    update(shared, index, |c| {
+                        c.refused
+                            .push(format!("a handshake frame after the handshake: {text}"))
+                    });
+                    continue;
+                }
+                AgentCall::Action(_) | AgentCall::RequestStatus(_) => {}
+            }
+        }
         let tool = raw["method"].as_str().unwrap_or_default().to_owned();
         let id = raw["id"].as_str().unwrap_or_default().to_owned();
         let reply = {
@@ -636,6 +811,44 @@ fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
     update(shared, index, |c| c.closed = true);
 }
 
+/// Records an `agent_cancel` and answers it from the cancel script (design 14.1 B5).
+fn on_cancel(
+    shared: &Shared,
+    index: usize,
+    writer: &Writer,
+    text: &str,
+    raw: &Value,
+    call_id: &str,
+) {
+    let id = raw["id"].as_str().unwrap_or_default().to_owned();
+    if !is_frame_id(&raw["id"], "cancel-") {
+        update(shared, index, |c| {
+            c.refused
+                .push(format!("a cancel id that is not cancel-<32 hex>: {text}"))
+        });
+    }
+    let answer = {
+        let mut state = shared.lock();
+        let answer = state.cancel_script.pop_front();
+        if answer.is_none() {
+            state.unscripted.push(format!("agent_cancel {text}"));
+        }
+        let answer = answer.unwrap_or(CancelAnswer::Never);
+        state.cancels.push(CancelReceived {
+            connection: index,
+            line: text.to_owned(),
+            id: id.clone(),
+            call_id: call_id.to_owned(),
+            answer: answer.clone(),
+        });
+        answer
+    };
+    shared.changed.notify_all();
+    if let Some(frame) = answer.frame(&id) {
+        write_answer(writer, &frame);
+    }
+}
+
 fn answer_call(shared: &Shared, index: usize, writer: &Writer, id: &str, reply: Reply) {
     if let Some(tool) = &reply.after_tool {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -662,6 +875,7 @@ fn answer_call(shared: &Shared, index: usize, writer: &Writer, id: &str, reply: 
                 .and_then(|()| w.flush());
         }
         Answer::Close => {
+            update(shared, index, |c| c.closed_by_stand_in = true);
             close(writer);
             update(shared, index, |c| c.closed = true);
             return;
@@ -670,6 +884,7 @@ fn answer_call(shared: &Shared, index: usize, writer: &Writer, id: &str, reply: 
     shared.lock().answered.push(reply.tool.clone());
     shared.changed.notify_all();
     if reply.close_after {
+        update(shared, index, |c| c.closed_by_stand_in = true);
         close(writer);
         update(shared, index, |c| c.closed = true);
     }

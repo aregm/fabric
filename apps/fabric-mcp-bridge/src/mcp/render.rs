@@ -7,13 +7,17 @@
 //! error's message and every result appear only in the second block.
 
 use fabric_desktop_contracts::agent::{AgentLifecycleStatus, ToolOutcome};
+use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::encode;
 use fabric_desktop_contracts::error::{AgentError, AgentFault, ContractError, InvalidParams};
 use fabric_desktop_contracts::lifecycle::RequestState;
-use fabric_desktop_contracts::scalar::{Explanation, Text};
+use fabric_desktop_contracts::scalar::{Explanation, PairingCode, Text};
 use serde_json::{Value, json};
 
-use crate::broker::key::is_pairing_code;
+/// The sentence before the first block of every tool result while a connection whose proof
+/// said `practice: true` is up (W06 14.1 B3).
+pub const PRACTICE: &str =
+    "Practice run: changes go to a practice calendar in memory; nothing real changes.";
 
 /// A tool result before the era's members are added.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +30,13 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    /// The same result with [`PRACTICE`] and one space before the first block (W06 14.1 B3).
+    #[must_use]
+    pub fn practice(mut self) -> Rendered {
+        self.guidance = format!("{PRACTICE} {}", self.guidance);
+        self
+    }
+
     /// The `content` array of the result.
     #[must_use]
     pub fn content(&self) -> Value {
@@ -107,9 +118,10 @@ macro_rules! name_of {
     };
 }
 
-/// The tool result for a broker's `tool_outcome`.
+/// The tool result for a broker's `tool_outcome`, as the answer to a call of `tool`: two
+/// sentences depend on the tool (W06 14.1 B4 h, i).
 #[must_use]
-pub fn outcome(outcome: &ToolOutcome) -> Rendered {
+pub fn outcome(outcome: &ToolOutcome, tool: ToolName) -> Rendered {
     let request = &outcome.request;
     let state = request.status.state();
     let (wording, is_error) = outcome_wording(outcome);
@@ -125,11 +137,20 @@ pub fn outcome(outcome: &ToolOutcome) -> Rendered {
             AgentLifecycleStatus::PendingApproval {
                 approval_expires_at,
             },
+        ) if tool == ToolName::CalendarList => format!(
+            "The owner must approve in Fabric Calendar. This request itself gives no list. Ask the owner, then call fabric_calendar_list again. The card expires at {}.",
+            approval_expires_at.as_str()
+        ),
+        (
+            Wording::PendingApproval,
+            AgentLifecycleStatus::PendingApproval {
+                approval_expires_at,
+            },
         ) => format!(
             "The owner must approve in Fabric Calendar. Do not repeat the call. Ask the owner, then call fabric_request_status with this request_id. The card expires at {}.",
             approval_expires_at.as_str()
         ),
-        (Wording::Applied, _) => "The change was applied. fabric_request_result with this request_id gives the event's id and revision.".to_owned(),
+        (Wording::Applied, _) => APPLIED.to_owned(),
         (Wording::Working, _) => "Fabric Calendar is still working. Call fabric_request_status with this request_id in a few seconds. Do not repeat the call.".to_owned(),
         (Wording::OutcomeUnknown, _) => "Fabric Calendar does not know yet whether the change reached the calendar. Do not repeat it. Call fabric_request_status later; the owner can also look in Fabric Calendar.".to_owned(),
         (Wording::Blocked, AgentLifecycleStatus::Blocked { denial }) => format!(
@@ -139,12 +160,15 @@ pub fn outcome(outcome: &ToolOutcome) -> Rendered {
         (Wording::Denied, _) => "The owner denied the request. Nothing was changed.".to_owned(),
         (Wording::Ended, _) if state == RequestState::Stale => "The request ended without a change. Read again and propose again if it is still wanted.".to_owned(),
         (Wording::Ended, _) => "The request ended without a change.".to_owned(),
-        (Wording::Undecided, _) => "Fabric Calendar could not check the request against its rules, so nothing was done. The owner can see why in Fabric Calendar. A new call may be made later.".to_owned(),
+        (Wording::Undecided, _) if tool == ToolName::RequestResult => {
+            format!("{UNDECIDED} To get the result, make the read again; the owner may then be asked.")
+        }
+        (Wording::Undecided, _) => UNDECIDED.to_owned(),
         (Wording::Failed, AgentLifecycleStatus::TerminalFailure { failure_code }) => format!(
             "The request failed: {}.",
             name_of!(failure_code)
         ),
-        (Wording::NeedsOwner, _) => "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later.".to_owned(),
+        (Wording::NeedsOwner, _) => NEEDS_OWNER.to_owned(),
         (Wording::AbsenceConfirmed, _) => "The change did not reach the calendar.".to_owned(),
         (Wording::Completed, _) => "The request is complete.".to_owned(),
         (Wording::ResolvedAsApplied, _) => "The owner states that the change is in the calendar.".to_owned(),
@@ -159,13 +183,20 @@ pub fn outcome(outcome: &ToolOutcome) -> Rendered {
     }
 }
 
+/// B4 (a): `applied` and `reconciled` with no result.
+const APPLIED: &str = "Fabric Calendar has carried out the request; call fabric_request_result with this request id for its result.";
+/// `undecided` (W06 3.7).
+const UNDECIDED: &str = "Fabric Calendar could not check the request against its rules, so nothing was done. The owner can see why in Fabric Calendar. A new call may be made later.";
+/// B4 (g): `needs_owner_resolution`.
+const NEEDS_OWNER: &str = "Fabric Calendar cannot settle this change itself: it may not have reached the calendar, or it reached it in a form that differs from what was approved. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later.";
+
 const INTERNAL_WORDING: &str = "Fabric Calendar had a fault or did not answer. If a proposal was in flight it may have been recorded: do not repeat it. The owner must look in Fabric Calendar.";
 
 /// The tool result for an agent error, from the broker or made by the bridge. The pairing
 /// code is shown for `not_permitted` when the bridge knows it.
 #[must_use]
-pub fn error(error: &AgentError, pairing_code: Option<&str>) -> Rendered {
-    let code = pairing_code.filter(|c| is_pairing_code(c));
+pub fn error(error: &AgentError, pairing_code: Option<&PairingCode>) -> Rendered {
+    let code = pairing_code.map(PairingCode::as_str);
     let guidance = match &error.fault {
         AgentFault::BrokerNotRunning => "Fabric Calendar is not running, or its connection ended. Ask the owner to open Fabric Calendar, then call again. If a proposal was in flight it may have been recorded: do not repeat it before the owner has looked.".to_owned(),
         AgentFault::ProverUnavailable => "Fabric Calendar's rule checker is not ready. Nothing was recorded. Try again in a little while.".to_owned(),
@@ -190,16 +221,30 @@ pub fn error(error: &AgentError, pairing_code: Option<&str>) -> Rendered {
     with_error(guidance, error)
 }
 
+/// The tool result for an error the broker answered in the handshake (W06 14.1 B4 d to f):
+/// `not_permitted` and `internal` have sentences of their own; every other error, `busy` among
+/// them, gets the sentence a call's error gets.
+#[must_use]
+pub fn handshake_error(error: &AgentError, pairing_code: Option<&PairingCode>) -> Rendered {
+    let guidance = match (&error.fault, pairing_code) {
+        (AgentFault::NotPermitted, Some(code)) => format!(
+            "Fabric Calendar does not accept this agent. Its code is {}. The owner can look in Fabric Calendar, Agents, or wait a minute and call again.",
+            code.as_str()
+        ),
+        (AgentFault::NotPermitted, None) => "Fabric Calendar does not accept this agent. The owner can look in Fabric Calendar, Agents, or wait a minute and call again.".to_owned(),
+        (AgentFault::Internal, _) => "Fabric Calendar had a fault when the bridge connected. Nothing was sent to it. Try again in a little while.".to_owned(),
+        _ => return self::error(error, pairing_code),
+    };
+    with_error(guidance, error)
+}
+
 /// The tool result while the agent waits for the owner's approval (W06 4.4, 5.2).
 #[must_use]
-pub fn pending(pairing_code: &str) -> Rendered {
-    let guidance = if is_pairing_code(pairing_code) {
-        format!(
-            "This agent waits for the owner's approval in Fabric Calendar, Agents. Its code is {pairing_code}. After the approval, call again."
-        )
-    } else {
-        "This agent waits for the owner's approval in Fabric Calendar, Agents. After the approval, call again.".to_owned()
-    };
+pub fn pending(pairing_code: &PairingCode) -> Rendered {
+    let guidance = format!(
+        "This agent waits for the owner's approval in Fabric Calendar, Agents. Its code is {}. After the approval, call again.",
+        pairing_code.as_str()
+    );
     let error = bridge_error(
         AgentFault::NotPermitted,
         "This agent waits for the owner's approval.",
@@ -230,6 +275,12 @@ pub enum BridgeFault {
     Key,
     /// A handshake answer could not be read.
     HandshakeAnswer,
+    /// The Keychain answered that the owner denied the request, and for 60 s after that.
+    KeyRefused,
+    /// The Keychain cannot ask the owner now.
+    KeyLocked,
+    /// A call waited 20 s and the key had not come (W06 14.1 B11).
+    KeyWait,
 }
 
 impl BridgeFault {
@@ -246,6 +297,15 @@ impl BridgeFault {
             BridgeFault::HandshakeAnswer => {
                 "The bridge had a fault: it could not read Fabric Calendar's answer when it connected. Nothing was sent to Fabric Calendar. Try again in a little while."
             }
+            BridgeFault::KeyRefused => {
+                "The bridge had a fault: macOS did not let it read this agent's key, because the request was denied. Nothing was sent to Fabric Calendar. Wait a minute and call again; the Mac then asks the owner again."
+            }
+            BridgeFault::KeyLocked => {
+                "The bridge had a fault: the Mac's keychain is locked or cannot ask the owner now, so this agent's key could not be read. Nothing was sent to Fabric Calendar. After the owner unlocks the keychain, call again."
+            }
+            BridgeFault::KeyWait => {
+                "The bridge is still waiting for macOS to let it read this agent's key. Nothing was sent to Fabric Calendar. The owner may see a dialog on the Mac; after he answers it, call again."
+            }
         }
     }
 
@@ -256,6 +316,9 @@ impl BridgeFault {
             BridgeFault::RandomSource => "The bridge's random source failed.",
             BridgeFault::Key => "The bridge could not read or store its key.",
             BridgeFault::HandshakeAnswer => "The bridge could not read a handshake answer.",
+            BridgeFault::KeyRefused => "The keychain refused to give the bridge its key.",
+            BridgeFault::KeyLocked => "The keychain could not ask the owner for the bridge's key.",
+            BridgeFault::KeyWait => "The bridge is still waiting for its key.",
         }
     }
 }
@@ -314,6 +377,13 @@ mod tests {
 
     const MARKER: &str = "MARKER-7f3a";
 
+    fn pairing() -> PairingCode {
+        PairingCode::new("AB12-CD34-EF56").unwrap()
+    }
+
+    /// The tool of a status call, whose words no state changes.
+    const STATUS: ToolName = ToolName::RequestStatus;
+
     fn status(state: RequestState) -> Value {
         match state {
             RequestState::PendingApproval => json!({
@@ -365,8 +435,8 @@ mod tests {
         })
     }
 
-    // r01: each of the 26 states gives the isError and the wording class of 3.7; the second
-    // block is the canonical tool_outcome.
+    // r01: each of the 26 states gives the isError and the wording class of 3.7, with the
+    // sentences of B4 (a), (b) and (g); the second block is the canonical tool_outcome.
     #[test]
     fn r01_states() {
         use RequestState as S;
@@ -407,7 +477,7 @@ mod tests {
                 "{}",
                 state.as_str()
             );
-            let r = outcome(&o);
+            let r = outcome(&o, STATUS);
             assert_eq!(r.is_error, is_error);
             assert_eq!(r.value, encode(&o));
             // The first block is exactly the fixed sentence of the state's class.
@@ -424,21 +494,39 @@ mod tests {
             // With a result present, any state reads "the result follows".
             let with = outcome_of(state, events_result());
             assert_eq!(outcome_wording(&with), (Wording::Result, false));
-            let rw = outcome(&with);
+            let rw = outcome(&with, STATUS);
             assert!(!rw.is_error);
             assert_eq!(
                 rw.guidance,
                 format!("Request req-1 is {}. The result follows.", state.as_str())
             );
         }
-        let pending = outcome(&outcome_of(S::PendingApproval, Value::Null));
+        let pending = outcome(&outcome_of(S::PendingApproval, Value::Null), STATUS);
         assert!(pending.guidance.contains("2026-11-20T16:00:00.000Z"));
-        let blocked = outcome(&outcome_of(S::Blocked, Value::Null));
+        let blocked = outcome(&outcome_of(S::Blocked, Value::Null), STATUS);
         assert!(blocked.guidance.contains("agent_not_paused"));
-        let failed = outcome(&outcome_of(S::TerminalFailure, Value::Null));
+        let failed = outcome(&outcome_of(S::TerminalFailure, Value::Null), STATUS);
         assert!(failed.guidance.contains("provider_rejected"));
-        let stale = outcome(&outcome_of(S::Stale, Value::Null));
+        let stale = outcome(&outcome_of(S::Stale, Value::Null), STATUS);
         assert!(stale.guidance.contains("propose again"));
+        // The words of every state but two are the same for every tool.
+        for state in RequestState::ALL {
+            let o = outcome_of(state, Value::Null);
+            for tool in ToolName::ALL {
+                let special = matches!(
+                    (state, tool),
+                    (S::PendingApproval, ToolName::CalendarList)
+                        | (S::Undecided, ToolName::RequestResult)
+                );
+                assert_eq!(
+                    outcome(&o, tool) == outcome(&o, STATUS),
+                    !special,
+                    "{} {}",
+                    state.as_str(),
+                    tool.as_str()
+                );
+            }
+        }
     }
 
     /// The fixed sentence of each wording class (W06 3.7), written out here independently of
@@ -450,7 +538,7 @@ mod tests {
                 "The owner must approve in Fabric Calendar. Do not repeat the call. Ask the owner, then call fabric_request_status with this request_id. The card expires at 2026-11-20T16:00:00.000Z."
             }
             Wording::Applied => {
-                "The change was applied. fabric_request_result with this request_id gives the event's id and revision."
+                "Fabric Calendar has carried out the request; call fabric_request_result with this request id for its result."
             }
             Wording::Working => {
                 "Fabric Calendar is still working. Call fabric_request_status with this request_id in a few seconds. Do not repeat the call."
@@ -471,7 +559,7 @@ mod tests {
             }
             Wording::Failed => "The request failed: provider_rejected.",
             Wording::NeedsOwner => {
-                "Fabric Calendar does not know whether the change reached the calendar. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later."
+                "Fabric Calendar cannot settle this change itself: it may not have reached the calendar, or it reached it in a form that differs from what was approved. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later."
             }
             Wording::AbsenceConfirmed => "The change did not reach the calendar.",
             Wording::Completed => "The request is complete.",
@@ -531,14 +619,14 @@ mod tests {
         assert_eq!(cases.len(), 11);
         for (code, detail, words) in cases {
             let e = agent_error(code, detail);
-            let r = error(&e, Some("AB12-CD34-EF56"));
+            let r = error(&e, Some(&pairing()));
             assert!(r.is_error, "{code}");
             assert!(r.guidance.contains(words), "{code}: {}", r.guidance);
             assert_eq!(r.value, encode(&json!({ "error": e })));
         }
         let e = agent_error("not_permitted", Value::Null);
         assert!(!error(&e, None).guidance.contains("code is"));
-        let p = pending("AB12-CD34-EF56");
+        let p = pending(&pairing());
         assert!(p.is_error);
         assert!(p.guidance.contains("waits for the owner's approval"));
         assert!(p.guidance.contains("AB12-CD34-EF56"));
@@ -550,6 +638,9 @@ mod tests {
             BridgeFault::RandomSource,
             BridgeFault::Key,
             BridgeFault::HandshakeAnswer,
+            BridgeFault::KeyRefused,
+            BridgeFault::KeyLocked,
+            BridgeFault::KeyWait,
         ] {
             let r = fault(f);
             assert!(r.is_error);
@@ -582,10 +673,10 @@ mod tests {
     // message (A27).
     #[test]
     fn r03_guidance_is_fixed() {
-        let with_result = outcome(&outcome_of(RequestState::Applied, events_result()));
+        let with_result = outcome(&outcome_of(RequestState::Applied, events_result()), STATUS);
         assert!(!with_result.guidance.contains(MARKER));
         assert!(with_result.value.contains(MARKER));
-        let blocked = outcome(&outcome_of(RequestState::Blocked, Value::Null));
+        let blocked = outcome(&outcome_of(RequestState::Blocked, Value::Null), STATUS);
         assert!(!blocked.guidance.contains(MARKER));
         assert!(blocked.value.contains(MARKER));
         for code in [
@@ -594,15 +685,133 @@ mod tests {
             "not_found",
             "broker_not_running",
         ] {
-            let r = error(&agent_error(code, Value::Null), Some("AB12-CD34-EF56"));
-            assert!(!r.guidance.contains(MARKER));
-            assert!(r.value.contains(MARKER));
+            for r in [
+                error(&agent_error(code, Value::Null), Some(&pairing())),
+                handshake_error(&agent_error(code, Value::Null), Some(&pairing())),
+            ] {
+                assert!(!r.guidance.contains(MARKER));
+                assert!(r.value.contains(MARKER));
+            }
         }
         let refused = error(&invalid_params(MARKER), None);
         assert!(!refused.guidance.contains(MARKER));
         assert!(refused.value.contains(MARKER));
-        // A pairing code that is not of the code's grammar is never shown.
-        let r = error(&agent_error("not_permitted", Value::Null), Some(MARKER));
-        assert!(!r.guidance.contains(MARKER.split('-').next().unwrap()));
+        // A pairing code that is not of the code's grammar is never shown: the first block
+        // takes only the contract's PairingCode, which refuses it.
+        assert!(PairingCode::new(MARKER).is_err());
+        assert!(PairingCode::new("ab12-CD34-EF56").is_err());
+    }
+
+    // r04: the sentences of B4 (d) to (i), with and without a code.
+    #[test]
+    fn r04_phase_two_words() {
+        let not_permitted = agent_error("not_permitted", Value::Null);
+        // (d) not_permitted answered in the handshake, with and without a code.
+        let d = handshake_error(&not_permitted, Some(&pairing()));
+        assert_eq!(
+            d.guidance,
+            "Fabric Calendar does not accept this agent. Its code is AB12-CD34-EF56. The owner can look in Fabric Calendar, Agents, or wait a minute and call again."
+        );
+        assert!(d.is_error && d.value.contains("\"not_permitted\""));
+        assert_eq!(
+            handshake_error(&not_permitted, None).guidance,
+            "Fabric Calendar does not accept this agent. The owner can look in Fabric Calendar, Agents, or wait a minute and call again."
+        );
+        // not_permitted answered to a call keeps its sentence.
+        assert_eq!(
+            error(&not_permitted, Some(&pairing())).guidance,
+            "Fabric Calendar does not accept this agent. Its code is AB12-CD34-EF56. The owner can look in Fabric Calendar, Agents."
+        );
+        // (e) busy answered in the handshake gets the sentence a call's busy gets.
+        let busy = agent_error(
+            "busy",
+            json!({"limit": "sessions_per_minute_per_agent", "maximum": 6, "retry_after_ms": 1000}),
+        );
+        for c in [Some(pairing()), None] {
+            assert_eq!(handshake_error(&busy, c.as_ref()), error(&busy, c.as_ref()));
+        }
+        assert_eq!(
+            error(&busy, None).guidance,
+            "Too many requests: the limit sessions_per_minute_per_agent of at most 6 was reached; wait 1 seconds. Nothing was recorded."
+        );
+        // (f) internal answered in the handshake.
+        let internal = agent_error("internal", Value::Null);
+        for c in [Some(pairing()), None] {
+            assert_eq!(
+                handshake_error(&internal, c.as_ref()).guidance,
+                "Fabric Calendar had a fault when the bridge connected. Nothing was sent to it. Try again in a little while."
+            );
+        }
+        assert_eq!(error(&internal, None).guidance, INTERNAL_WORDING);
+        // Every other error of the handshake gets a call's words.
+        let version = agent_error(
+            "unsupported_schema_version",
+            json!({"received": 2, "supported": 3}),
+        );
+        assert_eq!(
+            handshake_error(&version, Some(&pairing())),
+            error(&version, Some(&pairing()))
+        );
+        // (g) needs_owner_resolution.
+        let g = outcome(
+            &outcome_of(RequestState::NeedsOwnerResolution, Value::Null),
+            STATUS,
+        );
+        assert_eq!(
+            g.guidance,
+            "Request req-1 is needs_owner_resolution. Fabric Calendar cannot settle this change itself: it may not have reached the calendar, or it reached it in a form that differs from what was approved. Do not repeat it. The owner must look in Fabric Calendar. Call fabric_request_status with this request_id later."
+        );
+        // (h) pending_approval as the answer to fabric_calendar_list.
+        let h = outcome(
+            &outcome_of(RequestState::PendingApproval, Value::Null),
+            ToolName::CalendarList,
+        );
+        assert_eq!(
+            h.guidance,
+            "Request req-1 is pending_approval. The owner must approve in Fabric Calendar. This request itself gives no list. Ask the owner, then call fabric_calendar_list again. The card expires at 2026-11-20T16:00:00.000Z."
+        );
+        assert!(!h.is_error);
+        // (i) undecided as the answer to fabric_request_result.
+        let i = outcome(
+            &outcome_of(RequestState::Undecided, Value::Null),
+            ToolName::RequestResult,
+        );
+        assert_eq!(
+            i.guidance,
+            "Request req-1 is undecided. Fabric Calendar could not check the request against its rules, so nothing was done. The owner can see why in Fabric Calendar. A new call may be made later. To get the result, make the read again; the owner may then be asked."
+        );
+        assert!(i.is_error);
+        // A result present reads "the result follows" for every tool, these two among them.
+        for tool in [ToolName::CalendarList, ToolName::RequestResult] {
+            for state in [RequestState::PendingApproval, RequestState::Undecided] {
+                assert!(
+                    outcome(&outcome_of(state, events_result()), tool)
+                        .guidance
+                        .ends_with("The result follows.")
+                );
+            }
+        }
+        // The practice sentence and one space go before the first block.
+        let p = pending(&pairing()).practice();
+        assert_eq!(
+            p.guidance,
+            format!(
+                "Practice run: changes go to a practice calendar in memory; nothing real changes. {}",
+                pending(&pairing()).guidance
+            )
+        );
+        // The bridge's key faults: the first blocks of 14.3.
+        assert_eq!(
+            fault(BridgeFault::KeyRefused).guidance,
+            "The bridge had a fault: macOS did not let it read this agent's key, because the request was denied. Nothing was sent to Fabric Calendar. Wait a minute and call again; the Mac then asks the owner again."
+        );
+        assert_eq!(
+            fault(BridgeFault::KeyLocked).guidance,
+            "The bridge had a fault: the Mac's keychain is locked or cannot ask the owner now, so this agent's key could not be read. Nothing was sent to Fabric Calendar. After the owner unlocks the keychain, call again."
+        );
+        assert_eq!(
+            fault(BridgeFault::KeyWait).guidance,
+            "The bridge is still waiting for macOS to let it read this agent's key. Nothing was sent to Fabric Calendar. The owner may see a dialog on the Mac; after he answers it, call again."
+        );
     }
 }
