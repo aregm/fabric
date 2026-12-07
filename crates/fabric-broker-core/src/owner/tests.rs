@@ -51,7 +51,7 @@ fn synthetic() -> Attachments {
             kind: ProverKind::Synthetic,
             health: ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
         }),
-        provider_present: false,
+        provider: None,
     }
 }
 

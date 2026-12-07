@@ -50,8 +50,10 @@ use crate::ports::CalendarFact;
 /// The duration a card proposes for `action` (D40): `until_revoked` only when
 /// 1. the action is a create whose row in `profile` is allow;
 /// 2. its calendar is among `calendars` (selected, of a connected account) and writable;
-/// 3. `can_change`: this run can carry out a change, the prover's kind is Isabelle and a
-///    provider is attached, the two facts `pipeline::accepted` checks before it authorizes;
+/// 3. `can_change`: this run can carry out a change, the prover's kind is Isabelle and the
+///    attached provider can carry out an order on the request's account
+///    (`provider::can_carry_out`), the two facts `pipeline::accepted` checks before it
+///    authorizes;
 /// 4. not `lasting_origin`: no lasting grant of the agent already has this request as its
 ///    origin, so a request asked again after a lasting approval never adds another one.
 ///
@@ -392,7 +394,8 @@ mod tests {
 
     #[test]
     fn a_run_that_cannot_carry_out_a_change_proposes_one_request() {
-        // c37: the synthetic classifier, or no provider.
+        // c37: the synthetic classifier, or no provider that can carry out an order on the
+        // account.
         let drafts = [fact(ACCOUNT, CALENDAR, true, true)];
         for profile in profiles() {
             assert_eq!(

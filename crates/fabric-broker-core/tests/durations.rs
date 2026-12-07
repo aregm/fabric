@@ -7,8 +7,8 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::SESSION_IDLE_MS;
 use fabric_broker_core::ports::{ProofDone, ProofJob};
+use fabric_broker_core::{Attachments, ProviderKind, SESSION_IDLE_MS};
 use fabric_desktop_contracts::owner::{GrantEndReason, Mode, ProfileRows, ProofPurpose};
 use serde_json::{Value, json};
 
@@ -300,6 +300,29 @@ fn a_run_that_cannot_carry_out_a_change_proposes_one_request() {
         assert_longer_refused(&response);
         h.verify();
     }
+}
+
+/// c37 and 0.5.3: a run with Google attached cannot carry out a change on an account with no
+/// provider account (DD13). Its card proposes one_request, an Agent Drafts create under
+/// Flexible included, and a fresh Permit ends undecided with the cause no_provider.
+#[test]
+fn a_google_run_cannot_carry_out_a_change_on_an_account_without_a_provider_account() {
+    let google = Attachments {
+        provider: Some(ProviderKind::Google),
+        ..isabelle()
+    };
+    let mut h = Harness::new("dur-google", google);
+    h.setup();
+    let _ = h.activate("flexible");
+    let request_id = h.pending_lasting(1, "call-1");
+    assert_eq!(proposed(&mut h, &request_id), "one_request");
+    let (grant, fresh) = h.approve(&request_id, "one_request");
+    let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    assert!(output.halt.is_none());
+    assert!(dispatches(&output).is_empty());
+    assert_eq!(h.state(&request_id), "undecided");
+    assert_eq!(h.stored_cause(&request_id).as_deref(), Some("no_provider"));
+    h.verify();
 }
 
 /// c37. Reads and availability propose one_request under Careful and Flexible, a deliberate

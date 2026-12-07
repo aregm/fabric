@@ -418,6 +418,8 @@ pub(crate) mod testing {
     use fabric_storage::{OpenOptions, Store, TestKey};
 
     use super::{Core, CoreOpenError};
+    #[cfg(debug_assertions)]
+    use crate::broker::ProviderKind;
     use crate::broker::{Attachments, Opener, Settings};
     use crate::ports::{ProverIdentity, ProverStatus};
     use fabric_storage::ProverKind;
@@ -465,14 +467,18 @@ pub(crate) mod testing {
         })
     }
 
-    /// An Isabelle prover and a provider.
+    /// An Isabelle prover and the practice provider, which only a debug build has.
     pub(crate) fn isabelle() -> Attachments {
+        #[cfg(debug_assertions)]
+        let provider = Some(ProviderKind::Practice);
+        #[cfg(not(debug_assertions))]
+        let provider = None;
         Attachments {
             prover: Some(ProverIdentity {
                 kind: ProverKind::Isabelle,
                 health: ProverStatus::Ready,
             }),
-            provider_present: true,
+            provider,
         }
     }
 
@@ -532,7 +538,7 @@ mod tests {
                     kind: ProverKind::Isabelle,
                     health: status,
                 }),
-                provider_present: true,
+                provider: testing::isabelle().provider,
             };
             let health = testing::open(&dir, attachments, T0).health();
             assert_eq!(health.prover, status.health(), "{status:?}");
@@ -545,7 +551,7 @@ mod tests {
         let dir = TempDir::new();
         let none = Attachments {
             prover: None,
-            provider_present: false,
+            provider: None,
         };
         let health = testing::open(&dir, none, T0).health();
         assert_eq!(health.prover, ProverHealth::Unavailable);

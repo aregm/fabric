@@ -20,7 +20,8 @@ use fabric_broker_core::ports::{
     ProverCause, ProverIdentity, ProverKind, ProverStatus,
 };
 use fabric_broker_core::{
-    Attachments, Broker, Input, Job, Opener, Output, Seed, SeedAgent, Settings, format_timestamp,
+    Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
+    format_timestamp,
 };
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{FailureCode, ToolName};
@@ -110,7 +111,7 @@ pub fn timestamp(unix_ms: u64) -> Value {
     serde_json::to_value(format_timestamp(unix_ms)).expect("a timestamp serializes")
 }
 
-/// An Isabelle prover and a provider are attached.
+/// An Isabelle prover and the practice provider are attached.
 #[must_use]
 pub fn isabelle() -> Attachments {
     Attachments {
@@ -118,11 +119,12 @@ pub fn isabelle() -> Attachments {
             kind: ProverKind::Isabelle,
             health: ProverStatus::Ready,
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
-/// An Isabelle prover that is still starting, as the release shell attaches it, and a provider.
+/// An Isabelle prover that is still starting, as the release shell attaches it, and the practice
+/// provider.
 #[must_use]
 pub fn isabelle_starting() -> Attachments {
     Attachments {
@@ -130,7 +132,7 @@ pub fn isabelle_starting() -> Attachments {
             kind: ProverKind::Isabelle,
             health: ProverStatus::Starting,
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
@@ -138,12 +140,12 @@ pub fn isabelle_starting() -> Attachments {
 #[must_use]
 pub fn isabelle_without_provider() -> Attachments {
     Attachments {
-        provider_present: false,
+        provider: None,
         ..isabelle()
     }
 }
 
-/// The synthetic classifier of the debug builds is attached, and a provider.
+/// The synthetic classifier of the debug builds is attached, and the practice provider.
 #[must_use]
 pub fn synthetic() -> Attachments {
     Attachments {
@@ -151,7 +153,7 @@ pub fn synthetic() -> Attachments {
             kind: ProverKind::Synthetic,
             health: ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
@@ -160,7 +162,7 @@ pub fn synthetic() -> Attachments {
 pub fn no_prover() -> Attachments {
     Attachments {
         prover: None,
-        provider_present: false,
+        provider: None,
     }
 }
 
@@ -1045,7 +1047,7 @@ impl Harness {
     }
 
     /// A pending create on the Agent Drafts calendar, whose card proposes `until_revoked` under
-    /// Careful in a run with an Isabelle prover and a provider.
+    /// Careful in a run with an Isabelle prover and the practice provider.
     pub fn pending_lasting(&mut self, connection: u64, call_id: &str) -> String {
         self.pending_on(connection, call_id, ACCOUNT, DRAFTS)
     }

@@ -29,6 +29,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(debug_assertions)]
+use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::{
     AttemptDone, DispatchOrder, ProofDone, ProofJob, ProverStatus, Provider,
 };
@@ -164,7 +166,8 @@ impl Plan {
         }
     }
 
-    /// The prover's identity and whether a provider is attached (practice only).
+    /// The prover's identity and the provider's kind: the practice provider in a debug practice
+    /// run, none otherwise.
     #[must_use]
     pub fn attachments(&self) -> Attachments {
         let prover = match &self.prover {
@@ -174,13 +177,10 @@ impl Plan {
             ProverChoice::Isabelle(_) => Some(IsabelleProver::identity()),
         };
         #[cfg(debug_assertions)]
-        let provider_present = self.practice.is_some();
+        let provider = self.practice.is_some().then_some(ProviderKind::Practice);
         #[cfg(not(debug_assertions))]
-        let provider_present = false;
-        Attachments {
-            prover,
-            provider_present,
-        }
+        let provider = None;
+        Attachments { prover, provider }
     }
 }
 
@@ -769,7 +769,7 @@ mod tests {
         assert!(matches!(plan.prover, ProverChoice::None));
         let attachments = plan.attachments();
         assert_eq!(attachments.prover, None);
-        assert!(!attachments.provider_present);
+        assert_eq!(attachments.provider, None);
         assert_eq!(build_label(&bare), format!("{version} CD-W04"));
 
         let proved = config(&dir.data(), false, isabelle.clone());
@@ -784,7 +784,7 @@ mod tests {
         let attachments = plan.attachments();
         assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
         assert_eq!(IsabelleProver::identity().health, ProverStatus::Starting);
-        assert!(!attachments.provider_present);
+        assert_eq!(attachments.provider, None);
         assert_eq!(build_label(&proved), format!("{version} CD-W04"));
 
         #[cfg(debug_assertions)]
@@ -803,7 +803,7 @@ mod tests {
                     ProverStatus::Unavailable(Some(ProverProblem::NotConfigured))
                 )
             );
-            assert!(!attachments.provider_present);
+            assert_eq!(attachments.provider, None);
             assert_eq!(
                 build_label(&synthetic),
                 format!("{version} CD-W04 synthetic")
@@ -816,7 +816,7 @@ mod tests {
             assert!(plan.agent.is_some());
             let attachments = plan.attachments();
             assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
-            assert!(attachments.provider_present);
+            assert_eq!(attachments.provider, Some(ProviderKind::Practice));
             assert_eq!(
                 build_label(&practice),
                 format!("{version} CD-W04 synthetic practice")

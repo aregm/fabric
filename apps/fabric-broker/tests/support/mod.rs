@@ -4,8 +4,9 @@
 //!
 //! It is a small copy of the core's own test harness (`crates/fabric-broker-core/tests/common`):
 //! the public test key, a temporary data directory of its own, a clock the test moves, an
-//! Isabelle prover and a provider attached, and a scripted classification. No prover runs here:
-//! the test answers the classification itself and takes the fresh-permit job from the output.
+//! Isabelle prover and the practice provider attached, and a scripted classification. No prover
+//! runs here: the test answers the classification itself and takes the fresh-permit job from the
+//! output.
 //! Seeding is for debug builds only (`fabric_broker_core::Seed`), so every user of this driver
 //! is too.
 
@@ -21,7 +22,8 @@ use fabric_broker_core::ports::{
     AgentInput, ConnectionId, ProofDone, ProofJob, ProverIdentity, ProverKind, ProverStatus,
 };
 use fabric_broker_core::{
-    Attachments, Broker, Input, Job, Output, Seed, SeedAgent, Settings, format_timestamp,
+    Attachments, Broker, Input, Job, Output, ProviderKind, Seed, SeedAgent, Settings,
+    format_timestamp,
 };
 use fabric_desktop_contracts::owner::{Account, Destination, ProofPurpose, ProofReport, Ruling};
 use fabric_desktop_contracts::scalar::{Id, Label};
@@ -114,8 +116,8 @@ pub fn account() -> Account {
     decode_record(&bytes(&value)).unwrap_or_else(|e| panic!("not an account ({e:?}): {value}"))
 }
 
-/// One broker core in its own data directory, with an Isabelle prover and a provider attached
-/// (the attachments of a run that can carry out a change, D40), `AGENT` enrolled and
+/// One broker core in its own data directory, with an Isabelle prover and the practice provider
+/// attached (the attachments of a run that can carry out a change, D40), `AGENT` enrolled and
 /// connected, and `account()` seeded.
 pub struct Core {
     _dir: TempDir,
@@ -143,7 +145,7 @@ impl Core {
                 kind: ProverKind::Isabelle,
                 health: ProverStatus::Ready,
             }),
-            provider_present: true,
+            provider: Some(ProviderKind::Practice),
         };
         let (broker, _) = Broker::start(
             opener,

@@ -76,8 +76,18 @@ impl Settings {
 pub struct Attachments {
     /// The prover, if one runs.
     pub prover: Option<ProverIdentity>,
-    /// True when a provider worker runs.
-    pub provider_present: bool,
+    /// The provider worker's kind, if one runs.
+    pub provider: Option<ProviderKind>,
+}
+
+/// The kind of provider a run attaches (ED8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    /// The practice provider of the debug builds: it serves the practice account only.
+    #[cfg(debug_assertions)]
+    Practice,
+    /// Google: it serves an account with a provider account.
+    Google,
 }
 
 /// Opens the store; called by `Core::open` at start and for every reopen attempt.
