@@ -31,8 +31,8 @@ export const STATE_TEXT: Record<RequestState, string> = {
   outcome_unknown: "Not known whether the calendar took it",
   terminal_failure: "Failed",
   reconciling: "Fabric is asking the calendar whether it was done",
-  absence_confirmed: "Not done: the calendar confirms that nothing changed",
-  needs_owner_resolution: "Fabric cannot tell what happened and needs you to check",
+  absence_confirmed: "Not done, as far as Fabric saw: it read the calendar again and did not find the change",
+  needs_owner_resolution: "Needs you to check the calendar: Fabric could not confirm that this was done as allowed",
   resolved_as_applied: "You told Fabric that this was done",
   resolved_as_absent: "You told Fabric that this was not done",
   completed: "Done",
@@ -49,10 +49,35 @@ export const TERMINAL: Record<RequestState, boolean> = {
 };
 
 // Whether an approval the broker reports for a request in this state is its decision. A request
-// that waits for a decision again, or that expired waiting, has none: an approval still in its
-// details is of an earlier round.
+// that waits for a decision again, or that expired waiting, has none of this round. A stale request
+// keeps the last decision, which may be on an earlier card than the one shown, so the page shows none.
 export function approvalHolds(state: RequestState): boolean {
-  return state !== "pending_approval" && state !== "expired";
+  return state !== "pending_approval" && state !== "expired" && state !== "stale";
+}
+
+// Some states need the tool to be worded truly. A calendar list and the release of a result end in
+// completed and never go to the calendar; a read's applied or reconciled means Fabric holds the
+// result, not that the agent has it.
+const AVAILABILITY_DONE =
+  "Done: Fabric looked up when you are free or busy. The agent gets what was found only through a separate request for the result, listed on its own";
+const READ_DONE =
+  "Done: Fabric read the events asked for. The agent gets what was read only through a separate request for the result, listed on its own";
+const STATE_TEXT_BY_TOOL: Partial<Record<RequestState, Partial<Record<ToolName, string>>>> = {
+  completed: {
+    fabric_calendar_list: "Done: the list of your selected calendars was released to the agent",
+    fabric_request_result: "Done: the result was released to the agent",
+  },
+  applied: { fabric_calendar_availability: AVAILABILITY_DONE, fabric_calendar_read: READ_DONE },
+  reconciled: { fabric_calendar_availability: AVAILABILITY_DONE, fabric_calendar_read: READ_DONE },
+  cancelled: {
+    fabric_calendar_list: "Ended without releasing the list of your calendars to the agent",
+    fabric_request_result: "Ended without releasing the result to the agent",
+  },
+};
+
+// The words for the state of a request of this tool.
+export function stateText(state: RequestState, tool: ToolName): string {
+  return STATE_TEXT_BY_TOOL[state]?.[tool] ?? STATE_TEXT[state];
 }
 
 export const CHECKING_STATES: readonly RequestState[] = ["received", "validating", "proving_classification"];
@@ -479,7 +504,7 @@ export const GRANT_END_TEXT: Record<GrantEndReason, string> = {
   session_idle_timeout: "The agent's session ended after a long time without activity.",
   app_quit: "The agent's session ended because the app was quit.",
   broker_restart: "The agent's session ended because the broker restarted.",
-  result_expired: "The result it was given for was not handed to the agent in time.",
+  result_expired: "The result it was given for was not released to the agent in time.",
 };
 
 export function termText(term: GrantTerm, agent: string): string {
@@ -629,7 +654,7 @@ export function changeText(change: Change, names: Names): string {
     case "request": {
       const r = change.request;
       const rule = r.status.state === "blocked" ? ` (rule ${r.status.denial.rule})` : "";
-      return `${OPERATION[r.tool]}, from ${agentName(names, r.agent_id)}: ${STATE_TEXT[r.status.state]}${rule}`;
+      return `${OPERATION[r.tool]}, from ${agentName(names, r.agent_id)}: ${stateText(r.status.state, r.tool)}${rule}`;
     }
     case "grant": return change.grant.ended === null
       ? `Permission given to ${agentName(names, change.grant.agent_id)}`

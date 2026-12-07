@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   ACCOUNT_STATES, AGENT_CHANNEL_PROBLEMS, AGENT_CHANNEL_STATES, AGENT_CLIENTS, CALENDAR_ACCESS, CONNECT_PROBLEMS, DURATION_KINDS, GRANT_END_REASONS,
-  LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REVOCATIONS, SYSTEM_ACTION_KINDS, UNDECIDED_REASONS,
+  LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REQUEST_STATES, REVOCATIONS, SYSTEM_ACTION_KINDS, TOOL_NAMES,
+  UNDECIDED_REASONS,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Action, Grant, ProofReport, RecipientSet, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
@@ -13,7 +14,7 @@ import {
   DURATIONS, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, GRANT_END_TEXT, LIST_PROBLEM_TEXT, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
   PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
-  VERDICT_TEXT, bannerText, cardFacts, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, termText,
+  VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
 } from "../ui/src/text.ts";
 import { assertValid, details, request } from "./support.ts";
 
@@ -211,6 +212,7 @@ test("no text that a practice run can show names Google", () => {
     ].flatMap((words) => Object.values(words)),
     PROVER_PROBLEM_UNKNOWN, UNDECIDED_REASON_UNKNOWN, DURATION_ONLY, DURATION_NOTE,
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
+    ...REQUEST_STATES.flatMap((s) => TOOL_NAMES.map((t) => stateText(s, t))),
   ];
   const create = details(request("pending_approval", 4));
   const cards = [create, ...(["all", "external_only", "none"] as const).flatMap((u) => [waiting(moveTime(u)), waiting(remove(u))])];
@@ -219,6 +221,36 @@ test("no text that a practice run can show names Google", () => {
   }
   assert.ok(texts.length > 100);
   for (const t of texts) assert.doesNotMatch(t, /google/i);
+});
+
+test("a state in words by tool: the tool's own words where the state needs them, the state's words otherwise", () => {
+  const availability = "Done: Fabric looked up when you are free or busy. The agent gets what was found only through a separate request for the result, listed on its own";
+  const read = "Done: Fabric read the events asked for. The agent gets what was read only through a separate request for the result, listed on its own";
+  const own: Record<string, string> = {
+    "completed fabric_calendar_list": "Done: the list of your selected calendars was released to the agent",
+    "completed fabric_request_result": "Done: the result was released to the agent",
+    "applied fabric_calendar_availability": availability,
+    "reconciled fabric_calendar_availability": availability,
+    "applied fabric_calendar_read": read,
+    "reconciled fabric_calendar_read": read,
+    "cancelled fabric_calendar_list": "Ended without releasing the list of your calendars to the agent",
+    "cancelled fabric_request_result": "Ended without releasing the result to the agent",
+  };
+  let found = 0;
+  for (const state of REQUEST_STATES) {
+    for (const tool of TOOL_NAMES) {
+      const words = own[`${state} ${tool}`];
+      if (words !== undefined) found += 1;
+      assert.equal(stateText(state, tool), words ?? STATE_TEXT[state], `${state} ${tool}`);
+    }
+  }
+  assert.equal(found, 8);
+});
+
+test("the activity line of a request says its state by its tool", () => {
+  const { change } = message("accept-owner-notice-request-completed.json");
+  assert.equal(changeText(change, NAMES),
+    "See the names of your calendars, from An agent this app does not know (agent-claude-desktop): Done: the list of your selected calendars was released to the agent");
 });
 
 test("a configuration error: the app's settings or the installation", () => {
