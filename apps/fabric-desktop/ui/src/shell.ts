@@ -8,7 +8,7 @@ import type { Nav } from "./nav.ts";
 import type { AgentsView } from "./agents-view.ts";
 import type { ReviewView } from "./review-view.ts";
 import {
-  ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, practiceShown, proverCauseText, proverText, storeText,
+  ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, proverCauseText, proverText, storeText,
 } from "./status.ts";
 import type { AttentionItem } from "./status.ts";
 import { ACCOUNTS_LINK_LINE, ACCOUNT_TEXT, accountTitle } from "./text.ts";
@@ -46,7 +46,6 @@ export class Shell {
   private readonly review: ReviewView;
   private readonly agents: AgentsView;
   private readonly announcer = byId("announcer");
-  private readonly practiceLine = byId("practice-line");
   private readonly strip = byId("attention");
   private readonly stripList = byId("attention-list");
   private readonly items = new WeakMap<HTMLElement, ItemDom>();
@@ -133,8 +132,6 @@ export class Shell {
   render(): void {
     const m = this.model;
     setText(byId("build-line"), buildLine(m));
-    const practice = practiceShown(m);
-    if (this.practiceLine.hidden !== !practice) this.practiceLine.hidden = !practice;
     this.renderStrip();
 
     const connected = m.connection?.name === "connected";

@@ -96,7 +96,6 @@ export class Model {
   problem: string | null = null; // a problem of the connection as a whole
   syncFailure: Failure | null = null; // why hello, snapshot or subscribe failed (phase "failed")
   broker: ResultHello | null = null;
-  helloRun = -1; // the run whose broker gave `broker`
   checking = false;
   lastCheck: { readonly ms: number; readonly at: number } | null = null;
   restarting = false;
@@ -504,7 +503,6 @@ export class Model {
       const at = this.deps.now();
       this.checking = false;
       this.broker = result;
-      this.helloRun = this.run;
       this.lastCheck = { ms: at - sent, at };
       then?.();
     }, (f) => {

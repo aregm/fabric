@@ -31,7 +31,7 @@ npm packages, all for development and pinned: `@tauri-apps/cli`, `typescript`, `
 
 ## The screens
 
-The page has seven screens (CD-W08) and, above them, a strip that says what needs the owner now: the broker stopped, a store that cannot be opened with the broker's reason, the rule checker not running (with the cause the broker names and what you can do about it), an account that needs a new sign-in, how many requests wait for a decision, how many requests need the owner to check the calendar (with "Go to the first such request"), and how many agents wait for the owner to compare their code (with "Go to Agents"). The practice line under the title is shown only while the broker of the current run names the capability `practice_calendar` in its `hello` answer, and never while the broker is away. The broker of this build names no capability, so the practice line is not shown.
+The page has seven screens (CD-W08) and, above them, a strip that says what needs the owner now: the broker stopped, a store that cannot be opened with the broker's reason, the rule checker not running (with the cause the broker names and what you can do about it), an account that needs a new sign-in, how many requests wait for a decision, how many requests need the owner to check the calendar (with "Go to the first such request"), and how many agents wait for the owner to compare their code (with "Go to Agents").
 
 | Screen | What it does | Owner methods |
 |---|---|---|

@@ -126,12 +126,6 @@ export function buildLine(m: Model): string {
   return m.broker === null ? "Development build." : `Development build. Broker: ${brokerText(m)}.`;
 }
 
-// Whether the header's practice line shows: only while the broker of the current run named the
-// capability practice_calendar in its hello answer; never while the broker is away.
-export function practiceShown(m: Pick<Model, "connection" | "broker" | "helloRun" | "run">): boolean {
-  return m.connection?.name === "connected" && m.helloRun === m.run && m.broker?.capabilities.includes("practice_calendar") === true;
-}
-
 export function storeText(m: Model): string {
   const h = currentHealth(m);
   return h === null ? "Not known while the broker's current state has not been read" : STORE_TEXT[h.store];

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
-  ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, practiceShown, proverCauseText, proverText, storeText,
+  ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
 import { ACCOUNTS_LINK_LINE, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
 import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
@@ -203,26 +203,4 @@ test("a calendar of the fifth access level: its line says Fabric does not change
 test("the Status screen's note on accounts: connecting is not in this build, calendars are chosen under the new screen", () => {
   assert.deepEqual(ACCOUNTS_LINK_LINE, ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."]);
   assert.equal(ACCOUNTS_LINK_LINE.join(""), "Connecting an account is not in this build. Calendars are chosen under Accounts and calendars.");
-});
-
-test("the practice line: only while the broker of the current run named practice_calendar; not while it is away", () => {
-  const PRACTICE = fixture("accept-owner-response-hello-practice.json").result;
-  const s = setup();
-  assert.equal(practiceShown(s.model), false, "before any broker");
-  connect(s.host, 1, snapshot(0));
-  assert.equal(practiceShown(s.model), false, "a broker without the capability");
-  s.host.state({ name: "connected" }, 2);
-  s.host.reply("hello", PRACTICE);
-  assert.equal(practiceShown(s.model), true);
-  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" }, 2);
-  assert.equal(practiceShown(s.model), false, "the broker away");
-  s.host.state({ name: "connected" }, 3);
-  assert.equal(practiceShown(s.model), false, "another run whose broker has not answered hello yet");
-  s.host.reply("hello", HELLO_RESULT);
-  assert.equal(practiceShown(s.model), false, "another run whose broker does not name it");
-  // The decision reads nothing else: not the build string.
-  const fake = { connection: { name: "connected" } as const, run: 4, helloRun: 4 };
-  assert.equal(practiceShown({ ...fake, broker: { ...HELLO_RESULT, broker: { name: "Fabric broker", build: "practice" } } }), false);
-  assert.equal(practiceShown({ ...fake, broker: PRACTICE }), true);
-  assert.equal(practiceShown({ ...fake, helloRun: 3, broker: PRACTICE }), false);
 });
