@@ -18,6 +18,7 @@ use fabric_storage::StoreFault;
 
 use crate::service::core::Core;
 
+pub(crate) mod calendars;
 pub(crate) mod commands;
 pub(crate) mod dedup;
 pub(crate) mod frames;
@@ -151,8 +152,7 @@ impl OwnerChannel {
                 frames::CONNECT_GOOGLE_MESSAGE,
             )),
             // not implemented in this build (contract schema version 3)
-            OwnerCall::SelectCalendars(_)
-            | OwnerCall::RefreshCalendars(_)
+            OwnerCall::RefreshCalendars(_)
             | OwnerCall::AddAgent(_)
             | OwnerCall::ApproveAgent(_)
             | OwnerCall::RemoveAgent(_)
@@ -170,6 +170,7 @@ impl OwnerChannel {
             | OwnerCall::PauseAgent(_)
             | OwnerCall::RevokeGrant(_)
             | OwnerCall::DisconnectGoogle(_)
+            | OwnerCall::SelectCalendars(_)
             | OwnerCall::ResolveOutcome(_) => {
                 let (notices, answer) = dedup::command(core, request)?;
                 out.extend(self.publish(notices));

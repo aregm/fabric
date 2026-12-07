@@ -1,5 +1,6 @@
 //! Grants: creation, ending, and the validity predicate (5.5).
 
+use fabric_desktop_contracts::common::CalendarRef;
 use fabric_desktop_contracts::error::{InvalidParams, OwnerFault};
 use fabric_desktop_contracts::owner::{
     Change, Duration, DurationKind, Grant, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm,
@@ -124,6 +125,35 @@ fn names_account(grant: &Grant, account_id: &Id) -> bool {
         .calendars
         .iter()
         .any(|c| &c.account_id == account_id)
+}
+
+/// True when the grant's scope names the calendar.
+fn names_calendar(grant: &Grant, calendar: &CalendarRef) -> bool {
+    grant.scope.calendars.iter().any(|c| c == calendar)
+}
+
+/// Ends every live grant that names the calendar `authority_reduced`; returns the sequences
+/// of their notices. Each end raises the revocation epoch.
+pub(crate) fn end_grants_naming_calendar(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    calendar: &CalendarRef,
+) -> Result<Vec<PositiveCount>, StoreFault> {
+    let named: Vec<Id> = tx
+        .read()
+        .live_grants()?
+        .into_iter()
+        .filter(|g| names_calendar(g, calendar))
+        .map(|g| g.grant_id)
+        .collect();
+    let mut sequences = Vec::with_capacity(named.len());
+    for grant_id in named {
+        if let Some((_, sequence)) = end_grant(tx, cx, &grant_id, GrantEndReason::AuthorityReduced)?
+        {
+            sequences.push(sequence);
+        }
+    }
+    Ok(sequences)
 }
 
 /// Ends every live grant that names the recipient set.
@@ -339,5 +369,17 @@ mod tests {
         assert!(!names_set(&g, &Id::new("set-2").unwrap()));
         assert!(names_account(&g, &Id::new("acct-1").unwrap()));
         assert!(!names_account(&g, &Id::new("acct-2").unwrap()));
+    }
+
+    #[test]
+    fn a_grant_names_its_calendars_by_account_and_id() {
+        let g = grant(until_revoked(), None);
+        let calendar = |account: &str, calendar: &str| CalendarRef {
+            account_id: Id::new(account).unwrap(),
+            calendar_id: Id::new(calendar).unwrap(),
+        };
+        assert!(names_calendar(&g, &calendar("acct-1", "cal-1")));
+        assert!(!names_calendar(&g, &calendar("acct-1", "cal-2")));
+        assert!(!names_calendar(&g, &calendar("acct-2", "cal-1")));
     }
 }

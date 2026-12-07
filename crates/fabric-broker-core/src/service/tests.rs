@@ -6,7 +6,7 @@ use fabric_desktop_contracts::agent::AgentRequest;
 use fabric_desktop_contracts::common::{CalendarRef, EventRef};
 use fabric_desktop_contracts::owner::{
     Account, Approval, Approved, AttemptOutcome, Authorization, Duration, DurationKind,
-    GrantEndReason, LifecycleStatus, OwnerNotice, ProofPurpose, ProofReport, Ruling,
+    GrantEndReason, LifecycleStatus, OwnerMethod, OwnerNotice, ProofPurpose, ProofReport, Ruling,
 };
 use fabric_desktop_contracts::scalar::{IanaZone, Id, Label, ProviderRef};
 use fabric_desktop_contracts::{Decision, Entry, Frame, RequestState, approval_digest};
@@ -1081,6 +1081,34 @@ fn handoff_at(run: &mut Run, request_id: &Id, raw_now: u64) -> Option<VoidReason
         Handoff::Void(_, reason) => Some(reason),
         Handoff::Missing => panic!("no issued authorization"),
     }
+}
+
+/// The reason the store holds for the voided authorization `authorization_id`, read on a
+/// second connection because no reader of the store returns it.
+fn stored_void_reason(run: &Run, authorization_id: &Id) -> VoidReason {
+    let connection =
+        rusqlite::Connection::open(run.dir.data().join(fabric_storage::DATABASE_FILE)).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let hex: String = fabric_storage::TEST_KEY
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        connection
+            .execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+            .unwrap();
+    }
+    connection
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let reason: String = connection
+        .query_row(
+            "SELECT void_reason FROM authorizations WHERE authorization_id = ?1",
+            [authorization_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_value(json!(reason)).unwrap()
 }
 
 /// One commit of `operation_type` by the owner, with no pump around it.
@@ -2658,4 +2686,168 @@ fn a_failed_read_on_an_account_that_is_not_connected_is_not_counted() {
             run.verify();
         }
     }
+}
+
+/// D.9.4's store: request A queued under an authorization issued in this run, and request B's
+/// classification proof in flight. B's proof starts while A's fresh proof is in flight, then
+/// A's permit is handled with no pump, so nothing hands A off. Returns A, B and A's grant.
+fn queued_beside_a_proof(run: &mut Run) -> (Id, Id, Id) {
+    run.setup();
+    let a = run.pending();
+    let (grant, fresh) = run.approve(&a, DurationKind::UntilRevoked);
+    let (b, out) = run.propose();
+    let _ = job(&out, &b, ProofPurpose::Classification);
+    assert_eq!(run.state(&a), RequestState::ProvingFreshPermit);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+    let _ = core.take_outbox();
+    assert_eq!(run.state(&a), RequestState::Queued);
+    assert_eq!(run.state(&b), RequestState::ProvingClassification);
+    (a, b, grant)
+}
+
+/// The params of a narrowing owner command that changes something in the fixture's store, or
+/// `None` for a command this build answers `unknown_method`.
+fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Value> {
+    Some(match method {
+        OwnerMethod::PauseAgent => {
+            let revision = run
+                .core()
+                .read(|r| r.agent(&id(AGENT)))
+                .unwrap()
+                .expect("the agent")
+                .revision;
+            json!({"target": {"kind": "agent", "agent_id": AGENT, "expected_revision": revision},
+                   "paused": true})
+        }
+        OwnerMethod::RevokeGrant => json!({"grant_id": grant, "expected_revision": 1}),
+        OwnerMethod::SaveProfile => {
+            json!({"expected_revision": 0,
+                   "change": {"kind": "activate", "profile_id": "flexible"}})
+        }
+        OwnerMethod::SaveGroup => json!({"expected_revision": 0,
+            "change": {"kind": "save", "recipient_set_id": null,
+                       "definition": {"name": "Team", "members": [], "domains": []}}}),
+        OwnerMethod::SavePreferences => json!({"expected_revision": 0,
+            "settings": {"zone": null, "workday": null, "protected_times": [],
+                         "uninterrupted": null, "buffer": null,
+                         "warning_calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}]}}),
+        OwnerMethod::DisconnectGoogle => json!({"account_id": ACCOUNT, "expected_revision": 1,
+                                                "revoke_provider_token": false}),
+        // Names Agent Drafts and ends no grant: the command's own raise.
+        OwnerMethod::SelectCalendars => json!({"account_id": ACCOUNT, "expected_revision": 1,
+                                               "selected": [CALENDAR], "agent_drafts": CALENDAR}),
+        // Both answer `unknown_method` in this build: `remove_agent` is built with the agents,
+        // `connect_google` with the sign-in.
+        OwnerMethod::RemoveAgent | OwnerMethod::ConnectGoogle => return None,
+        OwnerMethod::Hello
+        | OwnerMethod::GetSnapshot
+        | OwnerMethod::DecideRequest
+        | OwnerMethod::GetRequestDetails
+        | OwnerMethod::GetProof
+        | OwnerMethod::Subscribe
+        | OwnerMethod::RefreshCalendars
+        | OwnerMethod::ResolveOutcome
+        | OwnerMethod::AddAgent
+        | OwnerMethod::ApproveAgent
+        | OwnerMethod::GetAgentConfiguration
+        | OwnerMethod::ListEndedRequests => panic!("{method:?} does not narrow"),
+    })
+}
+
+/// D.9.4 and P10: every owner method is in exactly one of the two lists, and every narrowing
+/// command this build runs changes the fence of a proof in flight and voids a queued
+/// authorization `fence_changed` at its handoff. Each command goes through the owner's own path
+/// with no pump around it. The broker commits of `NARROWING_COMMITS` are not built in this
+/// build.
+#[test]
+fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
+    use super::epochs::{NARROWING_COMMANDS, NOT_NARROWING, fence_holds, fence_now};
+
+    assert_eq!(NARROWING_COMMANDS.len(), 9);
+    assert_eq!(NOT_NARROWING.len(), 12);
+    assert_eq!(OwnerMethod::ALL.len(), 21);
+    for method in OwnerMethod::ALL {
+        let lists = usize::from(NARROWING_COMMANDS.contains(&method))
+            + usize::from(NOT_NARROWING.contains(&method));
+        assert_eq!(lists, 1, "{method:?} is in {lists} lists");
+    }
+
+    let mut ran = Vec::new();
+    for (n, method) in NARROWING_COMMANDS.iter().copied().enumerate() {
+        let mut run = Run::new();
+        let (a, b, grant) = queued_beside_a_proof(&mut run);
+        let Some(params) = narrowing_params(&mut run, method, &grant) else {
+            continue;
+        };
+        let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1",
+            "id": format!("command-{n}"), "method": method.as_str(), "params": params}))
+        .unwrap();
+        let Ok(Frame::OwnerRequest(request)) =
+            fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+        else {
+            panic!("not an owner request");
+        };
+        let before = run.core().read(|r| r.counters()).unwrap();
+        let (_, answer) = crate::owner::dedup::command(run.core(), &request).unwrap();
+        let answer = answer.to_value();
+        assert!(answer.get("result").is_some(), "{method:?}: {answer}");
+
+        let core = run.core();
+        let counters = core.read(|r| r.counters()).unwrap();
+        assert_ne!(counters, before, "{method:?} raised no epoch");
+        let proved = core
+            .in_flight
+            .values()
+            .find(|f| f.request_id == b)
+            .expect("B's proof is in flight")
+            .fence
+            .clone();
+        let observed = core
+            .read(|r| super::epochs::observed_revision(r, &b))
+            .unwrap();
+        assert!(
+            !fence_holds(&proved, &fence_now(counters, observed)),
+            "{method:?} left B's fence holding"
+        );
+        let now = run.now;
+        assert_eq!(
+            handoff_at(&mut run, &a, now),
+            Some(VoidReason::FenceChanged),
+            "{method:?}"
+        );
+        let out = run.tick();
+        assert!(orders(&out).is_empty(), "{method:?} handed A off");
+        let authorization = run
+            .core()
+            .read(|r| r.latest_authorization_of(&a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            authorization.state,
+            AuthorizationState::Voided,
+            "{method:?}"
+        );
+        assert_eq!(
+            stored_void_reason(&run, &authorization.authorization.authorization_id),
+            VoidReason::FenceChanged,
+            "{method:?}"
+        );
+        run.verify();
+        ran.push(method);
+    }
+    assert_eq!(
+        ran,
+        [
+            OwnerMethod::PauseAgent,
+            OwnerMethod::RevokeGrant,
+            OwnerMethod::SaveProfile,
+            OwnerMethod::SaveGroup,
+            OwnerMethod::SavePreferences,
+            OwnerMethod::DisconnectGoogle,
+            OwnerMethod::SelectCalendars,
+        ]
+    );
 }

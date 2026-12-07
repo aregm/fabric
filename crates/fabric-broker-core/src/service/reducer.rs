@@ -40,7 +40,7 @@ pub(crate) enum Event {
     },
     /// The card's 24 hours passed.
     CardExpired,
-    /// The account of a pending request was disconnected.
+    /// The account or the calendar of a pending request no longer serves it.
     AccountGone,
     /// The handoff committed.
     Dispatch,

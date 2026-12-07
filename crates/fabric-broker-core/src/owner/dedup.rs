@@ -26,7 +26,7 @@ use fabric_storage::{
 use serde_json::json;
 
 use super::frames::{refusal_frame, refuse, result_frame};
-use super::{commands, groups, preferences, profiles};
+use super::{calendars, commands, groups, preferences, profiles};
 use crate::service::core::Core;
 use crate::service::{Cx, OwnerRefusal, invariant};
 
@@ -43,6 +43,7 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::PauseAgent => "owner.pause_agent",
         OwnerMethod::RevokeGrant => "owner.revoke_grant",
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
+        OwnerMethod::SelectCalendars => "owner.select_calendars",
         OwnerMethod::ResolveOutcome => "owner.resolve_outcome",
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
@@ -51,7 +52,6 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         | OwnerMethod::GetProof
         | OwnerMethod::Subscribe
         // not implemented in this build (contract schema version 3)
-        | OwnerMethod::SelectCalendars
         | OwnerMethod::RefreshCalendars
         | OwnerMethod::AddAgent
         | OwnerMethod::ApproveAgent
@@ -98,6 +98,9 @@ fn execute(
         OwnerCall::DisconnectGoogle(p) => {
             OwnerResult::DisconnectGoogle(commands::disconnect_google(tx, cx, p)?)
         }
+        OwnerCall::SelectCalendars(p) => {
+            OwnerResult::SelectCalendars(calendars::select_calendars(tx, cx, p)?)
+        }
         OwnerCall::SaveProfile(p) => OwnerResult::SaveProfile(profiles::save_profile(tx, cx, p)?),
         OwnerCall::SavePreferences(p) => {
             OwnerResult::SavePreferences(preferences::save_preferences(tx, cx, p)?)
@@ -113,7 +116,6 @@ fn execute(
         | OwnerCall::GetProof(_)
         | OwnerCall::Subscribe(_)
         // not implemented in this build (contract schema version 3): answered before dedup
-        | OwnerCall::SelectCalendars(_)
         | OwnerCall::RefreshCalendars(_)
         | OwnerCall::AddAgent(_)
         | OwnerCall::ApproveAgent(_)
