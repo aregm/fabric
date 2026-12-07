@@ -337,7 +337,7 @@ No value is added by phase 2 except the request P2-4: **`result_expired` (propos
 
 | Cause (stored text) | When | Contract `UndecidedReason` shown |
 |---|---|---|
-| `observation_failed` | an observe failed and the CO6 table says `undecided` (D.6.3) | `provider_unreachable` (P2-7 is merged) |
+| `observation_failed` | an observe failed and the CO6 table says `undecided`, or the system proof before it was decided and did not permit, its re-proofs are spent, or it is of another prover kind (D.6.3; ruling R5-36) | `provider_unreachable` (P2-7 is merged) |
 | `observation_too_large` | an observe answer past `MAX_BEFORE_VIEW_BYTES` or `MAX_EVIDENCE_BYTES` in `proving_fresh_permit` (D.6.2; ruled 2026-11-18 by the lead) | `failed`, never `provider_unreachable` |
 | `result_not_held` | the release commit finds no held result or no event (purged or mismatched since the proof) | `failed` |
 | `result_too_large` | the answer with the result would pass `MAX_FRAME_BYTES` | `failed` |
@@ -443,6 +443,7 @@ pub struct SystemProofJob {
 pub struct SystemProofDone {
     pub job_id: u64, pub proof_id: Option<Id>, pub outcome: ProofOutcome, pub action_digest: Option<Digest>,
     pub failing_rule: Option<String>, pub undecided_reason: Option<String>, pub check_theory_text: Option<String>,
+    pub cause: Option<ProverCause>, // ruling R5-36
 }
 pub trait Prover: Send {
     fn identity(&self) -> ProverIdentity;
@@ -451,6 +452,13 @@ pub trait Prover: Send {
 }
 pub fn system_action_digest(action: &SystemAction) -> Digest; // pub: the provider workers check it (DD2, C2)
 ```
+
+As built in step P5a (ruling R5-9): `SystemProofJob`, `SystemProofDone` and `Prover::prove_system` are in CORE
+`ports.rs`, `Job::ProveSystem` and `Input::SystemProofDone` in `broker.rs`. A `SystemProofDone` has a report exactly
+when `proof_id` is `Some`; one with no report has `proof_id: None`, `outcome: Undecided` and `action_digest: None`
+(ruling R5-10). `cause` is required with no report and with an undecided verdict, and `None` otherwise, as in
+`ProofDone`; the adapter and the shell fill it from the refusal they already name (ruling R5-36). The core's
+acceptance is B.11.3's.
 
 #### 0.5.2 Store row types and readers (ST `rows.rs`, `read.rs`; section A)
 
@@ -719,9 +727,10 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `AGENT_WRITE_TIMEOUT_MS` | 5_000, the write timeout of a connection's writer thread | BR `listener.rs` | C.9.6 |
 | `ACCEPT_RETRY_MS` | 100, the accept thread's sleep after an accept error | BR `listener.rs` | C.9.2 |
 | `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14) | ST `lib.rs`; the core re-exports it in a later step (rulings S-2) | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
-| `MAX_BEFORE_VIEW_BYTES` | 393_216 (384 KiB), the before-view in canonical form, and on its own the after-view of V23 (P2-32). Two views take at most 786_432 bytes, which leaves 262_144 of `MAX_FRAME_BYTES` for the rest of one `get_request_details` answer, the headroom `MAX_READ_RESULT_BYTES` leaves. The frame test of D.6.2 holds both views at this bound; if it fails, the bound is lowered in that step and the value found is written here, in A.7, A.9 ST3, OD5 (b), OD26 and W5-13 | CORE | the lead's rulings of 2026-11-18 (the second lowered it from 524_288); owner OD26 |
-| `MAX_DETAIL_SYSTEM_PROOFS` | 50; `get_request_details` sends the newest 50 system proofs of a request (`system_proofs_of`). The schema allows 200; the broker sends fewer so that the largest answer fits one frame. The frame test of D.6.2 holds 50 at their largest; if it fails, the bound is lowered in that step and the value found is written here. The view reads one entry more than the limit to learn whether older ones exist, sends the newest 50 and sets `more_system_proofs` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24) |
-| `MAX_DETAIL_RELEASES` | 50; `get_request_details` sends the newest 50 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 50 at their largest, each with 50 grant ids; if it fails, the bound is lowered in that step and the value found is written here. The view reads one entry more than the limit to learn whether older ones exist, sends the newest 50 and sets `more_releases` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24) |
+| `MAX_BEFORE_VIEW_BYTES` | 393_216 (384 KiB), the before-view in canonical form, and on its own the after-view of V23 (P2-32). Each view alone is bounded by it, and the two together by `MAX_DETAIL_VIEWS_BYTES`. Two views at this bound would take 786_432 bytes; the design first counted 262_144 for the rest of one `get_request_details` answer, but the frame test of D.6.2 found that rest to be 608_522 bytes at schema maxima with the lists at 50, so two such views do not fit `MAX_FRAME_BYTES`. The owner's limit stays; the lists and the pair of views are bounded instead (ruling R5-34) | CORE `broker.rs` | the lead's rulings of 2026-11-18 (the second lowered it from 524_288); owner OD26 |
+| `MAX_DETAIL_VIEWS_BYTES` | 458_752 (448 KiB), the before-view and the after-view of one request's details together, in canonical form. When the two pass it, `private.after` is null and the before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 224 KiB can show both views. Added in the first half of step P5a; the second half applies it where it fills `private.after` | CORE `broker.rs` | rulings R5-34 and R5-48 (R5-34 first gave 524_288) |
+| `MAX_DETAIL_SYSTEM_PROOFS` | 20; `get_request_details` sends the newest 20 system proofs of a request (`system_proofs_of`). The schema allows 200; the broker sends fewer so that the largest answer fits one frame. The frame test of D.6.2 holds 20 at their largest (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_system_proofs` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
+| `MAX_DETAIL_RELEASES` | 20; `get_request_details` sends the newest 20 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 20 at their largest, each with 50 grant ids (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_releases` (P2-43). The constant comes with the releases, in the second half of step P5a | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
 | `ACCOUNT_RESERVE_BYTES` | 98_304 (96 KiB) per account in `owner_state_bytes`; a list whose account record would pass it fails as a whole | CORE `owner/views.rs` | D.11 (DD11); owner OD4 |
 | `OWNER_STATE_BUDGET_BYTES` | 737_280 (720 KiB), now also counting every account at `ACCOUNT_RESERVE_BYTES` and the agents' records (removed agents stay in the snapshot); `add_agent` past it is refused `invalid_params` at `/params/registered_name`, `connect_google` at `/params/account_id` | CORE `owner/views.rs:33` | P10; C.3.1, D.11 |
 | `CARD_REOBSERVE_MS` | 600_000 (deferred) | CORE | W05 CO12 |
@@ -1513,7 +1522,7 @@ stay as ADR-115 D2 says: `owner_command` on the owner types, none on the others.
 | Content | Where | Named in the ledger by | Deleted |
 |---|---|---|---|
 | A held read result (availability, event details) | `held_result_payloads.content`, its digest beside it | `held_result_id` (random), never a digest (V3) | By the apply of `HeldResultPurged`: at its release (V4), 24 hours after it was stored (`HELD_RESULT_LIFETIME_MS`, the owner's default, P13), at its account's disconnect, at its agent's removal; due rows at start ride `broker.started`. Then `PRAGMA wal_checkpoint(TRUNCATE)` (AD13). In every backup copy that has the table (version 2 and later), before the copy is verified and named (V18) |
-| Observation evidence (the event as the provider returned it, the before-image), at most 1 MiB, the before-image at most 384 KiB (`MAX_EVIDENCE_BYTES`, `MAX_BEFORE_VIEW_BYTES`); an observation whose evidence equals that of the latest found observation of the same account, calendar, event and revision names that row and writes none (D.6.2; read with `latest_found_observation_of_event` and `evidence_digest`). The event a V23 attempt returned is kept under the same 1 MiB bound, named by its `EffectEventRecorded`; its view past 384 KiB is sent as null (B.14) | `observation_evidence.content` | `evidence_id` (random) | Never by a disconnect (CD-Q11h); it is kept for good and never deleted. One row may be named by observations of several requests (the dedupe). Kept outside the ledger for size only (REV-store ST3 d) |
+| Observation evidence (the event as the provider returned it, the before-image), at most 1 MiB, the before-image at most 384 KiB (`MAX_EVIDENCE_BYTES`, `MAX_BEFORE_VIEW_BYTES`); an observation whose evidence equals that of the latest found observation of the same account, calendar, event and revision names that row and writes none (D.6.2; read with `latest_found_observation_of_event` and `evidence_digest`). The event a V23 attempt returned is kept under the same 1 MiB bound, named by its `EffectEventRecorded`; its view past 384 KiB, or past what the before-view leaves of `MAX_DETAIL_VIEWS_BYTES` (448 KiB), is sent as null (B.14; rulings R5-34, R5-48) | `observation_evidence.content` | `evidence_id` (random) | Never by a disconnect (CD-Q11h); it is kept for good and never deleted. One row may be named by observations of several requests (the dedupe). Kept outside the ledger for size only (REV-store ST3 d) |
 
 How the purge holds:
 
@@ -1808,6 +1817,8 @@ not rely on its exact code.
 **Names.** Every table, mutation, enum value, constant and core type named here is section 0's or that of the section
 0.3 names. Names this section adds are marked "(added)" where they first appear and are listed in B.19.
 
+"Ruling R5-n" cites a ruling the lead made on 2026-12-07 for the build of step P5a; section I.16 records them.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ### B.1 Decisions of this section
@@ -2075,7 +2086,7 @@ A release row is kept with its request for good, like `attempts`. It is what `us
 owner's request details will show (screens session, later).
 
 The count of releases of one request is not bounded: an agent may ask for a change's outcome as often as it likes
-(BD11), and each release is kept. The request's details show the newest 50 (`MAX_DETAIL_RELEASES`, 0.6), read by
+(BD11), and each release is kept. The request's details show the newest 20 (`MAX_DETAIL_RELEASES`, 0.6), read by
 `releases_of_subject` with that limit (ruled 2026-11-22, X3-9); it reads one entry more, to learn whether older
 ones exist, and sets `more_releases` (P2-43, X3-24). The details of a `fabric_request_result` request
 show its own one release, read by `release_of`: P2-27 asks for the releases that name the request either way.
@@ -2118,7 +2129,8 @@ The prover map (BR `prover/map.rs:58-63`) gains the arm `ProofAction::Disclose(c
 Action::from_tool_call(call).map_err(|_| JobRefused(NO_ACTION))?.disclosed()` (`disclosed()` exists,
 `crates/fabric-broker-policy/src/model.rs:721-723`). `from_tool_call` still refuses `RequestResult`. The same file
 gains `prove_system`'s mapping: `SystemAction::Refresh` to the policy model's `SystemRefresh` and
-`SystemAction::Reconcile` to `SystemReconcile` (`ListCalendars` after TH1), with the digest of
+`SystemAction::Reconcile` to `SystemReconcile`, and `ListCalendars` to `SystemList` (TH1 is merged, pull request 50;
+ruling R5-15), with the digest of
 `system_action_digest` (B.11.1); test m02.
 
 #### B.5.3 What `result_held` means for each kind of target
@@ -2374,8 +2386,9 @@ never release an expired result.
 #### B.11.1 The action
 
 `SystemAction` (0.5.1): `Refresh { calendar }` (theory `System_refresh acct cal`), `Reconcile { calendar,
-event_id }` (`System_reconcile acct cal ev`), `ListCalendars { account_id }` (TH1, request P2-6; not issued before it
-merges). `system_action_digest(action)` (CORE `ports.rs`) is the contract's text form of a digest, `"sha256:"` and
+event_id }` (`System_reconcile acct cal ev`), `ListCalendars { account_id }` (`System_list acct`: TH1, request P2-6,
+merged with pull request 50; the adapter maps all three, ruling R5-15; no list order is sent before step P7b).
+`system_action_digest(action)` (CORE `ports.rs`) is the contract's text form of a digest, `"sha256:"` and
 the lowercase hex of SHA-256, over the broker's own first line `fabric-broker-system-action-v1\n` followed by the
 canonical JSON `{"system": kind, "account_id", "calendar_id" | null, "event_id" | null}` (W04 CCR-14), where kind
 is the stored text of the action's kind (`refresh`, `reconcile`, `list_calendars`). It is computed with the contract
@@ -2412,12 +2425,34 @@ the fence holds. No grant is involved; `accepted()` is never called.
 The core starts no system proof while the prover is not Ready (D.6.1, D.7.2); a job the worker still answers with no
 report is the third row.
 
+As built in the first half of step P5a:
+
+- One job id counter numbers agent and system jobs. System jobs in flight are kept in a map of their own,
+  `system_in_flight`, each with its deadline (start plus `PROOF_WATCHDOG_MS`), the request it serves, that request's
+  state when it started (`expects`), the action, its digest and the fence (ruling R5-9).
+- A result has a report exactly when `proof_id` is `Some` (ruling R5-10).
+- Acceptance, in this order: the result is matched (the job is in flight, the served request is still in `expects`),
+  otherwise ignored; then the digest (when `done.action_digest` is not the job's, the result is handled as one with
+  no report and nothing is recorded); then the prover's kind is Isabelle; the outcome is `Permit`; the fence holds,
+  compared with `fence_now(counters, None)`. A stored row carries the job's digest (rulings R5-8, R5-11).
+- The re-proofs after a changed fence are counted per (request id, the kind's stored text), in memory. The count
+  rises when a permit with a changed fence is handled, and the fourth such permit is handled as refused (rulings
+  R5-12, R5-38).
+- The cause of the third row (ruling R5-36): a result with no report, an undecided one and the watchdog end the
+  served request with the cause an agent proof gets for the same event (D.6.3); `observation_failed` is stored for
+  `Block`, `NeedApproval`, another prover kind and spent re-proofs.
+- A request that waits for a system proof is due at the proof's deadline plus 1. The commit that handles a system
+  proof's result, its watchdog or its missing report has the operation type `system.proof` (ruling R5-14); it names
+  the proof as its cause when a report is recorded, and a commit `provider.observation` names the system proof of
+  its order (ruling R5-45).
+
 #### B.11.4 Where their reports are stored and shown
 
 In `system_proofs` (A.4): one row per report, never updated or deleted (triggers as on `proof_reports`),
 `serves_request_id` naming the request the order serves, null for a calendar list (D.9.1). The owner sees them in
-the request's details through request P2-5 (`system_proofs: [system_proof_report]`): the newest 50
-(`MAX_DETAIL_SYSTEM_PROOFS`, 0.6), read by `system_proofs_of` with that limit (X3-9); it reads one entry more, to
+the request's details through request P2-5 (`system_proofs: [system_proof_report]`): the newest 20
+(`MAX_DETAIL_SYSTEM_PROOFS`, 0.6; 50 before ruling R5-34), read by `system_proofs_of` with that limit (X3-9); it
+reads one entry more, to
 learn whether older ones exist, and sets `more_system_proofs` (P2-43, X3-24). A calendar list serves no
 request and is shown nowhere in version 1; its row is kept for the record.
 
@@ -2433,6 +2468,15 @@ request and is shown nowhere in version 1; its row is kept for the record.
 | Comparison | `fence_holds(proved, now)`: all three members equal (the existing equality, CORE `epochs.rs:28-31`). It now holds for an observed proof because `now` carries the stored revision, not `None` |
 | What changes it | a pause, any grant end and every narrowing command (`revocation_epoch`, P10's one test); a new observation of that request with another revision |
 | Order | this change merges before any code writes an `observations` row (step P5 of P12, in P5a; E.2.1, X4); a test pins that an observed proof is accepted while the stored revision is unchanged and discarded after another revision is stored |
+
+As built in the first half of step P5a: `epochs::fence` is gone (ruling R5-6). `proof_job` reads the request's
+latest found observe row once, in the facts' transaction, and builds `TrustedFacts.event` from its `facts` and the
+fence's `event_revision` from its `revision`; both are `None` only when the request has no such row. This holds for
+every proof that starts, also when no observe ran in that commit (ruling R5-7). `judge` and the handoff compare with
+`fence_now` for the request, and a system proof's acceptance with `fence_now(counters, None)` (ruling R5-8). The test
+`an_observed_proof_holds_while_the_stored_revision_is_unchanged` (CORE `service/tests.rs`) covers both `judge` and
+the handoff: accepted while the stored revision is unchanged, discarded, and the authorization voided
+`fence_changed`, after another revision is stored.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -2462,6 +2506,30 @@ Step P4 builds `next_order_id` only. An order is built with `order_id` 0 in its 
 `after_commit` (ruling R4-12). Step P4 keeps the match of a dispatch answer by effect and attempt (ruling R4-4). The
 four other kinds pass `after_commit` unnumbered until a step sends one, which numbers it from `next_order_id`
 (ruling R4-45).
+
+As built in the first half of step P5a:
+
+- The map is `orders: BTreeMap<u64, OrderInFlight { kind, request_id, expects, account_id, deadline_ms, proof_id }>`,
+  in memory (ruling R5-17). `kind` is `Dispatch` or `Observe`; the second half adds `Reconcile`. There is no
+  `still_allowed`, no `Read` and no `List`, and `request_id` and `expects` are not optional. `proof_id` is `Some` for
+  an observe: the observation is recorded under exactly the system proof that sent its order (ruling R5-37).
+- `after_commit` numbers a dispatch and an observe order from `next_order_id` and records it with the expected state
+  its sending commit hands over (ruling R5-17). Observe orders are numbered as a dispatch is, which closes ruling
+  R4-45 for the observe.
+- The boundary: `order_overdue(deadline_ms, now_ms)` is `now_ms >= deadline_ms + ORDER_WATCHDOG_MARGIN_MS`, and the
+  sending commit sets the request's due time to `deadline_ms + ORDER_WATCHDOG_MARGIN_MS`. The store picks a request
+  as due at its due time, so the test is "at or after": the order still waits one millisecond before that time and
+  ends at it, and one watchdog writes one ledger row (ruling R5-18).
+- An answer is matched by its order id and kind in `orders`; then its request must still be in `expects`. Otherwise
+  it is ignored, nothing is stored, and the order leaves the map; a matched order leaves the map too.
+  `attempt_done` still reads the effect and the open attempt, and ignores an answer whose effect or attempt number
+  disagree or that finds no open attempt (ruling R5-19). The account signal is not read (ruling R5-2).
+- The dispatch watchdog is today's `NoAnswer`: the attempt finished `outcome_unknown`, the request to
+  `outcome_unknown` with no due time, in a commit `request.attempt`. A `dispatching` request that is due with no
+  order in the map is handled the same way (ruling R5-20).
+- `next_due_raw_ms` does not change: every order of this half has a request whose due time wakes the loop (ruling
+  R5-21).
+- Quit clears every in-memory map of jobs, orders and tries (ruling R5-46).
 
 The worker's bound is not `deadline_ms`. `deadline_ms` is on the core clock, which is the raw wall clock plus an
 offset that only grows: whenever the wall clock goes back, and at start when the last commit is ahead of it (CORE
@@ -2530,7 +2598,8 @@ not by the address of the request, but no revision can be
 held, W05 6.12), no id and no revision are recorded and the audit row carries the label `event`; the core cannot check
 the id then and relies on the adapter, which answers `Applied` only for a body that is an object with the right id (I.9
 row 10). A kept evidence row whose view, built by the before-view's own function, passes `MAX_BEFORE_VIEW_BYTES` (393
-216) gives `private.after` null at read time; the row is still kept. P2-31 to P2-34 are
+216) gives `private.after` null at read time; the row is still kept. `private.after` is null too when it and the
+before-view together pass `MAX_DETAIL_VIEWS_BYTES` (458 752); the before-view stays (ruling R5-48). P2-31 to P2-34 are
 asked into pull request 36 (step P2), and V23 is built in step P5a on the port of step P4 and the store of step P3. It
 is reached by a practice fault (E.1.4 row 8a), by a FAKE fault in tests (W5-12) and, after the live run, by Google.
 Ruled 2026-11-18 by the lead.
@@ -2677,7 +2746,7 @@ job (`carry_out`), and `the_provider_worker_passes_each_jobs_bound` runs the wor
 | Id | Asks | Answer | Where |
 |---|---|---|---|
 | CO5 | Reads per W05 section 9: a read order after a fresh permit, the held result, `fabric_request_result` as `Disclose`, `result_held` and `used` in the facts, the release in the outcome only, R08 by the flag | Accepted with changes. A read is authorized and handed off like a change, with `read_attempts` in place of `effects` (BD7); it ends `reconciled` in the storing commit, which re-checks authority (BD8, V6); `Stopped` and a failed check go `retry_wait`; recovery never makes a read `outcome_unknown`. The release is its own request on `Disclose(read)`, ending `completed` (BD2). The flag is a hint; the guards are the storing commit and the release | B.3.3, B.3.4, B.3.5, B.4, B.5 |
-| CO9 | System proofs: `FactActor::System`, the system actions, their digest, a job without a request and with no grant, the retry rule | Accepted as a separate path (BD17): `Job::ProveSystem`, its own acceptance rule (Isabelle `Permit`, bound digest, fence), never `accepted()`; recorded in `system_proofs` whatever the outcome; the order is issued in the same commit and names the proof. Retries reuse `retry_due`. `ListCalendars` waits for TH1 (P2-6) | B.11 |
+| CO9 | System proofs: `FactActor::System`, the system actions, their digest, a job without a request and with no grant, the retry rule | Accepted as a separate path (BD17): `Job::ProveSystem`, its own acceptance rule (Isabelle `Permit`, bound digest, fence), never `accepted()`; recorded in `system_proofs` whatever the outcome; the order is issued in the same commit and names the proof. Retries reuse `retry_due`. `ListCalendars`: TH1 (P2-6) is merged (pull request 50) and the adapter maps it (ruling R5-15); no list order is sent before step P7b | B.11 |
 | CO13 | `fabric_calendar_list` from the store after its proof, no provider call | Accepted. Its own fresh `Permit` on the enrollment grant (or an approval grant) is its release; the list is built from `accounts.record` in the release commit; no provider is needed; ends `completed`. A list that needs approval opens a card whose scope names no calendar (P1) | B.3.2, B.4.2, BD5 |
 | CO14 | The amendments D17, D18, D33, `used`; reducer rows | Accepted. D17 as three narrow lifts (B.6); D18 and `used` (B.7); D33 replaced (B.17.1). Reducer rows of this section in B.3.7; section D owns the reconcile and `stale` rows. The owner accepts the D17 and D18 texts, which are owner-visible rules of the desktop README (W04 L2) | B.3.7, B.6, B.7 |
 | AM-D17 | Lift both D17 conditions for a read order and a release | Lifted narrowly, three cases only: a read with a grant (a), a read's release with a grant (b), a change's outcome with no grant (c). Everything else in D17 stays | B.6 |
@@ -3783,7 +3852,7 @@ states `resolved_as_applied`, `resolved_as_absent`.
 | DD13 | Google is attached to a run only when the core's reconciliation (D.7) is merged and tested against the practice provider and FAKE. Until then `can_carry_out` is false for every Google account | P10; REV-port "Condition 1" of rule PD17 |
 | DD14 | The practice provider implements the whole port (dispatch, observe, read, reconcile, list) with the answers of D.12 before a real agent uses it | P11; REV-port rule PD17 "Condition 2" |
 | DD15 | An account signal (`AuthLost`, `AccessChanged`) is applied in the commit of the result that carries it. When that result is ignored (a late or unknown order), an `AuthLost` is still applied, in a commit of its own (`provider.auth_lost`). An `AuthLost` changes an account only while it is `connected` (ruled 2026-11-18 by the lead, I.5 D-21); on any other state it changes nothing (D.8.2), so an order that survived a disconnect or the watchdog's unlink, and finds no token, moves nothing | REV-port PO6 answer 3. The adapter has already deleted the token (W05 3.8), so the account must not stay `connected` |
-| DD16 | The broker's own reads are proven (W05 OQ9 default): observe, reconcile and list each run under an accepted Isabelle system proof. The list waits for TH1 (P2-6). A dispatch order's own GET of its target event, before an invitation or a response or after a 200 or 204 to a delete, is not a broker read and needs no system proof (D.4) | W05 PD29; REV-port PO5; P13; the owner answered yes on 2026-11-22 (OD7); the GET ruled 2026-11-18 by the lead |
+| DD16 | The broker's own reads are proven (W05 OQ9 default): observe, reconcile and list each run under an accepted Isabelle system proof. The list's theory, TH1 (P2-6), is merged (pull request 50); the list is sent from step P7b. A dispatch order's own GET of its target event, before an invitation or a response or after a 200 or 204 to a delete, is not a broker read and needs no system proof (D.4) | W05 PD29; REV-port PO5; P13; the owner answered yes on 2026-11-22 (OD7); the GET ruled 2026-11-18 by the lead |
 | DD17 | A read answer's span is typed: `ReadSpan::Timed` with start and end in milliseconds from Google's `dateTime`, or `ReadSpan::AllDay` with Google's two dates exactly. The adapter asks Google for `start(date,dateTime)` and `end(date,dateTime)` of every event whatever the grant, uses them only for the span, builds it from the occurrence's own start and end (never `originalStartTime`), and neither widens nor does zone arithmetic. The core alone widens an all-day span by `ZONE_SLACK_MS` (14 h) each way for its overlap check (B.3.4 step 2.1); that bound is never stored or released. Exact bounds wait for a zone database, CD-W09's (I.5 D-18) | W5-2. The span is needed most when `time` is not granted, which is when a title could leave without its time (r23). The workspace has no zone database, and the zone in which Google filters all-day events is unverified until LV17. If the adapter widened, the core's own check would mean nothing. Ruled 2026-11-18 by the lead (I.5 D-16) |
 | DD18 | The account link. No supersede runs on the broker's main loop. Each supersede is a job of the unlink worker (`Job::Supersede`, or the first step of `Job::Unlink`) and names the flow by the order's account and the core's generation; the link ends a running flow under the adapter's lock of the token write, and a queued `Connect` it names answers `Cancelled(Superseded)` without starting (D.2). A disconnect is one job there, `Unlink`: supersede that account's flow if one runs or is queued, drop the cached access token, one revocation attempt with the token still in the store when asked, then forget (D.8.3). The sign-in watchdog's clean-up is the same job with `revoke: false` (D.8.6). A new connect that replaces a flow sends a `Supersede` job for it and queues its `Connect` on the sign-in worker (D.8.1). At quit the shell sends the `Supersede` and waits for its acknowledgement at most `QUIT_SUPERSEDE_WAIT_MS`, then goes on; a token written after that is removed at the next start by the unlink that recovery runs for every account that is not connected (D.8.4). The shell never calls `Flow::supersede_latest()`. A disconnect raises `connect_generation`. At start every pending revocation is unlinked again, and every other Google account that is not connected is unlinked without revoking (D.8.4) | The revocation reads the token from the store and never deletes it, so a forget first would lose the revocation; behind a sign-in the token could stay 300 s in the store; a supersede without the lock lets a flow that passed its last check still write. A supersede waits while a flow writes the token store, and a Keychain write may wait for the person (W05 RK23), so on the main loop it would stop the broker. Ruled 2026-11-18 by the lead (I.5 D-17), the main loop part by the lead's third rulings of that day (I.9 row 13) |
 
@@ -4038,6 +4107,14 @@ answers false until step P7a gives it the store's reader; the Google row is step
   `attempt_done` keeps the match of a dispatch answer by effect and attempt, and `order_id` is carried but not checked
   (ruling R4-4). The four other kinds pass `after_commit` unnumbered: no code makes one, and the step that first sends
   one numbers it from `next_order_id` (ruling R4-45).
+- As built in the first half of step P5a (B.13 gives each rule): the core keeps `orders` with the members `kind`
+  (`Dispatch` or `Observe`), `request_id`, `expects`, `account_id`, `deadline_ms` and `proof_id`, and no
+  `still_allowed` (rulings R5-17, R5-37). Observe orders are numbered from `next_order_id` as a dispatch is, which
+  closes ruling R4-45 for the observe. An order is overdue at `deadline_ms + ORDER_WATCHDOG_MARGIN_MS` or later, the
+  request's due time, because the store picks a request as due at its due time (ruling R5-18). An answer is matched
+  by order id and kind, then by `expects` (ruling R5-19). The dispatch watchdog is today's `NoAnswer` (ruling R5-20).
+  `next_due_raw_ms` does not change (ruling R5-21). Quit clears the maps (ruling R5-46). The account signal, and so
+  the `AuthLost` exceptions below, are step P7b's (ruling R5-2).
 - `deadline_ms` is the sending commit's core time plus `PROVIDER_CALL_MS` (30 000, CORE `broker.rs:24`); the core's
   watchdog reads it. The adapter's own bound is `until`, the shell's monotonic stamp plus `PROVIDER_CALL_MS` (B.13,
   X23): it sends nothing past it (W05 5.2) and answers `Transient` when it passed before sending (W05 6.10).
@@ -4067,6 +4144,8 @@ due time). The prover's `PROOF_WATCHDOG_MS` (35 000) applies to system proofs as
 
 ### D.6 The observation (PO2, CO6)
 
+"Ruling R5-n" cites a ruling the lead made on 2026-12-07 for the build of step P5a; section I.16 records them.
+
 #### D.6.1 When
 
 The actions that name an event are `fabric_calendar_propose_update`, `propose_invitation`, `propose_response` and
@@ -4091,16 +4170,21 @@ Checks before an observe, in the same commit, from facts that need no event:
   `send_or_change_invitations` for an invitation, and for an update both `edit_fabric_created_event` and
   `edit_preexisting_event` (the edit row depends on the event, THEORY 364-366, so only both blocking is known
   without it). A delete is never refused here: its row always asks (THEORY 665, `delete_row_always_asks`). If one
-  check fails, no system proof and no observe start. The request goes to its proof at once with `facts.event: None`
-  and a fence revision of `None`. The theory blocks; the first failing rule in theory order (THEORY 550-554) is then
+  check fails, no system proof and no observe start. The request goes to its proof at once, with the event and the
+  fence revision of its stored observation, both `None` only when it has none, as in `validating` (ruling R5-7):
+  `judge` and the handoff compare with the stored revision, so a proof with a fence revision of `None` would be
+  discarded again and again. The theory blocks; the first failing rule in theory order (THEORY 550-554) is then
   one of `agent_not_paused`, `mode_not_blocked`, `account_connected`, `calendar_selected` or `calendar_writable`,
   never one that reads the event. So a paused agent, or one whose profile blocks the row, drives no Calendar read
   and learns nothing of the event's state (Q21; C.7.2). Ruled by the lead 2026-11-17 (I.5 D-12; D-11 closed). A core
   test, `a_blocked_row_causes_no_observe_and_gets_mode_not_blocked_for_every_event_state`, pins it for a response,
   an invitation and an update whose two edit rows block, each with the event at the named revision, at another
   revision and absent: `orders` stays empty and no `observations` row is written.
+- The account is `connected` and the named calendar is selected (ruling R5-13 (2)).
 - `can_carry_out(attachments, account, provider_account)` is true. When it is false, no system proof and no
-  observe order start; the proof starts with `facts.event: None` (D.6.2 item 3), which never permits. A run with no
+  observe order start; the proof starts with the facts of ruling R5-7 (D.6.2 item 3): with no stored observation
+  its event is `None`, which never permits, and `accepted()` authorizes no change the run cannot carry out (ruling
+  R4-11). A run with no
   provider (E.1.2 rows 1 and 3, or a debug run without the Google client file) therefore never sends a job no
   worker would take.
 
@@ -4112,10 +4196,18 @@ time (D.5). If the broker stops meanwhile, recovery makes both states and `provi
 counter (`MAX_REPROOFS`, W04 D16) counts the proofs as today; an observe is not a proof and has its own retry count
 (D.6.3).
 
-While the prover's status is not Ready, or no prover is attached, no system proof starts. The request is handled as
-the row "the system proof does not permit" of D.6.3, with P0's cause for a prover that is not ready in place of
-`observation_failed`, as an agent proof ends today (B.10). Holding it while Isabelle starts is the planned follow-up
-(P8).
+A due request in one of these states first looks at the system jobs and the orders in flight (ruling R5-30). With
+none for it: in `validating` with an observe try on record it goes back to the gate, not to its argument checks; in
+`proving_fresh_permit` it goes through the gate again; in `proving_classification` it proves at once from the stored
+observation (ruling R5-39).
+
+The gate, in this order (ruling R5-13): (1) the agent not paused, the row not blocked, the calendar `owner` or
+`writer`; (2) the account `connected` and the calendar selected; (3) `can_carry_out`; (4) a prover attached whose
+kind is Isabelle; (5) that prover's status `Ready`. When one of (1) to (4) fails, no system proof and no order start,
+and the request's own proof starts at once with the facts of ruling R5-7: a prover of another kind, or none, starts
+the proof at once. When (5) fails, the request is handled as the row "the system proof does not permit" of D.6.3,
+with the cause an agent proof gets today for that status (`prover_starting` or `prover_not_running`) in place of
+`observation_failed` (B.10). Holding it while Isabelle starts is the planned follow-up (P8).
 
 #### D.6.2 The record
 
@@ -4128,6 +4220,11 @@ The observe answer is handled in one commit, `provider.observation`:
    overwrites two members of the provider's `ObservedEvent` with its own values: `calendar` (the order's target) and
    `fabric_created` (DD12, read in this commit by `ReadTx::created_event`). An answer whose `event_id` differs from
    the order's is handled as `Failed(Rejected { provider_rejected })`.
+   As built (ruling R5-23): the answer is matched by its order id and kind (ruling R5-19). The core overwrites the
+   same two members of the before-view too. A before-view that names another event or another revision than the
+   answer, and evidence bytes that are not UTF-8, are handled as `Failed(Rejected { provider_rejected })`. The
+   `proof_id` is that of the system proof that sent the order, also when a later proof of the request was filed
+   (ruling R5-37).
 2. For `found`, the before-image and the raw event go to `observation_evidence` by `WriteTx::put_evidence` in the
    same transaction (A.4.4). The content is the canonical JSON `{"before": EventView, "raw": text}`, where `raw` is
    the provider's event as UTF-8 text; for a reconcile row it is `{"before": null, "raw": text}`.
@@ -4146,31 +4243,55 @@ The observe answer is handled in one commit, `provider.observation`:
    `ObservationRecorded` names that `evidence_id` and `put_evidence` is not called (A.4.4, A.7). The store readers
    `latest_found_observation_of_event` and `evidence_digest` give that row and its digest (rulings S-6). No ledger
    payload carries the digest (V3). Ruled 2026-11-18 by the lead.
+   As built: both bounds are checked before anything is stored; when the agent is paused or the row is blocked at
+   that commit, D.6.3's first paragraph applies first, nothing is stored and the proof starts (ruling R5-24). An
+   evidence row is reused only from the latest found observation of the event, and the core compares its revision
+   itself: when that row is at another revision a fresh row is put, even if an older row holds the same content
+   (rulings R5-25, R5-43).
 3. The move or the proof of D.6.3. When the proof starts, `facts::proof_job` reads, in this same transaction, the
-   request's latest `observe` row with outcome `found` and builds `TrustedFacts.event` from its `facts` (today always
-   `None`, CORE `service/facts.rs:163`) and the fence from its `revision` (DD5). Facts and fence come from one read.
+   request's latest `observe` row with outcome `found` and builds `TrustedFacts.event` from its `facts` (ruling
+   R5-7; every proof that starts, D.6.1) and the fence from its `revision` (DD5). Facts and fence come from one read.
    If no such row exists the event stays `None`; THEORY then fails `Event_known` (595-596), which never permits.
 
 The before-image is read only by `get_request_details` with `full` redaction, for the owner's card (`private.before`,
 W05 CO6). It never enters `TrustedFacts`, a status, a notice or a ledger payload (V3). The shell's observation
 hook (BR `shell.rs:378-392`; PW 4.4) is removed in the same pull request.
+As built, `private.before` is the member `before` of the evidence of the request's latest observe row that found
+the event, read only for a full answer; it is null when the request has no such row, no evidence, a view past its
+bound, or a view that does not decode (rulings R5-31, R5-44). It is sent whatever the request's end, so a request
+that ended with no change shows the event at the revision the broker saw; the page's label is the screens
+session's (ruling R5-47).
 
 Core tests of the bounds (ruled 2026-11-18 by the lead):
 `an_observe_answer_one_byte_past_either_bound_stores_nothing_and_fails` (in `validating`: `terminal_failure`
 `invalid_arguments` with the fixed explanation, no `observations` row and no evidence row; in
 `proving_fresh_permit`: `undecided` `observation_too_large` and no dispatch);
 `two_observations_of_one_event_at_one_revision_leave_one_evidence_row`; and
-`the_largest_request_details_answer_fits_one_frame`: a before-view and an after-view (V23, P2-32), each at
-`MAX_BEFORE_VIEW_BYTES` from the test's first build (a stand-in of that size for the after-view until P2-32 is in
-the contract crate), an invitation action of 200 addresses of 320 bytes, 200 proof ids, 20 attempts, the
-warnings at their maximum, `notification`, and `MAX_DETAIL_SYSTEM_PROOFS` (50) system proofs and
-`MAX_DETAIL_RELEASES` (50) releases at their largest, each release with 50 grant ids, and the two booleans
-`more_system_proofs` and `more_releases` (P2-43, X3-24), fit `MAX_FRAME_BYTES`. The two
-views take at most 786 432 bytes, which leaves 262 144 for
-the rest of the answer, the headroom `MAX_READ_RESULT_BYTES` leaves. If the test fails, the bound is lowered in the
-step that builds it (P5a) and the value found is written into 0.6, A.7, A.9 ST3, OD5 (b), OD26 and W5-13.
-The same sentence covers `MAX_DETAIL_SYSTEM_PROOFS` and `MAX_DETAIL_RELEASES`: if the test fails, either may be
-lowered in that step and the value found is written into 0.6. The view sends the newest of each list, in the order
+`the_largest_request_details_answer_fits_one_frame`: an invitation action of 200 addresses of 320 bytes, 200 proof
+ids, 20 attempts, the warnings at their maximum, `notification`, `MAX_DETAIL_SYSTEM_PROOFS` system proofs and
+`MAX_DETAIL_RELEASES` releases at their largest, each release with 50 grant ids, the two booleans
+`more_system_proofs` and `more_releases` (P2-43, X3-24), a before-view at `MAX_BEFORE_VIEW_BYTES` and a stand-in
+for the after-view (V23, P2-32) of `MAX_DETAIL_VIEWS_BYTES - MAX_BEFORE_VIEW_BYTES` (65 536 bytes), fit
+`MAX_FRAME_BYTES`. As first designed, with both views at `MAX_BEFORE_VIEW_BYTES` (786 432 bytes together) and the
+lists at 50, the design counted 262 144 bytes for the rest of the answer. The test found that rest to be 608 522
+bytes at schema maxima, and the answer 1 394 954 bytes, 346 378 past `MAX_FRAME_BYTES`. The owner's limit of 384 KiB
+for one view stays (OD26), and two things change (ruling R5-34). `MAX_DETAIL_SYSTEM_PROOFS` and
+`MAX_DETAIL_RELEASES` are 20, not 50; the answer already says when older ones exist. When the canonical sizes of the
+before-view and the after-view together pass `MAX_DETAIL_VIEWS_BYTES` (458 752), `private.after` is null and the
+before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 224 KiB can
+show both views. For a larger event that Google changed otherwise than approved, the owner sees the before-view and
+no comparison, which the page already handles for a null `private.after`. Step P5a's first half adds the constant
+and fills only the before-view; its second half applies the rule where it fills `private.after`.
+A provider's id or revision may hold characters that canonical JSON writes in two bytes, and the test failed once
+more, at 1 064 422 bytes, 15 846 past the frame. So `MAX_DETAIL_VIEWS_BYTES` is 458 752 (448 KiB), not 524 288, and
+the largest answer is 999 128 bytes, which leaves 49 448 spare (ruling R5-48).
+The test holds every value that comes from outside the broker (an agent's task and arguments, a provider's ids and
+revisions) at the longest canonical form its schema allows: six bytes for each code point of a text, because
+canonical JSON writes a control character in six bytes, two for each character of a
+provider's id or revision, the longest value of each enumeration, the longest id. A text
+the broker writes itself (a warning's, a denial's or an insufficiency's explanation) is held at 1000 code points of
+four bytes: the broker's sentences hold no control character, and no character but a control character takes more
+than four bytes. The test's doc comment says this (ruling R5-35). The view sends the newest of each list, in the order
 `proof_ids_of` gives its ids (newest first, ST `read.rs:810`). No bound of the design limits the grants one proof
 relies on, so for a release record's `grant_ids` (the schema allows 50, DRAFT CC `owner.rs:1348` at `97b315d`) the
 view sends the first 50 in stored order. Ruled 2026-11-22 by the lead (X3-9).
@@ -4190,18 +4311,43 @@ those rows.
 |---|---|---|
 | `found`, the revision the action names (for a response to an occurrence, also the original start, W05 CD-Q05b) | `Checked { valid: true }`, then the classification proof in the same commit. | the fresh-permit proof in the same commit |
 | `found`, another revision | `ObservedInvalid`: `terminal_failure` `revision_conflict` | `ObservedStale`: `stale` |
-| `absent` (a cancelled event included) | `ObservedInvalid`: `terminal_failure` `invalid_arguments` "There is no such event." For an event that DD12 calls Fabric-created and whose create reached `applied` less than `FRESH_CREATE_ABSENT_MS` (300 000) ago, first a retry as for `Transient` (W05 CO6: a 404 may pass) | `ObservedStale`: `stale` |
+| `absent` (a cancelled event included) | `ObservedInvalid`: `terminal_failure` `invalid_arguments` "There is no such event." For an event that DD12 calls Fabric-created and whose create request is in `applied` or `reconciled` and moved there less than `FRESH_CREATE_ABSENT_MS` (300 000) ago, first a retry as for `Transient` (W05 CO6: a 404 may pass; rulings R5-27, R5-42) | `ObservedStale`: `stale` |
 | `Failed(Transient)`, or the watchdog | stays; observe again at `retry_due` (CORE `service/pipeline.rs:96-117`, `RetryPolicy::PLAN`); when it returns `None`: `ObservedInvalid`, `terminal_failure` `retry_budget_exhausted` | stays; observe again by the same rule; at the end: `undecide()` with cause `observation_failed` |
 | `Failed(Rejected { code })` | `ObservedInvalid`: `terminal_failure` with that code | `undecide()` with cause `observation_failed` |
-| the system proof does not permit (block, need-approval, undecided, discarded past its re-proofs) | `undecide()` with cause `observation_failed` (the state `validating` has no edge to `undecided`, so the core first takes `Checked { valid: true }` to `proving_classification` in the same commit) | `undecide()` with cause `observation_failed` |
+| the system proof does not permit (block, need-approval, undecided, no report, watchdog, another prover kind, discarded past its re-proofs) | `undecide()` with cause `observation_failed`, or the prover's cause (ruling R5-36, below) (the state `validating` has no edge to `undecided`, so the core first takes `Checked { valid: true }` to `proving_classification` in the same commit) | `undecide()` with cause `observation_failed`, or the prover's cause (ruling R5-36, below) |
 
 For the row "`Failed(Transient)`, or the watchdog": the new system proof starts only through the checks of D.6.1
 (D.7.2 step 1 for a reconcile); when one fails, none starts and the request goes on as D.6.1 says.
 
 The observe's retry count and the time of its first try are in memory, per request (no failed observe is stored:
 `ObservationOutcome` has no failure value, 0.4.7). A restart loses them and so can only add tries.
-`observation_failed` shows the owner `failed`, or `provider_unreachable` once P2-7 merges with pull request 36
-(0.4.4); the agent's status for `undecided` carries no reason (DRAFT README section 8; X3-20).
+`observation_failed` shows the owner `provider_unreachable` (P2-7 is merged, 0.4.4); the agent's status for
+`undecided` carries no reason (DRAFT README section 8; X3-20).
+
+As built in the first half of step P5a:
+
+- Retries. The count and the time of the first try are kept per need. They start again when an answer is recorded,
+  when the request newly enters `validating` or `proving_fresh_permit`, and when a new observe starts after a
+  `Discard` (ruling R5-26). The first try is the time the need's first order is sent. Each `Failed(Transient)` and
+  each watchdog raises the count; the retries follow `RetryPolicy::PLAN` (2, 4 and 8 seconds), then the budget is
+  spent (ruling R5-39).
+- An absent fresh create. The retry of the row `absent` applies in `validating` only. A retried absence stores no
+  observation; the last one is recorded before the request ends `invalid_arguments` "There is no such event."
+  (rulings R5-27, R5-42).
+- The fixed explanations of `ObservedInvalid` (ruling R5-28). `revision_conflict`: "The event changed since the
+  revision this request names. Nothing was changed." `retry_budget_exhausted`: "The calendar could not be read to
+  look at the event. Nothing was changed." A `Rejected` read: "The calendar refused to show the event. Nothing was
+  changed." Absent and too large: the sentences above and in D.6.2.
+- A response to one occurrence fits only when the observed occurrence's original start equals the action's (ruling
+  R5-40).
+- Every `found` answer is recorded, with its evidence, before the request moves, also at another revision.
+- The row "the system proof does not permit" (ruling R5-36). `observation_failed` is stored only when Isabelle
+  decided and did not permit (`Block`, `NeedApproval`), when the re-proofs of B.11.3 are spent, when the result is
+  of another prover kind, or when the observe itself failed. When a system proof ends with no report, undecided, or
+  past its watchdog, the request ends `undecided` with the cause an agent proof gets for the same event today (the
+  same mapping; the watchdog is `deadline_passed`). When the gate finds Isabelle not `Ready`, the cause is that
+  status's (D.6.1). So a rule checker that ran out of time on the broker's own proof is shown as out of time, not as
+  a calendar that could not be read.
 
 For the row "`validating`, system proof does not permit": `validating -> undecided` is not an edge; `validating ->
 proving_classification -> undecided` both are (CC `lifecycle.rs:128-131`), and the request has passed its argument
@@ -4332,7 +4478,7 @@ asked. He was told it on 2026-11-30, in the question of OD6 (PLAN 15.5).
   request is in `needs_owner_resolution`, with the stored cause `reads_failed`; no reason value says "too large to
   record". Ruled 2026-11-18 by the lead, twice.
   Each read runs under its own system proof, and the count restarts at each start, so one request's system proofs
-  have no bound; its details show the newest 50 (`MAX_DETAIL_SYSTEM_PROOFS`, 0.6), read by `system_proofs_of` with
+  have no bound; its details show the newest 20 (`MAX_DETAIL_SYSTEM_PROOFS`, 0.6), read by `system_proofs_of` with
   that limit (X3-9).
 - If the failure carried `AuthLost`, or the account is not `connected` at the commit, the request waits as in D.7.2
   step 1, or, for a `disconnected` account, moves as that step says; its failed-read count restarts when the account
@@ -4489,7 +4635,7 @@ it in any case (DD18).
 
 | Result | The core checks, in the commit | Then |
 |---|---|---|
-| `Connected` | the scopes are exactly W05 3.6's five; for a reconnect, `subject` equals the stored one; for any account, no other `provider_accounts` row has this subject (`provider_account_by_subject`) | all hold: `subject` set (first time), scopes, `token_ref`, times, `last_connect_problem: null`, `auth_lost: null`; account `connected`, email set; then D.9's list (after TH1), and the account's waiting reconcile requests due (D.7.2) |
+| `Connected` | the scopes are exactly W05 3.6's five; for a reconnect, `subject` equals the stored one; for any account, no other `provider_accounts` row has this subject (`provider_account_by_subject`) | all hold: `subject` set (first time), scopes, `token_ref`, times, `last_connect_problem: null`, `auth_lost: null`; account `connected`, email set; then D.9's list, and the account's waiting reconcile requests due (D.7.2) |
 | `Connected`, a check fails | | a subject already an account: `account_mismatch`, `last_connect_problem: already_an_account`; another subject on reconnect: `account_mismatch`; scopes: `partial_grant` or `cancelled` (`unexpected_scope`). In each case `Forget(account_id)` after the commit |
 | `ConsentDenied`, `PartialGrant`, `AccountMismatch`, `Cancelled(problem)` | | the state of W05 3.7, `last_connect_problem` for `Cancelled`, and `already_an_account` for an `AccountMismatch` of an order with `subject: None` (a new account: the adapter checked `known_subjects` before writing, W05 3.7; the CD-W05 session's note on W5-4); if the account had a token (a reconnect), `Forget(account_id)` (W05 3.7, OQ12 default: fail closed) |
 
@@ -4552,7 +4698,7 @@ In `broker.started`, for every account in `awaiting_consent` (its `provider_acco
 state in `state_before_connect` (REV-core CO3: a restart must not throw away a working connection). The sign-in flow
 wrote a token only after every check, including the subject (W05 3.2, 3.7), so a token found later is of the same
 subject. `revocation_epoch` + 1 once if any account changed, and one account notice each. Then, for every
-`connected` Google account, D.9's list once the prover is `Ready` (after TH1).
+`connected` Google account, D.9's list once the prover is `Ready`.
 
 After that commit, before D.9's lists and before any `Connect`, the core sends `Job::Unlink(UnlinkOrder { account_id,
 revoke: true, supersede: None })` for every Google account whose `provider_accounts.revocation` is `pending`, and the
@@ -4625,8 +4771,9 @@ X21 from `RevocationState` to `Revocation` (0.5.2). `missing_scope` stays the op
 At a `Connected` outcome, at each start for every connected Google account, on `AccessChanged`, and on the owner's
 `refresh_calendars` (P2-11; operation type `owner.refresh_calendars`, D.9.5); in each case only when `can_carry_out`
 is true for the account. Each list is a system proof on
-`ListCalendars { account_id }` and a `ListOrder`. That system action needs TH1 (P2-6): until it merges no list order
-is built, and Google connection waits for it (OP6; REV-port PO5). The practice account gets its calendars from
+`ListCalendars { account_id }` and a `ListOrder`. That system action is TH1's (P2-6), merged with pull request 50,
+and the adapter maps it (ruling R5-15); no list order is built before step P7b, and Google connection waits for that
+step (OP6; REV-port PO5). The practice account gets its calendars from
 the seed and is never listed.
 
 #### D.9.2 The list commit (`provider.calendars`)
@@ -4758,6 +4905,13 @@ guards the gap (W05 RK9). `Fence` and its stored form are unchanged (`crates/fab
 unit test `a_fence_holds_only_while_every_version_is_unchanged` (CORE `service/epochs.rs:44-56`) keeps its asserts
 with `fence_now`. This change lands before or with the first code that stores an observation.
 
+As built in the first half of step P5a (rulings R5-6 to R5-8): `epochs::fence(counters)` is gone. `proof_job` is the
+one reader of the observation for every proof: it reads the latest found observe row once and takes the event and
+the fence's revision from it. `judge` and the handoff read `observed_revision` in their own transaction and compare
+with `fence_now(counters, observed_revision)`; a system proof's acceptance compares with `fence_now(counters, None)`.
+The unit test `a_fence_with_an_observed_revision_holds_only_while_that_revision_is_stored` (CORE `service/epochs.rs`)
+pins the comparison with a stored revision; B.12 names the test of `judge` and the handoff.
+
 ### D.11 The account budget (DD11, ST10)
 
 `owner_state_bytes` (CORE `owner/views.rs:73-77`) adds `accounts × ACCOUNT_RESERVE_BYTES`, counting every account the
@@ -4835,7 +4989,7 @@ a `provider_accounts` row. Never both in one run (P11).
 | PO2 | an observe order under `System_refresh` | Accepted. Stored (`observations`, `observation_evidence`) before the proof; the proof starts in that commit; the fence carries the stored revision; the shell hook goes | D.6, D.10 |
 | PO3 | a read order, every page, a `still_allowed` flag | Accepted. Its own order with no effect row; the flag is an early stop, kept in `OrderInFlight` and cleared by `after_commit` after every commit that raises an epoch, before that step's jobs leave (B.13); the core checks authority again in the storing commit (section B, V6) | D.2, B.13 |
 | PO4 | a reconcile order; the core applies `reconcile::decide` | Accepted with the review's form: the provider answers `ReadBack`; the core owns the table. GC's `reconcile::decide` becomes a test oracle | D.7.3 |
-| PO5 | a calendar-list order under a system proof | Accepted; not built before TH1 (P2-6); Google connection waits for it | D.9.1 |
+| PO5 | a calendar-list order under a system proof | Accepted; not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits for it | D.9.1 |
 | PO6 | `Applied { confirmed, notification }`; account signals | Accepted. The core stores the event (`EffectEventRecorded`). An `Applied` that does not fit the order, or an unconfirmed delete, is an unknown outcome (V9); a fitting, unconfirmed `Applied` of a create, update, invitation or response is applied and waits for the owner (V23); a delete is confirmed by the adapter's one GET in its order (D.2), agreed with the CD-W05 session (W5-6). One optional signal on every answer, applied in the result's commit or alone (DD15). Ruled 2026-11-18 by the lead | D.2, D.7.1, D.8.2 |
 | PO7 | sign-in on its own worker | Accepted as `AccountLink`. The core rechecks subject uniqueness and scopes in `provider.connect` and sends `Forget` on a mismatch. Two workers: sign-in, and unlink (revoke and forget as one job) for a disconnect and at start; a sign-in is superseded under the lock of its token write, as a job of the unlink worker, never on the main loop (DD18, ruled 2026-11-18 by the lead; I.9 row 13) | D.2, D.8 |
 | PO8 | every order names its proof | Accepted as a type (`OrderProof`); the worker checks the digest; the FAKE log test | D.4 |
@@ -4862,7 +5016,7 @@ For the contract session (theory owner):
 |---|---|---|
 | CQ-D1 | What the theory calls a pending effect. THEORY 206-207 says "handed to Google and not yet seen applied". The store gives `dispatching`, `outcome_unknown` and `reconciling` (`read.rs:904-918`) and is not widened (P10). Schema version 3 makes `needs_owner_resolution` open: it fits the text but is not a pending effect, so no `System_reconcile` is proved for it. Please confirm the text as "in `dispatching`, `outcome_unknown` or `reconciling`", or say what else belongs | the store's three states; no read after `applied` (V7) |
 | CQ-D2 | System refresh. `System_refresh acct cal` (THEORY 264, 520-521) names no event, so one proof permits a read of any event of the calendar while the worker reads one. Should it name the event, as `System_reconcile` does? And is the observe that precedes an agent's classification the broker's own action (`ctx_actor = System`), although an agent's request caused it? | `Refresh { calendar }` as THEORY has it; the observe is a system action |
-| CQ-D3 | TH1 (P2-6): `System_list acct`, authorized when the account is connected | no list, no Google connection, until it merges |
+| CQ-D3 | TH1 (P2-6): `System_list acct`, authorized when the account is connected | merged with pull request 50, and the adapter maps it (ruling R5-15); no list and no Google connection before step P7b |
 | CQ-D4 | `params_select_calendars.selected` allowed 200 ids at `29cdfdf` (DRAFT CC `owner.rs:1850`), below `MAX_CALENDARS_PER_ACCOUNT` (250, W05 PD23). Please let it allow 250 ids. Answered: the draft allows 250 at `97b315d` (DRAFT CC `owner.rs:2034`, README choice 79; X3-5) | 250 calendars of one account can be selected, equal to `MAX_CALENDARS_PER_ACCOUNT` (D.9.3) |
 
 For the owner (P13):
@@ -5180,7 +5334,7 @@ action's event id or calendar with the order's, and it ignores `approved_revisio
 List (`list(&ListOrder) -> ListDone`), after C1 and C2, for `synthetic-account` only: `Listed` with one entry
 (`provider_calendar_id: "synthetic-calendar"`, name `PRACTICE_CALENDAR_NAME`, `access_role: "owner"`, `is_primary:
 true`, `time_zone: "Etc/UTC"`). It is never issued on practice: the practice account gets its calendars from the seed,
-and no list order is sent before TH1 merges (OP6). It never answers `TooMany`.
+and no list order is sent before step P7b (OP6; TH1 is merged, ruling R5-15). It never answers `TooMany`.
 
 As built (ruling R4-25): the name is the public constant `PRACTICE_CALENDAR_NAME` of BR `practice.rs`,
 "Practice calendar (test build)", and a list for an account other than `synthetic-account` answers
@@ -5327,7 +5481,9 @@ those pull requests, and his merge of each approves it.
 
 The rows of PW practice rule P4 and PW 4.3 are applied in step P4, because they describe only what that step builds
 (ruling R4-30). PW 3.3's column `provider_present` was renamed `Attachments.provider`, with the cells `None` or
-`Practice`, in step P4 (ruling R4-31); its rows change in step P6, as the row above says.
+`Practice`, in step P4 (ruling R4-31); its rows change in step P6, as the row above says. The rows for the hook (PW
+X6, PW decision P2, PW 4.2, PW 4.4 and PW practice rule P3) were applied in the first half of step P5a (ruling
+R5-1); the row "PW 5, last sentence" waits for the second half, which builds V7.
 
 The source comments that repeat the old wording change with them: BR `lib.rs:13-17`, `practice.rs:1-14`,
 `config.rs:82-84`, `shell.rs:104-114`. `apps/fabric-desktop/README.md` "The practice run" (118-160) and the harness
@@ -5408,10 +5564,10 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 |---|---|---|---|---|
 | P0 | In progress: the broker part of schema version 2 (`ProverStatus`, `ProverCause`, `ProofDone.cause`, `undecide()`, the cause in `RequestMoved`), then the duration rule | CORE `ports.rs`, `broker.rs`, `service/{core,pipeline,reducer,requests,tests}.rs`, `owner/{views,tests}.rs`, tests; ST `{apply,ledger,mutation,read,rows,testing,tx}.rs`; BR `prover/{map,mod}.rs`, `shell.rs`, `synthetic.rs`, tests; W04 and PW designs (`git diff --stat origin/main...claude/cd-broker-prover-reasons`); in the duration rule's pull request also `apps/fabric-desktop/README.md`, the two sentences the rule makes untrue (SR-12) | contract schema version 2 (merged, PR 28) | lead |
 | P1 | This design document; documents only. No existing document is edited | the design document only | nothing; runs beside P0 | architect, writers A to E, editor |
-| P2 | Contract schema version 3: PR 36 finished from P1's shapes (section G, P2-1 to P2-43; P2-31 to P2-34 in it, because the owner channel is strict and a member added after version 3 costs a schema version, and the page's resolve screen is needed before step P6; V23; P2-24 asked; P2-35, the agent's client, which step P3 needs; each new value the page words with its sentence, the standing rule of section G) and rebased on P0. TH1 and TH2 with a real Isabelle run may follow as a second pull request; it is needed before P7b | `contracts/desktop/v1/**`, `crates/fabric-desktop-contracts/**`, `isabelle/**` and the policy crate's mirror for TH1; PR 36's hunks in CORE and ST (`git diff --stat origin/main...origin/claude/contract-v3-owner-commands`: `broker.rs`, `owner/{dedup,frames,mod,profiles,tests}.rs`, `service/{agent,facts,grants,pipeline,reducer,requests,sessions,tests}.rs`, ST `apply.rs`, `store.rs`); `Cargo.lock` (PR 36 adds `ed25519-dalek` to the contracts crate) | P0 merged; P1 merged; the lead has re-read DRAFT's diff since `29cdfdf` (I.7 X-3); OD1, OD2 and OD24 answered (2026-11-18, PLAN 15.3) | contract session |
+| P2 | Contract schema version 3: PR 36 finished from P1's shapes (section G, P2-1 to P2-43; P2-31 to P2-34 in it, because the owner channel is strict and a member added after version 3 costs a schema version, and the page's resolve screen is needed before step P6; V23; P2-24 asked; P2-35, the agent's client, which step P3 needs; each new value the page words with its sentence, the standing rule of section G) and rebased on P0. TH1 and TH2 with a real Isabelle run may follow as a second pull request; it is needed before P7b (TH1 merged with pull request 50) | `contracts/desktop/v1/**`, `crates/fabric-desktop-contracts/**`, `isabelle/**` and the policy crate's mirror for TH1; PR 36's hunks in CORE and ST (`git diff --stat origin/main...origin/claude/contract-v3-owner-commands`: `broker.rs`, `owner/{dedup,frames,mod,profiles,tests}.rs`, `service/{agent,facts,grants,pipeline,reducer,requests,sessions,tests}.rs`, ST `apply.rs`, `store.rs`); `Cargo.lock` (PR 36 adds `ed25519-dalek` to the contracts crate) | P0 merged; P1 merged; the lead has re-read DRAFT's diff since `29cdfdf` (I.7 X-3); OD1, OD2 and OD24 answered (2026-11-18, PLAN 15.3) | contract session |
 | P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 (c40 in the W04 design, which has its own s18; rulings D-4) in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
 | P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs`; where the new shapes force it (ruling R4-3), CORE `tests/common/mod.rs`, `tests/*.rs`, `service/tests.rs`, `owner/tests.rs`, `service/durations.rs` (comments), BR `synthetic.rs`, `tests/support/mod.rs`, `tests/live.rs`; the one doc comment on `ObservedEvent` in ST `rows.rs` (ruling R4-47); W04 9.3, 10.3 and 10.4 and PW 3.3, 4.3 and practice rule P4 (rulings R4-30 to R4-32) | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
-| P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
+| P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8). P5a itself is built as two pull requests (ruling R5-1). P5a-1 holds the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the removal of the shell's observation hook; `system_proofs` and `private.before` in `get_request_details` with the frame test; and the hook's amendments in PW (new CORE `service/observe.rs`, `service/system.rs` and `tests/observe.rs`). P5a-2 holds B.14 (V7, V9, V23, the unconfirmed delete), the recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3 and the D.9.4 test. B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's (ruling R5-2) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
 | P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 lands here with ct17. Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead) | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id); root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` (the core's release tests, ct30); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
 | P7a | Migration 3 (ST1, ST2; V1): `provider_accounts`, `provider_calendars`, operation types 35 to 40 (40 is `owner.refresh_calendars`: P2-11 is in the draft at `97b315d`, so store version 3 has 40 types once pull request 36 merges with it; X3-6), invariants I22, I23, the v3 fixture and a v2 to v3 rehearsal | `crates/fabric-storage/**` only | P3 merged; runs beside P5 and P6 (they do not edit storage, E.2.3) | lead |
 | P7b | The Google core and binary (section D): CO1 to CO3, and steps 4 and 5 of D.8.3 (CO4: `provider_accounts.revocation`, `connect_generation`, `Unlink`, `provider.revoke`) with the unlinks at start of D.8.4 (DD18), CO7, CO10, CO11, `refresh_calendars` (D.9.5), `can_carry_out` for Google, the sign-in, unlink and provider workers, the Google variables and ED2, the token service of ED14, the relay's and the host's names, process tests against FAKE. CO12 (re-observe a waiting card) stays deferred (D.13) | CORE `service/*`, `owner/*`, `broker.rs`; BR `config.rs`, `shell.rs`, `main.rs`, new workers, `Cargo.toml`, tests; `apps/fabric-desktop/relay/src/config.rs`, `apps/fabric-desktop/src-tauri/src/host.rs`; `apps/fabric-desktop/README.md` ("The store" and "Identifiers": the token service of ED14); W04 D27; PW X2's Google clause | P6, P7a, the CD-W05 session's GC phase 2 merged; TH1 merged (P2-6); OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered (2026-11-30, PLAN 15.5) | lead, with the CD-W05 session |
@@ -5493,6 +5649,10 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | `crates/fabric-broker-core/Cargo.toml` | P6 |
 | `crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs` | P3 (A.8.4), and the steps that add tests |
 | CORE `service/core.rs`, `service/tests.rs` | P0, P2, P4, P5, P6 |
+| CORE `service/mod.rs` | P0, P4, P5 (the modules `observe` and `system`, P5a) |
+| CORE `service/recovery.rs` | P5 (P5a: quit clears the in-memory maps of jobs, orders and tries, ruling R5-46; the recovery of `applied`, B.14, in P5a-2) |
+| CORE `service/observe.rs`, `service/system.rs`, `crates/fabric-broker-core/tests/observe.rs` (new) | P5 (P5a, ruling R5-1) |
+| CORE `owner/tests.rs`, `crates/fabric-broker-core/tests/{common/mod,dispatch,durations}.rs`; `apps/fabric-broker/tests/support/mod.rs`, `tests/live.rs` | P4 (ruling R4-3), P5 (P5a, ruling R5-4), and the steps that add tests |
 | CORE `service/durations.rs` | P0 (the duration rule), P4 (comments, ruling R4-11), P5 (the list cell, P5b) |
 | CORE `owner/{dedup,mod,frames,views,commands}.rs` | P0 (`views.rs`), P2, P3 (`views.rs`, `reason_of`), P5 (`resolve_outcome`, `select_calendars`; `views.rs`: `resolution_reason_of`, `private.after`; `notification` and `system_proofs` in P5a, `releases` in P5b, X3-9), P6, P7b |
 | ST `apply.rs`, `store.rs` | P0 (`apply.rs`), P2, P3, P7a |
@@ -5500,7 +5660,7 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | BR `shell.rs` | P0, P4, P5, P6, P7b |
 | BR `prover/map.rs` | P0, P5 |
 | BR `prover/mod.rs` | P0, P5 |
-| BR `practice.rs` | P4, P5 (comments), P6 |
+| BR `practice.rs` | P4, P5 (comments; in P5a `PracticeCalendar::observation` and its test go, ruling R5-29), P6 |
 | BR `config.rs`, `main.rs` | P6, P7b |
 | BR `synthetic.rs` | P0, P4 (a test's call of `dispatch` with `until`, ruling R4-3), P5, P6 |
 | `apps/fabric-broker/Cargo.toml` | P6, P7b |
@@ -5589,7 +5749,7 @@ and stay open. No gate of the plan is closed by these answers.
 | ER8 | A practice change that asks to notify is refused, where Google would carry it out | the refusal's text says what to do; the alternative would report a notification that never happened |
 | ER9 | Each update and delete now costs one more Isabelle check (the observe's system proof), and a read four plus the release; under load a held answer passes 20 s | the answer is then the status and the agent polls (P7); latency is measured on the practice calendar in step P5 (I.6 E-8), not here |
 | ER10 | The page and the bridge learn `completed` and the two-call read after the core sends them | the screens' `completed` text before P5; the bridge's guidance in bridge phase 2 before P6 |
-| ER11 | TH1 slips: no list order, so no Google connect | the practice run needs no list order (E.1.4); P7b waits on TH1 explicitly |
+| ER11 | TH1 slips: no list order, so no Google connect | the practice run needs no list order (E.1.4); P7b waits on TH1 explicitly. The risk did not happen: TH1 merged with pull request 50 |
 | ER12 | A reused scratch store from a practice run opened later as a Google run (or the reverse) holds the other run's account | `can_carry_out` and practice row 3 order nothing for it (ED7); the README says one new directory per run |
 | ER13 | A create whose outcome was unknown can leave two events (OD6) | the reserved id kept and shown |
 | ER14 | The owner's time: twenty-seven decisions and two live runs at the Mac | each decision has a default and a "needed" step; OD1, OD2 and OD24, needed before step P2, were answered on 2026-11-18; OD5, OD7 and the A.3 part of OD20, needed before step P3, were answered on 2026-11-22 (PLAN 15.4); the rest, OD10 and OD14 excepted, were answered on 2026-11-30 (PLAN 15.5); OD10 (before G2a) and OD14 (before the release client is created) stay open |
@@ -5646,7 +5806,7 @@ the first one named owns it.
 | PO2 | an observe order under `System_refresh` | Accepted: stored before the proof, the proof starts in that commit, the fence carries the stored revision, the shell hook goes | D.6, D.10 |
 | PO3 | a read order, every page, a `still_allowed` flag | Accepted: own order, no `effects` row; the flag is a hint kept in `OrderInFlight` and cleared after every commit that raises an epoch (B.13), the storing commit re-checks authority | D.2, B.3.3, B.3.4, B.13 |
 | PO4 | a reconcile order; the core applies `reconcile::decide` | Accepted in the review's form: the provider answers `ReadBack`, the core owns the table; `decide` becomes a test oracle | D.7.3 |
-| PO5 | a calendar-list order under a system proof | Accepted, not built before TH1 (P2-6); Google connection waits | D.9.1; open OP6 |
+| PO5 | a calendar-list order under a system proof | Accepted, not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits | D.9.1; open OP6 |
 | PO6 | `Applied { confirmed, notification }`; account signals | Accepted: event recorded by `EffectEventRecorded`; an unfitting `Applied` or an unconfirmed delete is unknown, a fitting unconfirmed one waits for the owner (V23, ruled 2026-11-18); a delete is confirmed by one GET in its order; one optional signal per answer | D.2, D.7.1, D.8.2, B.14 |
 | PO7 | sign-in on its own worker | Accepted as `AccountLink` on two workers, sign-in and unlink (ruled 2026-11-18, DD18); the core rechecks subject and scopes | D.2, D.8 |
 | PO8 | every order names its proof | Accepted: `OrderProof`, digest checked by the worker, FAKE log test | D.4 |
@@ -5714,8 +5874,8 @@ resolve screen is needed before step P6 (ruled 2026-11-18 by the lead).
 | P2-2 | README section 8, after "When the answer comes": "A `fabric_calendar_list` answer carries the list its own fresh proof released. A `fabric_request_result` answer carries the result its own `Disclose` proof released. Only a call that still waits receives a result; if the call has ended, the request ends `cancelled` and nothing is released. A read's own answer never carries its result; the agent calls `fabric_request_result`. `fabric_request_result` of a list, of another result request, or of a request with no result ends `terminal_failure` with `invalid_arguments`". Also replace "and an Allow returns the result" (README line 190) with "an Allow of a list returns the list; an allowed read is answered when its result is held, and the agent then calls `fabric_request_result`", and add "its outcome is unknown" to the states that answer an action (P7) | B.2, B.3, B.8 | Met (README section 8, "When the answer comes" and "Which answers carry a result") |
 | P2-3 | README sections 8 and 15: a release that needs the owner's approval ends `undecided`; no card is opened for a release in version 1 (W05 V3-10) | B.3.5 | Met, in README section 8 and choice 80, not section 15 (X3-13) |
 | P2-4 | `GrantEndReason` gains `result_expired`: a one-request read grant whose held result passed its life unreleased | B.7.1 | Met (`GrantEndReason::ResultExpired`; README section 10) |
-| P2-5 | System proofs in request details (W05 V3-8): `$defs/system_proof_report` `{proof_id, action: {kind: refresh \| reconcile \| list_calendars, account_id, calendar_id \| null, event_id \| null}, outcome, prover_kind, recorded_at}`; `request_details` gains `system_proofs: [system_proof_report]` | B.11.4 | Met (`$defs/system_proof_report`; `request_details.system_proofs`, at most 200); the broker sends the newest 50 (X3-9); the README wording is P2-37 and P2-38 |
-| P2-6 | Theory TH1: a system action `System_list acct`, authorized when the account is connected; `system_authorized` and `is_system` cases; a real Isabelle run | D.9.1 | Not met: the theory has only `System_refresh` and `System_reconcile` |
+| P2-5 | System proofs in request details (W05 V3-8): `$defs/system_proof_report` `{proof_id, action: {kind: refresh \| reconcile \| list_calendars, account_id, calendar_id \| null, event_id \| null}, outcome, prover_kind, recorded_at}`; `request_details` gains `system_proofs: [system_proof_report]` | B.11.4 | Met (`$defs/system_proof_report`; `request_details.system_proofs`, at most 200); the broker sends the newest 50 (20 since ruling R5-34) (X3-9); the README wording is P2-37 and P2-38 |
+| P2-6 | Theory TH1: a system action `System_list acct`, authorized when the account is connected; `system_authorized` and `is_system` cases; a real Isabelle run | D.9.1 | The theory is met by pull request 50 (`System_list`); the adapter maps it (ruling R5-15) |
 | P2-7 | `UndecidedReason` gains `provider_unreachable` (W05 V3-9) | D.6.3 | Met (`UndecidedReason::ProviderUnreachable`; README section 7) |
 | P2-8 | `calendar_access` gains `writer_without_private_access` (W05 V3-1) | D.9.2 | Met; the README gives the value no meaning (P2-39, OD27) |
 | P2-9 | Snapshot member `provider_accounts: [{account_id, last_connect_problem \| null, last_list_problem: too_many_calendars \| too_large \| rejected \| unreachable \| null, missing_scope \| null, refresh_token_ends_at \| null, revocation: not_requested \| pending \| revoked \| not_confirmed}]` beside `accounts`, and a change `provider_account`, which carries `last_list_problem` too; `Account` is unchanged (W05 V3-2, V3-3; `last_list_problem` ruled 2026-11-18 by the lead, asked into pull request 36 with the rest of P2-9) | D.8, D.9.2 | Met (`ProviderAccount`, `Snapshot.provider_accounts`, `Change::ProviderAccount`; `Account` unchanged); the README wording is P2-36 (D.8.7) |
@@ -5736,7 +5896,7 @@ resolve screen is needed before step P6 (ruled 2026-11-18 by the lead).
 | P2-24 | Asked (not optional; ruled 2026-11-18 by the lead): the owner's `hello.capabilities` gains `practice_calendar` exactly in a practice run (README section 7: "No capability name is defined yet"), so that the page reads only that (SR-11) and never the build string | E.1.6 | Met (README section 7: `practice_calendar`) |
 | P2-25 | With every request state the contract adds, the same pull request edits invariant `I1` (ST `store.rs:924-933`), and every change to replay code that is not a widening carries the record A.2 R7 asks: why no committed row is affected (as A.2 does for `needs_owner_resolution`) | A.2, A.4.7 | Met for invariant `I1` (ST `store.rs` on the draft: `completed`, `resolved_as_applied`, `resolved_as_absent`); open as a standing rule |
 | P2-26 | A version 2 `Agent` record and a stored `pause_agent` answer must decode under version 3. Under the strict decoders they do not (DRAFT test `the_strict_decoders_refuse_a_version_2_agent_and_a_version_2_pause_agent_answer`), because version 3 adds required members to the agent record; the core decodes a stored answer when a command id comes back (CORE `owner/dedup.rs`), so without a stored reader a repeated `pause_agent` after the upgrade is a `StoreFault` and halts the broker. A.2 R6 asks that the new members be optional and defaulted when read. Needed before step P3 (I.7 X-2, the lead's ruling of 2026-11-17) | A.2 R6, R7 | Met in another form: the strict decoders keep the version 3 members required; `decode_stored_owner_response` and `decode_stored_agent` (contract `stored.rs`) read a version 2 record and add them (`enrollment` `approved`, six null), and CORE `owner/dedup.rs` (`stored_frame`) uses the reader; tests `a_stored_version_2_pause_agent_answer_reads_back_with_the_members_version_3_added` and `the_strict_decoders_refuse_a_version_2_agent_and_a_version_2_pause_agent_answer` (A.2 R7, X3-1) |
-| P2-27 | `request_details` gains `releases: [{release_id, request_id, kind, proof_id, grant_ids, released_at}]`, the release records of B.4.3 that name the request as releasing request or subject, so the owner sees what left the broker (SR-10) | B.4.3 | Met (`request_details.releases`, at most 200, `grant_ids` at most 50); the broker sends the newest 50 (X3-9); the README wording is P2-37 |
+| P2-27 | `request_details` gains `releases: [{release_id, request_id, kind, proof_id, grant_ids, released_at}]`, the release records of B.4.3 that name the request as releasing request or subject, so the owner sees what left the broker (SR-10) | B.4.3 | Met (`request_details.releases`, at most 200, `grant_ids` at most 50); the broker sends the newest 50 (20 since ruling R5-34) (X3-9); the README wording is P2-37 |
 | P2-28 | README section 7 states seven answers: `conflict` for approving an agent that is not pending and for removing one that is removed; `conflict` for pausing a pending or removed agent; `invalid_params` at `/params` for the owner budget at approval; `not_found` for a removed agent's configuration; `invalid_params` at `/params/registered_name` when `add_agent` would pass the owner budget; `invalid_params` at `/params/account_id` when `connect_google` would; and "A proved key that differs from the agent's current key raises the agent's revision; proving the current key again changes nothing" in place of "Every proved key raises the agent's revision" (C.3.1 to C.3.5, C.6.4 row h, D.11) | C.15.1 | Met (README section 7) |
 | P2-29 | README section 10 states, for a calendar list: no approval gives the list to the request on the card, because its call was answered when the card opened; the request ends `cancelled` right after the approval, with no fresh proof, and a one-request grant ends used. The broker judges the proposal by the agent's later list calls: under a row `list_and_availability` in mode `allow`, when the run can carry it out, it proposes `until_revoked` (a lasting list grant serves later lists, as the enrollment grant does); otherwise `one_request`, and under `ask` no list completes in version 1. A lasting list grant made from a card has the enrollment grant's tools and scope, so it covers calendars selected and accounts connected later. The section's rule "the broker does not propose a duration whose grant would not serve the request" is read, for a list, against the agent's later lists (BD5, OD24; text ruled 2026-11-18 by the lead) | B.1, C.4.2 | Partly: README section 10 has the text, but says "ends `cancelled` at the approval"; missing: "right after the approval" (X3-13) |
 | P2-30 | Agent channel, schema version 3: a cancel message from the adapter, so that a call the MCP client cancelled (`notifications/cancelled`) stops waiting in the broker (the CD-W06 design's R14). The adapter names the id of a call it no longer waits for (for example method `agent_cancel` with params `{call_id}`; the name is the contract session's). The broker drops that held answer without a reply, exactly as for a connection that ended, so a release that finds no waiting call releases nothing and the request ends as B says for that case (BD3, BD4). A cancel for an id that is not held is ignored. It is not a request of its own and creates none. README section 8 states it. Asked by the lead's ruling of 2026-11-18 | B.8.4 | Met: `agent_cancel` `{call_id}` is answered at once with `{held}`, and the cancelled call is never answered; the design follows (B.8.2, B.8.4, C.6.2; X3-16); the wording before an approved handshake is P2-42 (b) |
@@ -5746,13 +5906,13 @@ resolve screen is needed before step P6 (ruled 2026-11-18 by the lead).
 | P2-34 | README section 7: for a request whose reason is `applied_differs`, `resolve_outcome` accepts only `applied` (the owner has seen what Google holds); `absent` is refused. Today README line 115 offers both resolutions for every request in `needs_owner_resolution`. The core enforces it from step P5a, in D.7.5's check 3, because the merged contract states it by then; the design asks for the answer `invalid_params` at `/params/resolution`. Asked into pull request 36 (step P2), by the lead's rulings of 2026-11-18 | D.7.5, B.14 | Partly: the README says `absent` gets `invalid_params`; missing: the pointer `/params/resolution` (X3-11) |
 | P2-35 | The agent's client and one configuration text. `owner#/$defs/agent` gains `client: agent_client \| null`, where `$defs/agent_client` is the enum of `params_add_agent.client` (`claude_desktop`, `claude_code`, `codex_desktop`), now shared by both; CC `Agent` gains `pub client: Option<AgentClient>`, optional and defaulted to null when read (A.2 R6, as P2-26 asks for the other new members). README section 7: "`client` is the kind of client the owner named in `add_agent`. The broker keeps it with the agent and never changes it. It is the owner's statement: the broker cannot check which program uses the agent's key. It is null only for an agent the owner did not add (a debug build's seeded agent), which has no configuration text and cannot be removed." Choice 60's second sentence becomes "The record keeps the kind of client the owner named and the destination that follows from it; neither changes." `result_get_agent_configuration.configuration` becomes `configuration_text \| null`, the text for the agent's own client, and `AgentConfiguration` is removed; README section 7's "returns three texts, one for each kind of client" becomes "returns the text that starts this agent's bridge in the client the owner named", and the summary line "returns the texts that start its bridge" becomes "returns the text that starts its bridge", and choice 63 becomes "`get_agent_configuration` returns the agent's text, or null when the broker cannot name an installed bridge. It does not say why." Fixtures and the TypeScript types follow. Needed in pull request 36 before step P3 merges, because the stored `EnrollmentRow.client` is the contract's `AgentClient`. Asked by the lead's ruling of 2026-11-18 (I.10) | C.2.1, C.3.1, C.3.4, C.10 | Met (`agent.client`, required and nullable on the channel; "optional and defaulted when read" is met through the stored readers, X3-1) |
 | P2-36 | README section 7 on the provider account: "for each account connected through Google" in place of "Beside each account". An entry exists only for an account with a `provider_accounts` row; the practice account has none (X3-8) | D.8.7 | Asked 2026-11-22 |
-| P2-37 | README beside `request_details.system_proofs` and `releases`: the lists hold the newest entries, and the broker may send fewer than the schema's maximum. The broker sends at most 50 of each (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`, 0.6; X3-9); the two booleans of P2-43 say when entries were left out (X3-24) | 0.6, B.4.3, B.11.4, D.6.2 | Asked 2026-11-22 |
+| P2-37 | README beside `request_details.system_proofs` and `releases`: the lists hold the newest entries, and the broker may send fewer than the schema's maximum. The broker sends at most 50 of each (20 since ruling R5-34) (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`, 0.6; X3-9); the two booleans of P2-43 say when entries were left out (X3-24) | 0.6, B.4.3, B.11.4, D.6.2 | Asked 2026-11-22 |
 | P2-38 | The README and the schema description of `system_proofs` do not name a calendar list among a request's own proofs: a list's system proof serves no request (B.11.4). The kind `list_calendars` stays in the enum (X3-14) | B.11.4 | Asked 2026-11-22 |
 | P2-39 | The README gives `writer_without_private_access` its meaning and says that `select_calendars` refuses an Agent Drafts calendar whose access is not `owner` or `writer`; the page's sentence for the value must not promise that Fabric changes events there. Withdrawn only if the owner had answered OD27 the other way; he chose read only on 2026-11-30 (PLAN 15.5), so it stands (X3-7) | D.9.2, D.9.3, E.3 OD27 | Asked 2026-11-22 |
 | P2-40 | Fixtures: the three accepted fixtures of the grant made by an agent's approval (`accept-record-grant-enrollment-calendar-list.json`, `accept-owner-response-approve-agent.json`, `accept-owner-notice-grant-created-by-enrollment.json`) and the reject fixture built from the same record (`reject-schema-grant-origin-enrollment-with-kind.json`) carry a non-empty `purpose`; README section 10 and choice 78, and the guard of `EnrollmentGrantInserted` (A.4.3), say the purpose is the empty text. Set `purpose` to `""` in them | A.4.3, C.4.1 | Asked 2026-11-22 |
 | P2-41 | The fixture `accept-agent-response-error-busy-sessions-per-minute-per-agent.json` shows an answer to `agent_hello` with `maximum` 15; it should be an answer to `agent_prove` with `maximum` 6 (`SESSIONS_PER_AGENT_WINDOW`): every well-formed hello gets a nonce whatever the id (README section 8; C.6.3, C.6.4 row e) | C.6.4, C.6.6 | Asked 2026-11-22 |
 | P2-42 | Wording. (a) The README's exception for an answer given again names all six members, `approved_at` among them, beside the sentence "`approved_at` is set exactly when the agent is or was approved" (X3-2). (b) README section 8 says what `agent_cancel` gets before an approved handshake (C.6.2, X3-16). (c) The module comment of `crates/fabric-broker-core/src/owner/dedup.rs` in pull request 36 names the exception of X3-1 to "byte for byte" | A.2, C.2.1, C.6.2 | Asked 2026-11-22 |
-| P2-43 | `request_details` gains two required booleans, `more_system_proofs` and `more_releases`, each true exactly when the broker left out older entries of that list, as `list_ended_requests` has `more`. The broker sends the newest 50 of each (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`, 0.6), and without them the page cannot tell that older ones were left out; the release list is there so the owner sees what left the broker (SR-10). The broker's view reads one entry more than the limit from `system_proofs_of` and `releases_of_subject` to learn whether more exist. CC: `RequestDetails.more_system_proofs: bool` and `more_releases: bool`. Asked into pull request 36 (step P2) like P2-31 to P2-34: the owner channel is strict, so a member added after schema version 3 would cost a schema version. By the lead's ruling of 2026-11-22 (X3-24) | 0.6, B.4.3, B.11.4, D.6.2 | Asked 2026-11-22 |
+| P2-43 | `request_details` gains two required booleans, `more_system_proofs` and `more_releases`, each true exactly when the broker left out older entries of that list, as `list_ended_requests` has `more`. The broker sends the newest 50 of each (20 since ruling R5-34) (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`, 0.6), and without them the page cannot tell that older ones were left out; the release list is there so the owner sees what left the broker (SR-10). The broker's view reads one entry more than the limit from `system_proofs_of` and `releases_of_subject` to learn whether more exist. CC: `RequestDetails.more_system_proofs: bool` and `more_releases: bool`. Asked into pull request 36 (step P2) like P2-31 to P2-34: the owner channel is strict, so a member added after schema version 3 would cost a schema version. By the lead's ruling of 2026-11-22 (X3-24) | 0.6, B.4.3, B.11.4, D.6.2 | Asked 2026-11-22 |
 
 **A standing rule (ruled 2026-11-18 by the lead).** Each pull request of the contract that adds a value to a closed set
 the page words carries the value's sentence in `apps/fabric-desktop/ui/src/text.ts`, with words asked of the screens
@@ -5786,7 +5946,7 @@ Questions to the contract session (theory owner), from D.14:
 |---|---|---|
 | CQ-D1 | What a pending effect is. Should the theory text read "in `dispatching`, `outcome_unknown` or `reconciling`", now that `needs_owner_resolution` is open? The store is not widened (P10) | the store's three states |
 | CQ-D2 | `System_refresh` names no event, so one proof permits a read of any event of the calendar. Should it name the event? Is the observe made for an agent's classification a system action? | as THEORY has it; a system action |
-| CQ-D3 | TH1 (P2-6), `System_list acct` | no list order and no Google connection until it merges |
+| CQ-D3 | TH1 (P2-6), `System_list acct` | merged with pull request 50; no list order and no Google connection before step P7b |
 | CQ-D4 | `params_select_calendars.selected` allows 250 ids (W05 PD23). Answered: the draft allows 250 at `97b315d` (DRAFT CC `owner.rs:2034`, README choice 79; X3-5) | 250 ids, equal to `MAX_CALENDARS_PER_ACCOUNT`; every calendar of one account can be selected (D.9.3) |
 
 Not asked, on purpose: W05 V3-7 (a read past its bounds fails as a whole); a nullable `authorization.grant_id` (a
@@ -5807,7 +5967,7 @@ the design gives what each screen must mean, and the exact words are the screens
 | # | Request | Needed | Section |
 |---|---|---|---|
 | SR-9 | Word the state `completed` by tool before step P5 merges: for a list, "Done: the list of your selected calendars was released to the agent."; for `fabric_request_result`, "Done: the result was released to the agent." ("released", not "got": the release commit comes before the answer is written, and the connection can still drop, B.4.1). Until then the placeholder "Done" of pull request 36 meets it (ruled 2026-11-18 by the lead) | before P5 | B.3.1, E.2.2 |
-| SR-10 | Word `applied` and `reconciled` by tool. For `fabric_calendar_availability`: "Done: Fabric looked up when you are busy. The agent gets what was found only through a separate request for the result, listed on its own."; for `fabric_calendar_read`: "Done: Fabric read the events asked for. The agent gets what was read only through a separate request for the result, listed on its own."; for a change, as today. Request details show each release record the broker sends, the newest 50 (`MAX_DETAIL_RELEASES`, 0.6; X3-9), once P2-27 merges ("Released to the agent at {time} by request {id}"), or "No release of this result is recorded."; under the releases, and under the system proofs, the details say that older entries are not shown only when `more_releases`, or `more_system_proofs`, is true (P2-43; X3-24); the row itself does not show the release (ruled 2026-11-18 by the lead) | before P6 | B.4.3, B.16 |
+| SR-10 | Word `applied` and `reconciled` by tool. For `fabric_calendar_availability`: "Done: Fabric looked up when you are busy. The agent gets what was found only through a separate request for the result, listed on its own."; for `fabric_calendar_read`: "Done: Fabric read the events asked for. The agent gets what was read only through a separate request for the result, listed on its own."; for a change, as today. Request details show each release record the broker sends, the newest 50 (20 since ruling R5-34) (`MAX_DETAIL_RELEASES`, 0.6; X3-9), once P2-27 merges ("Released to the agent at {time} by request {id}"), or "No release of this result is recorded."; under the releases, and under the system proofs, the details say that older entries are not shown only when `more_releases`, or `more_system_proofs`, is true (P2-43; X3-24); the row itself does not show the release (ruled 2026-11-18 by the lead) | before P6 | B.4.3, B.16 |
 | SR-11 | Show `#practice-line` (`apps/fabric-desktop/ui/index.html:15`) only when `hello.capabilities` holds `practice_calendar` (P2-24, asked); no test on the build string (ruled 2026-11-18 by the lead) | before P6 | E.1.6 |
 | SR-12 | The README of the app (`apps/fabric-desktop/README.md`): the lead owns "The synthetic demonstration", "The practice run" and the harness lines on the broker's variables (`harness/serve.ts:10-19`), and changes them with the wording of E.1.9 in step P6; the screens session owns "The screens" and "What a person has to check" and reviews the page strings quoted anywhere. Whoever changes a behaviour corrects its README sentence in the same pull request. The two sentences the duration rule makes untrue (step 3 of "The practice run" and the until-revoked grants of "The synthetic demonstration") are corrected in the lead's duration rule pull request (step P0), whose scope says so (ruled 2026-11-18 by the lead) | a review before P0 and P6 merge | E.1.9 |
 | SR-13 | `absence_confirmed` is worded "not found", not "confirmed absent". A request in `needs_owner_resolution`, `resolved_as_applied` or `resolved_as_absent` shows `owner_resolution_reason` (P2-31) with the meaning D.7.6 gives each value; the state's own label is true for every reason. Its resolve screen is SR-18 (ruled 2026-11-18 by the lead) | with SR-18, before P6 | D.7.3, D.7.6 |
@@ -5906,7 +6066,7 @@ collected in E.3 (OD1 to OD27); where a row is the lead's and the owner's, only 
 | OP3 | After `Stopped`, or a failed authority check when a read's result is stored, the read goes `retry_wait` (REV-core); REV-results recommended `terminal_failure` | lead | `retry_wait` (V5); the release still needs its own proof. **Ruled 2026-11-17:** `retry_wait` |
 | OP4 | When a read's result is stored, V6 checks the whole fence; the narrower per-order test was not chosen | lead | Whole fence in version 1; measure on the practice calendar (also BOP3). **Ruled 2026-11-17:** the whole fence in version 1, measured on the practice calendar in step P5 |
 | OP5 | V7 drops the read after an applied change: W05 ST7 is not built and the theory is unchanged | lead with the CD-W05 session | Drop it (W5-6). **Ruled 2026-11-17:** dropped; W05 ST7 is not built; to be agreed with the CD-W05 session (W5-6). Agreed by it on 2026-11-18, with a delete confirmed by one GET in its own order (I.5 D-13) |
-| OP6 | The list order (PO5) waits for TH1 (P2-6); until then the practice account gets its calendars from the seed only | contract session | Build PO5 in the port, issue it only after TH1 |
+| OP6 | The list order (PO5) waits for TH1 (P2-6), merged with pull request 50, and for step P7b; until then the practice account gets its calendars from the seed only | contract session | Build PO5 in the port, issue it only after TH1 |
 | OP7 | A connected account sent through `connect_google` again is not connected until the sign-in ends, is cancelled or times out (D.8.6) | owner (screens wording) | Wording on the page, no contract change (OD13, SR-14). Answered 2026-11-30: accepted (OD13; PLAN 15.5) |
 | OP8 | Until P2-4 merges, a held result that expires unreleased ends its one-request grant `consumed` | contract session | `consumed`, then `result_expired` |
 | OP9 | `MAX_AGENT_CONNECTIONS = 32` is in no ruling | lead | Keep 32. **Ruled 2026-11-17:** 32 connections |
@@ -6131,7 +6291,7 @@ the sections D.8.7 and D.9.5. Section G's status column now says what the draft 
 | X3-6 | `refresh_calendars` is in the draft (P2-11) | 21 owner methods, the command in `NOT_NARROWING`; operation type 40 no longer conditional; D.9.5 gives its checks, its commit and the list it orders, built in step P7b; the page does not wait for a change (SR-15) | 0.2 X9, 0.5.3, A.5, A.6, A.8.3, A.10 AO7, A.12, D.9.1, D.9.4, D.9.5, D.16, E.2.1 P7a and P7b, E.3 OD5, H.1 SR-15, I.2 AO7 |
 | X3-7 | Google's fifth access role, `writer_without_private_access` | New owner decision OD27, default No: the role is stored and shown as it is, is not writable and is never Agent Drafts; the order of access puts it between `writer` and `reader`; 27 owner decisions; P2-39, W5-18 | head, 0.2 X25, D.6.1, D.9.2, D.9.3, E.2.1, E.2.2, E.3 OD27, E.4 ER14, E.6, H.1 SR-17, H.2 W5-18, I, I.6 E-7 |
 | X3-8 | Which accounts the snapshot's `provider_accounts` holds | Only an account with a `provider_accounts` row; a stored `revocation` of `None` is sent as `not_requested`; `missing_scope` stays open (A-11, W5-7); P2-36 | D.8.7, G P2-36 |
-| X3-9 | The draft bounds `system_proofs` and `releases` at 200, and neither count has a bound per request | The details send the newest 50 of each (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`); the readers take a limit; D.6.2's frame test holds both, and either may be lowered there; a release's `grant_ids` are sent as the first 50 in stored order; `notification` and `system_proofs` are filled in P5a, `releases` in P5b; P2-37 | 0.6, 0.5.2, B.4.3, B.7.2, B.11.4, D.6.2, D.7.4, E.2.1, G P2-37 |
+| X3-9 | The draft bounds `system_proofs` and `releases` at 200, and neither count has a bound per request | The details send the newest 50 of each (20 since ruling R5-34) (`MAX_DETAIL_SYSTEM_PROOFS`, `MAX_DETAIL_RELEASES`); the readers take a limit; D.6.2's frame test holds both, and either may be lowered there; a release's `grant_ids` are sent as the first 50 in stored order; `notification` and `system_proofs` are filled in P5a, `releases` in P5b; P2-37 | 0.6, 0.5.2, B.4.3, B.7.2, B.11.4, D.6.2, D.7.4, E.2.1, G P2-37 |
 | X3-10 | `owner_resolution_reason` in the README (P2-31) | Partly met; the missing piece is named in G | G P2-31 |
 | X3-11 | The pointer of the refusal of `absent` (P2-34) | Partly met; the missing piece is named in G | G P2-34 |
 | X3-12 | When `private.after` is null (P2-32) | Partly met; the missing piece is named in G | G P2-32 |
@@ -6146,7 +6306,7 @@ the sections D.8.7 and D.9.5. Section G's status column now says what the draft 
 | X3-21 | B.3's line numbers of LC | Those of `29cdfdf`; at `97b315d` the edges are one line lower and LC has 26 states and 43 transitions; no table changed | B.3 |
 | X3-22 | What a null `approval` means | Null in `pending_approval` and for an expired request; otherwise the last decision, and a `stale` request keeps its last approval (README choice 67) | A.2, A.10 AO3, I.2 AO3 |
 | X3-23 | The destination of each client (P2-22) | C.3.1 step 2 cites the contract's `data/agent-clients.json` as the rule; the core keeps its copy and test ct39 asserts they are equal; P2-22 met | C.3.1, C.14.1, G P2-22 |
-| X3-24 | The page cannot tell that older system proofs or releases were left out (SR-10) | `request_details` gains the required booleans `more_system_proofs` and `more_releases` (P2-43, asked into pull request 36), each true exactly when the broker left out older entries of that list; the view reads one entry more than the limit from `system_proofs_of` and `releases_of_subject`, sends the newest 50 and sets the flag; the page says that older entries are not shown only when the flag is true; P2-37 stays | head, 0.6, B.4.3, B.11.4, D.6.2, E.2.1 P2 and P5, E.2.2 P2, G, G P2-37, P2-43, H.1 SR-10 |
+| X3-24 | The page cannot tell that older system proofs or releases were left out (SR-10) | `request_details` gains the required booleans `more_system_proofs` and `more_releases` (P2-43, asked into pull request 36), each true exactly when the broker left out older entries of that list; the view reads one entry more than the limit from `system_proofs_of` and `releases_of_subject`, sends the newest 50 (20 since ruling R5-34) and sets the flag; the page says that older entries are not shown only when the flag is true; P2-37 stays | head, 0.6, B.4.3, B.11.4, D.6.2, E.2.1 P2 and P5, E.2.2 P2, G, G P2-37, P2-43, H.1 SR-10 |
 | X3-25 | Whether `not_listening` with a null `agent_channel_problem` can occur after step P6 with the store ready (P2-18) | Not on unix: `BindFailed` is also every failure of C.9.1 that had no value of its own (creating `run/`, removing a stale socket, an error of the bind or of `set_permissions`, spawning the accept thread), and a failure of step 5 does not stop the listener. The problem is null only while the store is not ready, in a build before step P6, and on a platform without the listener; the page words that case without a cause | C.9.1, H.1 SR-15 |
 
 Three findings were refuted and changed nothing: O-3 (the README already names the six members; only the wording of
@@ -6447,3 +6607,108 @@ silent, and how the review's points are closed.
 | R4-46 | How the review's points are closed. The poisoned-lock tests read the counters past the poison. An event whose start is not before its end is left out of a read, and a window before 1970 is refused (R4-40). The time parser has a test of its own (offsets with minutes, both signs, a leap day, a day its month lacks, a time before 1970, a day change). The no-provider test compares with the five literal lines. Tests show: a read keeps an event's stored zone; `fabric_created` needs the calendar of the pair too; `matches_approved` ignores description and location; a create whose time does not parse is accepted; the practice calendar's name as a literal. Comments: the `AccountLink` doc comments keep D.2's citations; no comment says "yet" or names a step. The pull request's description lists the answers of the practice provider that change, since the commits have no body | E.1.4, BR `practice.rs`, `shell.rs` |
 | R4-47 | One doc comment of the store crate is corrected, against R4-3: the sentence on `ObservedEvent` in `crates/fabric-storage/src/rows.rs` that said the core keeps a struct of its own | ST `rows.rs` |
 | R4-48 | Noted, not changed. The text shown when the retry budget is spent names Google also on a practice run (`Google failed for a passing reason too often; the retry budget is spent.`). It is main's text; step P6 looks at the practice wording | step P6 |
+
+### I.16 The lead's rulings for the build of step P5a (2026-12-07)
+
+These are the rulings the lead made on 2026-12-07 for the build of the first half of step P5a (system proofs, the
+orders in flight and the observation before a proof), on points where the design was silent, said two things, or
+named something that does not exist. Where a ruling and the design differ, the ruling wins, and the design was
+corrected in the same pull request to say what was built. The design cites them as "ruling R5-n". The rulings of
+step P4 (I.15) and of step P3 (I.14) still hold. Line numbers the design cites for code are old: code is found by
+name.
+
+**The cut and the scope (R5-1 to R5-5).** What each pull request of step P5a builds, and the files it may touch.
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-1 | Two pull requests. P5a-1 (this one): the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the shell's observation hook goes; `system_proofs` and `private.before` in `get_request_details` with the frame test; the hook's amendments in PW. P5a-2 (later): B.14 (V7, V9, V23, the unconfirmed delete), recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3, the D.9.4 test | E.2.1 P5 |
+| R5-2 | Not in P5a: B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's, and so are reads, read orders, `still_allowed` and held results. List orders, their watchdog and the account signals (`AuthLost`, `AccessChanged`) are step P7b's: `account_signal` stays ignored. Whether the quit path calls `Store::close` (ruling R-25) is P5b's | B.10, B.13, D.5, E.2.1 |
+| R5-3 | `crates/fabric-storage` does not change; a reader, a mutation or a column that seems missing is reported, not added. No `Cargo.toml` and no `Cargo.lock` changes | E.2.4 |
+| R5-4 | Files: the files the P5 row names, and files the new flow forces (CORE `tests/**`, `service/tests.rs`, `owner/tests.rs`; BR `tests/support/mod.rs`, `tests/live.rs`, `synthetic.rs`). Nothing under `contracts/`, `crates/fabric-desktop-contracts`, `isabelle/`, `crates/fabric-policy`, `crates/fabric-broker-policy`, `crates/fabric-google-calendar`, `crates/fabric-google-fake`, `apps/fabric-mcp-bridge`, `apps/fabric-desktop`. In CORE `ports.rs` the provider's side (the five orders, their answers, `OrderProof`, `CalendarTarget`, the traits `Provider` and `AccountLink`, `system_action_digest`) stays exactly as it is; P5a adds only the prover's side | E.2.1, E.2.4 |
+| R5-5 | In P5a-1 a confirmed `Applied` still ends `applied`, an unknown outcome still ends `outcome_unknown` with no due time, and `finish_attempt`'s arms keep their behaviour. Nothing of P5a-2 is built early | B.14, D.7.1 |
+
+**The fence (R5-6 to R5-8, stage S1).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-6 | `fence_now(counters, observed_revision)` and `observed_revision(r, request_id)` as 0.5.3; `epochs::fence` goes. The observed revision of a request is the revision of its latest `observations` row with purpose `observe` and outcome `found` (ST `latest_observation`), `None` when it has none | 0.5.3, B.12, D.10 |
+| R5-7 | One reader for every proof: `proof_job` reads that row once, in the facts' transaction, and builds `TrustedFacts.event` from its `facts` and the fence's `event_revision` from its `revision`. Both are `None` only when the request has no such row. This holds for every proof that starts, also when no new observe ran in that commit (a failed check of R5-13, a run that cannot carry the change out). D.6.1's words "and a fence revision of `None`" are corrected to this | B.12, D.6.1, D.6.2, D.10 |
+| R5-8 | `judge` and the handoff compare with `fence_now` for the request; a system proof's acceptance compares with `fence_now(counters, None)`. The test of B.12 covers both `judge` and the handoff: accepted while the stored revision is unchanged, discarded (and the authorization voided `fence_changed`) after another revision is stored | B.11.3, B.12, D.10 |
+
+**System proofs (R5-9 to R5-16, stages S2 and S4).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-9 | Types: `SystemProofJob`, `SystemProofDone` and `Prover::prove_system` as 0.5.1, in CORE `ports.rs`; `Job::ProveSystem` and `Input::SystemProofDone` in `broker.rs`. One job id counter numbers agent and system jobs. System jobs in flight are kept in a map of their own (`system_in_flight`), each with its deadline (start plus `PROOF_WATCHDOG_MS`), the request it serves, that request's state when it started (`expects`), the action, its digest and the fence | 0.5.1, 0.5.4, B.11.3 |
+| R5-10 | A result has a report exactly when `proof_id` is `Some`. A result with no report has `proof_id: None`, `outcome: Undecided`, `action_digest: None`; nothing is recorded for it | 0.5.1, B.11.3 |
+| R5-11 | Acceptance: a result is first matched (the job is in flight, the served request is still in `expects`); otherwise it is ignored. Then, in this order: the digest (`done.action_digest` equals the job's; when not, the result is handled as one with no report and nothing is recorded), the prover's kind is Isabelle, the outcome is `Permit`, the fence holds. A stored row carries the job's digest. The three rows of B.11.3's table follow | B.11.3 |
+| R5-12 | After a changed fence a new system proof starts for the same need, at most `MAX_REPROOFS` times per (served request, action kind) in the run (memory), and only through the gate of R5-13 | B.11.3 |
+| R5-13 | The gate, in this order: (1) the checks of D.6.1: the agent is not paused; the profile does not block the action's row (per tool, as D.6.1 says); the named calendar's access is `owner` or `writer`; (2) added here: the account is `connected` and the calendar is selected; (3) `can_carry_out` is true; (4) a prover is attached and its kind is Isabelle. When any of (1) to (4) fails, no system proof and no order start, and the request's own proof starts at once with the facts of R5-7. (5) The Isabelle prover's status is `Ready`; when it fails, the request is handled as D.6.3's row "the system proof does not permit", with the cause an agent proof gets today for that status in place of `observation_failed` | D.6.1 |
+| R5-14 | A request that waits for a system proof is due at the proof's deadline plus 1. The commit that handles a system proof's result, its watchdog or its missing report has the operation type `system.proof` | B.11.3, D.6.1 |
+| R5-15 | The adapter (BR `prover/map.rs`, `prover/mod.rs`) computes `system_action_digest(&job.action)` itself, refuses a job whose `action_digest` differs (no report), and binds the check to the computed value. It maps all three kinds (`Refresh`, `Reconcile`, `ListCalendars`); the theory and the policy crate already decide them. The facts are B.11.2's. System jobs run on the Isabelle worker like agent jobs | B.5.2, B.11.1, B.11.2 |
+| R5-16 | The shell answers a system job it cannot hand over (no prover, the worker lost, the classifier's channel closed) at once with a result that has no report. A lost Isabelle worker answers its handed system jobs too; a handed entry carries its kind. `SyntheticClassifier::prove_system` answers with no report | B.11.3, BR `shell.rs`, `synthetic.rs` |
+
+**Orders in flight (R5-17 to R5-21, stage S3).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-17 | The map: `orders: BTreeMap<u64, OrderInFlight>` in memory, `OrderInFlight { kind, request_id, expects, account_id, deadline_ms }`. `kind` is `Dispatch` or `Observe` in P5a-1 (P5a-2 adds `Reconcile`). No `still_allowed`, no `Read`, no `List`. `after_commit` numbers a dispatch and an observe order from `next_order_id` and records it; the sending commit hands the expected state over with the job. Quit clears the map | B.13, D.5 |
+| R5-18 | The boundary: `order_overdue(deadline_ms, now_ms)` is `now_ms >= deadline_ms + ORDER_WATCHDOG_MARGIN_MS` (5 000). The sending commit sets the request's due time to `deadline_ms + ORDER_WATCHDOG_MARGIN_MS`. A test shows the order still waits one millisecond before that time and ends at it, and that one watchdog writes one ledger row | 0.5.3, B.13, D.5 |
+| R5-19 | An answer is matched by `order_id` and kind in `orders`; then its request must still be in `expects`. Otherwise the answer is ignored, nothing is stored, and the order leaves the map. A matched order leaves the map. `attempt_done` still reads the effect and the open attempt, and ignores an answer whose effect or attempt number disagree or that finds no open attempt | B.13, D.5, D.6.2 |
+| R5-20 | The dispatch watchdog in P5a-1 is today's `NoAnswer`: the attempt finished `outcome_unknown`, the request to `outcome_unknown`, no due time, in a commit `request.attempt`. A `dispatching` request that is due with no order in the map is handled the same way | B.13, D.5 |
+| R5-21 | `next_due_raw_ms` does not change: every order of P5a has a request whose due time wakes the loop | B.13, D.5 |
+
+**The observation before a proof (R5-22 to R5-30, stages S4a, S4b and S5).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-22 | Two stages. S4a builds the observation before the classification (the `validating` column of D.6.3) and removes the hook; in S4a a fresh-permit proof takes its event from the stored observation (R5-7) with no new observe. S4b builds the observation before each fresh permit (the `proving_fresh_permit` column, the re-observe after a `Discard`) | D.6.1, D.6.3 |
+| R5-23 | The record commit `provider.observation`: the answer is matched (R5-19). A `Found` whose event id differs from the order's is handled as `Failed(Rejected { provider_rejected })`. Before storing, the core overwrites `ObservedEvent.calendar` with the order's target and `fabric_created` with DD12's value, and does the same to the before-view's calendar and `fabric_created`; a before-view that names another event or another revision than the answer is handled as `Failed(Rejected { provider_rejected })`. The evidence is the canonical JSON `{"before": view, "raw": text}`, `text` being the provider's evidence bytes as a UTF-8 string; bytes that are not UTF-8 are handled as `Failed(Rejected { provider_rejected })` | D.6.2 |
+| R5-24 | The bounds (S5): `MAX_BEFORE_VIEW_BYTES` (393 216, a core constant) for the view and the store's `MAX_EVIDENCE_BYTES` for the whole, both measured in canonical form before `put_evidence` is called. Past either: D.6.2's handling. When the agent is paused or the row is blocked at that commit, D.6.3's first paragraph applies first: nothing is stored and the proof starts | D.6.2, D.6.3 |
+| R5-25 | One evidence row (S5): the new row names the evidence id of the latest found observation of the same account, calendar, event and revision when its evidence digest equals the new content's; the core compares the revision itself. Otherwise a fresh id | D.6.2, A.7 |
+| R5-26 | Retries of an observe: the count and the time of the first try are in memory, per need. They start again when an answer is recorded, when the request newly enters `validating` or `proving_fresh_permit`, and when a new observe starts after a `Discard` | D.6.3 |
+| R5-27 | An absent fresh create (S5): the retry of D.6.3's absent row applies only to an event DD12 calls Fabric-created whose create request is in `applied` or `reconciled` and moved there less than `FRESH_CREATE_ABSENT_MS` ago. When the retries end, the request ends `invalid_arguments`, "There is no such event." | D.6.3 |
+| R5-28 | The fixed explanations of `ObservedInvalid`. `revision_conflict`: "The event changed since the revision this request names. Nothing was changed." `retry_budget_exhausted`: "The calendar could not be read to look at the event. Nothing was changed." A `Rejected` read: "The calendar refused to show the event. Nothing was changed." Absent and too large: the design's sentences | D.6.2, D.6.3 |
+| R5-29 | The hook in `Shell::prove`, the shell's `practice` field, `PracticeCalendar::observation`, its test and the observation assert of the poisoned-lock test go in stage S4a, the stage that first writes an observation | D.6.2, E.1.9, E.2.4 |
+| R5-30 | The arms of `step` for `validating` and for the proving states look at the system jobs in flight and the orders in flight before they classify or start a proof | D.6.1 |
+
+**Request details (R5-31, stage S5).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-31 | In P5a-1 `get_request_details` fills `system_proofs` (the newest `MAX_DETAIL_SYSTEM_PROOFS`, with `more_system_proofs`, reading one more) and `private.before` (the member `before` of the evidence of the request's latest observe row that found the event; null when there is none or the view passes `MAX_BEFORE_VIEW_BYTES`). The frame test of D.6.2 is built here, with stand-ins for what P5a-2 fills | B.11.4, D.6.2 |
+
+**Tests and drivers (R5-32 and R5-33).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-32 | The tests the design names are written under those names. The core's harness plays a system proof (an Isabelle-kind `Permit` with the job's digest) and an observe answer by hand, as it plays the prover and the provider; the broker's test driver (`tests/support/mod.rs`) does the same and says so in its doc | B.16.2, D.6 |
+| R5-33 | Live (S6): the practice script's live test asserts the system proofs in each request's details: the blocked delete has one of kind `refresh`, the update and the delete have two each, each a `Permit` by Isabelle. No agent runs a test with `--ignored`; the lead runs the live tests | E.1.12 |
+
+**After stage S5's first build (R5-34).** The frame test of D.6.2 failed at the design's bounds.
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-34 | With every other member at its schema maximum the largest `get_request_details` answer was 1 394 954 bytes, 346 378 past `MAX_FRAME_BYTES`; the design had counted 262 144 bytes for everything but the two views, and it is 608 522. The owner's limit of 384 KiB for an event's view (OD26) stays: `MAX_BEFORE_VIEW_BYTES` is still 393 216. (a) `MAX_DETAIL_SYSTEM_PROOFS` and `MAX_DETAIL_RELEASES` are 20, not 50; the answer already says when older ones exist. (b) A new constant `MAX_DETAIL_VIEWS_BYTES` = 524 288: when the canonical sizes of the before-view and the after-view together pass it, `private.after` is null and the before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 256 KiB can show both views; a larger one that Google changed otherwise than approved shows the before-view and no comparison. In P5a-1 only the before-view is filled; the constant and its doc comment are added, and the frame test builds the largest answer under this rule: the before-view at `MAX_BEFORE_VIEW_BYTES`, an after stand-in of `MAX_DETAIL_VIEWS_BYTES - MAX_BEFORE_VIEW_BYTES`, the lists at 20, every other member at its schema maximum (the strict reading). P5a-2 applies rule (b) where it fills `private.after`. Its number 524 288 in (b) is replaced by 458 752 (R5-48) | 0.6, A.7, B.11.4, B.14, D.6.2 |
+
+**As built, and after the review of the first half (R5-35 to R5-48).** The seven stages are commits `7cca9b7`,
+`3dff93a`, `3dc255a`, `ac5135e`, `5669e83`, `917ebb7` and `d9969b5`. A review through eleven lenses found 11 points;
+10 were confirmed (one of them major, on the frame test) and one was refuted. The live tests with the real Isabelle
+passed, 20 of 20: Isabelle permits `System_refresh` on the practice calendar.
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-35 | The frame test's reading. A text is bounded in code points, and canonical JSON writes a control character in six bytes. So the test holds every value that comes from outside the broker (an agent's task and arguments, a provider's ids and revisions) at the longest canonical form its schema allows: six bytes for each code point of a text, the longest value of each enumeration, the longest id. A text the broker writes itself (a warning's, a denial's or an insufficiency's explanation) is held at 1000 code points of four bytes: the broker's sentences hold no control character, and no character but a control character takes more than four bytes. The test's doc comment says this | D.6.2 |
+| R5-36 | `SystemProofDone` gains `cause: Option<ProverCause>`, as `ProofDone` has it: required with no report and with an undecided verdict, `None` otherwise. The adapter and the shell fill it from the refusal they already name; a watchdog is `DeadlinePassed`. When a system proof ends with no report, undecided, or past its watchdog, the served request ends undecided with the cause an agent proof gets for the same event (the same mapping). `observation_failed` is stored only when Isabelle decided and did not permit (`Block`, `NeedApproval`), when the re-proofs of R5-12 are spent, when the result is of another prover kind, or when the observe itself failed | 0.5.1, B.11.3, D.6.3 |
+| R5-37 | `OrderInFlight` has a sixth member, `proof_id` (`Some` for an observe): the observation is recorded under exactly the system proof that sent its order, also when a later proof of the same request was filed | B.13, D.5, D.6.2 |
+| R5-38 | The re-proofs of a system proof are counted per (request id, the kind's stored text). The count rises when a permit with a changed fence is handled; the fourth such permit is handled as refused | B.11.3 |
+| R5-39 | The first try of an observe is the time its first order is sent. Each `Failed(Transient)` and each watchdog raises the count; the retries follow `RetryPolicy::PLAN` (2, 4 and 8 seconds), then the budget is spent. A request in `validating` that falls due with a try on record goes back to the gate, not to its argument checks; one in `proving_fresh_permit` that falls due with nothing in flight goes through the gate again; one in `proving_classification` proves at once from the stored observation | D.6.1, D.6.3 |
+| R5-40 | A response to one occurrence fits only when the observed occurrence's original start equals the action's | D.6.3 |
+| R5-41 | `prove_again` counts the fresh permit's re-proof first and then observes; when that counter is spent the request ends `stale` with no observe | D.6.1 |
+| R5-42 | The retry of an absent fresh create (R5-27) applies in `validating` only; a retried absence stores no observation, and the last one is recorded before the request ends | D.6.3 |
+| R5-43 | An evidence row is reused only from the latest found observation of the event: when that row is at another revision a fresh row is put, even if an older one holds the same content | D.6.2 |
+| R5-44 | `private.before` is read only for a full answer. It is null when the request has no observation that found the event, no evidence, a view past its bound, or a view that does not decode | D.6.2 |
+| R5-45 | A commit `system.proof` names the proof as its cause when a report is recorded; a commit `provider.observation` names the system proof of its order | B.11.3 |
+| R5-46 | How the review's points are closed: R5-35 and R5-36. Tests are added for the facts of a system job (B.11.2) for an agent with a session and a grant; one counter for the ids of dispatch and observe orders and one for agent and system jobs; the gate's check that the calendar is selected; a before-view that names another event; the whole list of operations after each system proof result; the two fresh-permit paths that had no test of their own. `tests/observe.rs` is compiled in debug builds only, like its siblings. Quit clears every in-memory map of jobs, orders and tries, and an observe's tries are dropped when its need ends. Comments that became untrue are corrected | B.13, D.5, D.6.3 |
+| R5-47 | For the page, not changed here. The broker sends as `private.before` the event as it last saw it for the request, whatever the request's end. A request that ended with no change (a revision conflict, a stale request, a blocked one) therefore shows the event at the revision the broker saw. The label must depend on the request's end; the screens session is asked for it | D.6.2 |
+| R5-48 | The two views together. Under the reading of R5-35 the frame test failed once more: a provider's id or revision may hold characters that canonical JSON writes in two bytes, so 1024 characters can take 2048 bytes, and with them the largest answer was 1 064 422 bytes, 15 846 past the frame. `MAX_DETAIL_VIEWS_BYTES` is therefore 458 752 (448 KiB), not the 524 288 of R5-34; nothing else changes. An event of up to 224 KiB can show both views. The largest answer is then 999 128 bytes, which leaves 49 448 spare. This replaces the number in R5-34 (b); `MAX_BEFORE_VIEW_BYTES` stays 393 216 | 0.6, A.7, B.14, D.6.2 |

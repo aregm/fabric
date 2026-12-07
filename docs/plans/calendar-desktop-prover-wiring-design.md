@@ -63,6 +63,11 @@ practice calendar acts only on a `DispatchOrder`, which exists only after a cons
 accepted Isabelle permit. No test double of the gate ever returns a `Check`: doubles exist only under `#[cfg(test)]` and
 can only fail or block.
 
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). The core
+also sends the practice calendar an observe order, which exists only after an accepted Isabelle system proof and
+changes nothing; a dispatch order is still the only order that changes it (practice rule P3; phase 2 design, D.6 and
+B.11).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. Decisions
@@ -74,7 +79,7 @@ can only fail or block.
 | X3 | Practice state | In memory only (`Arc<Mutex<_>>`), seeded at broker start, no file | Practice rule P6 forbids plaintext practice files. Cost: practice events do not survive a broker restart (4.2) |
 | X4 | Fault injection | In-process `Faults` passed to `PracticeCalendar::new`; `Plan::of` always passes `Faults::default()` | W4D D12: no product hook reachable from outside |
 | X5 | Practice identities | The synthetic agent's `synthetic-account` / `synthetic-calendar`; one seeded event Fabric did not make | One seed; the ids are already in the theory's identifier charset |
-| X6 | Observation for update and delete | `PracticeCalendar::observation(&agent::Action) -> Option<ObservedEvent>`; the shell sets only `job.facts.event`, only when the core left it `None`, in practice runs only | An update or delete needs the observed event (`event_known` in MODEL); the core sets `facts.event` to `None` until CD-W05 adds the core's observation port and `Fence.event_revision` (W4D 1.2). Fail-closed: `None` unless the target is a live practice event; `context_of` refuses an observation of another calendar; the provider checks the revision again at dispatch. It departs from PORTS ("read in one transaction"): owner question O2 |
+| X6 | Observation for update and delete | Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Superseded in phase 2: the core observes the event through the provider port (`ObserveOrder`, CO6) under a system proof and stores the observation before any proof reads it. The shell's hook is removed. Before phase 2: `PracticeCalendar::observation(&agent::Action) -> Option<ObservedEvent>`; the shell sets only `job.facts.event`, only when the core left it `None`, in practice runs only | Phase 2 design D.6 and B.11: the core reads the stored observation in the facts' transaction, and the fence carries its revision (B.12, ruling R5-7). Before phase 2: An update or delete needs the observed event (`event_known` in MODEL); the core sets `facts.event` to `None` until CD-W05 adds the core's observation port and `Fence.event_revision` (W4D 1.2). Fail-closed: `None` unless the target is a live practice event; `context_of` refuses an observation of another calendar; the provider checks the revision again at dispatch. It departs from PORTS ("read in one transaction"): owner question O2 |
 | X7 | Adapter shape | `prover/{mod.rs, map.rs}`; a crate-private `Gate` trait and starter; doubles only under `#[cfg(test)]`; one starter thread and one new kill handle (`KillHandle`) per start, the latest held in the shared record (2.2); a broken or refused gate is stopped on the worker within `GATE_STOP_BOUND` (1.2 s); no watcher thread, but an overrun poll the shell calls as a backstop (2.3) | Isabelle stays out of CI (PLAN RD-7), so every failure path is unit-tested without it; the seam is not reachable from outside the crate (W4D D12, D13). A killed handle stays killed (pull request 30), so a retry needs a new one |
 | X8 | Restart policy | After the n-th consecutive failure (a failed start or a broken gate) wait `RESTART_WAITS[n-1]` (10 s, 60 s) and start again; after a third failure stay `unavailable` for the run; the count resets on `Ready`; a start begins only after the broken gate's stop returned (it runs on the worker and is bounded); no start begins once a stop was sent | Bounded; a stuck stop is never reused. Owner question O3 |
 | X9 | Stop at quit | Bound 1.5 s (`QUIT_BOUND`); before it sends the stop the handle records in the shared record the instant by which the gate's stop must end, `QUIT_BOUND` less `KILL_ALLOWANCE` (0.3 s) from then, that is 1.2 s; the worker gives its gate what is left of it (zero: an immediate kill); jobs queued at the stop are not checked and no check and no start begins; main drains its event channel while it waits; on Unix two kills through the kill handle: the worker kills a gate start in progress before it acknowledges, and main kills the server of a check still running at the stop's instant, on a short-lived thread (2.5); the work directory is removed in every state, by the worker or, without an acknowledgement in time, by the calling thread | The relay kills the broker 2 s after closing its stdin (`QUIT_DRAIN`); the kill's signals must go out before the process ends. No bound of the gate's ends a start or a running check within the quit's bound, so only the handle reaches them in time |
@@ -88,7 +93,7 @@ can only fail or block.
 | X17 | Release broker | Reads the three variables in every build; only the host decides not to pass them in release. Since 2026-11-22 it also reads the two variables of the installed layout in every build, and a release host passes those (10.2) | Owner question O4 |
 | X18 | The broker's `PATH` | On Unix the relay gives the broker the fixed `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, never the host's; the harness does the same | Isabelle's scripts call system tools by name (`sysctl` in `/usr/sbin`), and with no `PATH` their shell's default lacks `/usr/sbin`, so the session start fails (L11). The broker cannot set it itself: the policy crate's server start sets only `USER_HOME`, and `set_var` is `unsafe`, which the workspace forbids |
 | P1 | Theory pin, shared shell, store first, stop | (a) Theory pin: the broker takes THY and the session's `ROOT` from the policy crate (`built_theory_sha256`, `theory::SESSION_ROOT`); before a gate starts, the worker compares the SHA-256 of `<RULES_DIR>/Fabric_Broker/Fabric_Broker.thy` with the built theory's, compares `<RULES_DIR>/Fabric_Broker/ROOT` byte for byte with the built one, and refuses any `<RULES_DIR>/Fabric_Broker/ROOTS`; `<RULES_DIR>/ROOTS` is not read (the gate loads `<RULES_DIR>/Fabric_Broker` alone); it also compares a started gate's `theory_sha256()` with the built hash; a mismatch leaves the prover `unavailable` for the run with one fixed stderr line, and nothing is proved; a `Check` whose `theory_sha256` differs yields no report (2.1 to 2.4). (b) `shell.rs` holds the routing that `main.rs` and `tests/live.rs` both use (2.2, 8). (c) The Isabelle worker starts only after the store is open and its lock is held (2.2). (d) Stopping removes the whole work directory in every state; without an acknowledgement within the bound the calling thread removes it itself (2.5) | Rust derives the outcome from the 18 rule results, which is sound only for the theory the Rust mirror was tested against; the session's `ROOT` and a `ROOTS` beside it decide which theory Isabelle loads, and the gate hashes only the theory. A mismatch is a prover failure, not a configuration error (exit 78) |
-| P2 | Smaller safeguards | `Gate`, the starter and `ProverOptions.starter` are crate-private, doubles only under `cfg(test)`; the observation hook returns `Option<ObservedEvent>`; health leaves `ready` while a check is past its deadline; `done_of` checks the check's action and context digests against the job's; Unix-only checks behind `cfg(unix)`, plain `is_file` elsewhere; the proposal limit is a field; the packaged check unsets the three Isabelle variables; practice updates and deletes notify nobody (`send_updates: none`) | Each is placed in the section it changes |
+| P2 | Smaller safeguards | `Gate`, the starter and `ProverOptions.starter` are crate-private, doubles only under `cfg(test)`; ~~the observation hook returns `Option<ObservedEvent>`~~ (removed in phase 2, X6); health leaves `ready` while a check is past its deadline; `done_of` checks the check's action and context digests against the job's; Unix-only checks behind `cfg(unix)`, plain `is_file` elsewhere; the proposal limit is a field; the packaged check unsets the three Isabelle variables; practice updates and deletes notify nobody (`send_updates: none`) | Each is placed in the section it changes |
 | P3 | The page | Not built in this step. The screens of CD-W08 are the page; this step adds one static line under the build line, `#practice-line` in `ui/index.html` (6). Section 9.4 lists what the page still lacks for a practice run | Another work package owns the screens |
 | P4 | Owner questions | O1 to O7 stay open (9.3); the code runs on their defaults. O1: the practice calendar is built (debug builds only, only with the synthetic agent, the test key and a configured Isabelle; state in memory), and the amendment of W4D D13 and D26 is proposed with this step's pull request. O5: the synthetic classifier stays for synthetic runs without Isabelle, so the W04 process tests and CI are unchanged | The owner decides |
 | P5 | Requests to other owners | T1 to T9 (theory and policy) and E1 to E4 (contract) are requests (9.2); T1 to T9 were answered by pull request 26 and T10 to T12 by pull request 30, as listed in 9.2; nothing under `crates/fabric-broker-policy`, `isabelle` or the contract changes | One owner per area |
@@ -292,6 +297,13 @@ yet:
   its latch is set and the prover's due time clears, but its status is dropped: neither replaces `failed`;
 - the overrun poll (2.3) sets the pending status when `poll` returns `Some`.
 
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). System jobs
+(`Job::ProveSystem`, phase 2 design B.11) take the same path. The shell hands each to the prover with `prove_system`
+and keeps it in `handed` by its job id and kind. One it cannot hand over, or one a lost worker held, is answered at
+once with a result that has no report and names the refusal's cause (`map::system_answer` with `NOT_RUNNING`). These
+results wait in `pending_system_results` and are fed as `Input::SystemProofDone` after the pending results (rulings
+R5-16 and R5-36).
+
 `Shell::next_due_ms` returns `Some(0)` while a status or a result is pending, so `next_event` returns at once and
 main feeds `Input::Tick`. `Shell::turn` first (`notice`) takes out of `handed` the job whose result is its own input,
 so a loss noticed in this turn never answers a result in hand with `NOT_RUNNING`, then asks the worker whether it is
@@ -459,6 +471,15 @@ contract's `undecided_reason`. The core ignores the cause of a prover whose kind
 | `CheckNotDecided` | FAILED; an Undecided verdict in time | `check_not_decided` | `failed` |
 | `ReportUnusable` | OTHER_THEORY, UNBOUND, NOT_FIT | `report_unusable` | `failed` |
 | `JobRefused` | OTHER_CALENDAR, BAD_ATTENDEE, BAD_DIGEST, BAD_WINDOW, NO_ACTION, UNKNOWN_ACTION, RENDER | `job_refused` | `failed` |
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). A system job
+(`SystemProofJob`, phase 2 design B.11) maps through `system_context_of`: its facts as above, with the actor
+`System`, and the gate's `SystemRefresh`, `SystemReconcile` or `SystemList` action of its `SystemAction`. The adapter
+computes `system_action_digest` of the action itself; a job whose digest is another is refused UNBOUND, and the check
+is bound to the computed digest. A job whose facts name an agent, a session or a grant is refused with a seventeenth
+refusal, NOT_SYSTEM, cause `JobRefused`. `system_done_of` applies the rows of
+`done_of`; a result with no report is `system_answer`: no proof id, outcome `Undecided`, no action digest, and the
+refusal's cause (rulings R5-10, R5-15 and R5-36).
 
 ### 2.5 Stop
 
@@ -635,8 +656,10 @@ The practice rules it keeps:
   agent, exit 78);
 - practice rule P2: only with the test key and a scratch data directory chosen by the person running it; never with
   the Keychain store;
-- practice rule P3: it carries out only what the core dispatches, which needs a consumed authorization resting on a
-  live Isabelle permit; without a prover nothing is dispatched;
+- practice rule P3: it carries out only what the core orders: a dispatch or a read after a consumed authorization
+  resting on a live Isabelle permit, an observe, a reconcile or a list after an accepted Isabelle system proof;
+  without a prover nothing is ordered (amendment of 2026-12-07, step P5a, first half; approved by the owner with the
+  merge of its pull request; phase 2 design D.6);
 - practice rule P4: it answers each order as a provider would, under the outcome rule of phase 2 (`Transient` only
   when nothing happened); a create uses the reserved event id, and an order for an effect already applied is refused
   as Google would refuse it; it notifies and invites nobody and refuses a change that asks to; it changes only its own
@@ -649,7 +672,7 @@ The practice rules it keeps:
 
 ### 4.2 State
 
-In memory: `Arc<Mutex<State>>`, shared by the provider worker, the shell's observation hook and the synthetic agent.
+In memory: `Arc<Mutex<State>>`, shared by the provider worker and, when it runs, the synthetic agent.
 Seeded by `PracticeCalendar::new(now_ms, faults)`: on (`synthetic-account`, `synthetic-calendar`) one event Fabric did
 not make, `FOREIGN_EVENT_ID = "practice-foreign-1"`, revision `"1"`, timed, single, default type, no attendees, title
 `FOREIGN_TITLE` = "Practice: dentist (not made by Fabric)", seven days after `now_ms` at 09:00 UTC, one hour long.
@@ -664,6 +687,11 @@ location a create gave it and an update set (ruling R4-22), and its times are pa
 Beside the dispatch counter, a call counter counts every call of the five orders, dispatch included (ruling R4-20).
 With a poisoned mutex the observe, read, reconcile and list orders answer
 `Failed(ReadFailure::Transient { retry_after_ms: None })` and count nothing (rulings R4-19, R4-20).
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). The first
+sentence of this section is amended; before, the state was shared by "the provider worker, the shell's observation
+hook and the synthetic agent". The hook is removed (X6, 4.4), and with it `observation`: a poisoned mutex no longer
+has an observation to refuse, and the observe order answers as the amendment above says.
 
 A broker restart starts a fresh practice calendar, while the store keeps its `applied` requests (they never reconcile,
 K6). The README tells the person to use a new scratch directory per practice run; on a reused one, earlier requests
@@ -727,7 +755,21 @@ other account `Failed(ReadFailure::Rejected { code: ProviderRejected })`. E.1.4 
 In step P4 no code of the core makes an observe, read, reconcile or list order (ruling R4-4), and the core ignores
 their answers (ruling R4-15).
 
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Since
+step P5a the core makes an observe order for an update, an invitation, a response or a delete before its
+classification proof and before each fresh-permit proof, when the checks of D.6.1 pass, under an accepted Isabelle
+system proof of `SystemAction::Refresh`, and acts on its answer (phase 2 design, D.6 and B.11). It still makes no
+read, reconcile or list order.
+
 ### 4.4 Observation hook (X6)
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Removed in
+phase 2 (X6). The shell hands each proof job to the prover as the core made it. The core fills `facts.event` from
+the request's latest stored observation that found the event, and the fence's `event_revision` from its revision
+(phase 2 design, D.6, B.11 and B.12; rulings R5-7 and R5-29). `PracticeCalendar::observation`, the `Shell`'s field
+`practice` (the `Plan` keeps its own) and the test pr10 are gone. The shell's test
+`e13_prove_passes_a_job_with_no_event_unchanged_in_a_practice_run` shows that the shell adds no observation of its
+own. What was true before phase 2:
 
 `PracticeCalendar::observation(&self, action: &agent::Action) -> Option<ObservedEvent>`. `Some` only when the action is
 `propose_update` or `propose_delete` on the synthetic pair and the named event exists and is not deleted:
@@ -828,7 +870,7 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | u15 | `a_check_on_another_theory_is_no_report_and_restarts` | P1 a, on each check | R06 |
 | u16 | `a_check_bound_to_another_action_or_context_is_no_report` | UNBOUND | R06 |
 | u17 | `no_report_copies_the_job_and_names_the_reason` | `no_report`, and `answer` for a job known by its id: the job's ids, the refusal's text and its cause | R06 |
-| u18 | `every_refusal_names_its_cause` | the cause of each of the 16 fixed refusals of 2.4; no two share a text | R06 |
+| u18 | `every_refusal_names_its_cause` | the cause of each of the 17 fixed refusals of 2.4 (16 until 2026-12-07, before NOT_SYSTEM); no two share a text | R06 |
 | u19 | `done_of_states_the_cause_and_lateness` | lateness (2.3) in `done_of`: it decides the refusal of an error and the cause of an Undecided verdict, never the fate or the cause of a report that cannot be used; a decided verdict states no cause | S1 |
 
 `apps/fabric-broker/src/prover/mod.rs` (`Gate` doubles; tests whose worker reaches a start read the repository's
@@ -916,10 +958,10 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | pr07 | `past_until_is_transient_and_no_change_whatever_the_deadline` (`past_the_deadline_is_no_answer_and_no_change` until 2026-12-06) | 4.3 row C1: a passed `until` answers `Transient` and changes nothing although `deadline_ms` is far ahead; an `until` in time carries the order out although `deadline_ms` has passed | - |
 | pr08 | `a_lost_answer_applies_and_answers_no_answer` | 4.3 row 8 | R12 |
 | pr09 | `transient_changes_nothing` | 4.3 row 6 | - |
-| pr10 | `the_observation_names_live_update_and_delete_targets_only` | 4.4 | - |
+| pr10 | removed 2026-12-07 with the hook (`the_observation_names_live_update_and_delete_targets_only`) | 4.4: the hook is removed in phase 2 (X6) | - |
 | pr11 | `the_seed_holds_one_foreign_event_a_week_ahead_at_nine_utc` | 4.2 | - |
 | pr12 | `the_debug_form_names_no_title` | 4.2 | R13 |
-| pr13 | `a_poisoned_calendar_answers_nothing_and_observes_nothing` | 4.2 | - |
+| pr13 | `a_poisoned_calendar_answers_nothing` (`a_poisoned_calendar_answers_nothing_and_observes_nothing` until 2026-12-07) | 4.2: a poisoned lock answers a dispatch `NoAnswer` and counts nothing | - |
 
 `apps/fabric-broker/src/synthetic.rs` (the W04 tests are unchanged):
 
@@ -984,9 +1026,9 @@ whole mode took about seven minutes on one Mac: the corpus about 210 s, the live
 
 | Id | Test | Shows | Plan |
 |---|---|---|---|
-| L1 | `the_practice_script_is_asked_approved_permitted_applied_and_blocked` | the practice script: three `applied`, one `blocked` on `fabric_created`; `get_proof` reports with Isabelle `Isabelle2025-2`, the theory hash `sha256:` and `built_theory_sha256()`, 18 verdicts; the practice event created, at revision 2, deleted; the foreign event untouched; after quit no file under `<data_dir>/prover`; no calendar text (titles; account, calendar, agent and event ids, plain and as the check theory's byte lists) in a file changed during the test under the work directory, the user home or Isabelle's temporary prefix | S7, DEF-7, R06, R13 |
+| L1 | `the_practice_script_is_asked_approved_permitted_applied_and_blocked` | the practice script: three `applied`, one `blocked` on `fabric_created`; `get_proof` reports with Isabelle `Isabelle2025-2`, the theory hash `sha256:` and `built_theory_sha256()`, 18 verdicts; the practice event created, at revision 2, deleted; the foreign event untouched; after quit no file under `<data_dir>/prover`; no calendar text (titles; account, calendar, agent and event ids, plain and as the check theory's byte lists) in a file changed during the test under the work directory, the user home or Isabelle's temporary prefix; since 2026-12-07 (step P5a) also the system proofs in each request's details, none for A, one for B and two each for C and D, each of kind `refresh` and a `Permit` by Isabelle, and the before-view of the event B, C and D name (phase 2 design, D.6 and B.11) | S7, DEF-7, R06, R13 |
 | L2 | `killing_isabelle_mid_check_is_undecided_then_ready_again` | the server killed while A's fresh-permit check theory is on disk: A ends `undecided` with no dispatch and no authorization, no check theory is left, A's reason `failed`, health `unavailable` with `failed_will_retry`, then `starting` and `ready` with no problem, the next request is decided | S1 |
-| L3 | `a_check_over_budget_is_undecided` | a 1 ms check limit: Isabelle ends the check at its first look; outcome Undecided within 500 ms (the test prints the time; a full check takes 1.0 s to 1.8 s), no failing rule, no grant, no authorization, no dispatch, the reason `out_of_time` (the check took its whole limit, 2.3), the gate kept | S1 |
+| L3 | `a_check_over_budget_is_undecided` | a 1 ms check limit: Isabelle ends the check at its first look; outcome Undecided within 500 ms (the test prints the time; a full check takes 1.0 s to 1.8 s), no failing rule, no grant, no authorization, no dispatch, the reason `out_of_time` (the check took its whole limit, 2.3), the gate kept; since 2026-12-07 (step P5a) the delete that follows names an event, so its system proof is checked first and ends undecided: the event is not observed, and the delete ends `undecided` with the reason `out_of_time`, one system proof and no proof of its own (phase 2 design, D.6; ruling R5-36) | S1 |
 | L4 | `a_killed_broker_restarts_with_an_empty_work_dir_and_one_server` | the built broker killed with SIGKILL mid-run; the next start on the same directory empties `prover/`, finds the orphan server by its name or starts one, never a second, reports ready, and leaves nothing at quit; it is the test of K1 case 4 (a reused server): it prints the second broker's quit time and a drop guard declared before both brokers kills any server still listed when the test ends, so a failure leaves nothing running | R12, K1 |
 | L5 | `a_lost_answer_is_outcome_unknown_and_never_sent_again` | `Faults { lose_answers: 1 }`: the calendar changes once, the request ends `outcome_unknown` and is never sent again | PLAN 14 "Google accepted insert; response lost" (no reconciliation yet), R12 |
 | L6 | `a_transient_failure_is_proved_again_before_the_retry` | `Faults { transient: 1 }`: two attempts, each on its own Isabelle permit, the second applied | PLAN 5 "a fresh proof per retry" |
@@ -1050,8 +1092,13 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   `KillHandle`), `remove_work_dir`.
 - `prover::map` (`prover/map.rs`, pure): `Refusal { text, cause }`, `JobRefused(Refusal)`, the fixed refusals (2.4),
   `Lateness { InTime, AtLimit, PastDeadline }`, `context_of`, `GateFate`, `done_of`, `no_report`, `answer`.
+- Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
+  `prover` also has `ProverEvent::SystemDone` and `IsabelleProver::prove_system`, and `prover::map` has
+  `NOT_SYSTEM`, `system_context_of`, `system_done_of` and `system_answer` (2.4). The core's trait `Prover` also
+  has the method `prove_system`, which `SyntheticClassifier` answers with no report (phase 2 design, B.11).
 - `practice` (`practice.rs`, debug builds): `FOREIGN_EVENT_ID`, `FOREIGN_TITLE`, `Faults`, `PracticeEvent`,
-  `PracticeCalendar` with `new`, `provider`, `observation`, `event`, `event_of_request`, `dispatches`;
+  `PracticeCalendar` with `new`, `provider`, `event`, `event_of_request`, `dispatches` (`observation` removed in
+  phase 2, X6);
   `PracticeProvider`, which implements the core's `Provider`.
 - `synthetic` (`synthetic.rs`, debug builds): `SyntheticAgent::practice`, `set_prover_health`, `PRACTICE_PROPOSALS`.
 - `shell` (`shell.rs`): `QUEUED_EVENTS`, `now_ms`, `Event`, `ProverChoice { None, Classifier (debug), Isabelle }`,
@@ -1137,7 +1184,9 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   in `<support>/isabelle-user-home`; the policy crate's live test says about half a minute on one Mac, and no
   measurement is recorded.
 - K5 The observation of an update or delete is filled in by the shell, not in the core's facts transaction (X6); debug
-  builds only.
+  builds only. Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
+  Closed: the core observes the event under a system proof and reads the stored observation in the facts'
+  transaction (phase 2 design, D.6 and B.11).
 - K6 `applied` never reconciles before CD-W05: `busy` after about eight runs per scratch directory, and a restart shows
   done for events the practice calendar lost (the README says so).
 - K7 Isabelle's server logs are not read; they go with `prover/` at every start and stop. L1 scans the work directory,
@@ -1186,7 +1235,9 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   - updates of an event with no attendees (CD-M05, CD-M06) and responses under allow: the core holds no observed
     event, so it cannot tell the rows apart nor see the attendees. Lifted when CD-W05 puts the observed event in the
     core's facts and the theory states when a lasting grant serves, so that the core asks it instead of growing its
-    own table;
+    own table. Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull
+    request). The core now stores the observed event (phase 2 design D.6), but the duration table does not read it
+    yet, so the proposal stays `one_request`;
   - invitations under allow: as for updates, and also until the contract session says whether a grant that names
     exact addresses counts as an approved recipient set.
 
