@@ -25,8 +25,8 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, RetryPolicy,
-    Seed, SeedAgent,
+    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
+    RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
@@ -1574,7 +1574,8 @@ fn applied(order: &DispatchOrder) -> AttemptReport {
 
 /// o01. B.13, D.5 and R5-17 to R5-20: an order whose answer is withheld is ended by its
 /// watchdog at `deadline_ms + ORDER_WATCHDOG_MARGIN_MS` and not one millisecond before, in one
-/// commit; the late answer is then ignored and stores nothing. One part per kind of order.
+/// commit; the late answer is then ignored and stores nothing. One part for a dispatch and one
+/// for an observe; `tests/reconcile.rs` watches a reconcile.
 #[test]
 fn every_order_kind_is_watched_and_a_late_answer_is_ignored() {
     a_dispatch_is_watched();
@@ -1636,8 +1637,9 @@ fn an_observe_is_watched() {
 }
 
 /// The dispatch of o01: the sending commit makes the request due at the watchdog; there the
-/// open attempt finishes `outcome_unknown` and the request moves to `outcome_unknown` with no
-/// due time, in one ledger row, and the pump does not repeat it.
+/// open attempt finishes `outcome_unknown` and the request moves to `outcome_unknown`, due for
+/// its first read `RECONCILE_FIRST_READ_DELAY_MS` later, in one ledger row, and the pump does
+/// not repeat it.
 fn a_dispatch_is_watched() {
     let mut run = Run::new();
     run.setup();
@@ -1666,7 +1668,10 @@ fn a_dispatch_is_watched() {
     assert!(out.jobs.is_empty(), "the watchdog sent a job");
     assert_eq!(run.ledger_head(), head + 1, "one watchdog writes one row");
     assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
-    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(watchdog).unwrap() + RECONCILE_FIRST_READ_DELAY_MS)
+    );
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::OutcomeUnknown)]
@@ -1737,8 +1742,9 @@ fn an_answer_is_matched_by_its_order_id() {
     run.verify();
 }
 
-/// R5-20: a `dispatching` request that falls due with no order in flight (here, the orders of
-/// this run were forgotten) is ended as the watchdog ends it, in one `request.attempt` commit.
+/// R5-20, R5-59: a `dispatching` request that falls due with no order in flight (here, the
+/// orders of this run were forgotten) is ended as the watchdog ends it, in one
+/// `request.attempt` commit, due for its first read.
 #[test]
 fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
     let mut run = Run::new();
@@ -1754,7 +1760,10 @@ fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
     assert!(out.jobs.is_empty());
     assert_eq!(run.ledger_head(), head + 1);
     assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
-    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(run.now).unwrap() + RECONCILE_FIRST_READ_DELAY_MS)
+    );
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::OutcomeUnknown)]
@@ -2334,4 +2343,132 @@ fn the_tries_of_a_fresh_permit_start_afresh_at_a_void_or_missing_handoff() {
         }
         run.verify();
     }
+}
+
+/// The reconcile orders in `out`.
+fn reconciles(out: &Outbox) -> Vec<crate::ports::ReconcileOrder> {
+    out.jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Reconcile(o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A change approved until revoked, handed off and answered with no answer: its request, due
+/// for its first read.
+fn lost_answer(run: &mut Run) -> Id {
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+    let _ = run.attempt(&order, AttemptReport::NoAnswer);
+    assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
+    request_id
+}
+
+/// R5-62: a `reconciling` request that falls due while its reconcile's system proof or its
+/// reconcile order runs starts no second proof and no second order: it is made due again at the
+/// system proof's deadline plus 1, then at the order's watchdog, in one `request.advance` row
+/// each, and the job and the order stay in flight.
+#[test]
+fn a_reconciling_request_due_while_its_system_proof_or_order_runs_waits_for_it() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let system = system_jobs(&out).remove(0);
+    assert_eq!(run.state(&request_id), RequestState::Reconciling);
+    let deadline = i64::try_from(system.deadline_ms).unwrap();
+
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a second system proof started");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(deadline + 1));
+    assert_eq!(run.core().system_in_flight.len(), 1);
+
+    let out = run.prove_system(system_permit(&system));
+    let order = reconciles(&out).remove(0);
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).unwrap();
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a job started while the order runs");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(watchdog));
+    assert_eq!(
+        run.core().orders.len(),
+        1,
+        "the reschedule dropped the order"
+    );
+    assert!(run.core().system_in_flight.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Reconciling);
+    run.verify();
+}
+
+/// D.7.4 and R5-64: the due time of the next read after a failed read is `retry_due` of the
+/// plan with the count of the earlier failed reads plus 1, from the time of the first, and the
+/// provider's hint when it is longer than the plan's wait; `None` once the budget is spent.
+#[test]
+fn the_next_read_after_a_failed_read_follows_the_plan_and_the_providers_hint() {
+    use super::core::FailedReads;
+    let mut run = Run::new();
+    let request_id = id("request-1");
+    let now = i64::try_from(run.now).unwrap();
+    let core = run.core();
+    core.now = now;
+    assert_eq!(core.next_read(&request_id, None).1, Some(now + 2_000));
+    assert_eq!(
+        core.next_read(&request_id, Some(9_000)).1,
+        Some(now + 9_000)
+    );
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 2,
+            first_ms: now - 6_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, Some(now + 8_000));
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 3,
+            first_ms: now - 14_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, None);
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 1,
+            first_ms: now - 119_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, None);
+}
+
+/// R5-64: quit forgets the failed reads of the run and the re-proof counts of their reads.
+#[test]
+fn quit_forgets_the_failed_reads() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let system = system_jobs(&out).remove(0);
+    let _ = run.prove_system(SystemProofDone {
+        proof_id: None,
+        outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+        action_digest: None,
+        ..system_permit(&system)
+    });
+    assert_eq!(run.core().failed_reads[&request_id].failed, 1);
+    run.core().quit().unwrap();
+    assert!(run.core().failed_reads.is_empty());
+    run.verify();
 }

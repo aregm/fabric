@@ -60,12 +60,23 @@ pub(crate) enum Event {
     ObservedInvalid,
     /// The observation before a fresh permit shows the event changed or is gone (D.6.3).
     ObservedStale,
+    /// A change whose outcome is unknown is read back (D.7.2).
+    ReconcileDue,
+    /// What the reconcile reads of a change concluded (D.7.4, D.8.3).
+    ReconcileVerdict(ReadVerdict),
+}
+
+/// What the reconcile reads of a change concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadVerdict {
+    /// The owner must say what happened: the reads failed, or the account was disconnected.
+    NeedsOwner,
 }
 
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 23] = [
+    pub(crate) const ALL: [Event; 25] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -89,6 +100,8 @@ impl Event {
         Event::Unknown,
         Event::ObservedInvalid,
         Event::ObservedStale,
+        Event::ReconcileDue,
+        Event::ReconcileVerdict(ReadVerdict::NeedsOwner),
     ];
 }
 
@@ -129,6 +142,10 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         (S::Dispatching, Event::Retry) => S::RetryWait,
         (S::Dispatching, Event::Fail) => S::TerminalFailure,
         (S::Dispatching, Event::Unknown) => S::OutcomeUnknown,
+        (S::OutcomeUnknown, Event::ReconcileDue) => S::Reconciling,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::NeedsOwner)) => {
+            S::NeedsOwnerResolution
+        }
         _ => return None,
     };
     debug_assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -142,8 +159,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 27 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 27] = [
+    /// The transitions the reducer drives: 29 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 29] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -171,6 +188,8 @@ mod tests {
         (S::Dispatching, S::TerminalFailure),
         (S::Dispatching, S::OutcomeUnknown),
         (S::RetryWait, S::ProvingFreshPermit),
+        (S::OutcomeUnknown, S::Reconciling),
+        (S::Reconciling, S::NeedsOwnerResolution),
     ];
 
     fn produced() -> BTreeSet<(RequestState, RequestState)> {
@@ -235,11 +254,11 @@ mod tests {
             .into_iter()
             .filter(|pair| !driven.contains(pair))
             .collect();
-        // Cancellation (no message in v1), reconciliation by reading, the owner's resolution of
-        // an outcome, and the end of a request the broker completes itself.
+        // Cancellation (no message in v1), a read-back that finds the change applied or absent,
+        // the owner's resolution of an outcome, and the end of a request the broker completes
+        // itself.
         assert!(left.iter().all(|(from, to)| *to == S::Cancelled
-            || *from == S::Reconciling
-            || *to == S::Reconciling
+            || (*from == S::Reconciling && matches!(to, S::Applied | S::AbsenceConfirmed))
             || *from == S::NeedsOwnerResolution
             || *to == S::Completed));
     }

@@ -22,6 +22,7 @@ pub(crate) mod limits;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
+pub(crate) mod reconcile;
 pub(crate) mod recovery;
 pub(crate) mod reducer;
 pub(crate) mod relied;

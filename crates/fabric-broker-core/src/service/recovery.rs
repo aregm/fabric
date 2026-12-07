@@ -4,15 +4,17 @@
 //! transaction (idempotency `startup`/run id): a new run; every live session ends with its
 //! session grants (`broker_restart`); every issued authorization is voided; `queued` goes back
 //! to a fresh proof; `dispatching` becomes `outcome_unknown` with its open attempt finished so;
-//! `applied` becomes `reconciled`; every request the pipeline drives is due now. Quit is the
-//! matching transaction at the end of input.
+//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); every other
+//! request the pipeline drives is due now. Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
 use fabric_storage::{
-    Actor, IdempotencyScope, Mutation, SessionEndReason, StoreFault, VoidReason, WriteTx,
+    Actor, IdempotencyScope, Mutation, ObservationPurpose, SessionEndReason, StoreFault,
+    VoidReason, WriteTx,
 };
 
+use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS};
 use crate::service::core::Core;
 use crate::service::requests::move_request;
 use crate::service::sessions::end_session;
@@ -21,6 +23,7 @@ use crate::service::{Cx, plain};
 /// The recovery's changes, inside its transaction.
 fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
     let now = cx.now_ms;
+    let first_read = now.saturating_add(RECONCILE_FIRST_READ_DELAY_MS);
     tx.apply(Mutation::RunStarted {
         run_id: cx.run_id,
         at_ms: now,
@@ -68,8 +71,34 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
                     cx,
                     &request_id,
                     plain(RequestState::OutcomeUnknown)?,
-                    None,
+                    Some(first_read),
                 )?;
+            }
+            RequestState::OutcomeUnknown => {
+                tx.apply(Mutation::RequestScheduled {
+                    request_id,
+                    due_at_ms: Some(first_read),
+                    reproofs: record.reproofs,
+                })?;
+            }
+            // Every reconcile row of a request in `reconciling` is a read that waits for a second
+            // one: the next read waits for the second read's time after the first such row.
+            RequestState::Reconciling => {
+                let not_yet = tx
+                    .read()
+                    .observations_of(&request_id)?
+                    .into_iter()
+                    .filter(|o| o.purpose == ObservationPurpose::Reconcile)
+                    .map(|o| o.observed_at_ms)
+                    .min();
+                let due = not_yet.map_or(first_read, |at| {
+                    first_read.max(at.saturating_add(RECONCILE_SECOND_READ_MS))
+                });
+                tx.apply(Mutation::RequestScheduled {
+                    request_id,
+                    due_at_ms: Some(due),
+                    reproofs: record.reproofs,
+                })?;
             }
             // No commit leaves a request in `applied`; one found there is settled with no event
             // recorded (B.14). The move is terminal, so its one-request grants end consumed.
@@ -105,8 +134,8 @@ impl Core {
     /// End of input (5.8): one `broker.quit` transaction ends the live sessions and their
     /// session grants (`app_quit`), writes the open `busy` windows and ends the run cleanly. No
     /// job begins after it and no answer is matched: the agent and system proofs and the orders
-    /// in flight are forgotten, and so are the observe tries and the system re-proof counts;
-    /// `dispatching` effects are left for the next start.
+    /// in flight are forgotten, and so are the observe tries, the failed reconcile reads and the
+    /// system re-proof counts; `dispatching` effects are left for the next start.
     pub(crate) fn quit(&mut self) -> Result<(), StoreFault> {
         let windows = self.busy.take(self.now, true);
         let run_id = self.run_id;
@@ -130,6 +159,7 @@ impl Core {
         self.system_in_flight.clear();
         self.system_reproofs.clear();
         self.observe_tries.clear();
+        self.failed_reads.clear();
         self.orders.clear();
         Ok(())
     }

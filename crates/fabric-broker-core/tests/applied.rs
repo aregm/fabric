@@ -9,7 +9,7 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{AttemptReport, DispatchOrder, ReturnedEvent};
-use fabric_broker_core::{MAX_BEFORE_VIEW_BYTES, Output};
+use fabric_broker_core::{MAX_BEFORE_VIEW_BYTES, Output, RECONCILE_FIRST_READ_DELAY_MS};
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::owner::{GrantEndReason, LifecycleStatus, ProofPurpose};
@@ -324,13 +324,15 @@ fn a_confirmed_delete_is_applied_and_reconciled_in_its_attempts_commit() {
 
 /// D.7.1 (BD16): a delete that is not confirmed is handled as no answer, with no audit row and
 /// nothing written to the effect's event: the attempt finishes `outcome_unknown` and the request
-/// moves to `outcome_unknown`, with no due time in this build.
+/// moves to `outcome_unknown`, due for its first read `RECONCILE_FIRST_READ_DELAY_MS` after the
+/// answer's commit (R5-59).
 #[test]
 fn an_unconfirmed_delete_goes_to_reconciliation_with_no_audit_row() {
     let mut h = Harness::new("applied-delete-unconfirmed", isabelle());
     h.setup();
     let (request_id, grant, order) = dispatched_change(&mut h, DELETE, "call-1");
     let (head, audit) = (h.ledger_head(), h.audit().len());
+    let answered = i64::try_from(h.now).expect("a time fits");
     let output = h.attempt(&order, applied_report(None, false, None));
     sends_nothing(&output);
     assert_eq!(
@@ -347,7 +349,10 @@ fn an_unconfirmed_delete_goes_to_reconciliation_with_no_audit_row() {
     h.kill();
     let stored = stored(&mut h, &request_id);
     assert_eq!(stored.state, RequestState::OutcomeUnknown);
-    assert_eq!(stored.due_at_ms, None);
+    assert_eq!(
+        stored.due_at_ms,
+        Some(answered + RECONCILE_FIRST_READ_DELAY_MS)
+    );
     assert_eq!(stored.event, None);
     assert_eq!(stored.outcomes, vec![Some(AttemptOutcome::OutcomeUnknown)]);
     assert_eq!(grant_end(&mut h, &grant), None);
@@ -773,8 +778,8 @@ fn an_unconfirmed_applied_with_no_event_records_no_revision_and_waits_for_the_ow
 
 /// I.9 row 10 and V9: an `Applied` that names no event on a change that is not a delete fits only
 /// unconfirmed and with the label `event`. Confirmed, or without the label, it is a provider
-/// mismatch: the outcome is unknown, one `provider_mismatch` row names the request, and nothing
-/// is written to the effect's event.
+/// mismatch: the outcome is unknown, due for its first read (R5-59), one `provider_mismatch` row
+/// names the request, and nothing is written to the effect's event.
 #[test]
 fn an_applied_non_delete_with_no_event_without_the_label_event_is_a_provider_mismatch() {
     let mut h = Harness::new("applied-no-event-mismatch", isabelle());
@@ -809,6 +814,7 @@ fn an_applied_non_delete_with_no_event_without_the_label_event_is_a_provider_mis
     for (call_id, answer) in answers {
         let (request_id, _, order) = dispatched_create(&mut h, call_id);
         let (head, audit) = (h.ledger_head(), h.audit().len());
+        let answered = i64::try_from(h.now).expect("a time fits");
         let output = h.attempt(&order, answer);
         sends_nothing(&output);
         assert_eq!(
@@ -825,13 +831,17 @@ fn an_applied_non_delete_with_no_event_without_the_label_event_is_a_provider_mis
         assert_eq!(rows[0].actor_agent_id, None, "{call_id}");
         assert_eq!(rows[0].request_id.as_deref(), Some(request_id.as_str()));
         assert_eq!(rows[0].detail, json!({}), "{call_id}");
-        requests.push(request_id);
+        requests.push((request_id, answered));
     }
     h.kill();
-    for request_id in &requests {
+    for (request_id, answered) in &requests {
         let stored = stored(&mut h, request_id);
         assert_eq!(stored.state, RequestState::OutcomeUnknown, "{request_id}");
-        assert_eq!(stored.due_at_ms, None, "{request_id}");
+        assert_eq!(
+            stored.due_at_ms,
+            Some(answered + RECONCILE_FIRST_READ_DELAY_MS),
+            "{request_id}"
+        );
         assert_eq!(stored.event, None, "{request_id}");
         assert_eq!(stored.evidence, None, "{request_id}");
         assert_eq!(

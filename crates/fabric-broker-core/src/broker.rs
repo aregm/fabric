@@ -40,6 +40,13 @@ pub const MAX_DETAIL_VIEWS_BYTES: usize = 458_752;
 /// ago may still be missing from the provider's answers: an observe that finds it absent is
 /// tried again as for a transient failure before the request ends.
 pub const FRESH_CREATE_ABSENT_MS: i64 = 300_000;
+/// How long after a change's outcome became unknown its first reconcile read waits: the commit
+/// that leaves the outcome unknown, and recovery, make the request due this long after their
+/// time.
+pub const RECONCILE_FIRST_READ_DELAY_MS: i64 = 10_000;
+/// The least time between the first reconcile read-back that does not find the change as
+/// approved and the read that may conclude the change is absent.
+pub const RECONCILE_SECOND_READ_MS: i64 = 60_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
@@ -300,7 +307,8 @@ fn step_ready(
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
-        // No code makes a read, reconcile or list order: an answer changes nothing.
+        // The core does not read the answers of read, reconcile and list orders: they change
+        // nothing.
         Input::ReadDone(_) | Input::Reconciled(..) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);

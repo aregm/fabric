@@ -1,6 +1,7 @@
-//! System proofs (B.11): the proof of an action the broker takes itself, here the refresh of a
-//! calendar before the core observes the event a request names, before its classification and
-//! before each fresh permit (D.6.1). The gate that decides whether one starts (R5-13), its job
+//! System proofs (B.11): the proof of an action the broker takes itself. A refresh of a calendar
+//! comes before the core observes the event a request names, before its classification and
+//! before each fresh permit (D.6.1); a reconcile comes before each read back of a change whose
+//! outcome is unknown (D.7.2). The gate that decides whether a refresh starts (R5-13), the job
 //! in flight, its result in one `system.proof` commit and its watchdog.
 
 use fabric_desktop_contracts::RequestState;
@@ -23,6 +24,9 @@ use crate::service::pipeline::{
     advance, carries_out, order_overdue, order_watchdog_ms, start_proof, stored_cause, undecide,
 };
 use crate::service::provider::resolve_target;
+use crate::service::reconcile::{
+    FailedRead, ReadGate, read_failed, read_through_gate, send_reconcile,
+};
 use crate::service::reducer::Event;
 use crate::service::requests::record_of;
 use crate::service::{Cx, epochs, facts, invariant};
@@ -173,7 +177,16 @@ fn observe_through_gate(
     let named =
         named_event(&record.row.action).ok_or(invariant("an observed request names an event"))?;
     match gate(&tx.read(), attached, record, &named)? {
-        Gate::Observe => start_system_proof(tx, cx, record, &named),
+        Gate::Observe => start_system_proof(
+            tx,
+            cx,
+            &record.row.request.request_id,
+            SystemAction::Refresh {
+                calendar: named.calendar.clone(),
+            },
+            record.row.request.status.state(),
+            record.reproofs,
+        ),
         Gate::ProveNow => prove_now(tx, cx, record, attached.prover()),
         Gate::NotReady(cause) => does_not_permit(tx, cx, &record.row.request.request_id, cause),
     }
@@ -243,30 +256,29 @@ pub(crate) fn does_not_permit(
     undecide(tx, cx, request_id, cause)
 }
 
-/// Starts a system proof on `Refresh` of the named calendar for the request, which stays in its
-/// state: the facts are read here, the request is due at the job's deadline plus 1, and the job
-/// is handed out after commit.
-fn start_system_proof(
+/// Starts a system proof on `action` for the request, which is in `expects`, the state a result
+/// must find it in: the facts are read here, the request is due at the job's deadline plus 1
+/// with its re-proof counts `reproofs`, and the job is handed out after commit.
+pub(crate) fn start_system_proof(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
-    record: &RequestRecord,
-    named: &NamedEvent,
+    request_id: &Id,
+    action: SystemAction,
+    expects: RequestState,
+    reproofs: Reproofs,
 ) -> Result<(), StoreFault> {
-    let request_id = &record.row.request.request_id;
     let job = facts::system_proof_job(
         &tx.read(),
         cx.now_ms,
-        SystemAction::Refresh {
-            calendar: named.calendar.clone(),
-        },
+        action,
         Some(request_id.clone()),
-        Some(record.row.request.status.state()),
+        Some(expects),
     )?;
     let deadline = i64::try_from(job.deadline_ms).map_err(|_| invariant("a deadline fits"))?;
     tx.apply(Mutation::RequestScheduled {
         request_id: request_id.clone(),
         due_at_ms: Some(deadline + 1),
-        reproofs: record.reproofs,
+        reproofs,
     })?;
     cx.after.job(Job::ProveSystem(job));
     Ok(())
@@ -442,11 +454,12 @@ impl Core {
 
     /// A prover's result for a system job (B.11.3): one `system.proof` commit. A result whose
     /// job is not in flight, or whose request is no longer in the state the job expects, is
-    /// ignored and not recorded. Every other result with a report is recorded. An accepted
-    /// permit sends the observe in the same commit; a permit whose fence changed starts a new
-    /// system proof through the gate, at most `MAX_REPROOFS` times per request and kind in this
-    /// run; every other result is handled as a system proof that does not permit, with the
-    /// cause of [`refusal_cause`].
+    /// ignored and not recorded. Every other result with a report is recorded. For a refresh,
+    /// an accepted permit sends the observe in the same commit; a permit whose fence changed
+    /// starts a new system proof through the gate, at most `MAX_REPROOFS` times per request
+    /// and kind in this run; every other result is handled as a system proof that does not
+    /// permit, with the cause of [`refusal_cause`]. A reconcile goes on as `reconcile_proved`
+    /// says.
     pub(crate) fn system_proof_done(&mut self, done: SystemProofDone) -> Result<(), StoreFault> {
         let Some(job) = self.system_in_flight.remove(&done.job_id) else {
             return Ok(());
@@ -468,6 +481,7 @@ impl Core {
             Ok(verdict) => verdict,
             Err(state) => {
                 self.end_observe_outside(&request_id, state);
+                self.end_read_outside(&request_id, state);
                 return Ok(());
             }
         };
@@ -485,14 +499,17 @@ impl Core {
         } else {
             verdict
         };
-        if !matches!(verdict, Verdict::Accepted | Verdict::FenceChanged) {
-            self.observe_tries.remove(&request_id);
-        }
-        let cause = refusal_cause(verdict, &done, kind);
         let report = match (&done.proof_id, kind) {
             (Some(proof_id), Some(kind)) if verdict.recorded() => Some((proof_id.clone(), kind)),
             _ => None,
         };
+        if matches!(job.action, SystemAction::Reconcile { .. }) {
+            return self.reconcile_proved(&request_id, &job, &done, verdict, report);
+        }
+        if !matches!(verdict, Verdict::Accepted | Verdict::FenceChanged) {
+            self.observe_tries.remove(&request_id);
+        }
+        let cause = refusal_cause(verdict, &done, kind);
         let attached = self.attached();
         let causation = report.as_ref().map(|(p, _)| p.as_str().to_owned());
         let meta = self.meta(
@@ -520,14 +537,67 @@ impl Core {
         Ok(())
     }
 
-    /// The step of a due request in `validating` or a proving state that waits for a system
-    /// proof or an observe of this run (R5-30); `false` when it waits for neither. A system
-    /// proof past its deadline ends by its watchdog in a `system.proof` commit, as a system
-    /// proof that does not permit with the cause `deadline_passed` (R5-14, R5-36); an observe
-    /// past its watchdog ends as a transient failure in a `provider.observation` commit (D.5).
-    /// Before that, the request is made due again at the watchdog. A job or an order whose
-    /// request left the state it expects is forgotten, and so are the request's observe tries
-    /// when it no longer observes.
+    /// The result of a reconcile's system proof, matched and judged, in one `system.proof`
+    /// commit that records its report when it has one (D.7.2, R5-62, R5-63). An accepted permit
+    /// sends the reconcile order; a permit whose fence changed goes through the gate of a read
+    /// again, at most `MAX_REPROOFS` times for this read; every other result, the spent
+    /// re-proofs among them, is a failed read. No result moves the request to `undecided`.
+    fn reconcile_proved(
+        &mut self,
+        request_id: &Id,
+        job: &SystemInFlight,
+        done: &SystemProofDone,
+        verdict: Verdict,
+        report: Option<(Id, ProverKind)>,
+    ) -> Result<(), StoreFault> {
+        let (reads, due) = self.next_read(request_id, None);
+        let attached = self.attached();
+        let causation = report.as_ref().map(|(p, _)| p.as_str().to_owned());
+        let meta = self.meta("system.proof", Actor::broker(), Some(request_id), causation);
+        let after = self.commit(meta, |tx, cx| {
+            if let Some((proof_id, kind)) = report.clone() {
+                record_system_proof(tx, cx, job, done, proof_id, kind)?;
+            }
+            match (verdict, report) {
+                (Verdict::Accepted, Some((proof_id, _))) => {
+                    let proof = OrderProof::System {
+                        proof_id,
+                        action_digest: job.action_digest.clone(),
+                    };
+                    send_reconcile(
+                        tx,
+                        cx,
+                        request_id,
+                        &job.action,
+                        proof,
+                        &attached.attachments,
+                    )?;
+                    Ok(None)
+                }
+                (Verdict::FenceChanged, _) => {
+                    let gate = read_through_gate(tx, cx, request_id, &attached)?;
+                    Ok((gate != ReadGate::Read).then_some(FailedRead::Over))
+                }
+                _ => read_failed(tx, cx, request_id, due).map(Some),
+            }
+        })?;
+        if let Some(failed) = after {
+            self.after_failed_read(request_id, reads, failed);
+        }
+        Ok(())
+    }
+
+    /// The step of a due request in `validating`, a proving state, `outcome_unknown` or
+    /// `reconciling` that waits for a system proof, an observe or a reconcile of this run
+    /// (R5-30, R5-62); `false` when it waits for none. A refresh past its deadline ends by its
+    /// watchdog in a `system.proof` commit, as a system proof that does not permit with the
+    /// cause `deadline_passed` (R5-14, R5-36); a reconcile's system proof past its deadline is a
+    /// failed read in a `system.proof` commit. An observe past its watchdog ends as a transient
+    /// failure in a `provider.observation` commit (D.5); a reconcile past its watchdog is a
+    /// failed read in a `request.reconcile` commit (R5-63). Before that, the request is made due
+    /// again at the watchdog. A job or an order whose request left the state it expects is
+    /// forgotten, and so are the request's observe tries when it no longer observes and its
+    /// reads when it no longer reads.
     pub(in crate::service) fn step_waiting(
         &mut self,
         record: &RequestRecord,
@@ -539,11 +609,20 @@ impl Core {
             .system_in_flight
             .iter()
             .find(|(_, j)| j.serves.as_ref() == Some(&request_id))
-            .map(|(job_id, j)| (*job_id, j.expects, j.deadline_ms));
-        if let Some((job_id, expects, deadline)) = job {
+            .map(|(job_id, j)| {
+                let reconcile = matches!(j.action, SystemAction::Reconcile { .. });
+                (*job_id, j.expects, j.deadline_ms, reconcile)
+            });
+        if let Some((job_id, expects, deadline, reconcile)) = job {
             if expects != Some(state) {
                 self.system_in_flight.remove(&job_id);
                 self.end_observe_outside(&request_id, Some(state));
+                self.end_read_outside(&request_id, Some(state));
+            } else if now > deadline && reconcile {
+                // The watchdog: a failed read; a late result is then ignored by its job id.
+                self.system_in_flight.remove(&job_id);
+                self.reconcile_proof_overdue(&request_id)?;
+                return Ok(true);
             } else if now > deadline {
                 // The watchdog: undecided with the cause an agent proof's watchdog gives.
                 self.system_in_flight.remove(&job_id);
@@ -561,18 +640,26 @@ impl Core {
         let order = self
             .orders
             .iter()
-            .find(|(_, o)| o.kind == OrderKind::Observe && o.request_id == request_id)
+            .find(|(_, o)| {
+                matches!(o.kind, OrderKind::Observe | OrderKind::Reconcile)
+                    && o.request_id == request_id
+            })
             .map(|(order_id, o)| (*order_id, o.expects, o.deadline_ms));
         if let Some((order_id, expects, deadline)) = order {
             if expects != state {
                 self.orders.remove(&order_id);
                 self.end_observe_outside(&request_id, Some(state));
+                self.end_read_outside(&request_id, Some(state));
             } else if order_overdue(deadline, u64::try_from(now).unwrap_or(0)) {
                 // The watchdog: a late answer is then ignored by its order id.
                 let order = self
                     .orders
                     .remove(&order_id)
                     .ok_or(invariant("the order is in flight"))?;
+                if order.kind == OrderKind::Reconcile {
+                    self.reconcile_overdue(&order)?;
+                    return Ok(true);
+                }
                 self.settle_observe(
                     &order,
                     record.clone(),

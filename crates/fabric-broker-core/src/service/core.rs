@@ -14,7 +14,7 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::{Digest, Id};
 use fabric_storage::{
-    Actor, AuditEntry, Committed, Fence, OpMeta, ProverKind, ReadTx, Store, StoreFault,
+    Actor, AuditEntry, Committed, Fence, Mutation, OpMeta, ProverKind, ReadTx, Store, StoreFault,
     SystemAction, TxError, WriteTx,
 };
 
@@ -82,6 +82,15 @@ pub(crate) struct ObserveTries {
     pub(crate) first_ms: i64,
 }
 
+/// The failed reconcile reads of a request (memory only, D.7.4, R5-64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FailedReads {
+    /// The reads that failed.
+    pub(crate) failed: u32,
+    /// When the first of them failed, on the core clock.
+    pub(crate) first_ms: i64,
+}
+
 /// The kind of a provider order in flight: an answer is matched by its order id and its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OrderKind {
@@ -89,6 +98,8 @@ pub(crate) enum OrderKind {
     Dispatch,
     /// An observation of the event a request names (`Job::Observe`).
     Observe,
+    /// A read back of a change whose outcome is unknown (`Job::Reconcile`).
+    Reconcile,
 }
 
 /// A provider order handed out and not answered (memory only, B.13, D.5). After a restart
@@ -107,7 +118,7 @@ pub(crate) struct OrderInFlight {
     /// The sending commit's time plus `PROVIDER_CALL_MS`, on the core clock: the watchdog ends
     /// the order at this plus `ORDER_WATCHDOG_MARGIN_MS`.
     pub(crate) deadline_ms: u64,
-    /// The system proof that permits an observe; `None` for a dispatch.
+    /// The system proof that permits an observe or a reconcile; `None` for a dispatch.
     pub(crate) proof_id: Option<Id>,
 }
 
@@ -143,10 +154,13 @@ pub(crate) struct Core {
     /// The system proof jobs handed out and not answered, by job id (B.11.3).
     pub(in crate::service) system_in_flight: HashMap<u64, SystemInFlight>,
     /// The system proofs started again after a changed fence in this run, per served request
-    /// and action kind, the kind by its stored text (B.11.3, R5-12).
+    /// and action kind, the kind by its stored text (B.11.3, R5-12). A reconcile's count covers
+    /// one read: it starts at zero with each read (R5-64).
     pub(in crate::service) system_reproofs: HashMap<(Id, &'static str), u32>,
     /// The tries of each request's observe need (D.6.3, R5-26).
     pub(in crate::service) observe_tries: HashMap<Id, ObserveTries>,
+    /// The failed reconcile reads of each request (D.7.4, R5-64).
+    pub(in crate::service) failed_reads: HashMap<Id, FailedReads>,
     pub(in crate::service) next_job_id: u64,
     /// The id of the last provider order of this run; ids start at 1 (D.5).
     pub(in crate::service) next_order_id: u64,
@@ -195,6 +209,7 @@ impl Core {
             system_in_flight: HashMap::new(),
             system_reproofs: HashMap::new(),
             observe_tries: HashMap::new(),
+            failed_reads: HashMap::new(),
             next_job_id: 0,
             next_order_id: 0,
             orders: BTreeMap::new(),
@@ -362,8 +377,8 @@ impl Core {
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
     /// without a session, then the jobs, each proof and system proof numbered and kept in
-    /// flight, and each dispatch and observe numbered and kept in flight with the state its
-    /// commit handed over. The first observe of a need starts its tries.
+    /// flight, and each dispatch, observe and reconcile numbered and kept in flight with the
+    /// state its commit handed over. The first observe of a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -478,8 +493,30 @@ impl Core {
                     }
                     self.outbox.jobs.push(Job::Observe(order));
                 }
-                // No code makes these three kinds of order; one leaves as it is, unnumbered.
-                job @ (Job::Read(_) | Job::Reconcile(_) | Job::List(_)) => {
+                Job::Reconcile(mut order) => {
+                    self.next_order_id += 1;
+                    order.order_id = self.next_order_id;
+                    if let Some(expects) = expects {
+                        let proof_id = match &order.proof {
+                            OrderProof::System { proof_id, .. } => Some(proof_id.clone()),
+                            OrderProof::Agent(_) => None,
+                        };
+                        self.orders.insert(
+                            order.order_id,
+                            OrderInFlight {
+                                kind: OrderKind::Reconcile,
+                                request_id: order.request_id.clone(),
+                                expects,
+                                account_id: order.target.calendar.account_id.clone(),
+                                deadline_ms: order.deadline_ms,
+                                proof_id,
+                            },
+                        );
+                    }
+                    self.outbox.jobs.push(Job::Reconcile(order));
+                }
+                // No code makes these two kinds of order; one leaves as it is, unnumbered.
+                job @ (Job::Read(_) | Job::List(_)) => {
                     self.outbox.jobs.push(job);
                 }
             }
@@ -540,17 +577,38 @@ impl Core {
         self.write_audit(entries)
     }
 
-    /// The prover's status changed: a health notice (no ledger row; the write applies no
-    /// mutation). Only a repeat of the whole status is dropped, so a change of the problem
-    /// alone is one notice.
+    /// The prover's status changed: a health notice. Only a repeat of the whole status is
+    /// dropped, so a change of the problem alone is one notice. When the status becomes
+    /// `Ready`, the same commit makes every request in `outcome_unknown` or `reconciling` that
+    /// has no due time due now: its read waited for the rule checker (D.7.2, R5-67). A request
+    /// that waits for a time is left alone. A commit that makes no request due applies no
+    /// mutation and writes no ledger row.
     pub(crate) fn set_prover_health(&mut self, status: ProverStatus) -> Result<(), StoreFault> {
         if status == self.prover_health {
             return Ok(());
         }
         self.prover_health = status;
         let change = Change::Health(self.health());
+        let ready = status == ProverStatus::Ready;
         let meta = self.meta("request.advance", Actor::broker(), None, None);
-        self.commit(meta, |tx, _| tx.notify(change).map(|_| ()))
+        self.commit(meta, |tx, cx| {
+            if ready {
+                for record in tx.read().open_requests()? {
+                    let parked = matches!(
+                        record.row.request.status.state(),
+                        RequestState::OutcomeUnknown | RequestState::Reconciling
+                    ) && record.due_at_ms.is_none();
+                    if parked {
+                        tx.apply(Mutation::RequestScheduled {
+                            request_id: record.row.request.request_id,
+                            due_at_ms: Some(cx.now_ms),
+                            reproofs: record.reproofs,
+                        })?;
+                    }
+                }
+            }
+            tx.notify(change).map(|_| ())
+        })
     }
 }
 

@@ -31,6 +31,7 @@ use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
 use crate::service::observe::{evidence_digest, fabric_created, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
+use crate::service::reconcile::outcome_unknown;
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
@@ -155,7 +156,7 @@ pub(crate) fn order_watchdog_ms(order_deadline_ms: u64) -> Result<i64, StoreFaul
 }
 
 /// A dispatch with no answer (B.13, D.5): its open attempt finishes `outcome_unknown` and the
-/// request moves from `dispatching` to `outcome_unknown` with no due time.
+/// change's outcome is unknown, as [`outcome_unknown`] moves it.
 fn no_answer(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, request_id: &Id) -> Result<(), StoreFault> {
     let effect = tx
         .read()
@@ -168,13 +169,13 @@ fn no_answer(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, request_id: &Id) -> Result<(
         .is_some_and(|a| a.attempt.outcome.is_none());
     if open {
         tx.apply(Mutation::AttemptFinished {
-            effect_id: effect.effect_id,
+            effect_id: effect.effect_id.clone(),
             number: effect.attempts_started,
             finished_at_ms: cx.now_ms,
             outcome: AttemptOutcome::OutcomeUnknown,
         })?;
     }
-    advance(tx, cx, request_id, Event::Unknown, None, None)
+    outcome_unknown(tx, cx, request_id, &effect)
 }
 
 /// When a transient failure may be retried (5.7, D16): the due time of the retry, or
@@ -659,6 +660,8 @@ impl Core {
             RequestState::Validating
                 | RequestState::ProvingClassification
                 | RequestState::ProvingFreshPermit
+                | RequestState::OutcomeUnknown
+                | RequestState::Reconciling
         ) && self.step_waiting(&record)?
         {
             return Ok(());
@@ -795,8 +798,12 @@ impl Core {
                     }
                 }
             }
+            RequestState::OutcomeUnknown | RequestState::Reconciling => {
+                // Nothing of this run is in flight for it: a new read (D.7.2).
+                self.begin_read(&request_id)
+            }
             _ => {
-                // Nothing in W04 is due in any other state.
+                // Nothing is due in any other state.
                 let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
                 self.commit(meta, |tx, _| {
                     tx.apply(Mutation::RequestScheduled {
@@ -1345,7 +1352,8 @@ fn open_target(tx: &WriteTx<'_>, effect: &EffectRow) -> Result<String, StoreFaul
 /// Finishes the open attempt and moves the request by the report (5.7). An `Applied` answer
 /// leads where B.14 says: a confirmed, fitting one records its event and settles the change; a
 /// fitting one that is not confirmed records its event and waits for the owner; an unconfirmed
-/// delete and an answer that does not fit leave the outcome unknown. `view` is read only for a
+/// delete, an answer that does not fit and no answer leave the outcome unknown, due for its
+/// first read (D.7.1). `view` is read only for a
 /// fitting answer that is not confirmed, and only with a returned event.
 fn finish_attempt(
     tx: &mut WriteTx<'_>,
@@ -1445,7 +1453,7 @@ fn finish_attempt(
                 }
                 Fit::UnconfirmedDelete => {
                     finish(tx, cx.now_ms, AttemptOutcome::OutcomeUnknown)?;
-                    advance(tx, cx, request_id, Event::Unknown, None, None)
+                    outcome_unknown(tx, cx, request_id, effect)
                 }
                 Fit::Mismatch => {
                     finish(tx, cx.now_ms, AttemptOutcome::OutcomeUnknown)?;
@@ -1455,7 +1463,7 @@ fn finish_attempt(
                         request_id: Some(request_id.clone()),
                         detail: serde_json::json!({}),
                     })?;
-                    advance(tx, cx, request_id, Event::Unknown, None, None)
+                    outcome_unknown(tx, cx, request_id, effect)
                 }
             }
         }
@@ -1498,7 +1506,7 @@ fn finish_attempt(
         }
         AttemptReport::NoAnswer => {
             finish(tx, cx.now_ms, AttemptOutcome::OutcomeUnknown)?;
-            advance(tx, cx, request_id, Event::Unknown, None, None)
+            outcome_unknown(tx, cx, request_id, effect)
         }
     }
 }

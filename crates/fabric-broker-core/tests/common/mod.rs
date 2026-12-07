@@ -5,7 +5,9 @@
 //! the prover and the provider from `Output.jobs`, and reads the store through the public API of
 //! `fabric-storage` once the broker is stopped. A call that names an event is observed before
 //! its classification: the test plays the system proof and the provider's observe answer by
-//! hand (`Harness::observe`), as it plays the prover. A second SQLite connection, keyed with
+//! hand (`Harness::observe`), as it plays the prover. A change whose outcome is unknown is read
+//! back the same way: the test plays the reconcile's system proof (`system_done`) and finds its
+//! order in the output (`reconcile_orders`). A second SQLite connection, keyed with
 //! the test key, injects faults (design 7.2) and reads the ledger and audit tables of section
 //! 3.5. No test touches the Keychain or the network.
 
@@ -20,8 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fabric_broker_core::ports::{
     AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, Notification,
     ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofDone, ProofJob,
-    ProverCause, ProverIdentity, ProverKind, ProverStatus, ReturnedEvent, SystemProofDone,
-    SystemProofJob,
+    ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadBack, ReconcileDone, ReconcileOrder,
+    ReturnedEvent, SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
@@ -451,6 +453,24 @@ pub fn observe_orders(output: &Output) -> Vec<ObserveOrder> {
             | Job::Dispatch(_)
             | Job::Read(_)
             | Job::Reconcile(_)
+            | Job::List(_) => None,
+        })
+        .collect()
+}
+
+/// The reconcile orders in `output`.
+#[must_use]
+pub fn reconcile_orders(output: &Output) -> Vec<ReconcileOrder> {
+    output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Reconcile(o) => Some(o.clone()),
+            Job::Prove(_)
+            | Job::ProveSystem(_)
+            | Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
             | Job::List(_) => None,
         })
         .collect()
@@ -1223,6 +1243,17 @@ impl Harness {
             account_signal: None,
         };
         self.handle(Input::Observed(done))
+    }
+
+    /// The provider's answer `read_back` to the reconcile `order`, with no view.
+    pub fn answer_reconcile(&mut self, order: &ReconcileOrder, read_back: ReadBack) -> Output {
+        let done = ReconcileDone {
+            order_id: order.order_id,
+            read_back,
+            finished_at_ms: self.now,
+            account_signal: None,
+        };
+        self.handle(Input::Reconciled(done, None))
     }
 
     /// Plays the observation an event-naming call started (R5-32): an Isabelle `Permit` for the
