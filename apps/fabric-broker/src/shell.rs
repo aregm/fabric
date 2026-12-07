@@ -161,8 +161,9 @@ impl Plan {
             let practice = config
                 .practice()
                 .then(|| PracticeCalendar::new(now_ms, Faults::default()));
+            let isabelle = matches!(prover, ProverChoice::Isabelle(_));
             let agent = config.synthetic_agent.then(|| match &practice {
-                Some(calendar) => SyntheticAgent::practice(calendar.clone()),
+                Some(calendar) => SyntheticAgent::practice(calendar.clone(), isabelle),
                 None => SyntheticAgent::new(),
             });
             Plan {

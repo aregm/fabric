@@ -62,21 +62,26 @@ pub(crate) enum Event {
     ObservedStale,
     /// A change whose outcome is unknown is read back (D.7.2).
     ReconcileDue,
-    /// What the reconcile reads of a change concluded (D.7.4, D.8.3).
+    /// What the reconcile reads of a change concluded (D.7.3, D.7.4, D.8.3).
     ReconcileVerdict(ReadVerdict),
 }
 
 /// What the reconcile reads of a change concluded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadVerdict {
-    /// The owner must say what happened: the reads failed, or the account was disconnected.
+    /// The change was read back as approved.
+    Applied,
+    /// The change was read back as not made.
+    Absent,
+    /// The owner must say what happened: a read-back that differs from the approval, the reads
+    /// failed, or the account was disconnected.
     NeedsOwner,
 }
 
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 25] = [
+    pub(crate) const ALL: [Event; 27] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -101,6 +106,8 @@ impl Event {
         Event::ObservedInvalid,
         Event::ObservedStale,
         Event::ReconcileDue,
+        Event::ReconcileVerdict(ReadVerdict::Applied),
+        Event::ReconcileVerdict(ReadVerdict::Absent),
         Event::ReconcileVerdict(ReadVerdict::NeedsOwner),
     ];
 }
@@ -143,6 +150,8 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         (S::Dispatching, Event::Fail) => S::TerminalFailure,
         (S::Dispatching, Event::Unknown) => S::OutcomeUnknown,
         (S::OutcomeUnknown, Event::ReconcileDue) => S::Reconciling,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::Applied)) => S::Applied,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::Absent)) => S::AbsenceConfirmed,
         (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::NeedsOwner)) => {
             S::NeedsOwnerResolution
         }
@@ -159,8 +168,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 29 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 29] = [
+    /// The transitions the reducer drives: 31 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 31] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -189,6 +198,8 @@ mod tests {
         (S::Dispatching, S::OutcomeUnknown),
         (S::RetryWait, S::ProvingFreshPermit),
         (S::OutcomeUnknown, S::Reconciling),
+        (S::Reconciling, S::Applied),
+        (S::Reconciling, S::AbsenceConfirmed),
         (S::Reconciling, S::NeedsOwnerResolution),
     ];
 
@@ -254,11 +265,9 @@ mod tests {
             .into_iter()
             .filter(|pair| !driven.contains(pair))
             .collect();
-        // Cancellation (no message in v1), a read-back that finds the change applied or absent,
-        // the owner's resolution of an outcome, and the end of a request the broker completes
-        // itself.
+        // Cancellation (no message in v1), the owner's resolution of an outcome, and the end of
+        // a request the broker completes itself.
         assert!(left.iter().all(|(from, to)| *to == S::Cancelled
-            || (*from == S::Reconciling && matches!(to, S::Applied | S::AbsenceConfirmed))
             || *from == S::NeedsOwnerResolution
             || *to == S::Completed));
     }

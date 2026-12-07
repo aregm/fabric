@@ -170,7 +170,7 @@ pub enum Input {
     /// A provider worker's answer to a read order; the core ignores it.
     ReadDone(ReadDone),
     /// A provider worker's answer to a reconcile order, with the provider's view of the event
-    /// it found for a create whose content differs from the approval; the core ignores it.
+    /// it found for a create whose content differs from the approval.
     Reconciled(ReconcileDone, Option<EventView>),
     /// A provider worker's answer to a list order; the core ignores it.
     Listed(ListDone),
@@ -307,9 +307,9 @@ fn step_ready(
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
-        // The core does not read the answers of read, reconcile and list orders: they change
-        // nothing.
-        Input::ReadDone(_) | Input::Reconciled(..) | Input::Listed(_) | Input::Tick => {}
+        Input::Reconciled(done, view) => core.reconciled(done, view)?,
+        // The core does not read the answers of read and list orders: they change nothing.
+        Input::ReadDone(_) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;

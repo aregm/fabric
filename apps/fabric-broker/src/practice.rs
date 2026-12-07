@@ -27,7 +27,7 @@ use fabric_broker_core::ports::{
 };
 use fabric_desktop_contracts::agent::{
     Action, AttendeeList, BusyInterval, CalendarAvailabilityArguments, CalendarReadArguments,
-    EventSpan, EventView, ToolResult,
+    EventSpan, EventView, ResponseTarget, ToolResult,
 };
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::{
@@ -585,7 +585,9 @@ impl PracticeCalendar {
         ReadAnswer::Done { result, spans }
     }
 
-    /// The answer to one reconcile order (E.1.4): rows C1 to C3, then the named event.
+    /// The answer to one reconcile order (E.1.4): rows C1 to C3; then the order's event must be
+    /// its action's (R5-75): the event a change names, or, for a create, an event that create
+    /// made or none; then the named event.
     fn read_back(&self, order: &ReconcileOrder, until: Instant) -> ReadBack {
         let Some(state) = self.begin() else {
             return ReadBack::Failed(transient_read());
@@ -606,7 +608,19 @@ impl PracticeCalendar {
         if !is_practice_target(&order.target) {
             return ReadBack::Failed(refused_read());
         }
-        match state.find(order.event_id.as_str()) {
+        let found = state.find(order.event_id.as_str());
+        // The order's event is the one its action changes: the event a change names, or the
+        // event its create made (R5-75).
+        let own = match &order.action {
+            Action::ProposeCreate(_) => {
+                found.is_none_or(|stored| stored.request_id.as_ref() == Some(&order.request_id))
+            }
+            action => action_event_id(action) == Some(&order.event_id),
+        };
+        if !own {
+            return ReadBack::Failed(refused_read());
+        }
+        match found {
             None => ReadBack::NotFound,
             Some(stored) if stored.deleted => ReadBack::Cancelled,
             Some(stored) => ReadBack::Found {
@@ -804,20 +818,49 @@ fn events(
     Ok((result, spans))
 }
 
-/// True when the event is what the approved action asked for: for a create, its title, start
-/// and end are the create's; for an update, each of title, start and end that the update sets
-/// is the event's; for any other action, false.
+/// The event a change names: the event of an update, an invitation or a delete, the event or
+/// the occurrence's instance of a response; `None` for an action that names none.
+fn action_event_id(action: &Action) -> Option<&ProviderRef> {
+    match action {
+        Action::ProposeUpdate(a) => Some(&a.event.event_id),
+        Action::ProposeInvitation(a) => Some(&a.event.event_id),
+        Action::ProposeDelete(a) => Some(&a.event.event_id),
+        Action::ProposeResponse(a) => Some(match &a.target {
+            ResponseTarget::Event(e) => &e.event_id,
+            ResponseTarget::Occurrence(o) => &o.instance_id,
+        }),
+        _ => None,
+    }
+}
+
+/// True when the event is what the approved action asked for (R5-75): for a create, its title,
+/// start, end, description and location are the create's; for an update, each of them that the
+/// update sets is the event's. An absent description or location equals an empty one. For any
+/// other action, false.
 fn matches_approved(action: &Action, stored: &Stored) -> bool {
+    // An absent description or location is empty.
+    let description = stored.description.as_ref().map_or("", |d| d.as_str());
+    let location = stored.location.as_ref().map_or("", |l| l.as_str());
     match action {
         Action::ProposeCreate(a) => {
             a.event.title == stored.title
                 && a.event.start == stored.start
                 && a.event.end == stored.end
+                && a.event.description.as_ref().map_or("", |d| d.as_str()) == description
+                && a.event.location.as_ref().map_or("", |l| l.as_str()) == location
         }
         Action::ProposeUpdate(a) => {
             a.changes.title.as_ref().is_none_or(|t| *t == stored.title)
                 && a.changes.start.as_ref().is_none_or(|t| *t == stored.start)
                 && a.changes.end.as_ref().is_none_or(|t| *t == stored.end)
+                && a.changes
+                    .description
+                    .as_ref()
+                    .is_none_or(|d| d.as_str() == description)
+                && a.changes
+                    .location
+                    .as_ref()
+                    .is_none_or(|l| l.as_str() == location)
         }
         _ => false,
     }
@@ -1041,7 +1084,7 @@ impl Provider for PracticeProvider {
         }
     }
 
-    /// Rows C1 to C3, then the named event read back.
+    /// Rows C1 to C3, the order's own event, then the named event read back.
     fn reconcile(&mut self, order: &ReconcileOrder, until: Instant) -> ReconcileDone {
         let read_back = self.calendar.read_back(order, until);
         ReconcileDone {
@@ -2177,11 +2220,12 @@ mod tests {
         }
     }
 
-    /// A consistent reconcile order for `event_id` under the approved `action`.
+    /// A consistent reconcile order for `event_id` under the approved `action`, of the request
+    /// whose create `with_created` makes.
     fn reconcile_order(event_id: &str, action: Action) -> ReconcileOrder {
         ReconcileOrder {
             order_id: 5,
-            request_id: id("request-c"),
+            request_id: id("request-a"),
             effect_id: id("effect-c"),
             target: target(),
             event_id: reference(event_id),
@@ -2690,7 +2734,8 @@ mod tests {
 
     /// e11, reconcile: C1, C2 (a proof of the wrong kind, a system digest of another action
     /// or another event) and C3 answer first; then `matches_approved` for a create, for an
-    /// update that sets one member and for a delete found live; `Cancelled`; `NotFound`.
+    /// update that sets one member and for a delete found live, with description and location
+    /// compared (R5-75); `Cancelled`; `NotFound`.
     #[test]
     fn e11_reconcile_answers_its_rows_and_reads_the_event_back() {
         let calendar = with_created();
@@ -2741,21 +2786,26 @@ mod tests {
             );
         }
 
-        // Description and location are not compared (E.1.4, R4-24): a create with the stored
-        // title, start and end but another description and location matches.
-        let mut described = create();
-        if let Action::ProposeCreate(a) = &mut described {
-            a.event.description =
-                Some(EventDescription::new("Another description").expect("a valid description"));
-            a.event.location = Some(EventLocation::new("Another place").expect("a valid place"));
-        }
-        assert!(matches!(
-            reconcile(&calendar, &reconcile_order(RESERVED, described)),
-            ReadBack::Found {
-                matches_approved: true,
-                ..
+        // Description and location are compared too (R5-75): a create with the stored title,
+        // start and end but another description or location does not match; an empty text
+        // equals the absent one stored.
+        let create_matches = |description: &str, location: &str| {
+            let mut described = create();
+            if let Action::ProposeCreate(a) = &mut described {
+                a.event.description =
+                    Some(EventDescription::new(description).expect("a valid description"));
+                a.event.location = Some(EventLocation::new(location).expect("a valid place"));
             }
-        ));
+            match reconcile(&calendar, &reconcile_order(RESERVED, described)) {
+                ReadBack::Found {
+                    matches_approved, ..
+                } => matches_approved,
+                other => panic!("found, not {other:?}"),
+            }
+        };
+        assert!(!create_matches("Another description", ""));
+        assert!(!create_matches("", "Another place"));
+        assert!(create_matches("", ""));
 
         // An update that sets the title only: the times it leaves out are not compared.
         let retitle = update_of(RESERVED, "1", json!({"title": "Moved"}));
@@ -2784,12 +2834,22 @@ mod tests {
             "1",
             json!({"start": time("2026-11-27T15:00:00+00:00")})
         )));
-        // An update that sets only the description compares nothing: title, start and end are
-        // left out, and a description is never compared, so it matches.
-        assert!(matched(update_of(
+        // An update that sets the description or the location compares that text: another
+        // text does not match, and an empty one equals the absent one stored (R5-75).
+        assert!(!matched(update_of(
             RESERVED,
             "1",
             json!({"description": "Not what is stored"})
+        )));
+        assert!(!matched(update_of(
+            RESERVED,
+            "1",
+            json!({"location": "Not what is stored"})
+        )));
+        assert!(matched(update_of(
+            RESERVED,
+            "1",
+            json!({"description": "", "location": ""})
         )));
         // The create no longer matches: its title changed.
         assert!(!matched(create()));
@@ -2807,6 +2867,94 @@ mod tests {
             reconcile(&calendar, &reconcile_order("no-such-event", create())),
             ReadBack::NotFound
         );
+    }
+
+    /// R5-75: an update that set a description and a location matches only those texts, for
+    /// the update and for a create with the same title and times; a create or an update that
+    /// leaves them empty no longer matches.
+    #[test]
+    fn e11_reconcile_compares_a_stored_description_and_location() {
+        let calendar = with_created();
+        let notes = update_of(
+            RESERVED,
+            "1",
+            json!({"description": "Agenda", "location": "Room 4"}),
+        );
+        let sent = order("request-u", "effect-u", notes.clone());
+        assert_eq!(dispatch(&calendar, &sent), applied(RESERVED, "2"));
+        let matched =
+            |action: Action| match reconcile(&calendar, &reconcile_order(RESERVED, action)) {
+                ReadBack::Found {
+                    matches_approved, ..
+                } => matches_approved,
+                other => panic!("found, not {other:?}"),
+            };
+        assert!(matched(notes));
+        assert!(!matched(update_of(
+            RESERVED,
+            "1",
+            json!({"description": "", "location": "Room 4"})
+        )));
+        assert!(!matched(create()));
+        let mut described = create();
+        if let Action::ProposeCreate(a) = &mut described {
+            a.event.description = Some(EventDescription::new("Agenda").expect("a description"));
+            a.event.location = Some(EventLocation::new("Room 4").expect("a place"));
+        }
+        assert!(matched(described));
+    }
+
+    /// R5-75: a reconcile order is checked after the target. For a change that names an event,
+    /// the order's event must be the action's; for a create, the stored event must be the one
+    /// the order's request created, and an id no event has is `NotFound`. A mismatch is a
+    /// refusal.
+    #[test]
+    fn e11_reconcile_refuses_an_order_whose_event_is_not_its_actions() {
+        let calendar = with_created();
+        let foreign_update = update_of(FOREIGN_EVENT_ID, "1", json!({"title": "Moved"}));
+        assert_eq!(
+            reconcile(
+                &calendar,
+                &reconcile_order(RESERVED, foreign_update.clone())
+            ),
+            ReadBack::Failed(refused())
+        );
+        assert!(matches!(
+            reconcile(
+                &calendar,
+                &reconcile_order(FOREIGN_EVENT_ID, foreign_update)
+            ),
+            ReadBack::Found { .. }
+        ));
+        assert_eq!(
+            reconcile(
+                &calendar,
+                &reconcile_order(FOREIGN_EVENT_ID, delete(RESERVED, "1"))
+            ),
+            ReadBack::Failed(refused())
+        );
+
+        let mut another_request = reconcile_order(RESERVED, create());
+        another_request.request_id = id("request-b");
+        assert_eq!(
+            reconcile(&calendar, &another_request),
+            ReadBack::Failed(refused())
+        );
+        assert_eq!(
+            reconcile(&calendar, &reconcile_order(FOREIGN_EVENT_ID, create())),
+            ReadBack::Failed(refused())
+        );
+        assert_eq!(
+            reconcile(&calendar, &reconcile_order("no-such-event", create())),
+            ReadBack::NotFound
+        );
+        assert!(matches!(
+            reconcile(&calendar, &reconcile_order(RESERVED, create())),
+            ReadBack::Found {
+                matches_approved: true,
+                ..
+            }
+        ));
     }
 
     /// e11, list: the practice account's one calendar; another account is refused; C1 and C2

@@ -1285,11 +1285,11 @@ pub(crate) fn fit(
     }
 }
 
-/// The evidence of a V23 attempt in canonical form (B.14, R5-57). With a kept view `after` of
-/// at most `MAX_BEFORE_VIEW_BYTES` and a whole of at most `MAX_EVIDENCE_BYTES`, it is
-/// `{"after": view, "before": null, "raw": text}`; otherwise `{"before": null, "raw": text}`
-/// when that is at most `MAX_EVIDENCE_BYTES`. `None` when the returned bytes are not UTF-8 or
-/// neither form fits.
+/// The evidence of a V23 attempt or of a read-back in canonical form (B.14, D.7.2, R5-57).
+/// With a kept view `after` of at most `MAX_BEFORE_VIEW_BYTES` and a whole of at most
+/// `MAX_EVIDENCE_BYTES`, it is `{"after": view, "before": null, "raw": text}`; otherwise
+/// `{"before": null, "raw": text}` when that is at most `MAX_EVIDENCE_BYTES`. `None` when the
+/// returned bytes are not UTF-8 or neither form fits.
 pub(crate) fn returned_evidence(
     raw: &[u8],
     after: Option<&EventView>,
@@ -1315,7 +1315,7 @@ pub(crate) fn returned_evidence(
 /// calendar becomes the effect's and its `fabric_created` the core's value: true for the
 /// request's own create under its reserved id, DD12's value otherwise. It is kept only when it
 /// names `target` and, when the answer names a `revision`, that revision; `None` otherwise.
-fn after_view(
+pub(crate) fn after_view(
     r: &ReadTx<'_>,
     effect: &EffectRow,
     target: &str,

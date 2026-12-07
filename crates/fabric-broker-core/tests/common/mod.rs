@@ -1247,13 +1247,24 @@ impl Harness {
 
     /// The provider's answer `read_back` to the reconcile `order`, with no view.
     pub fn answer_reconcile(&mut self, order: &ReconcileOrder, read_back: ReadBack) -> Output {
+        self.answer_reconcile_with_view(order, read_back, None)
+    }
+
+    /// The provider's answer `read_back` to the reconcile `order`, with the provider's view
+    /// `view` of the event it found.
+    pub fn answer_reconcile_with_view(
+        &mut self,
+        order: &ReconcileOrder,
+        read_back: ReadBack,
+        view: Option<EventView>,
+    ) -> Output {
         let done = ReconcileDone {
             order_id: order.order_id,
             read_back,
             finished_at_ms: self.now,
             account_signal: None,
         };
-        self.handle(Input::Reconciled(done, None))
+        self.handle(Input::Reconciled(done, view))
     }
 
     /// Plays the observation an event-naming call started (R5-32): an Isabelle `Permit` for the
