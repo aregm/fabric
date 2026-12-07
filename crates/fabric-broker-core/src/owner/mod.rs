@@ -1,4 +1,4 @@
-//! The owner channel (design 6): the 13 methods, command deduplication, the views and the
+//! The owner channel (design 6): its methods, command deduplication, the views and the
 //! subscription ring. Crate-private; `crate::broker` calls it.
 //!
 //! Every answer is built from committed state: a command's notices are rung and written first,
@@ -153,7 +153,6 @@ impl OwnerChannel {
             // not implemented in this build (contract schema version 3)
             OwnerCall::SelectCalendars(_)
             | OwnerCall::RefreshCalendars(_)
-            | OwnerCall::ResolveOutcome(_)
             | OwnerCall::AddAgent(_)
             | OwnerCall::ApproveAgent(_)
             | OwnerCall::RemoveAgent(_)
@@ -170,7 +169,8 @@ impl OwnerChannel {
             | OwnerCall::DecideRequest(_)
             | OwnerCall::PauseAgent(_)
             | OwnerCall::RevokeGrant(_)
-            | OwnerCall::DisconnectGoogle(_) => {
+            | OwnerCall::DisconnectGoogle(_)
+            | OwnerCall::ResolveOutcome(_) => {
                 let (notices, answer) = dedup::command(core, request)?;
                 out.extend(self.publish(notices));
                 out.push(answer);

@@ -5,6 +5,7 @@
 //! a move the lifecycle refuses; `move_request` and the store's guard check the same rule again.
 
 use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::owner::Resolution;
 
 /// What happened to a request, as the W04 table of 5.7 drives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub(crate) enum Event {
     ReconcileDue,
     /// What the reconcile reads of a change concluded (D.7.3, D.7.4, D.8.3).
     ReconcileVerdict(ReadVerdict),
+    /// The owner stated the outcome of a change that waited for the owner (D.7.5).
+    Resolved(Resolution),
 }
 
 /// What the reconcile reads of a change concluded.
@@ -81,7 +84,7 @@ pub(crate) enum ReadVerdict {
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 27] = [
+    pub(crate) const ALL: [Event; 29] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -109,6 +112,8 @@ impl Event {
         Event::ReconcileVerdict(ReadVerdict::Applied),
         Event::ReconcileVerdict(ReadVerdict::Absent),
         Event::ReconcileVerdict(ReadVerdict::NeedsOwner),
+        Event::Resolved(Resolution::Applied),
+        Event::Resolved(Resolution::Absent),
     ];
 }
 
@@ -155,6 +160,8 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::NeedsOwner)) => {
             S::NeedsOwnerResolution
         }
+        (S::NeedsOwnerResolution, Event::Resolved(Resolution::Applied)) => S::ResolvedAsApplied,
+        (S::NeedsOwnerResolution, Event::Resolved(Resolution::Absent)) => S::ResolvedAsAbsent,
         _ => return None,
     };
     debug_assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -168,8 +175,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 31 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 31] = [
+    /// The transitions the reducer drives: 33 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 33] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -201,6 +208,8 @@ mod tests {
         (S::Reconciling, S::Applied),
         (S::Reconciling, S::AbsenceConfirmed),
         (S::Reconciling, S::NeedsOwnerResolution),
+        (S::NeedsOwnerResolution, S::ResolvedAsApplied),
+        (S::NeedsOwnerResolution, S::ResolvedAsAbsent),
     ];
 
     fn produced() -> BTreeSet<(RequestState, RequestState)> {
@@ -265,10 +274,9 @@ mod tests {
             .into_iter()
             .filter(|pair| !driven.contains(pair))
             .collect();
-        // Cancellation (no message in v1), the owner's resolution of an outcome, and the end of
-        // a request the broker completes itself.
+        // Cancellation (no message in v1) and the end of a request the broker completes itself.
+        assert_eq!(left.len(), 10, "{left:?}");
         assert!(left.iter().all(|(from, to)| *to == S::Cancelled
-            || *from == S::NeedsOwnerResolution
-            || *to == S::Completed));
+            || (*from == S::ProvingFreshPermit && *to == S::Completed)));
     }
 }

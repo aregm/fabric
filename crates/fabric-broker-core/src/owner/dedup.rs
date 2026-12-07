@@ -43,6 +43,7 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::PauseAgent => "owner.pause_agent",
         OwnerMethod::RevokeGrant => "owner.revoke_grant",
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
+        OwnerMethod::ResolveOutcome => "owner.resolve_outcome",
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
         | OwnerMethod::ConnectGoogle
@@ -52,7 +53,6 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         // not implemented in this build (contract schema version 3)
         | OwnerMethod::SelectCalendars
         | OwnerMethod::RefreshCalendars
-        | OwnerMethod::ResolveOutcome
         | OwnerMethod::AddAgent
         | OwnerMethod::ApproveAgent
         | OwnerMethod::RemoveAgent
@@ -62,10 +62,11 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
 }
 
 /// The envelope of a command's write or of its refusal: the owner, `owner_command`/id, the
-/// command as the cause, and for a decision the request it decides.
+/// command as the cause, and for a decision or a resolution the request it names (AD14).
 fn meta(operation_type: &'static str, request: &OwnerRequest) -> OpMeta {
     let correlation_id = match &request.call {
         OwnerCall::DecideRequest(p) => Some(p.request_id.clone()),
+        OwnerCall::ResolveOutcome(p) => Some(p.request_id.clone()),
         _ => None,
     };
     OpMeta {
@@ -102,6 +103,9 @@ fn execute(
             OwnerResult::SavePreferences(preferences::save_preferences(tx, cx, p)?)
         }
         OwnerCall::SaveGroup(p) => OwnerResult::SaveGroup(groups::save_group(tx, cx, p)?),
+        OwnerCall::ResolveOutcome(p) => {
+            OwnerResult::ResolveOutcome(commands::resolve_outcome(tx, cx, p)?)
+        }
         OwnerCall::Hello(_)
         | OwnerCall::GetSnapshot(_)
         | OwnerCall::ConnectGoogle(_)
@@ -111,7 +115,6 @@ fn execute(
         // not implemented in this build (contract schema version 3): answered before dedup
         | OwnerCall::SelectCalendars(_)
         | OwnerCall::RefreshCalendars(_)
-        | OwnerCall::ResolveOutcome(_)
         | OwnerCall::AddAgent(_)
         | OwnerCall::ApproveAgent(_)
         | OwnerCall::RemoveAgent(_)

@@ -891,7 +891,11 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
         ("1", true, false)
     );
     assert_refreshes(&mut live, &a_id, 0);
-    // `provider_event` stays null: the owner's details do not read the recorded event.
+    assert_eq!(
+        details["provider_event"],
+        json!({"event_id": event.event_id, "revision": "1"}),
+        "{details}"
+    );
 
     // B: the delete of the event Fabric did not make is blocked, with its rule and proof.
     let b = live.request_where("a blocked request", &[&a_id], STEP, |r| {

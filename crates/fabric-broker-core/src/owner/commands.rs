@@ -1,24 +1,27 @@
-//! Owner commands, each inside the transaction `dedup` opens: decisions, pauses, revocations
-//! and disconnecting Google (design 6.1).
+//! Owner commands, each inside the transaction `dedup` opens: decisions, pauses, revocations,
+//! disconnecting Google and the owner's resolution of an outcome (design 6.1, D.7.5).
 //!
 //! A command returns its result, or a refusal that rolls its transaction back. Its notices come
 //! from the transaction; `commit_sequence` is the sequence of the command's last notice (5.4).
 
+use fabric_desktop_contracts::common::OwnerResolutionReason;
 use fabric_desktop_contracts::error::{Conflict, OwnerFault};
 use fabric_desktop_contracts::owner::{
     AccountState, Approval, Approved, Change, DecideRequestParams, DecideRequestResult, Denied,
-    DisconnectGoogleParams, DisconnectGoogleResult, GrantEndReason, PauseAgentParams,
-    PauseAgentResult, PauseTarget, RequestDecision, RevokeGrantParams, RevokeGrantResult,
+    DisconnectGoogleParams, DisconnectGoogleResult, GrantEndReason, LifecycleStatus,
+    PauseAgentParams, PauseAgentResult, PauseTarget, RequestDecision, Resolution,
+    ResolveOutcomeParams, ResolveOutcomeResult, RevokeGrantParams, RevokeGrantResult,
 };
 use fabric_desktop_contracts::scalar::{Count, Id, List, PositiveCount};
 use fabric_desktop_contracts::{Decision, RequestState, approval_digest};
 use fabric_storage::{Counter, Mutation, StoreFault, TxError, WriteTx};
 
 use super::frames::invalid_params;
-use super::views::{OWNER_STATE_BUDGET_BYTES, owner_state_bytes};
+use super::views::{OWNER_STATE_BUDGET_BYTES, owner_state_bytes, resolution_reason_of};
 use crate::service::durations;
 use crate::service::grants::{create_grant, end_grant, end_grants_of_account};
 use crate::service::reconcile::owner_takes_reads_of_account;
+use crate::service::reducer::{Event, next};
 use crate::service::relied::set_relied;
 use crate::service::requests::{decided, move_request, record_of};
 use crate::service::sessions::{agent_view, stale_pending_of_account};
@@ -288,5 +291,54 @@ pub(crate) fn disconnect_google(
         account,
         ended_grant_ids: List::new(ended.into_iter().map(|(id, _)| id).collect())
             .map_err(|_| invariant("ended grant ids are distinct"))?,
+    })
+}
+
+/// The answer to `resolve_outcome` stating `absent` for a change the provider made otherwise
+/// than approved (D.7.5 check 3, P2-34).
+pub(crate) const APPLIED_DIFFERS_MESSAGE: &str = "Google made this change, with other content \
+     than approved, so it can only be resolved as applied.";
+
+/// `resolve_outcome` (D.7.5): the owner's statement about a request in
+/// `needs_owner_resolution`. One move by `Resolved` to `resolved_as_applied` or
+/// `resolved_as_absent`; the terminal move ends the request's one-request grants `consumed`,
+/// their notices before the request notice, which is the result's `commit_sequence`. Nothing
+/// is sent to the provider. `absent` is refused for a change whose reason is `applied_differs`.
+pub(crate) fn resolve_outcome(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    p: &ResolveOutcomeParams,
+) -> Result<ResolveOutcomeResult, TxError<OwnerRefusal>> {
+    let Some(record) = tx.read().request(&p.request_id)? else {
+        return not_found("request");
+    };
+    let request = &record.row.request;
+    let state = request.status.state();
+    if state != RequestState::NeedsOwnerResolution
+        || request.revision.get() != p.expected_revision.get()
+    {
+        return refused(
+            OwnerFault::StaleRequest,
+            "The request is not the one that was shown, so review it again before resolving it.",
+        );
+    }
+    let cause = tx.read().resolution_cause(&p.request_id)?.ok_or(invariant(
+        "a request that waits for the owner has its cause",
+    ))?;
+    if p.resolution == Resolution::Absent
+        && resolution_reason_of(cause) == OwnerResolutionReason::AppliedDiffers
+    {
+        return refused(
+            invalid_params("/params/resolution"),
+            APPLIED_DIFFERS_MESSAGE,
+        );
+    }
+    let to = next(state, Event::Resolved(p.resolution))
+        .and_then(|to| to.plain().map(LifecycleStatus::Plain))
+        .ok_or(invariant("a request that waits for the owner is resolved"))?;
+    let sequence = move_request(tx, cx, &p.request_id, to, None)?;
+    Ok(ResolveOutcomeResult {
+        commit_sequence: sequence,
+        request: record_of(tx, &p.request_id)?.row.request,
     })
 }
