@@ -8,8 +8,8 @@ import type { Entry, Model } from "./model.ts";
 import { ReviewModel, requestTitle } from "./review.ts";
 import type { DetailsParts } from "./review.ts";
 import {
-  DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, REVOKE_NOTE, SESSION_UNAVAILABLE, STATE_TEXT,
-  cardFacts, grantTitle,
+  DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, REVOKE_NOTE, SESSION_UNAVAILABLE,
+  cardFacts, grantTitle, stateText,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -262,7 +262,7 @@ export class ReviewView {
     const title = requestTitle(m, e);
     setText(dom.heading, title);
     dom.article.classList.toggle("item-waiting", e.available && r.status.state === "pending_approval");
-    setText(dom.state, e.available ? `State: ${STATE_TEXT[r.status.state]}.` : "Not available: the broker no longer lists this request.");
+    setText(dom.state, e.available ? `State: ${stateText(r.status.state, r.tool)}.` : "Not available: the broker no longer lists this request.");
     const lines = this.review.lines(e);
     textLine(dom.ruling, lines.ruling, dom.heading);
     this.updateProof(dom.rulingProof, `${id}:ruling`, lines.proofId, dom.heading);
