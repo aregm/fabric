@@ -49,8 +49,8 @@ pub mod tokens;
 pub mod translate;
 
 pub use calendar::{
-    CalendarListEntry, CalendarTarget, ChangeOrder, EventsQuery, EventsRead, Google, Observed,
-    ObservedEvent, Span,
+    CalendarListEntry, CalendarListing, CalendarTarget, ChangeOrder, EventsQuery, EventsRead,
+    Google, Observed, ObservedEvent, Span,
 };
 pub use client::{ClientConfig, ClientFileError, ClientFileProblem};
 #[cfg(debug_assertions)]

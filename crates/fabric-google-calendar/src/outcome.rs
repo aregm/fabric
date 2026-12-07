@@ -355,9 +355,6 @@ pub enum Sentence {
     FreeBusyIncomplete,
     /// A read past its bounds, or with a cut attendee list (6.4, PD23).
     WindowTooLarge,
-    /// A calendar list past 250 calendars or past 20 pages (6.2, PD23; 18.6). One sentence, true
-    /// for both.
-    TooManyCalendars,
     /// An answer without an own entry (6.1, 6.7).
     NotInvited,
     /// A cut attendee list at an observation or at the read before a change (6.5, 6.7).
@@ -400,7 +397,7 @@ pub enum Sentence {
 
 impl Sentence {
     /// Every sentence, for the tests.
-    pub const ALL: [Sentence; 34] = [
+    pub const ALL: [Sentence; 33] = [
         Sentence::InvalidRequest,
         Sentence::SignInEnded,
         Sentence::ClientRejected,
@@ -417,7 +414,6 @@ impl Sentence {
         Sentence::CalendarUnknown,
         Sentence::FreeBusyIncomplete,
         Sentence::WindowTooLarge,
-        Sentence::TooManyCalendars,
         Sentence::NotInvited,
         Sentence::AttendeesCut,
         Sentence::TooManyAttendees,
@@ -465,7 +461,6 @@ impl Sentence {
             Sentence::WindowTooLarge => {
                 "The window holds more events than one answer can carry. Ask for a shorter window."
             }
-            Sentence::TooManyCalendars => "This account has more calendars than Fabric can list.",
             Sentence::NotInvited => "This account is not invited to this event on this calendar.",
             Sentence::AttendeesCut => "Google sent only part of the attendee list.",
             Sentence::TooManyAttendees => "The event has more attendees than Fabric can hold.",

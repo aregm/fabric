@@ -4,7 +4,8 @@
 //! call gets the token of its own account. Its only clock is the transport's (6.10). Its
 //! operations:
 //!
-//! - [`Google::list_calendars`] (6.2), every page, at most 250 calendars and 20 pages.
+//! - [`Google::list_calendars`] (6.2), every page, at most 250 calendars and 20 pages; past
+//!   either it is [`CalendarListing::TooMany`] (W5-17).
 //! - [`Google::free_busy`] (6.3).
 //! - [`Google::read_events`] (6.4): every page of every calendar in one order, asking
 //!   `still_allowed` before each page (PD35), with one [`Span`] per event beside the result
@@ -101,6 +102,28 @@ impl fmt::Debug for CalendarListEntry {
             .field("access", &self.access)
             .field("primary", &self.primary)
             .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a calendar list (6.2; W5-17).
+#[derive(Clone, PartialEq, Eq)]
+pub enum CalendarListing {
+    /// Every usable entry of the account's list.
+    Listed(Vec<CalendarListEntry>),
+    /// More than 250 calendars or more than 20 pages: no entry is given, since a cut list
+    /// would look like lost calendars (PD23, 18.6, CO7).
+    TooMany,
+}
+
+/// Prints the case and the number of entries; never an id or a name (PD27).
+impl fmt::Debug for CalendarListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CalendarListing::Listed(entries) => {
+                f.debug_tuple("Listed").field(&entries.len()).finish()
+            }
+            CalendarListing::TooMany => f.write_str("TooMany"),
+        }
     }
 }
 
@@ -433,5 +456,25 @@ pub(crate) fn check_targets(account: &Id, targets: &[&CalendarTarget]) -> Result
             FailureCode::InvalidArguments,
             Sentence::OrderMismatch,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PD27: a listing prints its case and the number of entries only.
+    #[test]
+    fn debug_of_a_listing_prints_no_id_or_name() {
+        let entry = CalendarListEntry {
+            provider_id: CalendarId::new("secret@example.com").expect("valid"),
+            name: Label::new("Secret team").expect("valid"),
+            primary: true,
+            time_zone: IanaZone::new("Europe/Berlin").expect("valid"),
+            access: CalendarAccess::Owner,
+        };
+        let text = format!("{:?}", CalendarListing::Listed(vec![entry]));
+        assert_eq!(text, "Listed(1)");
+        assert_eq!(format!("{:?}", CalendarListing::TooMany), "TooMany");
     }
 }

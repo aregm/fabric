@@ -7,7 +7,7 @@
 //!
 //! What this module decides:
 //!
-//! - The calendar-list entry (6.2): the roles, the name cut to 200 characters or "(no name)",
+//! - The calendar-list entry (6.2): the five roles, the name cut to 200 characters or "(no name)",
 //!   entries with an unusable id, the id `primary`, an unknown role or an unusable zone left
 //!   out.
 //! - Event times (6.9, PD33): a `dateTime` is paired with the zone of the calendar the read
@@ -172,11 +172,24 @@ pub fn access_of(role: &str) -> Option<CalendarAccess> {
     match role {
         "owner" => Some(CalendarAccess::Owner),
         "writer" => Some(CalendarAccess::Writer),
-        // PD26: may write and sees private events without details; shown as `reader` and not
-        // writable until the contract names it (V3-1).
-        "writerWithoutPrivateAccess" | "reader" => Some(CalendarAccess::Reader),
+        // May write and sees private events without details (W5-18). Fabric does not write
+        // there: [`crate::CalendarListEntry::writable`] is `owner` and `writer` only (OD27).
+        "writerWithoutPrivateAccess" => Some(CalendarAccess::WriterWithoutPrivateAccess),
+        "reader" => Some(CalendarAccess::Reader),
         "freeBusyReader" => Some(CalendarAccess::FreeBusyReader),
         _ => None,
+    }
+}
+
+/// The contract's text of an access, as its serde form writes it (6.2; phase 2 design D.2).
+#[must_use]
+pub const fn access_text(access: CalendarAccess) -> &'static str {
+    match access {
+        CalendarAccess::Owner => "owner",
+        CalendarAccess::Writer => "writer",
+        CalendarAccess::WriterWithoutPrivateAccess => "writer_without_private_access",
+        CalendarAccess::Reader => "reader",
+        CalendarAccess::FreeBusyReader => "free_busy_reader",
     }
 }
 
@@ -1316,7 +1329,7 @@ mod tests {
         assert_eq!(access_of("writer"), Some(CalendarAccess::Writer));
         assert_eq!(
             access_of("writerWithoutPrivateAccess"),
-            Some(CalendarAccess::Reader)
+            Some(CalendarAccess::WriterWithoutPrivateAccess)
         );
         assert_eq!(access_of("reader"), Some(CalendarAccess::Reader));
         assert_eq!(
@@ -1326,6 +1339,27 @@ mod tests {
         for other in ["", "Owner", "none", "admin"] {
             assert_eq!(access_of(other), None);
         }
+    }
+
+    /// W5-18: the text of each of the five accesses is what serde writes for it.
+    #[test]
+    fn the_text_of_each_access_is_its_serde_form() {
+        for access in [
+            CalendarAccess::Owner,
+            CalendarAccess::Writer,
+            CalendarAccess::WriterWithoutPrivateAccess,
+            CalendarAccess::Reader,
+            CalendarAccess::FreeBusyReader,
+        ] {
+            assert_eq!(
+                serde_json::to_value(access).expect("serialised"),
+                json!(access_text(access))
+            );
+        }
+        assert_eq!(
+            access_text(CalendarAccess::WriterWithoutPrivateAccess),
+            "writer_without_private_access"
+        );
     }
 
     #[test]
