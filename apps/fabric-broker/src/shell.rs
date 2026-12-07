@@ -34,6 +34,7 @@ use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::{
     AttemptDone, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone,
     ProofJob, ProverStatus, Provider, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder,
+    SystemProofDone, SystemProofJob,
 };
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::{ProofAction, Prover};
@@ -47,7 +48,7 @@ use fabric_storage::{OpenOptions, Store};
 #[cfg(any(debug_assertions, target_os = "macos"))]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
-use crate::prover::{IsabelleProver, ProverEvent, ProverOptions, QUIT_BOUND, map};
+use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
 
 /// How many events may wait for the main loop. The reader and the workers block beyond this, so
 /// a fast host cannot make the broker hold more than a few frames in memory.
@@ -79,6 +80,8 @@ pub enum Event {
     Failed(std::io::Error),
     /// The prover's result for one job, boxed so lines do not carry its size.
     Proof(Box<ProofDone>),
+    /// The prover's result for one system job, boxed as `Proof`.
+    SystemProof(Box<SystemProofDone>),
     /// The prover's status changed.
     Health(ProverStatus),
     /// The provider's result for one attempt.
@@ -262,6 +265,7 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Line(bytes) => Some(Input::OwnerLine(bytes)),
         Event::Oversized => Some(Input::OwnerOversized),
         Event::Proof(done) => Some(Input::ProofDone(*done)),
+        Event::SystemProof(done) => Some(Input::SystemProofDone(*done)),
         Event::Health(status) => Some(Input::ProverHealth(status)),
         Event::Attempt(done) => Some(Input::Attempt(*done)),
         Event::Observed(done) => Some(Input::Observed(*done)),
@@ -278,11 +282,21 @@ enum ProverSlot {
     None,
     /// The synthetic classifier's worker.
     #[cfg(debug_assertions)]
-    Classifier(Sender<ProofJob>),
+    Classifier(Sender<ProverJob>),
     /// The Isabelle prover, waiting for the store to open; boxed as in `ProverChoice`.
     Waiting(Box<ProverOptions>),
     /// The Isabelle worker.
     Isabelle(IsabelleProver),
+}
+
+/// A job handed to the Isabelle worker whose result has not passed through `turn`, with its
+/// kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Handed {
+    /// An agent's proof: its id, request and purpose.
+    Agent(u64, Id, ProofPurpose),
+    /// A system proof: its id.
+    System(u64),
 }
 
 /// Frames to stdout, jobs to the workers, results back as inputs.
@@ -308,9 +322,12 @@ pub struct Shell<W: Write> {
     /// The results the shell itself must feed, in order: the answer to each job it could not
     /// hand over, and to each job a lost worker held; drained by `turn`.
     pending_results: Vec<ProofDone>,
-    /// The id, request and purpose of each job handed to the Isabelle worker whose result has
-    /// not passed through `turn` yet; answered at once if the worker is lost (PW 2.2).
-    handed: Vec<(u64, Id, ProofPurpose)>,
+    /// The same for system jobs: each is answered with no report; drained by `turn` after
+    /// `pending_results`.
+    pending_system_results: Vec<SystemProofDone>,
+    /// Each job handed to the Isabelle worker whose result has not passed through `turn`;
+    /// answered at once if the worker is lost (PW 2.2).
+    handed: Vec<Handed>,
     /// Set at the first sign that the Isabelle worker is lost, so `failed` is fed once.
     prover_lost: bool,
     /// The raw wall clock time of the last turn's start, from which the next look for a lost
@@ -354,6 +371,7 @@ impl<W: Write> Shell<W> {
             agent: plan.agent,
             pending_health: None,
             pending_results: Vec::new(),
+            pending_system_results: Vec::new(),
             handed: Vec::new(),
             prover_lost: false,
             last_turn_ms: 0,
@@ -386,10 +404,10 @@ impl<W: Write> Shell<W> {
     }
 
     /// Once `broker.store_ready()`: removes what a killed broker left in the prover's work
-    /// directory, then starts the Isabelle worker. Hands `Prove` jobs to the prover (with the
-    /// practice observation) and the provider's orders (`Dispatch`, `Observe`, `Read`,
-    /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
-    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
+    /// directory, then starts the Isabelle worker. Hands `Prove` jobs (with the practice
+    /// observation) and `ProveSystem` jobs to the prover, and the provider's orders (`Dispatch`,
+    /// `Observe`, `Read`, `Reconcile`, `List`) to the provider, each stamped here with
+    /// `Instant::now()`: the provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -409,8 +427,12 @@ impl<W: Write> Shell<W> {
         for job in jobs {
             let order = match ProviderOrder::of(job) {
                 Ok(order) => order,
-                Err(job) => {
+                Err(ProverJob::Agent(job)) => {
                     self.prove(*job);
+                    continue;
+                }
+                Err(ProverJob::System(job)) => {
+                    self.prove_system(*job);
                     continue;
                 }
             };
@@ -453,11 +475,14 @@ impl<W: Write> Shell<W> {
         let handed = match &self.prover {
             // The worker lives as long as the shell; a send fails only after it panicked.
             #[cfg(debug_assertions)]
-            ProverSlot::Classifier(classifier) => classifier.send(job).is_ok(),
+            ProverSlot::Classifier(classifier) => {
+                classifier.send(ProverJob::Agent(Box::new(job))).is_ok()
+            }
             ProverSlot::Isabelle(_) if self.prover_lost => false,
             ProverSlot::Isabelle(prover) => {
                 if prover.prove(job) {
-                    self.handed.push((job_id, request_id.clone(), purpose));
+                    self.handed
+                        .push(Handed::Agent(job_id, request_id.clone(), purpose));
                     true
                 } else {
                     lost = true;
@@ -477,6 +502,43 @@ impl<W: Write> Shell<W> {
         if !handed {
             self.pending_results
                 .push(map::answer(job_id, &request_id, purpose, map::NOT_RUNNING));
+        }
+    }
+
+    /// Hands one system job to the prover. A job it cannot hand over is answered at once with a
+    /// result with no report (`NOT_RUNNING`), in the same cases as [`Shell::prove`].
+    fn prove_system(&mut self, job: SystemProofJob) {
+        let job_id = job.job_id;
+        let mut lost = false;
+        let handed = match &self.prover {
+            // The worker lives as long as the shell; a send fails only after it panicked.
+            #[cfg(debug_assertions)]
+            ProverSlot::Classifier(classifier) => {
+                classifier.send(ProverJob::System(Box::new(job))).is_ok()
+            }
+            ProverSlot::Isabelle(_) if self.prover_lost => false,
+            ProverSlot::Isabelle(prover) => {
+                if prover.prove_system(job) {
+                    self.handed.push(Handed::System(job_id));
+                    true
+                } else {
+                    lost = true;
+                    false
+                }
+            }
+            ProverSlot::None | ProverSlot::Waiting(_) => {
+                eprintln!(
+                    "fabric-broker: a system proof job came with no prover running; it has no report"
+                );
+                false
+            }
+        };
+        if lost {
+            self.lose();
+        }
+        if !handed {
+            self.pending_system_results
+                .push(map::system_answer(job_id, map::NOT_RUNNING));
         }
     }
 
@@ -507,9 +569,15 @@ impl<W: Write> Shell<W> {
         }
         self.prover_lost = true;
         self.pending_health = Some(ProverStatus::Unavailable(Some(ProverProblem::Failed)));
-        for (job_id, request_id, purpose) in self.handed.drain(..) {
-            self.pending_results
-                .push(map::answer(job_id, &request_id, purpose, map::NOT_RUNNING));
+        for handed in self.handed.drain(..) {
+            match handed {
+                Handed::Agent(job_id, request_id, purpose) => self
+                    .pending_results
+                    .push(map::answer(job_id, &request_id, purpose, map::NOT_RUNNING)),
+                Handed::System(job_id) => self
+                    .pending_system_results
+                    .push(map::system_answer(job_id, map::NOT_RUNNING)),
+            }
         }
     }
 
@@ -517,10 +585,17 @@ impl<W: Write> Shell<W> {
     /// this turn never supersedes it with `NOT_RUNNING`; then `watch_prover` (PW 2.2).
     fn notice(&mut self, input: &Input, now_ms: u64) {
         self.last_turn_ms = now_ms;
-        if let Input::ProofDone(done) = input {
-            self.handed.retain(|(job_id, request_id, purpose)| {
-                (*job_id, request_id, *purpose) != (done.job_id, &done.request_id, done.purpose)
-            });
+        match input {
+            Input::ProofDone(done) => self.handed.retain(|handed| match handed {
+                Handed::Agent(job_id, request_id, purpose) => {
+                    (*job_id, request_id, *purpose) != (done.job_id, &done.request_id, done.purpose)
+                }
+                Handed::System(_) => true,
+            }),
+            Input::SystemProofDone(done) => self
+                .handed
+                .retain(|handed| *handed != Handed::System(done.job_id)),
+            _ => {}
         }
         self.watch_prover(now_ms);
     }
@@ -541,6 +616,11 @@ impl<W: Write> Shell<W> {
         }
         for done in std::mem::take(&mut self.pending_results) {
             let mut output = broker.handle(Input::ProofDone(done), now_ms);
+            self.agent_replies(&mut output);
+            self.emit(broker, output)?;
+        }
+        for done in std::mem::take(&mut self.pending_system_results) {
+            let mut output = broker.handle(Input::SystemProofDone(done), now_ms);
             self.agent_replies(&mut output);
             self.emit(broker, output)?;
         }
@@ -571,7 +651,10 @@ impl<W: Write> Shell<W> {
     /// clock times, as [`next_event`] reads them.
     #[must_use]
     pub fn next_due_ms(&self, broker: &Broker) -> Option<u64> {
-        if self.pending_health.is_some() || !self.pending_results.is_empty() {
+        if self.pending_health.is_some()
+            || !self.pending_results.is_empty()
+            || !self.pending_system_results.is_empty()
+        {
             return Some(0);
         }
         let (prover, look) = match &self.prover {
@@ -662,6 +745,7 @@ fn spawn_isabelle(options: ProverOptions, events: SyncSender<Event>) -> Isabelle
         Box::new(move |event| {
             let event = match event {
                 ProverEvent::Done(done) => Event::Proof(done),
+                ProverEvent::SystemDone(done) => Event::SystemProof(done),
                 ProverEvent::Health(status) => Event::Health(status),
             };
             events.send(event).is_ok()
@@ -673,14 +757,15 @@ fn spawn_isabelle(options: ProverOptions, events: SyncSender<Event>) -> Isabelle
 /// the main loop never waits for the worker; the worker may wait on the bounded result channel
 /// until the main loop drains it, which cannot deadlock.
 #[cfg(debug_assertions)]
-fn spawn_classifier(mut prover: Box<dyn Prover>, events: SyncSender<Event>) -> Sender<ProofJob> {
-    let (jobs, received) = mpsc::channel::<ProofJob>();
+fn spawn_classifier(mut prover: Box<dyn Prover>, events: SyncSender<Event>) -> Sender<ProverJob> {
+    let (jobs, received) = mpsc::channel::<ProverJob>();
     thread::spawn(move || {
         for job in received {
-            if events
-                .send(Event::Proof(Box::new(prover.prove(&job))))
-                .is_err()
-            {
+            let event = match job {
+                ProverJob::Agent(job) => Event::Proof(Box::new(prover.prove(&job))),
+                ProverJob::System(job) => Event::SystemProof(Box::new(prover.prove_system(&job))),
+            };
+            if events.send(event).is_err() {
                 return;
             }
         }
@@ -703,10 +788,12 @@ enum ProviderOrder {
 }
 
 impl ProviderOrder {
-    /// The provider's order `job` carries; a proof job comes back as it is, boxed.
-    fn of(job: Job) -> Result<ProviderOrder, Box<ProofJob>> {
+    /// The provider's order `job` carries; a proof job or a system proof job comes back as a
+    /// job for the prover.
+    fn of(job: Job) -> Result<ProviderOrder, ProverJob> {
         match job {
-            Job::Prove(job) => Err(Box::new(job)),
+            Job::Prove(job) => Err(ProverJob::Agent(Box::new(job))),
+            Job::ProveSystem(job) => Err(ProverJob::System(Box::new(job))),
             Job::Dispatch(order) => Ok(ProviderOrder::Dispatch(order)),
             Job::Observe(order) => Ok(ProviderOrder::Observe(order)),
             Job::Read(order) => Ok(ProviderOrder::Read(order)),
@@ -1488,9 +1575,11 @@ mod tests {
         shell.prover = ProverSlot::Isabelle(prover);
         let earlier = [job_with(5, u64::MAX), job_with(6, u64::MAX)];
         for job in &earlier {
-            shell
-                .handed
-                .push((job.job_id, job.request_id.clone(), job.purpose));
+            shell.handed.push(Handed::Agent(
+                job.job_id,
+                job.request_id.clone(),
+                job.purpose,
+            ));
         }
         let job = job_with(9, u64::MAX);
         shell.prove(job.clone());
@@ -1551,9 +1640,11 @@ mod tests {
         assert_eq!(shell.next_due_ms(&broker), others, "no job out");
 
         let job = job_with(6, u64::MAX);
-        shell
-            .handed
-            .push((job.job_id, job.request_id.clone(), job.purpose));
+        shell.handed.push(Handed::Agent(
+            job.job_id,
+            job.request_id.clone(),
+            job.purpose,
+        ));
         let look = last + LOSS_LOOK_MS;
         let due = shell.next_due_ms(&broker);
         assert!(due.is_some_and(|due| due <= look), "{due:?}");
@@ -1701,6 +1792,180 @@ mod tests {
             assert!(shell.stop(&events));
         }
         assert!(!dir.data().exists());
+    }
+
+    /// R5-16: a system job that a closed classifier channel, no prover, or an Isabelle prover
+    /// still waiting for the store cannot take is answered at once with a result that has no
+    /// report, and the status stays as it is.
+    #[test]
+    fn a_system_job_no_prover_can_take_is_answered_with_no_report() {
+        let dir = TempDir::new("system-no-taker");
+        #[cfg_attr(
+            not(debug_assertions),
+            allow(unused_mut, reason = "the classifier is debug only")
+        )]
+        let mut slots = vec![
+            ProverSlot::None,
+            ProverSlot::Waiting(Box::new(ProverOptions::new(&nowhere(&dir.0), &dir.data()))),
+        ];
+        #[cfg(debug_assertions)]
+        {
+            let (jobs, received) = mpsc::channel();
+            drop(received);
+            slots.push(ProverSlot::Classifier(jobs));
+        }
+        for slot in slots {
+            let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+            let plan = Plan {
+                prover: ProverChoice::None,
+                work_dir: dir.data().join("prover"),
+                #[cfg(debug_assertions)]
+                practice: None,
+                #[cfg(debug_assertions)]
+                agent: None,
+            };
+            let mut shell = Shell::new(Vec::new(), plan, sender);
+            shell.prover = slot;
+            let job =
+                crate::prover::map::tests::system_job_of(crate::prover::map::tests::refresh());
+            shell.prove_system(job.clone());
+            assert_eq!(
+                shell.pending_system_results,
+                [map::system_answer(job.job_id, map::NOT_RUNNING)]
+            );
+            assert_eq!(shell.pending_system_results[0].proof_id, None);
+            assert!(shell.pending_results.is_empty());
+            assert_eq!(shell.pending_health, None);
+            assert!(!shell.prover_lost && shell.handed.is_empty());
+            assert!(shell.stop(&events));
+        }
+        assert!(!dir.data().exists());
+    }
+
+    /// R5-16 (PW 2.2): a lost Isabelle worker answers the system jobs handed to it, by their
+    /// kind, once. The system job whose result is the turn's input leaves the handed jobs first.
+    /// A system job routed after the loss is answered at once, a second loss sets nothing, and a
+    /// turn feeds each answer once; the core ignores them.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_lost_worker_answers_its_system_jobs_once() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = TempDir::new("system-lost");
+        let config = config(&dir.data(), false, Some(pinned(&dir.0)));
+        let mut options = ProverOptions::new(&pinned(&dir.0), &config.data_dir);
+        options.restart_waits = Vec::new();
+        options.starter = std::sync::Arc::new(
+            |_: &fabric_broker_policy::GateConfig, _: &fabric_broker_policy::KillHandle| {
+                Ok(Box::new(PanickingGate {
+                    deadline: std::sync::Arc::new(AtomicU64::new(0)),
+                }) as Box<dyn crate::prover::Gate>)
+            },
+        );
+        let plan = Plan {
+            prover: ProverChoice::None,
+            work_dir: config.data_dir.join("prover"),
+            practice: None,
+            agent: None,
+        };
+        let (mut broker, _) = start(&config, &plan);
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        // The main loop is gone before the worker's first event, so the worker ends at it.
+        let prover = IsabelleProver::spawn(options, Box::new(|_| false));
+        let wait = Instant::now() + Duration::from_secs(10);
+        while !prover.lost() {
+            assert!(Instant::now() < wait, "the worker did not end");
+            thread::sleep(Duration::from_millis(20));
+        }
+        shell.prover = ProverSlot::Isabelle(prover);
+        let agent = job_with(5, u64::MAX);
+        shell.handed = vec![
+            Handed::Agent(agent.job_id, agent.request_id.clone(), agent.purpose),
+            Handed::System(6),
+            Handed::System(7),
+        ];
+
+        shell.notice(
+            &Input::SystemProofDone(map::system_answer(7, map::FAILED)),
+            now_ms(),
+        );
+        assert_eq!(
+            shell.pending_health,
+            Some(ProverStatus::Unavailable(Some(ProverProblem::Failed)))
+        );
+        assert_eq!(
+            shell.pending_results,
+            [map::no_report(&agent, map::NOT_RUNNING)]
+        );
+        assert_eq!(
+            shell.pending_system_results,
+            [map::system_answer(6, map::NOT_RUNNING)]
+        );
+        assert!(shell.prover_lost && shell.handed.is_empty());
+
+        let mut later =
+            crate::prover::map::tests::system_job_of(crate::prover::map::tests::refresh());
+        later.job_id = 9;
+        shell.route(&broker, vec![Job::ProveSystem(later)]);
+        shell.lose();
+        assert_eq!(
+            shell.pending_system_results,
+            [
+                map::system_answer(6, map::NOT_RUNNING),
+                map::system_answer(9, map::NOT_RUNNING)
+            ]
+        );
+        assert_eq!(shell.pending_results.len(), 1);
+        assert!(shell.handed.is_empty());
+        assert_eq!(shell.next_due_ms(&broker), Some(0));
+
+        shell.turn(&mut broker, Input::Tick, now_ms()).unwrap();
+        assert!(broker.store_ready());
+        assert!(shell.pending_health.is_none() && shell.pending_results.is_empty());
+        assert!(shell.pending_system_results.is_empty());
+        let now = now_ms();
+        assert!(
+            shell.next_due_ms(&broker).is_none_or(|due| due >= now),
+            "a due time in the past"
+        );
+        // The worker is gone: nothing acknowledges the stop.
+        assert!(!shell.stop(&events));
+    }
+
+    /// R5-16: the synthetic classifier's worker answers a routed system job with a result that
+    /// has no report, as the main loop's input.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_classifier_answers_a_system_job_with_no_report() {
+        let dir = TempDir::new("system-classifier");
+        let config = config(&dir.data(), false, None);
+        let plan = Plan {
+            prover: ProverChoice::Classifier,
+            work_dir: config.data_dir.join("prover"),
+            practice: None,
+            agent: None,
+        };
+        let (broker, _) = start(&config, &plan);
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        let job = crate::prover::map::tests::system_job_of(crate::prover::map::tests::refresh());
+        shell.route(&broker, vec![Job::ProveSystem(job.clone())]);
+        assert!(shell.handed.is_empty() && shell.pending_system_results.is_empty());
+        let event = events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the classifier's result");
+        let Some(Input::SystemProofDone(done)) = input_of(event) else {
+            panic!("a system proof's result");
+        };
+        assert_eq!(done.job_id, job.job_id);
+        assert_eq!(done.proof_id, None);
+        assert_eq!(
+            done.outcome,
+            fabric_desktop_contracts::owner::ProofOutcome::Undecided
+        );
+        assert_eq!(done.action_digest, None);
+        assert!(shell.stop(&events));
     }
 
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the

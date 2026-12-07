@@ -131,6 +131,8 @@ pub enum Input {
     Agent(AgentInput),
     /// A prover worker's result.
     ProofDone(ProofDone),
+    /// A prover worker's result for a system job; the core ignores it.
+    SystemProofDone(SystemProofDone),
     /// A provider worker's result.
     Attempt(AttemptDone),
     /// The prover's status changed: its health, or only the problem while unavailable.
@@ -152,6 +154,8 @@ pub enum Input {
 pub enum Job {
     /// A proof for the prover worker.
     Prove(ProofJob),
+    /// A system proof for the prover worker.
+    ProveSystem(SystemProofJob),
     /// An attempt for the provider worker.
     Dispatch(DispatchOrder),
     /// An observation of one event for the provider worker.
@@ -274,8 +278,10 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done) => core.attempt_done(done)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
-        // No code makes an observe, read, reconcile or list order: an answer changes nothing.
-        Input::Observed(_)
+        // No code makes a system job or an observe, read, reconcile or list order: an answer
+        // changes nothing.
+        Input::SystemProofDone(_)
+        | Input::Observed(_)
         | Input::ReadDone(_)
         | Input::Reconciled(_)
         | Input::Listed(_)
@@ -429,6 +435,7 @@ impl Broker {
             )),
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
+            | Input::SystemProofDone(_)
             | Input::Attempt(_)
             | Input::Observed(_)
             | Input::ReadDone(_)

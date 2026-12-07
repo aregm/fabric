@@ -14,13 +14,13 @@ use fabric_desktop_contracts::agent::{Action, AgentRequest, EventView, ToolResul
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode};
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
-    Authorization, Grant, ProfileRows, ProofPurpose, ProofReport, ProverHealth, ProverProblem,
-    RecipientSet, Ruling,
+    Authorization, Grant, ProfileRows, ProofOutcome, ProofPurpose, ProofReport, ProverHealth,
+    ProverProblem, RecipientSet, Ruling,
 };
 use fabric_desktop_contracts::scalar::{
     Date, Digest, Email, Explanation, IanaZone, Id, Label, ProviderRef,
 };
-use fabric_desktop_contracts::{Frame, canonical};
+use fabric_desktop_contracts::{Frame, RequestState, canonical};
 pub use fabric_storage::{
     AuthLostCause, ConnectProblem, Fence, Notification, ObservedEvent, ProverKind, SystemAction,
     SystemActionKind, UndecidedCause,
@@ -239,12 +239,59 @@ pub struct ProofDone {
     pub cause: Option<ProverCause>,
 }
 
+/// One proof of an action the broker takes itself, for a worker. Its facts name the actor
+/// `System`, no session, no grant and no event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemProofJob {
+    /// The job, unique in the run among agent and system jobs.
+    pub job_id: u64,
+    /// What is proved.
+    pub action: SystemAction,
+    /// [`system_action_digest`] of `action`.
+    pub action_digest: Digest,
+    /// The facts.
+    pub facts: TrustedFacts,
+    /// The versions the facts depend on.
+    pub fence: Fence,
+    /// The request the proof serves, if any.
+    pub serves: Option<Id>,
+    /// The state of `serves` when the job started; `None` with no request.
+    pub expects: Option<RequestState>,
+    /// When the job started.
+    pub started_at_ms: u64,
+    /// Started + 35_000.
+    pub deadline_ms: u64,
+}
+
+/// A prover's result for a system job. It has a report exactly when `proof_id` is `Some`. A
+/// result with no report has `proof_id: None`, `outcome: Undecided` and `action_digest: None`,
+/// and nothing is recorded for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemProofDone {
+    /// The job.
+    pub job_id: u64,
+    /// The proof; `None` when no check ran or its report could not be used.
+    pub proof_id: Option<Id>,
+    /// The outcome; `Undecided` with no report.
+    pub outcome: ProofOutcome,
+    /// The action digest the check bound; `None` with no report.
+    pub action_digest: Option<Digest>,
+    /// The rule that failed, if any.
+    pub failing_rule: Option<String>,
+    /// Why nothing was decided. Stored only in the encrypted store.
+    pub undecided_reason: Option<String>,
+    /// The theory text of the check. Stored only in the encrypted store.
+    pub check_theory_text: Option<String>,
+}
+
 /// Runs on a worker thread owned by the composition.
 pub trait Prover: Send {
     /// Fixed at start.
     fn identity(&self) -> ProverIdentity;
     /// Proves one job.
     fn prove(&mut self, job: &ProofJob) -> ProofDone;
+    /// Proves one system job.
+    fn prove_system(&mut self, job: &SystemProofJob) -> SystemProofDone;
 }
 
 /// One attempt for the provider worker.

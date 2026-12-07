@@ -9,11 +9,12 @@ mod common;
 use common::*;
 use fabric_broker_core::ports::{
     AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ReadAnswer, ReadBack,
-    ReadDone, ReconcileDone,
+    ReadDone, ReconcileDone, SystemAction, SystemProofDone, system_action_digest,
 };
 use fabric_broker_core::{Input, Job, Output, RetryPolicy};
 use fabric_desktop_contracts::Limits;
-use fabric_desktop_contracts::owner::ProofPurpose;
+use fabric_desktop_contracts::common::CalendarRef;
+use fabric_desktop_contracts::owner::{ProofOutcome, ProofPurpose};
 use fabric_storage::{AuthorizationState, SCHEMA_VERSION};
 use serde_json::json;
 
@@ -256,6 +257,7 @@ fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, 
         .iter()
         .map(|job| match job {
             Job::Prove(p) => format!("prove {:?}", p.purpose),
+            Job::ProveSystem(p) => format!("prove system {}", p.action.kind().name()),
             Job::Dispatch(d) => format!("dispatch {} {}", d.order_id, d.attempt),
             Job::Observe(_) => "observe".to_owned(),
             Job::Read(_) => "read".to_owned(),
@@ -320,6 +322,81 @@ fn a_provider_answer_no_order_asked_for_changes_nothing() {
         let input = provider_answer(Some(which), h.now);
         assert_eq!(shape(&h.handle(input)), tick, "answer {which}");
         assert_eq!(h.ledger_head(), head, "answer {which} stored something");
+    }
+    assert!(!h.broker().store_ready());
+}
+
+/// A system proof's result for a job no code made: a permit with its report, or no report.
+fn system_answer(permit: bool) -> Input {
+    let action = SystemAction::Refresh {
+        calendar: CalendarRef {
+            account_id: id(ACCOUNT),
+            calendar_id: id(CALENDAR),
+        },
+    };
+    Input::SystemProofDone(SystemProofDone {
+        job_id: 1,
+        proof_id: permit.then(|| id("proof-system-1")),
+        outcome: if permit {
+            ProofOutcome::Permit
+        } else {
+            ProofOutcome::Undecided
+        },
+        action_digest: permit.then(|| system_action_digest(&action)),
+        failing_rule: None,
+        undecided_reason: None,
+        check_theory_text: None,
+    })
+}
+
+/// The core makes no system job, so it ignores a system proof's result, with a report or
+/// without. With a retry due, the input runs the due work a `Tick` at the same time runs and
+/// nothing more. While the store is unavailable it answers what a `Tick` answers and stores
+/// nothing.
+#[test]
+fn a_system_proof_result_no_job_asked_for_changes_nothing() {
+    let run = |permit: Option<bool>| {
+        let mut h = Harness::new("system-result", isabelle());
+        h.setup();
+        let (request_id, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+        let order = h.dispatch(&fresh, &[&grant]);
+        let _ = h.attempt(
+            &order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert_eq!(h.state(&request_id), "retry_wait");
+        h.advance(RetryPolicy::PLAN.backoff_ms[0]);
+        let input = permit.map_or(Input::Tick, system_answer);
+        let output = h.handle(input);
+        let _ = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+        let state = h.state(&request_id);
+        h.kill();
+        (h.ledger_head(), shape(&output), state)
+    };
+    let tick = run(None);
+    for permit in [true, false] {
+        assert_eq!(run(Some(permit)), tick, "permit {permit}");
+    }
+
+    let mut h = Harness::new("system-result-unavailable", no_prover());
+    let _ = h.quit();
+    h.raw()
+        .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+        .expect("mark the store as written by a newer build");
+    h.advance(1_000);
+    let _ = h.start();
+    assert!(!h.broker().store_ready());
+    let head = h.ledger_head();
+    let tick = shape(&h.tick());
+    for permit in [true, false] {
+        assert_eq!(
+            shape(&h.handle(system_answer(permit))),
+            tick,
+            "permit {permit}"
+        );
+        assert_eq!(h.ledger_head(), head, "permit {permit} stored something");
     }
     assert!(!h.broker().store_ready());
 }

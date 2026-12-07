@@ -1,5 +1,7 @@
 //! The pure mapping between the core's proof jobs and the rule gate: a job's
 //! facts into the gate's context and action, and a gate's result into the core's proof result.
+//! Agent jobs and system jobs map the same facts; a system job's action is one the broker takes
+//! itself, bound to [`system_action_digest`] of that action.
 //!
 //! Every failure is one of the fixed refusals below, never a panic. A refusal is a fixed text and
 //! its cause: the text is never stored or shown; the cause is, on the request's move to
@@ -8,15 +10,16 @@
 use fabric_broker_core::format_timestamp;
 use fabric_broker_core::ports::{
     FactActor, GrantFact, ObservedEvent, ProofAction, ProofDone, ProofJob, ProverCause,
+    SystemAction, SystemProofDone, SystemProofJob, TrustedFacts, system_action_digest,
 };
 use fabric_broker_policy::{
     Action, ActiveSession, Actor, Calendar, CalendarKey, Check, Context, Duration, Event,
-    EventField, Fault, Grant, PendingEffect, PolicyError, Profile, Recipient, RecipientRule,
-    RecipientSet, Tool, Verdict, Window,
+    EventField, Fault, Grant, Outcome, PendingEffect, PolicyError, Profile, Recipient,
+    RecipientRule, RecipientSet, Tool, Verdict, Window,
 };
 use fabric_desktop_contracts::common::{CalendarRef, ToolName};
-use fabric_desktop_contracts::owner::{self, GrantTerm, ProofPurpose};
-use fabric_desktop_contracts::scalar::{Email, Id, ScalarError};
+use fabric_desktop_contracts::owner::{self, GrantTerm, ProofOutcome, ProofPurpose};
+use fabric_desktop_contracts::scalar::{Digest, Email, Id, ScalarError};
 
 /// Why a result has no report: a fixed text, never stored or shown, and the cause the core
 /// stores.
@@ -75,6 +78,11 @@ pub const NO_ACTION: Refusal = Refusal {
 /// The job's action is of a kind this adapter does not know.
 pub const UNKNOWN_ACTION: Refusal = Refusal {
     text: "this adapter does not know the action",
+    cause: ProverCause::JobRefused,
+};
+/// A system job's facts name an agent, a session or a grant.
+pub const NOT_SYSTEM: Refusal = Refusal {
+    text: "the system proof's facts name an agent",
     cause: ProverCause::JobRefused,
 };
 /// The check ran on another rule theory than the one this broker was built with.
@@ -157,12 +165,56 @@ pub fn context_of(job: &ProofJob) -> Result<(Context, Action), JobRefused> {
         }
         _ => return Err(JobRefused(UNKNOWN_ACTION)),
     };
+    let context = context_from(&job.facts, &action, job.action_digest.as_str())?;
+    Ok((context, action))
+}
+
+/// The context and the action of a system job, or the fixed reason it cannot be checked. The
+/// adapter computes [`system_action_digest`] of the job's action itself: a job whose digest is
+/// another is refused with [`UNBOUND`], and the check binds the computed digest. A job whose
+/// facts name an agent, a session or a grant is refused with [`NOT_SYSTEM`].
+///
+/// # Errors
+///
+/// [`JobRefused`] with one of the fixed texts.
+pub fn system_context_of(job: &SystemProofJob) -> Result<(Context, Action), JobRefused> {
     let facts = &job.facts;
+    if facts.actor != FactActor::System || facts.session.is_some() || !facts.grants.is_empty() {
+        return Err(JobRefused(NOT_SYSTEM));
+    }
+    let digest = system_action_digest(&job.action);
+    if digest != job.action_digest {
+        return Err(JobRefused(UNBOUND));
+    }
+    let action = match &job.action {
+        SystemAction::Refresh { calendar } => Action::SystemRefresh {
+            account: text(&calendar.account_id),
+            calendar: text(&calendar.calendar_id),
+        },
+        SystemAction::Reconcile { calendar, event_id } => Action::SystemReconcile {
+            account: text(&calendar.account_id),
+            calendar: text(&calendar.calendar_id),
+            event_id: event_id.as_str().to_owned(),
+        },
+        SystemAction::ListCalendars { account_id } => Action::SystemList {
+            account: text(account_id),
+        },
+    };
+    let context = context_from(&job.facts, &action, digest.as_str())?;
+    Ok((context, action))
+}
+
+/// The gate's context of `facts` for `action`, bound to `digest` (contract form).
+fn context_from(
+    facts: &TrustedFacts,
+    action: &Action,
+    digest: &str,
+) -> Result<Context, JobRefused> {
     let event = match &facts.event {
         None => None,
-        Some(observed) => Some(event_of(observed, &action)?),
+        Some(observed) => Some(event_of(observed, action)?),
     };
-    let context = Context {
+    Ok(Context {
         actor: match &facts.actor {
             FactActor::Agent(id) => Actor::Agent(id.as_str().to_owned()),
             FactActor::System => Actor::System,
@@ -193,7 +245,7 @@ pub fn context_of(job: &ProofJob) -> Result<(Context, Action), JobRefused> {
             .collect::<Result<_, _>>()?,
         recipient_sets: facts.recipient_sets.iter().map(recipient_set_of).collect(),
         event,
-        digest: digest_hex(job.action_digest.as_str())?,
+        digest: digest_hex(digest)?,
         relied: facts.relied.iter().map(text).collect(),
         result_held: facts.result_held,
         pending_effects: facts
@@ -207,8 +259,7 @@ pub fn context_of(job: &ProofJob) -> Result<(Context, Action), JobRefused> {
             .collect(),
         pause_epoch: facts.pause_epoch,
         revocation_epoch: facts.revocation_epoch,
-    };
-    Ok((context, action))
+    })
 }
 
 /// What happens to the gate after a check.
@@ -238,27 +289,62 @@ pub fn done_of(
     result: Result<Check, PolicyError>,
     lateness: Lateness,
 ) -> (ProofDone, GateFate) {
-    let check = match result {
+    let check = match judged(context, expected_theory, result, lateness) {
         Ok(check) => check,
-        Err(error) => {
-            return match Fault::of(&error) {
-                Fault::Request => (no_report(job, lateness.refusal(RENDER)), GateFate::Keep),
-                Fault::Gate => (no_report(job, lateness.refusal(FAILED)), GateFate::Restart),
-            };
-        }
+        Err((refusal, fate)) => return (no_report(job, refusal), fate),
     };
-    if check.theory_sha256 != expected_theory {
-        return (no_report(job, OTHER_THEORY), GateFate::Restart);
-    }
-    if check.action_digest != context.digest
-        || check.context_digest != fabric_broker_policy::context_digest(context)
-    {
-        return (no_report(job, UNBOUND), GateFate::Keep);
-    }
     match report_of(job, check, lateness) {
         Ok(done) => (done, GateFate::Keep),
         Err(_) => (no_report(job, NOT_FIT), GateFate::Keep),
     }
+}
+
+/// [`done_of`] for a system job: the same rules give a report or a result with no report
+/// ([`system_answer`]).
+#[must_use]
+pub fn system_done_of(
+    job: &SystemProofJob,
+    context: &Context,
+    expected_theory: &str,
+    result: Result<Check, PolicyError>,
+    lateness: Lateness,
+) -> (SystemProofDone, GateFate) {
+    let check = match judged(context, expected_theory, result, lateness) {
+        Ok(check) => check,
+        Err((refusal, fate)) => return (system_answer(job.job_id, refusal), fate),
+    };
+    match system_report_of(job.job_id, check) {
+        Ok(done) => (done, GateFate::Keep),
+        Err(_) => (system_answer(job.job_id, NOT_FIT), GateFate::Keep),
+    }
+}
+
+/// The check of a gate's result when it ran on `expected_theory` for exactly `context`;
+/// otherwise the refusal of the result and what happens to the gate.
+fn judged(
+    context: &Context,
+    expected_theory: &str,
+    result: Result<Check, PolicyError>,
+    lateness: Lateness,
+) -> Result<Check, (Refusal, GateFate)> {
+    let check = match result {
+        Ok(check) => check,
+        Err(error) => {
+            return Err(match Fault::of(&error) {
+                Fault::Request => (lateness.refusal(RENDER), GateFate::Keep),
+                Fault::Gate => (lateness.refusal(FAILED), GateFate::Restart),
+            });
+        }
+    };
+    if check.theory_sha256 != expected_theory {
+        return Err((OTHER_THEORY, GateFate::Restart));
+    }
+    if check.action_digest != context.digest
+        || check.context_digest != fabric_broker_policy::context_digest(context)
+    {
+        return Err((UNBOUND, GateFate::Keep));
+    }
+    Ok(check)
 }
 
 /// A result with no report, so the core ends the job `undecided`; `refusal` is one of the fixed
@@ -283,6 +369,47 @@ pub fn answer(job_id: u64, request_id: &Id, purpose: ProofPurpose, refusal: Refu
         check_theory_text: None,
         cause: Some(refusal.cause),
     }
+}
+
+/// A system job's result with no report: no proof id, `Undecided`, no action digest, and the
+/// refusal's text as the reason. The prover answers so a job it cannot check, and the shell a
+/// job it cannot hand over or that a lost worker held.
+#[must_use]
+pub fn system_answer(job_id: u64, refusal: Refusal) -> SystemProofDone {
+    SystemProofDone {
+        job_id,
+        proof_id: None,
+        outcome: ProofOutcome::Undecided,
+        action_digest: None,
+        failing_rule: None,
+        undecided_reason: Some(refusal.text.to_owned()),
+        check_theory_text: None,
+    }
+}
+
+/// The report of a check that ran on the built theory for exactly this system job.
+fn system_report_of(job_id: u64, check: Check) -> Result<SystemProofDone, ScalarError> {
+    let (outcome, undecided_reason) = match check.verdict {
+        Verdict::Decided {
+            outcome: Outcome::Permit,
+        } => (ProofOutcome::Permit, None),
+        Verdict::Decided {
+            outcome: Outcome::NeedApproval,
+        } => (ProofOutcome::NeedApproval, None),
+        Verdict::Decided {
+            outcome: Outcome::Block,
+        } => (ProofOutcome::Block, None),
+        Verdict::Undecided { reason } => (ProofOutcome::Undecided, Some(reason)),
+    };
+    Ok(SystemProofDone {
+        job_id,
+        proof_id: Some(Id::new(check.proof_id.as_str())?),
+        outcome,
+        action_digest: Some(Digest::new(format!("sha256:{}", check.action_digest))?),
+        failing_rule: check.failing_rule.map(|rule| rule.name().to_owned()),
+        undecided_reason,
+        check_theory_text: Some(check.theory_text),
+    })
 }
 
 /// The result of a check that ran on the built theory for exactly this job. An undecided verdict
@@ -485,16 +612,17 @@ pub(crate) mod tests {
     use fabric_broker_policy::{
         Outcome, Rule, RuleOutcome, RuleResult, SendUpdates, context_digest, proof_id,
     };
+    use fabric_desktop_contracts::RequestState;
     use fabric_desktop_contracts::agent;
     use fabric_desktop_contracts::owner::{ProfileRows, ProofOutcome, ProofPurpose};
-    use fabric_desktop_contracts::scalar::Digest;
+    use fabric_desktop_contracts::scalar::{Digest, ProviderRef};
     use serde_json::json;
 
     use super::*;
     use crate::prover::built_theory_sha256;
 
     /// Every fixed refusal of this module.
-    pub(crate) const REFUSALS: [Refusal; 16] = [
+    pub(crate) const REFUSALS: [Refusal; 17] = [
         STARTING,
         NOT_RUNNING,
         PAST_DEADLINE,
@@ -504,6 +632,7 @@ pub(crate) mod tests {
         BAD_WINDOW,
         NO_ACTION,
         UNKNOWN_ACTION,
+        NOT_SYSTEM,
         OTHER_THEORY,
         UNBOUND,
         NOT_FIT,
@@ -1192,6 +1321,7 @@ pub(crate) mod tests {
             (BAD_WINDOW, ProverCause::JobRefused),
             (NO_ACTION, ProverCause::JobRefused),
             (UNKNOWN_ACTION, ProverCause::JobRefused),
+            (NOT_SYSTEM, ProverCause::JobRefused),
             (OTHER_THEORY, ProverCause::ReportUnusable),
             (UNBOUND, ProverCause::ReportUnusable),
             (NOT_FIT, ProverCause::ReportUnusable),
@@ -1289,5 +1419,225 @@ pub(crate) mod tests {
             assert!(done.report.is_some());
             assert_eq!(done.cause, None, "{lateness:?}");
         }
+    }
+
+    /// A system job of `action` with the facts of a system proof: the actor `System`, no
+    /// session, no grant, no recipient set, nothing relied on and no event.
+    pub(crate) fn system_job_of(action: SystemAction) -> SystemProofJob {
+        let facts = TrustedFacts {
+            actor: FactActor::System,
+            paused: false,
+            now_ms: 1_795_000_000_000,
+            session: None,
+            profile: ProfileRows::CAREFUL,
+            connected: vec![id(ACCOUNT)],
+            calendars: vec![CalendarFact {
+                calendar: calendar_ref(ACCOUNT, CALENDAR),
+                writable: true,
+                agent_drafts: false,
+            }],
+            warning_calendars: vec![calendar_ref(ACCOUNT, "warnings")],
+            grants: Vec::new(),
+            recipient_sets: Vec::new(),
+            event: None,
+            relied: Vec::new(),
+            result_held: false,
+            pending_effects: vec![FactEffect {
+                calendar: calendar_ref(ACCOUNT, CALENDAR),
+                provider_event_id: "event-9".to_owned(),
+            }],
+            pause_epoch: 3,
+            revocation_epoch: 4,
+        };
+        SystemProofJob {
+            job_id: 11,
+            action_digest: system_action_digest(&action),
+            action,
+            facts,
+            fence: Fence {
+                pause_epoch: 3,
+                revocation_epoch: 4,
+                event_revision: None,
+            },
+            serves: Some(id("request-1")),
+            expects: Some(RequestState::Validating),
+            started_at_ms: STARTED_AT_MS,
+            deadline_ms: STARTED_AT_MS + 35_000,
+        }
+    }
+
+    /// A refresh of the practice calendar.
+    pub(crate) fn refresh() -> SystemAction {
+        SystemAction::Refresh {
+            calendar: calendar_ref(ACCOUNT, CALENDAR),
+        }
+    }
+
+    /// m02 (B.5.2, B.11.1, B.11.2, R5-15): a system job maps to the gate's system action of its
+    /// kind, with the actor `System`, no session and no grants, bound to the digest the adapter
+    /// computes itself. A job whose digest is not its action's is refused with no report, and so
+    /// is a check bound to another digest. A permit's report carries the bound digest.
+    #[test]
+    fn a_system_job_maps_to_system_refresh_or_reconcile_with_the_system_action_digest() {
+        let cases = [
+            (
+                refresh(),
+                Action::SystemRefresh {
+                    account: ACCOUNT.to_owned(),
+                    calendar: CALENDAR.to_owned(),
+                },
+            ),
+            (
+                SystemAction::Reconcile {
+                    calendar: calendar_ref(ACCOUNT, CALENDAR),
+                    event_id: ProviderRef::new("event-1").unwrap(),
+                },
+                Action::SystemReconcile {
+                    account: ACCOUNT.to_owned(),
+                    calendar: CALENDAR.to_owned(),
+                    event_id: "event-1".to_owned(),
+                },
+            ),
+            (
+                SystemAction::ListCalendars {
+                    account_id: id(ACCOUNT),
+                },
+                Action::SystemList {
+                    account: ACCOUNT.to_owned(),
+                },
+            ),
+        ];
+        let mut digests = Vec::new();
+        for (system, expected) in cases {
+            let job = system_job_of(system.clone());
+            let (context, action) = system_context_of(&job).unwrap();
+            assert_eq!(action, expected);
+            assert_eq!(context.actor, Actor::System);
+            assert_eq!(context.session, None);
+            assert!(context.grants.is_empty() && context.recipient_sets.is_empty());
+            assert!(context.relied.is_empty() && context.event.is_none());
+            assert!(!context.paused && !context.result_held);
+            assert_eq!(context.connected, [ACCOUNT.to_owned()]);
+            assert_eq!(
+                context.pending_effects,
+                [PendingEffect {
+                    account: ACCOUNT.to_owned(),
+                    calendar: CALENDAR.to_owned(),
+                    event_id: "event-9".to_owned(),
+                }]
+            );
+            let digest = system_action_digest(&system);
+            assert_eq!(format!("sha256:{}", context.digest), digest.as_str());
+            digests.push(digest.clone());
+
+            // A permit's report names the proof and the bound digest.
+            let check = check_of(&context, decided(Outcome::Permit), None, &[]);
+            let proof = check.proof_id.clone();
+            let (done, fate) = system_done_of(
+                &job,
+                &context,
+                built_theory_sha256(),
+                Ok(check),
+                Lateness::InTime,
+            );
+            assert_eq!(fate, GateFate::Keep);
+            assert_eq!(done.job_id, job.job_id);
+            assert_eq!(done.proof_id, Some(id(&proof)));
+            assert_eq!(done.outcome, ProofOutcome::Permit);
+            assert_eq!(done.action_digest, Some(digest));
+            assert_eq!(done.failing_rule, None);
+            assert!(done.check_theory_text.is_some());
+
+            // A check bound to another digest has no report.
+            let mut other = check_of(&context, decided(Outcome::Permit), None, &[]);
+            other.action_digest = "cd".repeat(32);
+            let (done, fate) = system_done_of(
+                &job,
+                &context,
+                built_theory_sha256(),
+                Ok(other),
+                Lateness::InTime,
+            );
+            assert_eq!(
+                (done, fate),
+                (system_answer(job.job_id, UNBOUND), GateFate::Keep)
+            );
+        }
+        let distinct = digests.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), 3, "each kind has its own digest");
+
+        // A job whose digest is another action's, or an agent action's, is refused.
+        let mut job = system_job_of(refresh());
+        job.action_digest = digests[1].clone();
+        assert_eq!(system_context_of(&job), Err(JobRefused(UNBOUND)));
+        job.action_digest = create().digest();
+        assert_eq!(system_context_of(&job), Err(JobRefused(UNBOUND)));
+
+        // A job whose facts name an agent, a session or a grant is refused.
+        let agent = job_of(create()).facts;
+        let mut job = system_job_of(refresh());
+        job.facts.actor = agent.actor.clone();
+        assert_eq!(system_context_of(&job), Err(JobRefused(NOT_SYSTEM)));
+        let mut job = system_job_of(refresh());
+        job.facts.session = agent.session.clone();
+        assert_eq!(system_context_of(&job), Err(JobRefused(NOT_SYSTEM)));
+        let mut job = system_job_of(refresh());
+        job.facts.grants = agent.grants.clone();
+        assert_eq!(system_context_of(&job), Err(JobRefused(NOT_SYSTEM)));
+
+        // A blocking check names its rule; a report with no proof id is never built.
+        let job = system_job_of(refresh());
+        let context = system_context_of(&job).unwrap().0;
+        let check = check_of(
+            &context,
+            decided(Outcome::Block),
+            Some(Rule::SystemAuthority),
+            &[],
+        );
+        let (done, _) = system_done_of(
+            &job,
+            &context,
+            built_theory_sha256(),
+            Ok(check),
+            Lateness::InTime,
+        );
+        assert_eq!(done.outcome, ProofOutcome::Block);
+        assert_eq!(done.failing_rule.as_deref(), Some("system_authority"));
+        assert!(done.proof_id.is_some());
+    }
+
+    /// R5-10: a system job's result with no report has no proof id, the outcome `Undecided`, no
+    /// action digest and the refusal's text; a gate's failure and another theory give it too.
+    #[test]
+    fn a_system_result_with_no_report_has_no_proof_id() {
+        let done = system_answer(11, NOT_RUNNING);
+        assert_eq!(
+            done,
+            SystemProofDone {
+                job_id: 11,
+                proof_id: None,
+                outcome: ProofOutcome::Undecided,
+                action_digest: None,
+                failing_rule: None,
+                undecided_reason: Some(NOT_RUNNING.text.to_owned()),
+                check_theory_text: None,
+            }
+        );
+        let job = system_job_of(refresh());
+        let context = system_context_of(&job).unwrap().0;
+        let (done, fate) = system_done_of(
+            &job,
+            &context,
+            built_theory_sha256(),
+            Err(PolicyError::Io(std::io::Error::other("socket"))),
+            Lateness::InTime,
+        );
+        assert_eq!((done, fate), (system_answer(11, FAILED), GateFate::Restart));
+        let check = check_of(&context, decided(Outcome::Permit), None, &[]);
+        let (done, fate) = system_done_of(&job, &context, "ab", Ok(check), Lateness::InTime);
+        assert_eq!(
+            (done, fate),
+            (system_answer(11, OTHER_THEORY), GateFate::Restart)
+        );
     }
 }

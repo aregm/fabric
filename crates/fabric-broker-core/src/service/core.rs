@@ -339,6 +339,12 @@ impl Core {
                     );
                     self.outbox.jobs.push(Job::Prove(job));
                 }
+                // One counter numbers agent and system jobs.
+                Job::ProveSystem(mut job) => {
+                    self.next_job_id += 1;
+                    job.job_id = self.next_job_id;
+                    self.outbox.jobs.push(Job::ProveSystem(job));
+                }
                 Job::Dispatch(mut order) => {
                     self.next_order_id += 1;
                     order.order_id = self.next_order_id;
