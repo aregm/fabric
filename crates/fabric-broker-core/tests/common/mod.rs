@@ -32,7 +32,7 @@ use fabric_desktop_contracts::owner::{
     Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
     Ruling,
 };
-use fabric_desktop_contracts::scalar::{Explanation, Id, Label};
+use fabric_desktop_contracts::scalar::{Digest, Explanation, Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
 use fabric_storage::{
     Actor, DATABASE_FILE, Mutation, OpMeta, OpenOptions, ReadTx, Store, StoreFault, TEST_KEY,
@@ -1308,6 +1308,12 @@ impl Harness {
 
     /// One write of the stopped broker's store, as the broker's seed writes it.
     pub fn write(&mut self, mutations: Vec<Mutation>) {
+        self.write_with_evidence(mutations, Vec::new());
+    }
+
+    /// One write of the stopped broker's store, as the broker's seed writes it, that also puts
+    /// each `(evidence_id, content)` of `evidence` under the SHA-256 of its content.
+    pub fn write_with_evidence(&mut self, mutations: Vec<Mutation>, evidence: Vec<(Id, String)>) {
         assert!(
             self.broker.is_none(),
             "stop the broker before writing its store"
@@ -1323,6 +1329,14 @@ impl Harness {
         };
         store
             .write(meta, |tx| {
+                for (evidence_id, content) in &evidence {
+                    let digest = Digest::new(format!(
+                        "sha256:{}",
+                        fabric_desktop_contracts::digest::sha256_hex(content)
+                    ))
+                    .expect("a SHA-256 is a digest");
+                    tx.put_evidence(evidence_id, &digest, content.as_bytes())?;
+                }
                 for mutation in mutations {
                     tx.apply(mutation)?;
                 }

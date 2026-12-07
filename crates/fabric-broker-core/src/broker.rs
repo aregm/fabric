@@ -25,6 +25,19 @@ pub const PROVIDER_CALL_MS: u64 = 30_000;
 /// How long past its `deadline_ms` the core waits for an order's answer before its watchdog
 /// ends the order.
 pub const ORDER_WATCHDOG_MARGIN_MS: u64 = 5_000;
+/// The most bytes an observed event's before-view may take in canonical form. An observe
+/// answer whose view passes it, or whose whole evidence passes the store's
+/// `MAX_EVIDENCE_BYTES`, is not stored, and the owner is shown no view larger than it.
+pub const MAX_BEFORE_VIEW_BYTES: usize = 393_216;
+/// The most bytes the before-view and the after-view of one request's details may take
+/// together in canonical form. When the two pass it, the details send no after-view and keep the
+/// before-view; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So the largest
+/// details answer fits one frame.
+pub const MAX_DETAIL_VIEWS_BYTES: usize = 524_288;
+/// An event Fabric created whose create reached `applied` or `reconciled` less than this long
+/// ago may still be missing from the provider's answers: an observe that finds it absent is
+/// tried again as for a transient failure before the request ends.
+pub const FRESH_CREATE_ABSENT_MS: i64 = 300_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.

@@ -11,11 +11,17 @@ use fabric_broker_core::ports::{
     ObserveAnswer, ObserveOrder, OrderProof, ProofDone, ProofJob, ProverStatus, ReadFailure,
     SystemProofJob,
 };
-use fabric_broker_core::{Input, Output};
+use fabric_broker_core::{Input, MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES, Output};
+use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::FailureCode;
-use fabric_desktop_contracts::owner::{Mode, ProfileRows, ProofOutcome, ProofPurpose};
+use fabric_desktop_contracts::owner::{
+    Mode, ProfileRows, ProofOutcome, ProofPurpose, RequestDetails,
+};
 use fabric_desktop_contracts::scalar::{Digest, ProviderRef};
-use fabric_storage::{ObservationOutcome, ObservationRow, ProverKind, SystemProofRow};
+use fabric_desktop_contracts::{Entry, MAX_FRAME_BYTES, canonical, decode};
+use fabric_storage::{
+    MAX_EVIDENCE_BYTES, ObservationOutcome, ObservationRow, ProverKind, SystemProofRow,
+};
 use serde_json::{Value, json};
 
 /// The event the calls name.
@@ -1282,5 +1288,569 @@ fn a_fresh_permit_from_allowed_or_retry_wait_observes_first() {
     assert_eq!(job.fence.event_revision.as_deref(), Some(NAMED));
     let output = h.prove(&job, Outcome::Permit, &[&grant]);
     assert_eq!(dispatches(&output).len(), 1, "the retry was not dispatched");
+    h.verify();
+}
+
+/// The fixed sentence of a request whose event is past the bounds of its evidence (D.6.2).
+const TOO_LARGE: &str = "Google's copy of this event is too large for Fabric to keep a record of. \
+                         Nothing was changed. Make this change in Google Calendar.";
+
+/// An address of 320 bytes, the longest the schema allows, different for each `tag` and `n`.
+fn long_address(tag: &str, n: usize) -> String {
+    let label = |c: char| c.to_string().repeat(63);
+    let domain = format!(
+        "{}.{}.{}.{}",
+        label('d'),
+        label('e'),
+        label('f'),
+        label('g')
+    );
+    let address = format!("{:a>64}@{domain}", format!("{tag}{n}"));
+    assert_eq!(address.len(), 320);
+    address
+}
+
+/// The before-view of `event_id` at `revision` on `CALENDAR`, as the core stores it (its own
+/// calendar, not created by Fabric), whose canonical form takes exactly `bytes` bytes:
+/// attendees of 320-byte addresses, and the rest in the description.
+fn view_of_size(event_id: &str, revision: &str, bytes: usize) -> Value {
+    let mut view = json!({
+        "event_id": event_id, "revision": revision, "calendar_id": CALENDAR,
+        "fabric_created": false, "occurrence": null, "time": null, "title": null,
+        "location": null, "description": "", "attendees": [], "organizer": null,
+        "own_response": null
+    });
+    let mut len = canonical(&view).len();
+    let mut attendees = Vec::new();
+    loop {
+        let attendee = json!({"email": long_address("v", attendees.len()),
+                              "response": "needs_action"});
+        let more = canonical(&attendee).len() + usize::from(!attendees.is_empty());
+        if len + more > bytes {
+            break;
+        }
+        len += more;
+        attendees.push(attendee);
+    }
+    view["attendees"] = json!(attendees);
+    view["description"] = json!("d".repeat(bytes - len));
+    assert_eq!(canonical(&view).len(), bytes);
+    let _: EventView = record(&view);
+    view
+}
+
+/// A found answer for `order` at `NAMED` with the before-view `view` and the raw text `raw`.
+fn found_with(order: &ObserveOrder, view: &Value, raw: &str) -> ObserveAnswer {
+    ObserveAnswer::Found {
+        event: observed_event(order, NAMED),
+        before: record(view),
+        evidence: raw.as_bytes().to_vec(),
+    }
+}
+
+/// A found answer for `order` whose before-view takes `bytes` bytes.
+fn found_with_view(order: &ObserveOrder, bytes: usize) -> ObserveAnswer {
+    found_with(order, &view_of_size(EVENT, NAMED, bytes), "{}")
+}
+
+/// A found answer for `order` whose whole evidence, `{"before", "raw"}` in canonical form,
+/// takes `bytes` bytes.
+fn found_with_evidence(order: &ObserveOrder, bytes: usize) -> ObserveAnswer {
+    let view = view_of_size(EVENT, NAMED, 400);
+    let base = canonical(&json!({"before": view, "raw": ""})).len();
+    found_with(order, &view, &"r".repeat(bytes - base))
+}
+
+/// The rows of `observation_evidence`.
+fn evidence_rows(h: &Harness) -> i64 {
+    h.raw()
+        .query_row("SELECT count(*) FROM observation_evidence", [], |row| {
+            row.get(0)
+        })
+        .expect("count the evidence rows")
+}
+
+/// D.6.2 and R5-24: an observe answer whose before-view, or whose whole evidence, is one byte
+/// past its bound stores no observation and no evidence. In `validating` the request ends
+/// `terminal_failure` `invalid_arguments` with the fixed sentence; in `proving_fresh_permit` it
+/// ends `undecided` with the cause `observation_too_large` and nothing is dispatched. At either
+/// bound the answer is stored. A paused agent learns nothing: its proof starts as D.6.3's first
+/// paragraph says, and nothing is stored.
+#[test]
+fn an_observe_answer_one_byte_past_either_bound_stores_nothing_and_fails() {
+    let mut h = Harness::new("obs-bounds", isabelle());
+    h.setup();
+    let past: [fn(&ObserveOrder) -> ObserveAnswer; 2] = [
+        |order| found_with_view(order, MAX_BEFORE_VIEW_BYTES + 1),
+        |order| found_with_evidence(order, MAX_EVIDENCE_BYTES + 1),
+    ];
+    let mut nothing_stored = Vec::new();
+    for answer in past {
+        // In `validating`.
+        let (request_id, order) = observing(&mut h);
+        let rows = evidence_rows(&h);
+        let output = h.answer_observe(&order, answer(&order));
+        assert!(proof_jobs(&output).is_empty() && observes_nothing(&output));
+        assert_eq!(
+            failure(&mut h, &request_id),
+            ("invalid_arguments".to_owned(), TOO_LARGE.to_owned())
+        );
+        assert_eq!(evidence_rows(&h), rows, "evidence of a too large event");
+        nothing_stored.push((request_id, 0));
+
+        // In `proving_fresh_permit`.
+        let (request_id, _, order) = fresh_observing(&mut h);
+        let rows = evidence_rows(&h);
+        let output = h.answer_observe(&order, answer(&order));
+        assert!(proof_jobs(&output).is_empty() && dispatches(&output).is_empty());
+        assert!(observes_nothing(&output));
+        assert_eq!(h.state(&request_id), "undecided");
+        assert_eq!(
+            h.stored_cause(&request_id).as_deref(),
+            Some("observation_too_large")
+        );
+        assert_eq!(h.details(&request_id)["undecided_reason"], json!("failed"));
+        assert_eq!(evidence_rows(&h), rows, "evidence of a too large event");
+        nothing_stored.push((request_id, 1));
+
+        // A paused agent: the proof starts with nothing stored.
+        let (request_id, order) = observing(&mut h);
+        let _ = h.pause(AGENT, true);
+        let rows = evidence_rows(&h);
+        let output = h.answer_observe(&order, answer(&order));
+        let job = job_for(&output, &request_id, ProofPurpose::Classification);
+        assert!(job.facts.paused);
+        assert_eq!(job.facts.event, None);
+        assert_eq!(h.state(&request_id), "proving_classification");
+        assert_eq!(evidence_rows(&h), rows, "evidence for a paused agent");
+        let _ = h.pause(AGENT, false);
+        nothing_stored.push((request_id, 0));
+    }
+
+    // At either bound the answer is stored and the request goes on.
+    let at: [fn(&ObserveOrder) -> ObserveAnswer; 2] = [
+        |order| found_with_view(order, MAX_BEFORE_VIEW_BYTES),
+        |order| found_with_evidence(order, MAX_EVIDENCE_BYTES),
+    ];
+    let mut kept = Vec::new();
+    for answer in at {
+        let (request_id, order) = observing(&mut h);
+        let rows = evidence_rows(&h);
+        let output = h.answer_observe(&order, answer(&order));
+        let _ = job_for(&output, &request_id, ProofPurpose::Classification);
+        assert_eq!(evidence_rows(&h), rows + 1);
+        kept.push(request_id);
+    }
+
+    h.kill();
+    for (request_id, rows) in &nothing_stored {
+        let (observations, _) = stored(&mut h, request_id);
+        assert_eq!(observations.len(), *rows, "a too large event was stored");
+    }
+    let content = |h: &mut Harness, request_id: &str| -> Vec<u8> {
+        let (observations, _) = stored(h, request_id);
+        let evidence_id = observations[0].evidence_id.clone().expect("evidence");
+        h.read(|r| r.evidence(&evidence_id))
+            .expect("the evidence row")
+    };
+    let view: Value = serde_json::from_slice(&content(&mut h, &kept[0])).expect("JSON");
+    assert_eq!(canonical(&view["before"]).len(), MAX_BEFORE_VIEW_BYTES);
+    assert_eq!(content(&mut h, &kept[1]).len(), MAX_EVIDENCE_BYTES);
+    h.verify();
+}
+
+/// D.6.2 and R5-25: a second observation of an event at a revision already observed, with the
+/// same content, names the evidence row of the first and puts none. Another content at that
+/// revision, and another revision, each get a row of their own.
+#[test]
+fn two_observations_of_one_event_at_one_revision_leave_one_evidence_row() {
+    let mut h = Harness::new("obs-dedupe", isabelle());
+    h.setup();
+    let rows = evidence_rows(&h);
+    let (first, output) = update(&mut h);
+    let _ = h.observe(&output, NAMED);
+    assert_eq!(evidence_rows(&h), rows + 1);
+    let (second, output) = update(&mut h);
+    let _ = h.observe(&output, NAMED);
+    assert_eq!(
+        evidence_rows(&h),
+        rows + 1,
+        "the same content was put twice"
+    );
+
+    // Another content at the same revision.
+    let (third, order) = observing(&mut h);
+    let mut answer = found(&order, NAMED);
+    if let ObserveAnswer::Found { evidence, .. } = &mut answer {
+        *evidence = b"{\"etag\":\"another text\"}".to_vec();
+    }
+    let _ = h.answer_observe(&order, answer);
+    assert_eq!(evidence_rows(&h), rows + 2);
+
+    // Another revision.
+    let (fourth, order) = observing(&mut h);
+    let _ = h.answer_observe(&order, found(&order, OTHER));
+    assert_eq!(h.state(&fourth), "terminal_failure");
+    assert_eq!(evidence_rows(&h), rows + 3);
+
+    // The first content again: the latest row of the event is at another revision, so an older
+    // row with an equal digest is not reused.
+    let (fifth, order) = observing(&mut h);
+    let _ = h.answer_observe(&order, found(&order, NAMED));
+    assert_eq!(evidence_rows(&h), rows + 4);
+
+    h.kill();
+    let evidence_of = |h: &mut Harness, request_id: &str| {
+        let (observations, _) = stored(h, request_id);
+        assert_eq!(observations.len(), 1);
+        observations[0].evidence_id.clone().expect("evidence")
+    };
+    let first = evidence_of(&mut h, &first);
+    assert_eq!(evidence_of(&mut h, &second), first);
+    let third = evidence_of(&mut h, &third);
+    let fourth = evidence_of(&mut h, &fourth);
+    assert!(third != first && fourth != first && fourth != third);
+    let fifth = evidence_of(&mut h, &fifth);
+    assert!(fifth != first && fifth != third && fifth != fourth);
+    h.verify();
+}
+
+/// D.6.3's absent row and R5-27: an event Fabric created a moment ago that the provider does not
+/// show is observed again as for a transient failure, at 2, 4 and 8 s, with nothing stored;
+/// when the tries end, the absence is stored and the request ends `invalid_arguments` "There is
+/// no such event." Once the create moved to `applied` `FRESH_CREATE_ABSENT_MS` ago, an absent
+/// answer ends the request at once.
+#[test]
+fn an_absent_fresh_create_is_observed_again_until_its_tries_end() {
+    let mut h = Harness::new("obs-fresh-create", isabelle());
+    h.setup();
+    let (create, grant, fresh) = h.approved(1, "call-create", "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let created = order.provider_event_id.clone().expect("a reserved id");
+    let _ = h.attempt(
+        &order,
+        fabric_broker_core::ports::AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: fabric_broker_core::ports::Notification::NotRequested,
+            returned: None,
+        },
+    );
+    assert_eq!(h.state(&create), "applied");
+    let applied_at = h.now;
+
+    let (request_id, mut output) = call(&mut h, UPDATE, params(UPDATE, &created, NAMED));
+    for wait in [2_000_u64, 4_000, 8_000] {
+        let system = system_job(&output);
+        let permitted = h.prove_system(system_done(&system, Outcome::Permit));
+        let order = observe_order(&permitted);
+        let head = h.ledger_head();
+        let answered = h.answer_observe(&order, ObserveAnswer::Absent);
+        assert!(proof_jobs(&answered).is_empty() && observes_nothing(&answered));
+        assert_eq!(operations_after(&h, head), ["provider.observation"]);
+        assert_eq!(h.state(&request_id), "validating");
+        h.advance(wait - 1);
+        assert!(observes_nothing(&h.tick()), "observed again early");
+        h.advance(1);
+        output = h.tick();
+    }
+    let system = system_job(&output);
+    let permitted = h.prove_system(system_done(&system, Outcome::Permit));
+    let order = observe_order(&permitted);
+    let answered = h.answer_observe(&order, ObserveAnswer::Absent);
+    assert!(proof_jobs(&answered).is_empty() && observes_nothing(&answered));
+    assert_eq!(
+        failure(&mut h, &request_id),
+        (
+            "invalid_arguments".to_owned(),
+            "There is no such event.".to_owned()
+        )
+    );
+
+    // The create moved to `applied` long enough ago: no retry.
+    h.advance(applied_at + 300_000 - h.now);
+    let (late, output) = call(&mut h, UPDATE, params(UPDATE, &created, NAMED));
+    let system = system_job(&output);
+    let permitted = h.prove_system(system_done(&system, Outcome::Permit));
+    let order = observe_order(&permitted);
+    let _ = h.answer_observe(&order, ObserveAnswer::Absent);
+    assert_eq!(failure(&mut h, &late).0, "invalid_arguments");
+
+    h.kill();
+    for request_id in [&request_id, &late] {
+        let (observations, _) = stored(&mut h, request_id);
+        assert_eq!(observations.len(), 1, "a retried absence was stored");
+        assert_eq!(observations[0].outcome, ObservationOutcome::Absent);
+    }
+    h.verify();
+}
+
+/// The full details of `request_id`.
+fn full_details(h: &mut Harness, request_id: &str) -> Value {
+    h.ok(
+        "get_request_details",
+        json!({"request_id": request_id, "redaction": "full"}),
+    )
+}
+
+/// B.11.4 and R5-31: a request's details list its system proofs newest first, at most
+/// `MAX_DETAIL_SYSTEM_PROOFS` (20) of them, and `more_system_proofs` is true exactly when older
+/// ones were left out.
+#[test]
+fn details_with_21_system_proofs_show_the_newest_20_and_more_system_proofs() {
+    let mut h = Harness::new("details-system-proofs", isabelle());
+    h.setup();
+    let (request_id, output) = update(&mut h);
+    let _ = h.observe(&output, NAMED);
+    let details = h.details(&request_id);
+    assert_eq!(details["more_system_proofs"], json!(false));
+    let proofs = details["system_proofs"].as_array().expect("a list").clone();
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(
+        proofs[0]["action"],
+        json!({"kind": "refresh", "account_id": ACCOUNT, "calendar_id": CALENDAR,
+               "event_id": null})
+    );
+    assert_eq!(proofs[0]["outcome"], json!("permit"));
+    assert_eq!(proofs[0]["prover_kind"], json!("isabelle"));
+    assert_eq!(proofs[0]["recorded_at"], timestamp(h.now));
+
+    h.kill();
+    let (_, rows) = stored(&mut h, &request_id);
+    let first = rows[0].clone();
+    let more = |from: usize, to: usize| {
+        (from..to)
+            .map(|n| fabric_storage::Mutation::SystemProofRecorded {
+                proof: SystemProofRow {
+                    proof_id: id(&format!("sysproof-more-{n}")),
+                    recorded_at_ms: first.recorded_at_ms + i64::try_from(n).expect("small"),
+                    ..first.clone()
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+    h.write(more(1, 20));
+    let _ = h.start();
+    let details = h.details(&request_id);
+    assert_eq!(
+        details["system_proofs"].as_array().expect("a list").len(),
+        20
+    );
+    assert_eq!(details["more_system_proofs"], json!(false));
+
+    h.kill();
+    h.write(more(20, 21));
+    let _ = h.start();
+    let details = h.details(&request_id);
+    let proofs = details["system_proofs"].as_array().expect("a list");
+    assert_eq!(proofs.len(), 20);
+    assert_eq!(details["more_system_proofs"], json!(true));
+    assert_eq!(proofs[0]["proof_id"], json!("sysproof-more-20"));
+    assert_eq!(proofs[19]["proof_id"], json!("sysproof-more-1"));
+    assert!(
+        proofs
+            .iter()
+            .all(|p| p["proof_id"] != json!(first.proof_id.as_str())),
+        "the oldest system proof was sent"
+    );
+    h.verify();
+}
+
+/// R5-31: `private.before` is the before-view of the request's latest observe that found the
+/// event: null for a request with no such observation, and null when that view passes
+/// `MAX_BEFORE_VIEW_BYTES`; a view at the bound is sent. A redacted answer has no private part.
+#[test]
+fn private_before_is_the_latest_found_view_and_null_with_none_or_past_its_bound() {
+    let mut h = Harness::new("details-before", isabelle());
+    h.setup();
+    // No observation: a create, and an update whose observe has not answered.
+    let (create, _) = h.propose(1, "call-create");
+    assert_eq!(
+        full_details(&mut h, &create)["private"]["before"],
+        Value::Null
+    );
+    let (waiting, _) = update(&mut h);
+    assert_eq!(
+        full_details(&mut h, &waiting)["private"]["before"],
+        Value::Null
+    );
+
+    // The view the core stored, with its own calendar and Fabric mark.
+    let (request_id, output) = update(&mut h);
+    let _ = h.observe(&output, NAMED);
+    let details = full_details(&mut h, &request_id);
+    let before = &details["private"]["before"];
+    assert_eq!(before["event_id"], json!(EVENT));
+    assert_eq!(before["revision"], json!(NAMED));
+    assert_eq!(before["calendar_id"], json!(CALENDAR));
+    assert_eq!(before["fabric_created"], json!(false));
+    assert_eq!(h.details(&request_id)["private"], Value::Null);
+
+    // A later observation with a view at, then past, the bound.
+    for (bytes, shown) in [
+        (MAX_BEFORE_VIEW_BYTES, true),
+        (MAX_BEFORE_VIEW_BYTES + 1, false),
+    ] {
+        h.kill();
+        let (observations, _) = stored(&mut h, &request_id);
+        let latest = observations.last().expect("an observation").clone();
+        let view = view_of_size(EVENT, NAMED, bytes);
+        let content = canonical(&json!({"before": view, "raw": "{}"}));
+        let evidence_id = id(&format!("evidence-test-{bytes}"));
+        h.write_with_evidence(
+            vec![fabric_storage::Mutation::ObservationRecorded {
+                observation: ObservationRow {
+                    observation_id: id(&format!("observation-test-{bytes}")),
+                    evidence_id: Some(evidence_id.clone()),
+                    ..latest
+                },
+            }],
+            vec![(evidence_id, content)],
+        );
+        let _ = h.start();
+        let before = full_details(&mut h, &request_id)["private"]["before"].clone();
+        if shown {
+            assert_eq!(before, view);
+        } else {
+            assert_eq!(before, Value::Null, "a view past its bound was sent");
+        }
+    }
+    h.verify();
+}
+
+/// D.6.2's frame test, ruled by the lead (R5-34): the largest `get_request_details` answer fits
+/// `MAX_FRAME_BYTES`. A real invitation of 200 addresses of 320 bytes with the longest task,
+/// observed, approved and applied, with in its answer: a before-view at `MAX_BEFORE_VIEW_BYTES`
+/// and an after-view of the rest of `MAX_DETAIL_VIEWS_BYTES`, 200 proof ids, 20 attempts, 50
+/// warnings with the longest explanation, a notification, a provider event, 20 system proofs
+/// and 20 releases at their largest, each release with 50 grant ids, and both `more_*`
+/// booleans. The request's status is a denial and the card's insufficiency has an explanation,
+/// each with the longest rule and explanation. What the broker does not fill (the after-view,
+/// the warnings, the releases, the provider event, the reason) are stand-ins of the largest
+/// size the schema and the broker's ids allow. Ids the broker or the prover make have the length they make; values a provider
+/// makes have the schema's longest.
+#[test]
+fn the_largest_request_details_answer_fits_one_frame() {
+    let mut h = Harness::new("details-frame", isabelle());
+    h.setup();
+    let mut arguments = params(INVITATION, EVENT, NAMED);
+    arguments["attendees"] = json!((0..200).map(|n| long_address("i", n)).collect::<Vec<_>>());
+    arguments["task"] = json!("\u{1F600}".repeat(1000));
+    let (request_id, output) = call(&mut h, INVITATION, arguments);
+    let output = h.observe(&output, NAMED);
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let (response, output) = h.decide(&request_id, "approve", json!({"kind": "one_request"}));
+    let grant = result(&response)["approval"]["grant_id"]
+        .as_str()
+        .expect("a grant")
+        .to_owned();
+    let output = h.observe(&output, NAMED);
+    let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+    let order = h.dispatch(&fresh, &[&grant]);
+    let _ = h.attempt(
+        &order,
+        fabric_broker_core::ports::AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: fabric_broker_core::ports::Notification::Sent,
+            returned: None,
+        },
+    );
+    let (mut response, _) = h.owner(
+        "get_request_details",
+        json!({"request_id": request_id, "redaction": "full"}),
+    );
+    let at = timestamp(h.now);
+    let hex = |tag: &str, n: usize| format!("{tag}{n:032x}");
+    let proof_id = |n: usize| format!("{n:064x}");
+    let provider_ref = |c: char| c.to_string().repeat(1024);
+    let details = &mut response["result"];
+    details["private"]["before"] = view_of_size(EVENT, NAMED, MAX_BEFORE_VIEW_BYTES);
+    details["private"]["after"] =
+        view_of_size(EVENT, OTHER, MAX_DETAIL_VIEWS_BYTES - MAX_BEFORE_VIEW_BYTES);
+    details["private"]["warnings"] = json!(
+        (0..50)
+            .map(
+                |_| json!({"kind": "protected_time", "status": "incomplete_data",
+                            "explanation": "\u{1F600}".repeat(1000), "observed_at": at})
+            )
+            .collect::<Vec<_>>()
+    );
+    details["proof_ids"] = json!((0..200).map(proof_id).collect::<Vec<_>>());
+    details["attempts"] = json!(
+        (1..=20)
+            .map(
+                |n| json!({"number": n, "proof_id": proof_id(n), "started_at": at,
+                            "finished_at": at, "outcome": "transient_failure"})
+            )
+            .collect::<Vec<_>>()
+    );
+    details["provider_event"] =
+        json!({"event_id": provider_ref('e'), "revision": provider_ref('r')});
+    details["request"]["status"] = json!({
+        "state": "blocked",
+        "denial": {"rule": "r".repeat(64), "explanation": "\u{1F600}".repeat(1000),
+                   "proof_id": proof_id(3_000)},
+    });
+    details["card"]["insufficiency"]["explanation"] = json!("\u{1F600}".repeat(1000));
+    details["owner_resolution_reason"] = json!("applied_differs");
+    details["notification"] = json!("not_requested");
+    details["system_proofs"] = json!(
+        (0..20)
+            .map(|n| json!({"proof_id": proof_id(1_000 + n),
+                            "action": {"kind": "reconcile",
+                                       "account_id": hex("account-", n),
+                                       "calendar_id": hex("cal-", n),
+                                       "event_id": provider_ref('e')},
+                            "outcome": "undecided", "prover_kind": "synthetic",
+                            "recorded_at": at}))
+            .collect::<Vec<_>>()
+    );
+    details["more_system_proofs"] = json!(true);
+    details["releases"] = json!(
+        (0..20)
+            .map(|n| json!({"release_id": hex("release-", n),
+                            "request_id": hex("request-", n),
+                            "kind": "availability",
+                            "proof_id": proof_id(2_000 + n),
+                            "grant_ids": (0..50).map(|g| hex("grant-", n * 50 + g))
+                                .collect::<Vec<_>>(),
+                            "released_at": at}))
+            .collect::<Vec<_>>()
+    );
+    details["more_releases"] = json!(true);
+
+    // Every member is within the contract's bounds; the frame's own bound is measured below.
+    let _: RequestDetails = serde_json::from_value(response["result"].clone())
+        .unwrap_or_else(|refusal| panic!("not a contract answer: {refusal}"));
+    let bytes = canonical(&response).len();
+    let part = |name: &str| canonical(&response["result"][name]).len();
+    let private = |name: &str| canonical(&response["result"]["private"][name]).len();
+    let parts = format!(
+        "frame {bytes} of {MAX_FRAME_BYTES}: before {}, after {}, action {}, warnings {}, \
+         request {} (status {}), card {} (insufficiency {}), approval {}, authorization {}, \
+         proof_ids {}, attempts {}, system_proofs {}, releases {}, provider_event {}",
+        private("before"),
+        private("after"),
+        private("action"),
+        private("warnings"),
+        part("request"),
+        canonical(&response["result"]["request"]["status"]).len(),
+        part("card"),
+        canonical(&response["result"]["card"]["insufficiency"]).len(),
+        part("approval"),
+        part("authorization"),
+        part("proof_ids"),
+        part("attempts"),
+        part("system_proofs"),
+        part("releases"),
+        part("provider_event"),
+    );
+    eprintln!("{parts}");
+    assert!(bytes <= MAX_FRAME_BYTES, "{parts}");
+    let frame = decode(Entry::OwnerResponse, canonical(&response).as_bytes())
+        .unwrap_or_else(|refusal| panic!("not a contract frame: {refusal}"));
+    assert_eq!(frame.to_line().len() - 1, bytes);
     h.verify();
 }

@@ -10,10 +10,11 @@ use fabric_desktop_contracts::scalar::{
 };
 use fabric_desktop_contracts::{RequestState, canonical};
 use fabric_storage::{
-    Actor, Mutation, ObservationOutcome, ObservationPurpose, ObservationRow, ObservedEvent, ReadTx,
-    RequestRecord, StoreFault, UndecidedCause, WriteTx,
+    Actor, MAX_EVIDENCE_BYTES, Mutation, ObservationOutcome, ObservationPurpose, ObservationRow,
+    ObservedEvent, ReadTx, RequestRecord, StoreFault, UndecidedCause, WriteTx,
 };
 
+use crate::broker::{FRESH_CREATE_ABSENT_MS, MAX_BEFORE_VIEW_BYTES};
 use crate::ports::{ObserveAnswer, ObserveDone, ReadFailure};
 use crate::service::core::{Core, ObserveTries, OrderInFlight, OrderKind};
 use crate::service::pipeline::{advance, retry_due, undecide};
@@ -31,6 +32,9 @@ const RETRIES_SPENT: &str =
 const READ_REFUSED: &str = "The calendar refused to show the event. Nothing was changed.";
 /// The explanation of a request whose event is gone.
 const NO_SUCH_EVENT: &str = "There is no such event.";
+/// The explanation of a request whose event is past the bounds of an observation's evidence.
+const TOO_LARGE: &str = "Google's copy of this event is too large for Fabric to keep a record \
+     of. Nothing was changed. Make this change in Google Calendar.";
 
 /// The event a request's action names (D.6.1): an update, an invitation, a response or a
 /// delete.
@@ -154,6 +158,51 @@ pub(crate) fn fabric_created(
     }))
 }
 
+/// True when the event is one DD12 calls Fabric-created whose create request is in `applied` or
+/// `reconciled` and moved there less than `FRESH_CREATE_ABSENT_MS` before `now_ms`: the
+/// provider may still answer that it is absent (D.6.3, R5-27).
+fn fresh_create(
+    r: &ReadTx<'_>,
+    calendar: &CalendarRef,
+    event_id: &str,
+    now_ms: i64,
+) -> Result<bool, StoreFault> {
+    let Some(request_id) = r.created_event(calendar, event_id)? else {
+        return Ok(false);
+    };
+    Ok(r.request(&request_id)?.is_some_and(|q| {
+        matches!(
+            q.row.request.status.state(),
+            RequestState::Applied | RequestState::Reconciled
+        ) && q
+            .row
+            .request
+            .updated_at
+            .unix_millis()
+            .is_some_and(|moved| now_ms.saturating_sub(moved) < FRESH_CREATE_ABSENT_MS)
+    }))
+}
+
+/// The evidence id an observation of `named` found at `revision` names when its content has
+/// `digest`: that of the latest found observation of the same event at the same revision whose
+/// evidence has the same digest; `None` when there is none, and a new row is put (D.6.2,
+/// R5-25).
+fn evidence_to_reuse(
+    r: &ReadTx<'_>,
+    named: &NamedEvent,
+    revision: &str,
+    digest: &Digest,
+) -> Result<Option<Id>, StoreFault> {
+    let latest = r.latest_found_observation_of_event(&named.calendar, named.event_id.as_str())?;
+    let Some(evidence_id) = latest
+        .filter(|row| row.revision.as_deref() == Some(revision))
+        .and_then(|row| row.evidence_id)
+    else {
+        return Ok(None);
+    };
+    Ok((r.evidence_digest(&evidence_id)?.as_ref() == Some(digest)).then_some(evidence_id))
+}
+
 /// What an observe answer led to, for the tries kept in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settled {
@@ -187,6 +236,24 @@ fn failed(
         Column::Validating => invalid(tx, cx, request_id, code, explanation),
         Column::FreshPermit => {
             undecide(tx, cx, request_id, UndecidedCause::ObservationFailed)?;
+            Ok(Settled::Over)
+        }
+    }
+}
+
+/// The event is past the bounds of an observation's evidence (D.6.2): in `validating`,
+/// `terminal_failure` `invalid_arguments` with the fixed sentence; in `proving_fresh_permit`,
+/// `undecided` with the cause `observation_too_large`. Nothing is stored.
+fn too_large(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    column: Column,
+    request_id: &Id,
+) -> Result<Settled, StoreFault> {
+    match column {
+        Column::Validating => invalid(tx, cx, request_id, FailureCode::InvalidArguments, TOO_LARGE),
+        Column::FreshPermit => {
+            undecide(tx, cx, request_id, UndecidedCause::ObservationTooLarge)?;
             Ok(Settled::Over)
         }
     }
@@ -282,8 +349,8 @@ struct Need<'a> {
 }
 
 /// Handles one observe answer of a request in `validating` or `proving_fresh_permit` inside its
-/// commit (D.6.2, D.6.3). `retry` is the due time of another try for a transient failure (`None`
-/// inside when the tries are spent).
+/// commit (D.6.2, D.6.3). `retry` is the due time of another try for a transient failure or for
+/// the absent answer of a fresh create (`None` inside when the tries are spent).
 fn settle(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -338,14 +405,27 @@ fn settle(
                     READ_REFUSED,
                 );
             };
-            let content = canonical(&serde_json::json!({"before": before, "raw": raw}));
+            let view = serde_json::to_value(&before).map_err(|_| invariant("a view serializes"))?;
+            let view_bytes = canonical(&view).len();
+            let content = canonical(&serde_json::json!({"before": view, "raw": raw}));
+            // Both bounds are measured before anything is stored (D.6.2, R5-24).
+            if view_bytes > MAX_BEFORE_VIEW_BYTES || content.len() > MAX_EVIDENCE_BYTES {
+                return too_large(tx, cx, column, request_id);
+            }
             let digest = Digest::new(format!(
                 "sha256:{}",
                 fabric_desktop_contracts::digest::sha256_hex(&content)
             ))
             .map_err(|_| invariant("a SHA-256 is a digest"))?;
-            let evidence_id = crate::ids::new_id("evidence");
-            tx.put_evidence(&evidence_id, &digest, content.as_bytes())?;
+            let reused = evidence_to_reuse(&tx.read(), named, &observed.revision, &digest)?;
+            let evidence_id = match reused {
+                Some(evidence_id) => evidence_id,
+                None => {
+                    let evidence_id = crate::ids::new_id("evidence");
+                    tx.put_evidence(&evidence_id, &digest, content.as_bytes())?;
+                    evidence_id
+                }
+            };
             let named_revision = at_named_revision(named, &observed);
             record_observation(
                 tx,
@@ -371,6 +451,26 @@ fn settle(
             }
         }
         ObserveAnswer::Absent => {
+            // A create Fabric applied a moment ago may still be missing: it is tried again as for a
+            // transient failure; when the tries are spent the absence is recorded (R5-27).
+            let again = match retry.flatten() {
+                Some(due) if column == Column::Validating => fresh_create(
+                    &tx.read(),
+                    &named.calendar,
+                    named.event_id.as_str(),
+                    cx.now_ms,
+                )?
+                .then_some(due),
+                _ => None,
+            };
+            if let Some(due) = again {
+                tx.apply(Mutation::RequestScheduled {
+                    request_id: request_id.clone(),
+                    due_at_ms: Some(due),
+                    reproofs: record.reproofs,
+                })?;
+                return Ok(Settled::Retry);
+            }
             record_observation(tx, cx, request_id, named, proof_id, None, None)?;
             changed(
                 tx,
@@ -453,16 +553,22 @@ impl Core {
                 failed: 0,
                 first_ms: now,
             });
-        let retry = match &answer {
-            ObserveAnswer::Failed(ReadFailure::Transient { retry_after_ms }) => Some(retry_due(
+        let retry_after = match &answer {
+            ObserveAnswer::Failed(ReadFailure::Transient { retry_after_ms }) => {
+                Some(*retry_after_ms)
+            }
+            ObserveAnswer::Absent => Some(None),
+            _ => None,
+        };
+        let retry = retry_after.map(|retry_after_ms| {
+            retry_due(
                 &self.settings.retry,
                 tries.failed + 1,
                 tries.first_ms,
-                *retry_after_ms,
+                retry_after_ms,
                 now,
-            )),
-            _ => None,
-        };
+            )
+        });
         let attached = self.attached();
         let meta = self.meta(
             "provider.observation",
