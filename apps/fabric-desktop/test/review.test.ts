@@ -4,12 +4,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type {
-  EventView, OwnerError, OwnerResolutionReason, ReleaseRecord, Request, RequestDetails, RequestState, Snapshot, ToolName,
+  EventView, OwnerError, OwnerResolutionReason, ReleaseRecord, Request, RequestDetails, RequestState, Snapshot, SystemProofReport, ToolName,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { ReviewModel, requestTitle } from "../ui/src/review.ts";
 import {
-  MORE_RELEASES, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, OWNER_RESOLUTION_REASON, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RETURNED_MISSING,
-  STATE_TEXT, UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts,
+  MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_RESOLUTION_REASON, RESOLVE_NOTE,
+  RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RETURNED_MISSING, STATE_TEXT, SYSTEM_ACTION_TEXT, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, SYSTEM_PROOFS_HEADING,
+  UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts, systemProofLine,
 } from "../ui/src/text.ts";
 import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup, snapshot } from "./support.ts";
 
@@ -102,8 +103,10 @@ test("an applied request's details: the decision, the proofs in the broker's ord
   const d = review.details(e);
   assert.ok(d !== null);
   const terms = (facts: readonly { term: string }[]) => facts.map((f) => f.term);
-  assert.deepEqual(terms(d.general), ["Received", "Last change", "Account", "Request digest"]);
-  assert.deepEqual(d.general[2]?.values, ["owner@example.com"]);
+  assert.deepEqual(terms(d.general), ["Received", "Last change", "Emails about this change", "Account", "Request digest"]);
+  assert.deepEqual(d.general[2]?.values, ["The calendar accepted the change and was asked to send the emails with it."]);
+  assert.deepEqual(d.general[3]?.values, ["owner@example.com"]);
+  assert.equal(d.systemProofs, null, "no system proof, none left out: no such part");
   assert.deepEqual(d.asked, [], "the approval card on the page shows what was asked");
   assert.deepEqual(d.decision.find((f) => f.term === "Decision")?.values, ["You allowed it"]);
   assert.deepEqual(d.decision.find((f) => f.term === "How long it lasts")?.values, ["Only this request"]);
@@ -255,6 +258,20 @@ test("the details of an undecided request say why it was not decided; another st
   assert.deepEqual(why(UNDECIDED("reason-unknown")), ["The broker did not record why."]);
   assert.equal(why(APPLIED), undefined);
   assert.equal(why(FAILED), undefined);
+});
+
+test("provider_unreachable: the row's reason line and the details' fact say the calendar could not be reached (P2-7)", () => {
+  const { host, model, review, notice } = live();
+  const d = UNDECIDED("provider-unreachable");
+  notice({ kind: "request", request: d.request });
+  assert.deepEqual(reads(host, "request-30"), [{ request_id: "request-30", redaction: "redacted" }]);
+  host.reply("get_request_details", d);
+  const e = entry(model, "request-30");
+  const sentence = "Fabric could not read the event from the calendar to check the request.";
+  assert.equal(UNDECIDED_REASON.provider_unreachable, sentence);
+  assert.equal(review.lines(e).reason, `Reason: ${sentence}`);
+  assert.deepEqual(review.details({ ...e, details: d })?.general.find((f) => f.term === "Why it was not decided")?.values, [sentence]);
+  assertRequestsValid(host);
 });
 
 test("an unknown outcome says what the owner can do today", () => {
@@ -663,6 +680,95 @@ test("older releases left out add one line under the list", () => {
   assert.deepEqual(releases?.lines, ["How the change went: released at Friday, November 20, 2026 at 10:05 AM Central Standard Time, asked for by request request-25"]);
   assert.equal(releases?.more, MORE_RELEASES);
   assert.equal(MORE_RELEASES, "Older releases are not shown.");
+});
+
+// ---- Emails about the change (P2-10) and Fabric's own reads (P2-5) in request details ----
+
+const NOTIFIED: RequestDetails = result("accept-owner-response-get-request-details-applied-notification-unknown.json");
+
+// The rich snapshot's request-25 with these details read in full.
+function readDetails(d: RequestDetails) {
+  const s = live();
+  s.notice({ kind: "request", request: d.request });
+  s.review.toggleDetails(d.request.request_id);
+  s.host.reply("get_request_details", d);
+  assertRequestsValid(s.host);
+  return { ...s, parts: s.review.details(entry(s.model, d.request.request_id)) };
+}
+
+test("the fixture with three system proofs: emails not known, one line per read in the broker's order, nothing left out", () => {
+  const { parts } = readDetails(NOTIFIED);
+  assert.ok(parts !== null);
+  assert.deepEqual(parts.general.map((f) => f.term), ["Received", "Last change", "Emails about this change", "Account", "Request digest"]);
+  assert.deepEqual(parts.general[2]?.values, ["Fabric does not know whether the calendar sent the emails about this change."]);
+  assert.deepEqual(parts.systemProofs, {
+    lines: [
+      "Fabric's own read of the account's list of calendars: the rules allowed it. "
+        + "Checked by the rule checker on Friday, November 20, 2026 at 10:04 AM Central Standard Time; proof proof-25-system-1.",
+      "Fabric's own read of the event, to check the request against it, in Owner (owner@example.com): the rules allowed it. "
+        + "Checked by the rule checker on Friday, November 20, 2026 at 10:04 AM Central Standard Time; proof proof-25-system-2.",
+      "Fabric's own read of the event, to learn whether the change was made, in Owner (owner@example.com): the rules allowed it. "
+        + "Checked by the rule checker on Friday, November 20, 2026 at 10:05 AM Central Standard Time; proof proof-25-system-3.",
+    ],
+    more: null,
+  });
+  assert.equal(SYSTEM_PROOFS_HEADING, "Fabric's own reads for this request");
+});
+
+test("older system proofs left out add one line under the list", () => {
+  const { parts } = readDetails(result("accept-owner-response-get-request-details-older-entries-left-out.json"));
+  assert.equal(parts?.systemProofs?.lines.length, 3);
+  assert.equal(parts?.systemProofs?.more, MORE_SYSTEM_PROOFS);
+  assert.equal(MORE_SYSTEM_PROOFS, "Older reads are not shown.");
+  // With every entry left out, the part still says so.
+  const { parts: none } = readDetails({ ...NOTIFIED, system_proofs: [], more_system_proofs: true });
+  assert.deepEqual(none?.systemProofs, { lines: [], more: MORE_SYSTEM_PROOFS });
+});
+
+test("each notification value is a fact of its own words; a null one adds no fact", () => {
+  const words = {
+    sent: "The calendar accepted the change and was asked to send the emails with it.",
+    not_requested: "No email was asked for with this change.",
+    unknown: "Fabric does not know whether the calendar sent the emails about this change.",
+  } as const;
+  for (const n of ["sent", "not_requested", "unknown"] as const) {
+    const general = readDetails({ ...NOTIFIED, notification: n }).parts?.general ?? [];
+    assert.deepEqual(general.find((f) => f.term === NOTIFICATION_TERM)?.values, [words[n]], n);
+    assert.equal(general.findIndex((f) => f.term === NOTIFICATION_TERM) + 1, general.findIndex((f) => f.term === "Account"), `${n}: right before Account`);
+  }
+  const general = readDetails({ ...NOTIFIED, notification: null }).parts?.general ?? [];
+  assert.deepEqual(general.map((f) => f.term), ["Received", "Last change", "Account", "Request digest"]);
+  assert.equal(NOTIFICATION_TERM, "Emails about this change");
+});
+
+test("a system proof's line: each outcome and each prover kind in its words; a calendar not known is named by its id", () => {
+  const s = setup();
+  connect(s.host, 1, RICH);
+  const base = NOTIFIED.system_proofs[0];
+  assert.ok(base !== undefined);
+  const line = (patch: Partial<SystemProofReport>) => systemProofLine({ ...base, ...patch }, s.model.names);
+  const at = "Friday, November 20, 2026 at 10:04 AM Central Standard Time";
+  const read = "Fabric's own read of the account's list of calendars";
+  assert.equal(line({ outcome: "permit" }), `${read}: the rules allowed it. Checked by the rule checker on ${at}; proof proof-25-system-1.`);
+  assert.equal(line({ outcome: "need_approval" }),
+    `${read}: the rules did not allow it without an approval, so Fabric did not do it. Checked by the rule checker on ${at}; proof proof-25-system-1.`);
+  assert.equal(line({ outcome: "block" }), `${read}: the rules did not allow it, so Fabric did not do it. Checked by the rule checker on ${at}; proof proof-25-system-1.`);
+  assert.equal(line({ outcome: "undecided" }),
+    `${read}: the rule checker did not decide, so Fabric did not do it. Checked by the rule checker on ${at}; proof proof-25-system-1.`);
+  assert.equal(line({ prover_kind: "synthetic" }),
+    `${read}: the rules allowed it. Checked by a test build's stand-in for the rule checker on ${at}; proof proof-25-system-1.`);
+  assert.equal(line({ action: { kind: "refresh", account_id: "acct-9", calendar_id: "cal-gone", event_id: null } }),
+    `Fabric's own read of the event, to check the request against it, in cal-gone: the rules allowed it. Checked by the rule checker on ${at}; proof proof-25-system-1.`);
+});
+
+test("a details record with no system proof shows no such part, and no word of these parts names Google", () => {
+  assert.equal(readDetails({ ...NOTIFIED, system_proofs: [], more_system_proofs: false }).parts?.systemProofs, null);
+  const words = [
+    NOTIFICATION_TERM, SYSTEM_PROOFS_HEADING, MORE_SYSTEM_PROOFS, ...Object.values(SYSTEM_PROOF_OUTCOME), ...Object.values(SYSTEM_PROOF_PROVER),
+    ...Object.values(NOTIFICATION_TEXT), ...Object.values(SYSTEM_ACTION_TEXT),
+    ...(readDetails(NOTIFIED).parts?.systemProofs?.lines ?? []),
+  ];
+  for (const w of words) assert.doesNotMatch(w, /google/i, w);
 });
 
 // ---- The event before the change: "Now" only while the request waits for a decision ----

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { REQUEST_STATES } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { DurationKind, Grant, OwnerError, Request, RequestDetails, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { DurationKind, Grant, OwnerError, ProviderAccount, Request, RequestDetails, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import { ENDED_GRANT_LIMIT, ENDED_REQUEST_LIMIT } from "../ui/src/model.ts";
 import {
@@ -364,7 +364,7 @@ test("each kind of notice updates its state", () => {
   assert.deepEqual(model.health, { prover: "unavailable", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null });
   assert.deepEqual(announced, [PROVER_STOPPED]);
   assert.match(model.activity.at(-2)?.text ?? "", /Blocked by a rule \(rule [a-z_]+\)$/);
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running. Store: Open. Programs of agents can connect");
 });
 
 test("a grant that ended stays; a live grant the next snapshot does not list is dropped", () => {
@@ -525,24 +525,102 @@ test("the cause of a rule checker that is not running is announced and in the ac
   assert.deepEqual(announced, [
     "The rule checker is not running. It could not start, or it stopped. The broker starts it again by itself, so you only need to wait.",
   ]);
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the broker starts it again. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the broker starts it again. Store: Open. Programs of agents can connect");
   host.notice(2, change("accept-owner-notice-health-prover-failed-will-retry.json"));
   assert.equal(announced.length, 1, "the same health again is not announced again");
   host.notice(3, change("accept-owner-notice-health-prover-failed.json"));
   assert.deepEqual(announced.at(-1),
     "The rule checker is not running. It could not start, or it stopped, and the broker will not try again in this run. Quit Fabric Calendar and open it again.",
     "a change of cause while still not running is announced");
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the broker will not start it again in this run. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the broker will not start it again in this run. Store: Open. Programs of agents can connect");
   host.notice(4, change("accept-owner-notice-health-prover-unavailable.json"));
   assert.deepEqual(announced.at(-1), PROVER_STOPPED, "the cause became unknown");
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running. Store: Open. Programs of agents can connect");
   host.notice(5, change("accept-owner-notice-health-prover-not-configured.json"));
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, this run has none. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, this run has none. Store: Open. Programs of agents can connect");
   host.notice(6, change("accept-owner-notice-health-prover-wrong-rules.json"));
-  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the rules on this computer are not this broker's. Store: Open");
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Not running, the rules on this computer are not this broker's. Store: Open. Programs of agents can connect");
   assert.deepEqual(announced.at(-1),
     "The rule checker is not running. The rules on this computer are not the ones this broker was built with. Install Fabric Calendar again.");
   assert.equal(announced.length, 5);
+});
+
+test("the provider accounts: a snapshot's are kept, the change provider_account is followed, one a later snapshot does not list is dropped", () => {
+  const { host, model } = live({ ...RICH, cursor: 0 });
+  assert.deepEqual([...model.providerAccounts.keys()], ["acct-1", "acct-2"]);
+  assert.equal(model.providerAccounts.get("acct-1")?.last_list_problem, "too_many_calendars");
+  host.notice(1, change("accept-owner-notice-provider-account-revoked.json"));
+  host.notice(2, change("accept-owner-notice-provider-account-missing-scope.json"));
+  assert.equal(model.providerAccounts.get("acct-2")?.revocation, "revoked");
+  assert.equal(model.providerAccounts.get("acct-3")?.missing_scope, "https://www.googleapis.com/auth/calendar.events");
+  assert.equal(model.accounts.has("acct-3"), false, "the account's own record is not made from it");
+  host.notice(3, { kind: "snapshot_required" });
+  host.reply("get_snapshot", { ...RICH, cursor: 3, provider_accounts: RICH.provider_accounts.filter((p) => p.account_id === "acct-1") });
+  host.reply("subscribe", { cursor: 3 });
+  assert.deepEqual([...model.providerAccounts.keys()], ["acct-1"]);
+  assert.equal(model.providerAccounts.get("acct-1")?.revocation, "pending");
+});
+
+test("the activity lines of provider_account: the sentences that apply, or that none applies, with no final period", () => {
+  const { host, model } = live({ ...RICH, cursor: 0 });
+  host.notice(1, change("accept-owner-notice-provider-account-list-unreachable.json"));
+  assert.equal(model.activity.at(-1)?.text,
+    "Account owner@example.com, its connection: Google could not be reached, or did not answer in time, when Fabric asked for this account's calendars");
+  host.notice(2, change("accept-owner-notice-provider-account-missing-scope.json"));
+  assert.equal(model.activity.at(-1)?.text,
+    "Account acct-3, its connection: The sign-in ended without a permission Fabric needs: the events of your calendars, to read and to change them. Fabric kept nothing from this sign-in. Sign in again and leave every permission ticked");
+  host.notice(3, { kind: "provider_account", provider_account: { ...RICH.provider_accounts[1], last_connect_problem: null } as ProviderAccount });
+  assert.equal(model.activity.at(-1)?.text, "Account owner.work@example.org, its connection: No problem is recorded");
+  host.notice(4, { kind: "provider_account", provider_account: { ...RICH.provider_accounts[1], last_list_problem: "rejected" } as ProviderAccount });
+  assert.equal(model.activity.at(-1)?.text,
+    "Account owner.work@example.org, its connection: Google could not be reached to finish the sign-in. Check the connection to the internet. Google refused to give Fabric the list of this account's calendars");
+});
+
+test("the activity line of provider_account says the revocation only while the account is disconnected, as the screen does", () => {
+  const { host, model } = live({ ...RICH, cursor: 0 });
+  // acct-1 is connected and its record carries pending; acct-2 needs a sign-in.
+  host.notice(1, { kind: "provider_account", provider_account: RICH.provider_accounts[0] as ProviderAccount });
+  assert.equal(model.activity.at(-1)?.text, "Account owner@example.com, its connection: This account has more calendars than Fabric can list");
+  host.notice(2, change("accept-owner-notice-provider-account-revoked.json"));
+  assert.equal(model.activity.at(-1)?.text, "Account owner.work@example.org, its connection: No problem is recorded");
+  // Disconnected: the revocation is said.
+  host.notice(3, { kind: "account", account: fixture("accept-owner-response-disconnect-google.json").result.account });
+  host.notice(4, change("accept-owner-notice-provider-account-revoked.json"));
+  assert.equal(model.activity.at(-1)?.text,
+    "Account owner.work@example.org, its connection: Google confirmed that Fabric Calendar's access to this account has ended");
+  host.notice(5, { kind: "provider_account", provider_account: { ...RICH.provider_accounts[1], last_list_problem: "rejected", revocation: "not_confirmed" } as ProviderAccount });
+  assert.equal(model.activity.at(-1)?.text,
+    "Account owner.work@example.org, its connection: Google could not be reached to finish the sign-in. Check the connection to the internet. Google refused to give Fabric the list of this account's calendars. Google did not confirm that Fabric Calendar's access to this account has ended. Fabric keeps no access itself; you can remove Fabric Calendar's access in your Google account");
+});
+
+test("the agent channel: its state and its named cause in the activity line; announced when it stops with a cause and when it listens again after that", () => {
+  const { host, model, announced } = live({ ...RICH, cursor: 0 });
+  host.notice(1, change("accept-owner-notice-health-agent-channel-path-too-long.json"));
+  assert.equal(model.activity.at(-1)?.text,
+    "Rule checker: Running. Store: Open. Programs of agents cannot connect in this run. The path of the file agents connect through is too long");
+  assert.deepEqual(announced, ["Programs of agents cannot connect. The path of the file agents connect through is too long."]);
+  host.notice(2, change("accept-owner-notice-health-agent-channel-path-too-long.json"));
+  assert.equal(announced.length, 1, "the same health again is not announced again");
+  host.notice(3, change("accept-owner-notice-health-agent-channel-not-listening.json"));
+  assert.equal(model.activity.at(-1)?.text, "Rule checker: Running. Store: Open. Programs of agents cannot connect in this run");
+  assert.equal(announced.length, 1, "without a cause nothing is said");
+  host.notice(4, { kind: "health", health: { prover: "starting", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
+  assert.deepEqual(announced.at(-1), "The rule checker is starting. Programs of agents can connect again.", "one announcement for both");
+  host.notice(5, { kind: "health", health: { prover: "starting", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: null } });
+  host.notice(6, { kind: "health", health: { prover: "starting", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
+  assert.equal(announced.length, 2, "listening again after a stop without a cause is not said");
+});
+
+test("the agent channel: a new run's first snapshot says nothing, and nothing said before it is followed up", () => {
+  const { host, model, announced } = live({ ...RICH, cursor: 0 });
+  host.notice(1, change("accept-owner-notice-health-agent-channel-path-too-long.json"));
+  host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  model.restart();
+  announced.length = 0;
+  connect(host, 2, { ...RICH, cursor: 0, health: change("accept-owner-notice-health-agent-channel-path-too-long.json").health });
+  assert.deepEqual(announced, ["The broker is running."]);
+  host.notice(1, { kind: "health", health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
+  assert.deepEqual(announced, ["The broker is running."]);
 });
 
 // ---- Details and the session duration (CD-W08 Review) ----

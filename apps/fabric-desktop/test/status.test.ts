@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
-  ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, proverCauseText, proverText, storeText,
+  ATTENTION_LINK, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
-import { ACCOUNTS_LINK_LINE, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
+import { connectionLines } from "../ui/src/accounts.ts";
+import { ACCOUNTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
 import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
 
 const keys = (s: ReturnType<typeof setup>): string[] => attention(s.model).map((i) => i.key);
@@ -106,19 +107,54 @@ test("the rule checker not running: the strip and the Status screen name the cau
   assert.equal(proverCauseText(s.model), null, "a new run before its snapshot: no cause of the earlier run");
 });
 
-test("one item per account that needs the owner", () => {
+test("one item per account that needs the owner, each with a link to it under Accounts and calendars", () => {
   const s = setup();
   const locked: Snapshot = fixture("accept-owner-response-get-snapshot-store-locked-prover-unavailable.json").result;
   connect(s.host, 1, { ...locked, health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
-  // awaiting_consent and disconnected need nothing; the other four do.
-  assert.deepEqual(keys(s), ["account-acct-4", "account-acct-5", "account-acct-6", "account-acct-7"]);
-  const [denied, partial] = attention(s.model);
-  assert.equal(denied?.title, "An account: Not connected: access was refused while connecting it.");
+  // disconnected needs nothing; awaiting_consent is a notice, the other four are problems.
+  const items = attention(s.model);
+  assert.deepEqual(items.map((i) => [i.key, i.kind, i.action, i.target]), [
+    ["account-acct-3", "notice", "accounts", "acct-3"],
+    ["account-acct-4", "problem", "accounts", "acct-4"],
+    ["account-acct-5", "problem", "accounts", "acct-5"],
+    ["account-acct-6", "problem", "accounts", "acct-6"],
+    ["account-acct-7", "problem", "accounts", "acct-7"],
+  ]);
+  const [waiting, denied, partial] = items;
+  assert.equal(waiting?.title, "An account: Waiting for you to finish the sign-in in your browser.");
+  assert.equal(waiting?.detail, "Account acct-3");
+  assert.equal(denied?.title, "An account: Not connected: access was refused at the sign-in.");
   assert.equal(denied?.detail, "Account acct-4");
-  assert.equal(partial?.title, "third@example.net: Connected, but with less access than Fabric needs.");
-  assert.equal(partial?.text, "This build cannot connect or reconnect a Google account yet.");
+  assert.equal(partial?.title, "third@example.net: Not connected: the sign-in gave less access than Fabric needs.");
+  assert.equal(partial?.text, "", "no text: the sentence that this build cannot connect is gone");
+  assert.equal(partial?.detail, null, "no detail while the address is known");
   s.host.notice(1, fixture("accept-owner-notice-account-reauthentication-required.json").change);
-  assert.equal(attention(s.model).at(-1)?.title, "owner.work@example.org: Needs you to sign in again.");
+  assert.deepEqual(attention(s.model).at(-1), {
+    key: "account-acct-2", kind: "problem", title: "owner.work@example.org: Needs you to sign in again.", text: "", detail: null,
+    action: "accounts", target: "acct-2",
+  });
+});
+
+test("the agent channel: one item only while it is not listening with a named cause, after the rule checker and before the accounts", () => {
+  const s = setup();
+  const rich: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
+  connect(s.host, 1, { ...rich, cursor: 0, health: { prover: "starting", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
+  assert.equal(channelText(s.model), "Programs of agents can connect");
+  assert.equal(channelCauseText(s.model), null);
+  s.host.notice(1, { kind: "health", health: { ...fixture("accept-owner-notice-health-agent-channel-path-too-long.json").change.health, prover: "starting" } });
+  assert.deepEqual(keys(s), ["prover", "channel", "account-acct-2", "waiting", "codes"]);
+  assert.deepEqual(attention(s.model).find((i) => i.key === "channel"), {
+    key: "channel", kind: "problem", title: "Programs of agents cannot connect.", text: AGENT_CHANNEL_PROBLEM.path_too_long, detail: null, action: null,
+  });
+  assert.equal(channelText(s.model), "Programs of agents cannot connect in this run");
+  assert.equal(channelCauseText(s.model), "The path of the file agents connect through is too long.");
+  s.host.notice(2, fixture("accept-owner-notice-health-agent-channel-not-listening.json").change);
+  assert.deepEqual(keys(s), ["account-acct-2", "waiting", "codes"], "no cause: no item, the channel is not available in this run");
+  assert.equal(channelText(s.model), "Programs of agents cannot connect in this run");
+  assert.equal(channelCauseText(s.model), null);
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  assert.equal(channelText(s.model), "Not known while the broker's current state has not been read");
+  assert.equal(channelCauseText(s.model), null);
 });
 
 test("requests waiting for a decision: one item, action review", () => {
@@ -176,9 +212,9 @@ test("requests that need the owner to check the calendar: one item, action resol
   assert.equal(attention(s.model)[0]?.title, "1 request needs you to check the calendar.");
 });
 
-test("each link of the strip has its own words: the waiting requests, the requests to check, the agents", () => {
+test("each link of the strip has its own words: the waiting requests, the requests to check, the agents, the accounts", () => {
   assert.deepEqual(ATTENTION_LINK, {
-    review: "Review the waiting requests", resolve: "Go to the first such request", agents: "Go to Agents",
+    review: "Review the waiting requests", resolve: "Go to the first such request", agents: "Go to Agents", accounts: "Go to Accounts and calendars",
   });
 });
 
@@ -200,7 +236,21 @@ test("a calendar of the fifth access level: its line says Fabric does not change
     [null, null, NO_WRITE_LINE, null, null]);
 });
 
-test("the Status screen's note on accounts: connecting is not in this build, calendars are chosen under the new screen", () => {
-  assert.deepEqual(ACCOUNTS_LINK_LINE, ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."]);
-  assert.equal(ACCOUNTS_LINK_LINE.join(""), "Connecting an account is not in this build. Calendars are chosen under Accounts and calendars.");
+test("the Status screen's note on accounts: they are connected and their calendars chosen under Accounts and calendars", () => {
+  assert.deepEqual(ACCOUNTS_LINK_LINE, ["Accounts are connected, and their calendars chosen, under ", "Accounts and calendars", "."]);
+  assert.equal(ACCOUNTS_LINK_LINE.join(""), "Accounts are connected, and their calendars chosen, under Accounts and calendars.");
+});
+
+test("the Status screen's accounts: each account's connection lines come from the broker's provider account", () => {
+  const s = setup();
+  connect(s.host, 1, fixture("accept-owner-response-get-snapshot-rich.json").result);
+  const lines = (id: string): string[] => {
+    const a = s.model.accounts.get(id);
+    assert.ok(a !== undefined);
+    return connectionLines(a, s.model.providerAccounts.get(id) ?? null, s.model.zone);
+  };
+  assert.equal(lines("acct-1").length, 2);
+  assert.equal(lines("acct-2").length, 2);
+  s.model.providerAccounts.delete("acct-2");
+  assert.deepEqual(lines("acct-2"), [], "an account not connected through Google has none");
 });

@@ -3,12 +3,12 @@
 // The page keeps no state the broker owns: everything here is what the broker last reported.
 import type {
   Account, Agent, Approval, DurationKind, ErrorCode, Grant, Health, OwnerCommand, OwnerError, OwnerMethod, OwnerMethods,
-  OwnerNotice, OwnerRequest, OwnerResponse, ParamsDecideRequest, Party, Preferences, Profiles, Protocol, RecipientSet,
+  OwnerNotice, OwnerRequest, OwnerResponse, ParamsDecideRequest, Party, Preferences, Profiles, Protocol, ProviderAccount, RecipientSet,
   Request, RequestDetails, ResultHello, SCHEMA_VERSION as SchemaVersion, Snapshot, UndecidedReason,
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
-  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
+  AGENT_CHANNEL_PROBLEM, ALLOWED_TEXT, CHANNEL_DOWN, CHANNEL_UP, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
   durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
 } from "./text.ts";
 import type { Names } from "./text.ts";
@@ -106,6 +106,9 @@ export class Model {
   preferences: Preferences | null = null;
   agents = new Map<string, Agent>(); // pending, approved and removed ones: a removed agent's record stays
   accounts = new Map<string, Account>();
+  // What the broker knows about each account's connection to Google. An account without an entry is
+  // not connected through Google: a test build's built-in account (D.8.7).
+  providerAccounts = new Map<string, ProviderAccount>();
   recipientSets = new Map<string, RecipientSet>();
   readonly grants = new Map<string, Grant>(); // live ones, and those that ended while this window was open
   readonly requests = new Map<string, Entry>();
@@ -113,6 +116,7 @@ export class Model {
   private readonly pending = new Map<string, Pending>();
   private readonly commandIds = new Map<string, string>(); // method + params of an unanswered command -> its id
   private readonly deps: Deps;
+  private channelDownSaid = false; // CHANNEL_DOWN was announced in this run and the channel has not listened since
 
   constructor(deps: Deps) {
     this.deps = deps;
@@ -461,6 +465,7 @@ export class Model {
     const c = n.change;
     switch (c.kind) {
       case "account": this.accounts.set(c.account.account_id, c.account); break;
+      case "provider_account": this.providerAccounts.set(c.provider_account.account_id, c.provider_account); break;
       case "agent": this.agents.set(c.agent.agent_id, c.agent); break;
       case "profiles": this.profiles = c.profiles; break;
       case "preferences": this.preferences = c.preferences; break;
@@ -548,11 +553,15 @@ export class Model {
     this.cursor = s.cursor;
     this.agents = new Map(s.agents.map((a) => [a.agent_id, a]));
     this.accounts = new Map(s.accounts.map((a) => [a.account_id, a]));
+    this.providerAccounts = new Map(s.provider_accounts.map((p) => [p.account_id, p]));
     this.recipientSets = new Map(s.recipient_sets.map((r) => [r.recipient_set_id, r]));
     this.profiles = s.profiles;
     this.preferences = s.preferences;
     if (this.healthRun === this.run) this.applyHealth(s.health);
-    else this.health = s.health; // the first snapshot of a run: the strip shows it, nothing is said
+    else {
+      this.health = s.health; // the first snapshot of a run: the strip shows it, nothing is said
+      this.channelDownSaid = false;
+    }
     this.healthRun = this.run;
     // The snapshot lists the live grants. A grant held as live that it does not list ended unseen.
     const live = new Set(s.grants.map((g) => g.grant_id));
@@ -568,9 +577,22 @@ export class Model {
     for (const e of this.requests.values()) this.readWanted(e);
   }
 
+  // A change of the rule checker, and of the agent channel, is announced; both in one announcement,
+  // since a second one at once would replace the first in the live region.
   private applyHealth(h: Health): void {
     const before = this.health;
-    if (before !== null && (before.prover !== h.prover || before.prover_problem !== h.prover_problem)) this.deps.announce(proverAnnouncement(h));
+    const said: string[] = [];
+    if (before !== null && (before.prover !== h.prover || before.prover_problem !== h.prover_problem)) said.push(proverAnnouncement(h));
+    if (before !== null && h.agent_channel === "not_listening" && h.agent_channel_problem !== null) {
+      if (before.agent_channel !== h.agent_channel || before.agent_channel_problem !== h.agent_channel_problem) {
+        said.push(`${CHANNEL_DOWN} ${AGENT_CHANNEL_PROBLEM[h.agent_channel_problem]}`);
+        this.channelDownSaid = true;
+      }
+    } else if (h.agent_channel === "listening" && this.channelDownSaid) {
+      said.push(CHANNEL_UP);
+      this.channelDownSaid = false;
+    }
+    if (said.length > 0) this.deps.announce(said.join(" "));
     this.health = h;
   }
 

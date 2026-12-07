@@ -10,7 +10,7 @@ import { ReviewModel, requestTitle } from "./review.ts";
 import type { DetailsParts } from "./review.ts";
 import {
   AGENTS_LINK_LINE, ALLOWED_HEADING, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, RELEASES_HEADING, RESOLVE_BACK, RESOLVE_CONFIRM,
-  RETURNED_HEADING, SESSION_NOTE, SESSION_UNAVAILABLE, cardFacts, durationNote, stateText,
+  RETURNED_HEADING, SESSION_NOTE, SESSION_UNAVAILABLE, SYSTEM_PROOFS_HEADING, cardFacts, durationNote, stateText,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -126,6 +126,9 @@ interface DetailsDom {
   readonly allowed: FactsDom;
   readonly returned: FactsDom;
   readonly returnedMissing: HTMLParagraphElement;
+  readonly systemProofs: HTMLDivElement;
+  readonly systemProofList: LinesDom;
+  readonly systemProofsMore: HTMLParagraphElement;
   readonly releases: HTMLDivElement;
   readonly releaseList: LinesDom;
   readonly releasesEmpty: HTMLParagraphElement;
@@ -386,6 +389,13 @@ export class ReviewView {
       setFacts(d.returned, c.returned ?? []);
       textLine(d.returnedMissing, c.missing, d.button);
     }
+    const sp = parts.systemProofs;
+    show(d.systemProofs, sp !== null, d.button);
+    if (sp !== null) {
+      show(d.systemProofList.node, sp.lines.length > 0, d.button);
+      setLines(d.systemProofList, sp.lines, "li");
+      textLine(d.systemProofsMore, sp.more, d.button);
+    }
     const r = parts.releases;
     show(d.releases, r !== null, d.button);
     if (r !== null) {
@@ -493,6 +503,10 @@ export class ReviewView {
     const returned = facts();
     const returnedMissing = make("p");
     comparison.append(make("h5", "", ALLOWED_HEADING), allowed.list, make("h5", "", RETURNED_HEADING), returned.list, returnedMissing);
+    const systemProofs = make("div");
+    const systemProofList: LinesDom = { node: make("ul"), key: "" };
+    const systemProofsMore = make("p", "note");
+    systemProofs.append(make("h5", "", SYSTEM_PROOFS_HEADING), systemProofList.node, systemProofsMore);
     const releases = make("div");
     const releaseList: LinesDom = { node: make("ul"), key: "" };
     const releasesEmpty = make("p");
@@ -502,12 +516,12 @@ export class ReviewView {
     const resolveNote = make("p", "problem");
     resolveNote.hidden = true;
     content.append(general.list, comparison, resolve.node, resolveNote, asked.node, decision.node, proofs, authorization.node, attempts, event.node,
-      releases);
+      systemProofs, releases);
     region.append(status, content);
     return {
       button: b.node, hidden: b.hidden, region, status, content, general, asked, decision, proofs, proofsEmpty, proofList,
-      authorization, attempts, attemptList, event, comparison, allowed, returned, returnedMissing, releases, releaseList, releasesEmpty,
-      releasesMore, resolve, resolveNote,
+      authorization, attempts, attemptList, event, comparison, allowed, returned, returnedMissing, systemProofs, systemProofList, systemProofsMore,
+      releases, releaseList, releasesEmpty, releasesMore, resolve, resolveNote,
     };
   }
 

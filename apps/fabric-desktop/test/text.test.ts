@@ -7,10 +7,12 @@ import {
   LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REQUEST_STATES, REVOCATIONS, SYSTEM_ACTION_KINDS, TOOL_NAMES,
   UNDECIDED_REASONS,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot, SystemProofReport } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import * as agentWords from "../ui/src/agents.ts";
 import * as calendarWords from "../ui/src/calendars.ts";
+import * as accountWords from "../ui/src/accounts.ts";
+import { ATTENTION_LINK, attention, channelCauseText, channelText } from "../ui/src/status.ts";
 import { approvalAllows, destinationNotice } from "../ui/src/agents.ts";
 import {
   ACCESS_TEXT, ACCOUNT_TEXT, AGENTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, NO_APPROVED_AGENT,
@@ -22,9 +24,10 @@ import {
   MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
   RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
   RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
-  VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
+  MORE_SYSTEM_PROOFS, NOTIFICATION_TERM, SYSTEM_PROOFS_HEADING, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, systemProofLine,
+  CHANNEL_DOWN, CHANNEL_UP, VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
 } from "../ui/src/text.ts";
-import { assertValid, details, request } from "./support.ts";
+import { assertValid, connect, details, request, setup, snapshot } from "./support.ts";
 
 test("an instant is shown in the given zone, with the zone named", () => {
   assert.equal(formatInstant("2026-11-20T16:00:00.000Z", "America/Chicago"), "Friday, November 20, 2026 at 10:00 AM Central Standard Time");
@@ -68,6 +71,8 @@ test("every grant end reason, proof outcome and purpose, rule verdict and attemp
     [PROOF_PURPOSE, ["classification", "fresh_permit"] satisfies ProofReport["purpose"][]],
     [VERDICT_TEXT, ["holds", "fails", "undecided"]],
     [ATTEMPT_TEXT, ["applied", "transient_failure", "terminal_failure", "outcome_unknown"]],
+    [SYSTEM_PROOF_OUTCOME, ["permit", "need_approval", "block", "undecided"] satisfies SystemProofReport["outcome"][]],
+    [SYSTEM_PROOF_PROVER, ["isabelle", "synthetic"] satisfies SystemProofReport["prover_kind"][]],
   ];
   for (const [words, values] of all) {
     assert.deepEqual(Object.keys(words).sort(), [...values].sort());
@@ -229,6 +234,56 @@ test("an update that changes nothing says so; an answer to one occurrence names 
   assert.equal(invitation.find((f) => f.term === "The event as it is now"), undefined);
 });
 
+// What the page shows for accounts that are not connected through Google, one in each state, and
+// for the agent channel in each state: the account parts of the Accounts and calendars screen and of
+// the Status screen, the strip's items and links, and the activity lines of health.
+function practiceAccountTexts(): string[] {
+  const texts: string[] = [];
+  const accounts = ACCOUNT_STATES.flatMap((state, i) => [
+    { account_id: `acct-${i}`, revision: 1, state, email: null, calendars: [] },
+    { account_id: `acct-mail-${i}`, revision: 1, state, email: `owner${i}@example.com`, calendars: [] },
+  ]);
+  const s = setup();
+  connect(s.host, 1, { ...snapshot(0), accounts, provider_accounts: [] });
+  const model = new accountWords.AccountsModel(s.model);
+  for (const a of accounts) {
+    const v = model.connection(a.account_id);
+    assert.ok(v !== null);
+    texts.push(v.title, ...v.lines, ...(v.builtIn === null ? [] : [v.builtIn]), `${ACCOUNT_TEXT[a.state]}.`,
+      ...accountWords.connectionLines(a, null, "America/Chicago"));
+  }
+  for (const i of attention(s.model)) texts.push(i.title, i.text, i.detail ?? "");
+  texts.push(...Object.values(ATTENTION_LINK), CHANNEL_DOWN, CHANNEL_UP, channelText(s.model));
+  let sequence = 0;
+  for (const health of [
+    { prover: "ready", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } as const,
+    { prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: null } as const,
+    ...AGENT_CHANNEL_PROBLEMS.map((p) => ({ prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: p } as const)),
+  ]) {
+    s.host.notice(++sequence, { kind: "health", health });
+    texts.push(changeText({ kind: "health", health }, NAMES), channelText(s.model), channelCauseText(s.model) ?? "");
+    for (const i of attention(s.model)) texts.push(i.title, i.text, i.detail ?? "");
+  }
+  texts.push(...s.announced);
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  texts.push(channelText(s.model));
+  return texts;
+}
+
+test("an account that is not connected through Google gets none of the words that name Google", () => {
+  const s = setup();
+  connect(s.host, 1, { ...snapshot(0), accounts: ACCOUNT_STATES.map((state, i) => ({ account_id: `acct-${i}`, revision: 1, state, email: null, calendars: [] })), provider_accounts: [] });
+  const model = new accountWords.AccountsModel(s.model);
+  for (const a of s.model.accounts.values()) {
+    const v = model.connection(a.account_id);
+    assert.ok(v !== null);
+    assert.deepEqual(v.lines, [], a.state);
+    assert.equal(v.builtIn, accountWords.BUILT_IN_LINE);
+    assert.deepEqual([v.signIn.offered, v.refresh.offered, v.disconnect.offered], [false, false, false], a.state);
+    assert.equal(v.disconnect.question, null);
+  }
+});
+
 test("no text that a practice run can show names Google", () => {
   const { account_disconnected: _, ...ends } = GRANT_END_TEXT;
   const texts: string[] = [
@@ -251,6 +306,13 @@ test("no text that a practice run can show names Google", () => {
     ...(["calendars", "availability", "events", "effect"] as const).map((kind) => releaseLine({
       release_id: "release-1", request_id: "request-1", kind, proof_id: "proof-1", grant_ids: [], released_at: "2026-11-20T16:00:00.000Z",
     }, "America/Chicago")),
+    // Fabric's own reads and the emails about a change, in the request's details.
+    NOTIFICATION_TERM, SYSTEM_PROOFS_HEADING, MORE_SYSTEM_PROOFS, ...Object.values(SYSTEM_PROOF_OUTCOME), ...Object.values(SYSTEM_PROOF_PROVER),
+    ...(["permit", "need_approval", "block", "undecided"] as const).flatMap((outcome) => (["isabelle", "synthetic"] as const).flatMap((prover_kind) =>
+      SYSTEM_ACTION_KINDS.map((kind) => systemProofLine({
+        proof_id: "proof-1", action: { kind, account_id: "acct-1", calendar_id: kind === "list_calendars" ? null : "cal-primary", event_id: null },
+        outcome, prover_kind, recorded_at: "2026-11-20T16:00:00.000Z",
+      }, NAMES)))),
     ...REQUEST_STATES.flatMap((s) => TOOL_NAMES.map((t) => stateText(s, t))),
   ];
   // The Agents screen: every constant, and every sentence made from an agent of each program and destination.
@@ -269,6 +331,11 @@ test("no text that a practice run can show names Google", () => {
   // Accounts and calendars, and the Status screen's account lines: every constant, and the words made from each account and calendar.
   for (const value of Object.values(calendarWords)) if (typeof value === "string") texts.push(value);
   texts.push(...ACCOUNTS_LINK_LINE, NO_WRITE_LINE, ...Object.values(ACCOUNT_TEXT), ...CALENDAR_ACCESS.map((a) => accessLine(a)).filter((l): l is string => l !== null));
+  // An account that is not connected through Google, in each state, and the agent channel. The part
+  // "Connect a Google account" and the lines and controls of an account connected through Google
+  // (accounts.ts) name Google by design: a practice run shows that part too, and an account of its own
+  // gets none of the rest (the test above).
+  texts.push(...practiceAccountTexts());
   for (const a of rich.accounts) {
     texts.push(accountTitle(a), accountTitle({ ...a, email: null }), calendarWords.savedText(accountTitle(a)));
     for (const c of a.calendars) for (const access of CALENDAR_ACCESS) texts.push(calendarWords.calendarLabel({ ...c, access }));
