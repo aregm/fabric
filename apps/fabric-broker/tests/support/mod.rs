@@ -7,9 +7,9 @@
 //! Isabelle prover and the practice provider attached, and a scripted classification. No prover
 //! and no provider run here: the test answers the classification itself and takes the
 //! fresh-permit job from the output. A call that names an event is observed before its
-//! classification, so the driver plays that too, by hand: an Isabelle `Permit` for the system
-//! proof, bound to its digest, and a provider that found the event at the revision the call
-//! names.
+//! classification and again before its fresh permit, so the driver plays that too, by hand: an
+//! Isabelle `Permit` for the system proof, bound to its digest, and a provider that found the
+//! event at the revision the call names.
 //! Seeding is for debug builds only (`fabric_broker_core::Seed`), so every user of this driver
 //! is too.
 
@@ -18,6 +18,7 @@
     reason = "each test binary uses a part of the shared driver"
 )]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -132,6 +133,8 @@ pub struct Core {
     /// The clock the test moves.
     pub now: u64,
     counter: u64,
+    /// The revision each pending request's call names, for a call that names an event.
+    revisions: HashMap<String, String>,
 }
 
 impl Core {
@@ -166,6 +169,7 @@ impl Core {
             broker,
             now: T0,
             counter: 0,
+            revisions: HashMap::new(),
         };
         let seed = Seed {
             agents: vec![SeedAgent {
@@ -318,6 +322,10 @@ impl Core {
             .unwrap_or_else(|| panic!("the reply names no request: {reply}"))
             .to_owned();
         let observed = output.jobs.iter().any(|j| matches!(j, Job::ProveSystem(_)));
+        if let Some(revision) = named_revision(&params) {
+            self.revisions
+                .insert(request_id.clone(), revision.to_owned());
+        }
         let output = match named_revision(&params) {
             Some(revision) if observed => self.observe(&output, revision),
             _ => output,
@@ -406,7 +414,8 @@ impl Core {
     }
 
     /// Approves a pending request for `duration` at its current revision and digest; returns
-    /// the new grant's id and the fresh-permit job the approval started.
+    /// the new grant's id and the fresh-permit job the approval started, after the observation
+    /// of the event the call names when one started.
     pub fn approve(&mut self, request_id: &str, duration: &str) -> (String, ProofJob) {
         let details = self.details(request_id);
         let request = &details["request"];
@@ -435,6 +444,11 @@ impl Core {
             .as_str()
             .unwrap_or_else(|| panic!("the approval was refused: {response}"))
             .to_owned();
+        let observed = output.jobs.iter().any(|j| matches!(j, Job::ProveSystem(_)));
+        let output = match self.revisions.get(request_id).cloned() {
+            Some(revision) if observed => self.observe(&output, &revision),
+            _ => output,
+        };
         (
             grant,
             job_for(&output, request_id, ProofPurpose::FreshPermit),

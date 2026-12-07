@@ -1,6 +1,6 @@
 //! The observation before a proof (D.6, DD4): the event a request's action names, the answer
 //! to its observe order in one `provider.observation` commit, and what the answer leads to in
-//! `validating` (D.6.3).
+//! `validating` and in `proving_fresh_permit` (D.6.3).
 
 use fabric_desktop_contracts::agent::{Action, ResponseTarget};
 use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
@@ -11,12 +11,12 @@ use fabric_desktop_contracts::scalar::{
 use fabric_desktop_contracts::{RequestState, canonical};
 use fabric_storage::{
     Actor, Mutation, ObservationOutcome, ObservationPurpose, ObservationRow, ObservedEvent, ReadTx,
-    RequestRecord, StoreFault, WriteTx,
+    RequestRecord, StoreFault, UndecidedCause, WriteTx,
 };
 
 use crate::ports::{ObserveAnswer, ObserveDone, ReadFailure};
 use crate::service::core::{Core, ObserveTries, OrderInFlight, OrderKind};
-use crate::service::pipeline::{advance, retry_due};
+use crate::service::pipeline::{advance, retry_due, undecide};
 use crate::service::reducer::Event;
 use crate::service::system::{Attached, held_back, prove_now};
 use crate::service::{Cx, invariant};
@@ -163,6 +163,55 @@ enum Settled {
     Retry,
 }
 
+/// The column of D.6.3 an observe answer is handled in: the state its request waits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Column {
+    /// Before the classification.
+    Validating,
+    /// Before a fresh permit.
+    FreshPermit,
+}
+
+/// The observe need cannot go on: in `validating`, `terminal_failure` by `ObservedInvalid` with
+/// `code` and `explanation`; in `proving_fresh_permit`, `undecided` with the cause
+/// `observation_failed`.
+fn failed(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    column: Column,
+    request_id: &Id,
+    code: FailureCode,
+    explanation: &str,
+) -> Result<Settled, StoreFault> {
+    match column {
+        Column::Validating => invalid(tx, cx, request_id, code, explanation),
+        Column::FreshPermit => {
+            undecide(tx, cx, request_id, UndecidedCause::ObservationFailed)?;
+            Ok(Settled::Over)
+        }
+    }
+}
+
+/// The event changed since the revision the action names, or is gone: in `validating`,
+/// `terminal_failure` by `ObservedInvalid` with `code` and `explanation`; in
+/// `proving_fresh_permit`, `stale` by `ObservedStale`.
+fn changed(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    column: Column,
+    request_id: &Id,
+    code: FailureCode,
+    explanation: &str,
+) -> Result<Settled, StoreFault> {
+    match column {
+        Column::Validating => invalid(tx, cx, request_id, code, explanation),
+        Column::FreshPermit => {
+            advance(tx, cx, request_id, Event::ObservedStale, None, None)?;
+            Ok(Settled::Over)
+        }
+    }
+}
+
 /// `validating -> terminal_failure` by `ObservedInvalid`, with `code` and `explanation`.
 fn invalid(
     tx: &mut WriteTx<'_>,
@@ -232,9 +281,9 @@ struct Need<'a> {
     proof_id: &'a Id,
 }
 
-/// Handles one observe answer of a request in `validating` inside its commit (D.6.2, D.6.3).
-/// `retry` is the due time of another try for a transient failure (`None` inside when the tries
-/// are spent).
+/// Handles one observe answer of a request in `validating` or `proving_fresh_permit` inside its
+/// commit (D.6.2, D.6.3). `retry` is the due time of another try for a transient failure (`None`
+/// inside when the tries are spent).
 fn settle(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -249,9 +298,15 @@ fn settle(
         proof_id,
     } = *need;
     let request_id = &record.row.request.request_id;
-    if record.row.request.status.state() != RequestState::Validating {
-        return Err(invariant("an observe is sent from validating"));
-    }
+    let column = match record.row.request.status.state() {
+        RequestState::Validating => Column::Validating,
+        RequestState::ProvingFreshPermit => Column::FreshPermit,
+        _ => {
+            return Err(invariant(
+                "an observe is sent from validating or a fresh permit",
+            ));
+        }
+    };
     // D.6.3's first paragraph: a paused agent or a blocked row learns nothing of the event; the
     // proof starts with no new observation stored.
     if held_back(&tx.read(), record)? {
@@ -274,9 +329,10 @@ fn settle(
                 && before.revision.as_str() == observed.revision;
             let raw = String::from_utf8(evidence).ok();
             let Some(raw) = raw.filter(|_| fits) else {
-                return invalid(
+                return failed(
                     tx,
                     cx,
+                    column,
                     request_id,
                     FailureCode::ProviderRejected,
                     READ_REFUSED,
@@ -304,9 +360,10 @@ fn settle(
                 prove_now(tx, cx, record, attached.prover())?;
                 Ok(Settled::Over)
             } else {
-                invalid(
+                changed(
                     tx,
                     cx,
+                    column,
                     request_id,
                     FailureCode::RevisionConflict,
                     REVISION_CONFLICT,
@@ -315,9 +372,10 @@ fn settle(
         }
         ObserveAnswer::Absent => {
             record_observation(tx, cx, request_id, named, proof_id, None, None)?;
-            invalid(
+            changed(
                 tx,
                 cx,
+                column,
                 request_id,
                 FailureCode::InvalidArguments,
                 NO_SUCH_EVENT,
@@ -332,16 +390,17 @@ fn settle(
                 })?;
                 Ok(Settled::Retry)
             }
-            None => invalid(
+            None => failed(
                 tx,
                 cx,
+                column,
                 request_id,
                 FailureCode::RetryBudgetExhausted,
                 RETRIES_SPENT,
             ),
         },
         ObserveAnswer::Failed(ReadFailure::Rejected { code }) => {
-            invalid(tx, cx, request_id, code, READ_REFUSED)
+            failed(tx, cx, column, request_id, code, READ_REFUSED)
         }
     }
 }

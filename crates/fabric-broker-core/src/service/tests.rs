@@ -17,7 +17,7 @@ use fabric_storage::{
 use serde_json::{Value, json};
 
 use super::core::testing::{self, T0, TempDir};
-use super::core::{Core, Outbox};
+use super::core::{Core, ObserveTries, Outbox};
 use super::grants::{create_grant, end_grant};
 use super::pipeline::{Handoff, advance, handoff, undecide};
 use super::reducer::Event;
@@ -252,6 +252,13 @@ impl Run {
     /// The owner approves for `kind`, as `decide_request` writes it; returns the grant and the
     /// fresh-permit job the pump then starts.
     fn approve(&mut self, request_id: &Id, kind: DurationKind) -> (Id, ProofJob) {
+        let (grant, out) = self.approve_out(request_id, kind);
+        (grant, job(&out, request_id, ProofPurpose::FreshPermit))
+    }
+
+    /// The owner approves for `kind`, as `decide_request` writes it; returns the grant and the
+    /// outbox of the approval's step.
+    fn approve_out(&mut self, request_id: &Id, kind: DurationKind) -> (Id, Outbox) {
         let now = self.now;
         let request_id = request_id.clone();
         let mut granted = None;
@@ -299,8 +306,7 @@ impl Run {
                 Err(TxError::Refused(r)) => panic!("the approval was refused: {}", r.message),
             }
         });
-        let grant = granted.expect("a grant");
-        (grant, job(&out, &request_id, ProofPurpose::FreshPermit))
+        (granted.expect("a grant"), out)
     }
 
     /// Ends a grant as `revoke_grant` does.
@@ -1313,7 +1319,8 @@ fn store_observation(run: &mut Run, request_id: &Id, n: u64, revision: &str) {
 /// f01. B.12, D.10 and R5-6 to R5-8: a proof carries the event and the event revision of the
 /// request's latest found observation, read once. `judge` and the handoff compare with the
 /// stored revision now: a proof or an authorization holds while that revision is unchanged
-/// and is discarded, or voided `fence_changed`, after another revision is stored.
+/// and is discarded, or voided `fence_changed`, after another revision is stored. Each fresh
+/// permit observes the event again first (D.6.1), here at the revision the update names.
 #[test]
 fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
     let mut run = Run::new();
@@ -1342,16 +1349,21 @@ fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
     assert_eq!(run.state(&request_id), RequestState::PendingApproval);
 
     // Judge: discarded after another revision is stored.
-    let (grant, fresh) = run.approve(&request_id, DurationKind::OneRequest);
-    assert_eq!(fresh.facts.event, Some(observed_event("rev-1")));
-    assert_eq!(fresh.fence.event_revision.as_deref(), Some("rev-1"));
+    let (grant, out) = run.approve_out(&request_id, DurationKind::OneRequest);
+    assert!(jobs(&out).is_empty(), "a fresh permit before its observe");
+    let out = observe_update(&mut run, &out, NAMED);
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    assert_eq!(fresh.facts.event, Some(observed_event(NAMED)));
+    assert_eq!(fresh.fence.event_revision.as_deref(), Some(NAMED));
     store_observation(&mut run, &request_id, 2, "rev-2");
     let out = run.prove(done(&fresh, "permit", &[&grant]));
     assert!(orders(&out).is_empty(), "a discarded proof was dispatched");
+    assert!(jobs(&out).is_empty(), "a fresh permit before its observe");
     assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    let out = observe_update(&mut run, &out, NAMED);
     let again = job(&out, &request_id, ProofPurpose::FreshPermit);
-    assert_eq!(again.facts.event, Some(observed_event("rev-2")));
-    assert_eq!(again.fence.event_revision.as_deref(), Some("rev-2"));
+    assert_eq!(again.facts.event, Some(observed_event(NAMED)));
+    assert_eq!(again.fence.event_revision.as_deref(), Some(NAMED));
 
     // The handoff: the authorization of the re-proof holds while the stored revision is
     // unchanged.
@@ -1366,7 +1378,7 @@ fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
         .read(|r| r.latest_authorization_of(&request_id))
         .unwrap()
         .unwrap();
-    assert_eq!(authorization.fence.event_revision.as_deref(), Some("rev-2"));
+    assert_eq!(authorization.fence.event_revision.as_deref(), Some(NAMED));
     assert_eq!(handoff_at(&mut run, &request_id, now), None);
 
     // The handoff: voided `fence_changed` after another revision is stored.
@@ -1387,8 +1399,10 @@ fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
         .unwrap()
         .unwrap();
     assert_eq!(voided.state, AuthorizationState::Voided);
+    assert!(jobs(&out).is_empty(), "a fresh permit before its observe");
+    let out = observe_update(&mut run, &out, NAMED);
     let last = job(&out, &request_id, ProofPurpose::FreshPermit);
-    assert_eq!(last.fence.event_revision.as_deref(), Some("rev-3"));
+    assert_eq!(last.fence.event_revision.as_deref(), Some(NAMED));
 
     // The step path: the authorization of the last re-proof holds while the stored revision is
     // unchanged, and its order leaves.
@@ -2031,5 +2045,124 @@ fn a_retry_after_a_disconnect_starts_the_classification_at_once() {
     assert_eq!(jobs[0].facts.event, None);
     assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
     assert!(!run.core().observe_tries.contains_key(&request_id));
+    run.verify();
+}
+
+/// D.6.1 and D.6.3: a fresh-permit proof discarded because a second observation stored another
+/// revision of the event observes the event again; found at that other revision, the request
+/// ends `stale` by `ObservedStale` and nothing is dispatched.
+#[test]
+fn a_fresh_permit_discarded_after_another_revision_is_stored_ends_stale() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let out = observe_update(&mut run, &out, NAMED);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let (grant, out) = run.approve_out(&request_id, DurationKind::OneRequest);
+    let out = observe_update(&mut run, &out, NAMED);
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    assert_eq!(fresh.fence.event_revision.as_deref(), Some(NAMED));
+
+    store_observation(&mut run, &request_id, 1, "rev-1");
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert!(orders(&out).is_empty() && jobs(&out).is_empty());
+    assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    let out = observe_update(&mut run, &out, "rev-1");
+    assert!(orders(&out).is_empty() && jobs(&out).is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Stale);
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    let observations = run.core().read(|r| r.observations_of(&request_id)).unwrap();
+    assert_eq!(observations.len(), 4);
+    assert_eq!(observations[3].revision.as_deref(), Some("rev-1"));
+    run.verify();
+}
+
+/// The answer of a provider whose read failed for a while.
+fn transient() -> ObserveAnswer {
+    ObserveAnswer::Failed(ReadFailure::Transient {
+        retry_after_ms: None,
+    })
+}
+
+/// D.6.3, R5-26: the fresh permit's observe need starts afresh at the approval. Failures counted
+/// before it do not count: the first three failures are retried and the fourth ends the request
+/// `undecided` with the cause `observation_failed`.
+#[test]
+fn the_tries_of_a_fresh_permit_start_afresh_at_the_approval() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let out = observe_update(&mut run, &out, NAMED);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let now = i64::try_from(run.now).unwrap();
+    run.core().observe_tries.insert(
+        request_id.clone(),
+        ObserveTries {
+            failed: 2,
+            first_ms: now,
+        },
+    );
+    let (_, mut out) = run.approve_out(&request_id, DurationKind::OneRequest);
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    for (n, wait) in [2_000_u64, 4_000, 8_000, 0].into_iter().enumerate() {
+        let system = system_jobs(&out).remove(0);
+        let permitted = run.prove_system(system_permit(&system));
+        let order = observes(&permitted).remove(0);
+        let _ = run.observed(&order, transient());
+        if wait == 0 {
+            break;
+        }
+        assert_eq!(
+            run.state(&request_id),
+            RequestState::ProvingFreshPermit,
+            "try {n}"
+        );
+        assert_eq!(run.core().observe_tries[&request_id].failed, n as u32 + 1);
+        run.now += wait;
+        out = run.tick();
+    }
+    assert_eq!(run.state(&request_id), RequestState::Undecided);
+    let cause = run
+        .core()
+        .read(|r| r.undecided_cause_of(&request_id))
+        .unwrap();
+    assert_eq!(cause, Some(UndecidedCause::ObservationFailed));
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    run.verify();
+}
+
+/// D.6.3, R5-26: a fresh permit proved again after a `Discard` starts its observe need afresh:
+/// its first failure counts one.
+#[test]
+fn the_tries_of_a_fresh_permit_start_afresh_at_a_discard() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let out = observe_update(&mut run, &out, NAMED);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let (grant, out) = run.approve_out(&request_id, DurationKind::OneRequest);
+    let out = observe_update(&mut run, &out, NAMED);
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+
+    store_observation(&mut run, &request_id, 1, "rev-1");
+    let now = i64::try_from(run.now).unwrap();
+    run.core().observe_tries.insert(
+        request_id.clone(),
+        ObserveTries {
+            failed: 2,
+            first_ms: now,
+        },
+    );
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    let system = system_jobs(&out).remove(0);
+    let permitted = run.prove_system(system_permit(&system));
+    let order = observes(&permitted).remove(0);
+    let _ = run.observed(&order, transient());
+    assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    assert_eq!(run.core().observe_tries[&request_id].failed, 1);
     run.verify();
 }

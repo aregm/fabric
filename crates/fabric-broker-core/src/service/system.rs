@@ -1,7 +1,7 @@
 //! System proofs (B.11): the proof of an action the broker takes itself, here the refresh of a
-//! calendar before the core observes the event a request names (D.6.1). The gate that decides
-//! whether one starts (R5-13), its job in flight, its result in one `system.proof` commit and
-//! its watchdog.
+//! calendar before the core observes the event a request names, before its classification and
+//! before each fresh permit (D.6.1). The gate that decides whether one starts (R5-13), its job
+//! in flight, its result in one `system.proof` commit and its watchdog.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::Action;
@@ -11,7 +11,7 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::Id;
 use fabric_storage::{
-    Actor, Mutation, ProverKind, ReadTx, RequestRecord, StoreFault, SystemAction,
+    Actor, Mutation, ProverKind, ReadTx, Reproofs, RequestRecord, StoreFault, SystemAction,
     SystemProofRecord, SystemProofRow, UndecidedCause, WriteTx,
 };
 
@@ -120,9 +120,10 @@ pub(crate) fn gate(
     })
 }
 
-/// The request, in `validating`, goes on to the observation of the event its action names,
-/// through the gate: a system proof starts and the request stays where it is; or its own proof
-/// starts at once; or it is handled as a system proof that does not permit.
+/// The request, in `validating` or `proving_fresh_permit`, goes on to the observation of the
+/// event its action names, through the gate: a system proof starts and the request stays where
+/// it is; or its own proof starts at once; or it is handled as a system proof that does not
+/// permit.
 pub(crate) fn begin_observe(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -130,12 +131,51 @@ pub(crate) fn begin_observe(
     attached: &Attached,
 ) -> Result<(), StoreFault> {
     let record = record_of(tx, request_id)?;
+    observe_through_gate(tx, cx, &record, attached)
+}
+
+/// The fresh-permit proof of a request in `proving_fresh_permit`, with the re-proof counts
+/// `reproofs` (D.6.1): a request whose action names an event is observed first, through the
+/// gate; any other request's proof starts at once.
+pub(crate) fn begin_fresh_permit(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+    attached: &Attached,
+    reproofs: Reproofs,
+) -> Result<(), StoreFault> {
+    let record = RequestRecord {
+        reproofs,
+        ..record_of(tx, request_id)?
+    };
+    if named_event(&record.row.action).is_some() {
+        observe_through_gate(tx, cx, &record, attached)
+    } else {
+        start_proof(
+            tx,
+            cx,
+            request_id,
+            ProofPurpose::FreshPermit,
+            attached.prover(),
+            reproofs,
+        )
+    }
+}
+
+/// The gate for `record`, whose re-proof counts are the ones the request keeps, and what it
+/// decides.
+fn observe_through_gate(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    record: &RequestRecord,
+    attached: &Attached,
+) -> Result<(), StoreFault> {
     let named =
         named_event(&record.row.action).ok_or(invariant("an observed request names an event"))?;
-    match gate(&tx.read(), attached, &record, &named)? {
-        Gate::Observe => start_system_proof(tx, cx, &record, &named),
-        Gate::ProveNow => prove_now(tx, cx, &record, attached.prover()),
-        Gate::NotReady(cause) => does_not_permit(tx, cx, request_id, cause),
+    match gate(&tx.read(), attached, record, &named)? {
+        Gate::Observe => start_system_proof(tx, cx, record, &named),
+        Gate::ProveNow => prove_now(tx, cx, record, attached.prover()),
+        Gate::NotReady(cause) => does_not_permit(tx, cx, &record.row.request.request_id, cause),
     }
 }
 
@@ -493,6 +533,18 @@ impl Core {
             }
         }
         Ok(false)
+    }
+
+    /// Forgets the observe tries of the request unless a system proof serves it now: when the
+    /// gate started none, its observe need is over.
+    pub(in crate::service) fn end_observe_unless_proving_system(&mut self, request_id: &Id) {
+        let proving = self
+            .system_in_flight
+            .values()
+            .any(|j| j.serves.as_ref() == Some(request_id));
+        if !proving {
+            self.observe_tries.remove(request_id);
+        }
     }
 
     /// Makes the request due again at `due_ms`, in one `request.advance` commit.

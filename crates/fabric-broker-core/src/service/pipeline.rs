@@ -27,7 +27,7 @@ use crate::service::provider::{can_carry_out, has_provider_account, resolve_targ
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
-use crate::service::system::{Attached, begin_observe};
+use crate::service::system::{Attached, begin_fresh_permit, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
 
 /// The `undecided_reason` of a result naming a grant outside its job's facts (D17).
@@ -448,17 +448,23 @@ pub(crate) fn start_proof(
 
 /// A proof of `purpose` was discarded, or a dispatch voided: prove again while the purpose's
 /// counter allows; otherwise `undecided` with `reproofs_spent` (classification) or `stale`
-/// (fresh permit) (D16).
+/// (fresh permit) (D16). A fresh permit of a request whose action names an event observes the
+/// event again first (D.6.1); a classification proves again from the stored observation.
 fn prove_again(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
     request_id: &Id,
     purpose: ProofPurpose,
-    prover: Option<ProverKind>,
+    attached: &Attached,
 ) -> Result<(), StoreFault> {
     let reproofs = record_of(tx, request_id)?.reproofs;
     match reproof(reproofs, purpose) {
-        Some(reproofs) => start_proof(tx, cx, request_id, purpose, prover, reproofs),
+        Some(reproofs) => match purpose {
+            ProofPurpose::Classification => {
+                start_proof(tx, cx, request_id, purpose, attached.prover(), reproofs)
+            }
+            ProofPurpose::FreshPermit => begin_fresh_permit(tx, cx, request_id, attached, reproofs),
+        },
         None => match purpose {
             ProofPurpose::Classification => {
                 undecide(tx, cx, request_id, UndecidedCause::ReproofsSpent)
@@ -662,14 +668,8 @@ impl Core {
                         classify(tx, cx, &request_id, &attached)
                     }
                 })?;
-                if retry
-                    && !self
-                        .system_in_flight
-                        .values()
-                        .any(|j| j.serves.as_ref() == Some(&request_id))
-                {
-                    // The gate started no system proof: the observe need is over.
-                    self.observe_tries.remove(&request_id);
+                if retry {
+                    self.end_observe_unless_proving_system(&request_id);
                 }
                 Ok(())
             }
@@ -704,6 +704,18 @@ impl Core {
                             })
                         })
                     }
+                    None if purpose == ProofPurpose::FreshPermit => {
+                        // After a restart, or at the retry of a failed observe: the fresh permit
+                        // starts again, through the observation of its event (D.6.1, D.6.3).
+                        let attached = self.attached();
+                        let meta =
+                            self.meta("request.advance", Actor::broker(), Some(&request_id), None);
+                        self.commit(meta, |tx, cx| {
+                            begin_fresh_permit(tx, cx, &request_id, &attached, record.reproofs)
+                        })?;
+                        self.end_observe_unless_proving_system(&request_id);
+                        Ok(())
+                    }
                     None => {
                         let meta =
                             self.meta("request.advance", Actor::broker(), Some(&request_id), None);
@@ -714,17 +726,14 @@ impl Core {
                 }
             }
             RequestState::Allowed | RequestState::Approved | RequestState::RetryWait => {
+                // The request newly enters `proving_fresh_permit`: its observe need starts
+                // afresh.
+                self.observe_tries.remove(&request_id);
+                let attached = self.attached();
                 let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
                 self.commit(meta, |tx, cx| {
                     advance(tx, cx, &request_id, Event::Prove, None, None)?;
-                    start_proof(
-                        tx,
-                        cx,
-                        &request_id,
-                        ProofPurpose::FreshPermit,
-                        prover,
-                        record.reproofs,
-                    )
+                    begin_fresh_permit(tx, cx, &request_id, &attached, record.reproofs)
                 })
             }
             RequestState::PendingApproval => {
@@ -790,16 +799,21 @@ impl Core {
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
     /// consumed, the dispatch intent written, the order's target resolved (D.3) and the request
     /// made due at the order's watchdog; only after commit does `Job::Dispatch` leave, numbered
-    /// and kept in flight then. A failed check voids the authorization and proves again (5.7).
+    /// and kept in flight then. A failed check voids the authorization and starts the fresh
+    /// permit again, through the observation of the event the action names (5.7, D.6.1).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
         let run_id = self.run_id;
-        let prover = self.prover_kind();
-        let attachments = self.attachments.clone();
+        let attached = self.attached();
+        let attachments = attached.attachments.clone();
         let check = self
             .store
             .read(|r| handoff(r, &self.activity, now, run_id, record))?;
+        if !matches!(check, Handoff::Ready(_)) {
+            // The request newly enters `proving_fresh_permit`: its observe need starts afresh.
+            self.observe_tries.remove(&request_id);
+        }
         let meta = self.meta("request.dispatch", Actor::broker(), Some(&request_id), None);
         self.commit(meta, |tx, cx| match check {
             Handoff::Ready(authorization) => {
@@ -859,11 +873,11 @@ impl Core {
                     reason,
                 })?;
                 advance(tx, cx, &request_id, Event::Prove, None, None)?;
-                prove_again(tx, cx, &request_id, ProofPurpose::FreshPermit, prover)
+                prove_again(tx, cx, &request_id, ProofPurpose::FreshPermit, &attached)
             }
             Handoff::Missing => {
                 advance(tx, cx, &request_id, Event::Prove, None, None)?;
-                prove_again(tx, cx, &request_id, ProofPurpose::FreshPermit, prover)
+                prove_again(tx, cx, &request_id, ProofPurpose::FreshPermit, &attached)
             }
         })
     }
@@ -893,6 +907,11 @@ impl Core {
         let Some((judgement, can_carry_out)) = judged else {
             return Ok(());
         };
+        if judgement == Judgement::Discard {
+            // A fresh permit proved again observes its event again, as a new need.
+            self.observe_tries.remove(&job.request_id);
+        }
+        let attached = self.attached();
         let operation_type = if judgement == Judgement::Accept(Accepted::Authorize) {
             "request.authorize"
         } else {
@@ -907,13 +926,15 @@ impl Core {
         );
         // The two facts `accepted` checks before it authorizes: whether this run can carry out a
         // change on the request's account, which a card's proposed duration needs too (D40).
-        let card = CardTerms {
-            lifetime_ms: card_ms,
-            can_change: kind == ProverKind::Isabelle && can_carry_out,
+        let terms = Terms {
+            kind,
+            card: CardTerms {
+                lifetime_ms: card_ms,
+                can_change: kind == ProverKind::Isabelle && can_carry_out,
+            },
+            attached,
         };
-        self.commit(meta, |tx, cx| {
-            settle(tx, cx, &job, done, kind, judgement, card)
-        })
+        self.commit(meta, |tx, cx| settle(tx, cx, &job, done, judgement, &terms))
     }
 
     /// A provider's result (5.7): one commit (`request.attempt`) that finishes the attempt and
@@ -984,16 +1005,26 @@ struct CardTerms {
     can_change: bool,
 }
 
+/// What the commit that handles a proof result needs of this run.
+struct Terms {
+    /// The prover's kind.
+    kind: ProverKind,
+    /// What a card the result opens needs.
+    card: CardTerms,
+    /// What this run attached, for a proof started again.
+    attached: Attached,
+}
+
 /// Applies a judgement in the commit that handles the result (5.7, D36).
 fn settle(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
     job: &InFlight,
     done: ProofDone,
-    kind: ProverKind,
     judgement: Judgement,
-    card: CardTerms,
+    terms: &Terms,
 ) -> Result<(), StoreFault> {
+    let Terms { kind, card, .. } = *terms;
     let request_id = &job.request_id;
     let record_proof =
         |tx: &mut WriteTx<'_>, now_ms: i64, reason: Option<String>| match &done.report {
@@ -1028,7 +1059,7 @@ fn settle(
         Judgement::Unbound => undecide(tx, cx, request_id, UndecidedCause::ReportUnusable),
         Judgement::Discard => {
             record_proof(tx, cx.now_ms, done.undecided_reason.clone())?;
-            prove_again(tx, cx, request_id, job.purpose, Some(kind))
+            prove_again(tx, cx, request_id, job.purpose, &terms.attached)
         }
         Judgement::Accept(accepted) => {
             record_proof(tx, cx.now_ms, done.undecided_reason.clone())?;
