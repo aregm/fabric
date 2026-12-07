@@ -2,6 +2,7 @@
 //! work, quit; the unavailable mode while the store cannot be opened, its reopen, and the halt
 //! after a failed write.
 
+use fabric_desktop_contracts::agent::EventView;
 #[cfg(debug_assertions)]
 use fabric_desktop_contracts::owner::{Account, Destination};
 #[cfg(debug_assertions)]
@@ -150,8 +151,9 @@ pub enum Input {
     ProofDone(ProofDone),
     /// A prover worker's result for a system job.
     SystemProofDone(SystemProofDone),
-    /// A provider worker's result.
-    Attempt(AttemptDone),
+    /// A provider worker's result, with the provider's view of the event it returned when the
+    /// answer is `Applied` with a returned event that is not confirmed.
+    Attempt(AttemptDone, Option<EventView>),
     /// The prover's status changed: its health, or only the problem while unavailable.
     ProverHealth(ProverStatus),
     /// Due work only.
@@ -160,8 +162,9 @@ pub enum Input {
     Observed(ObserveDone),
     /// A provider worker's answer to a read order; the core ignores it.
     ReadDone(ReadDone),
-    /// A provider worker's answer to a reconcile order; the core ignores it.
-    Reconciled(ReconcileDone),
+    /// A provider worker's answer to a reconcile order, with the provider's view of the event
+    /// it found for a create whose content differs from the approval; the core ignores it.
+    Reconciled(ReconcileDone, Option<EventView>),
     /// A provider worker's answer to a list order; the core ignores it.
     Listed(ListDone),
 }
@@ -293,12 +296,12 @@ fn step_ready(
         Input::OwnerOversized => out.owner.push(owner.oversized()),
         Input::Agent(input) => core.agent(input)?,
         Input::ProofDone(done) => core.proof_done(done)?,
-        Input::Attempt(done) => core.attempt_done(done)?,
+        Input::Attempt(done, view) => core.attempt_done(done, view)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
         // No code makes a read, reconcile or list order: an answer changes nothing.
-        Input::ReadDone(_) | Input::Reconciled(_) | Input::Listed(_) | Input::Tick => {}
+        Input::ReadDone(_) | Input::Reconciled(..) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -449,10 +452,10 @@ impl Broker {
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
             | Input::SystemProofDone(_)
-            | Input::Attempt(_)
+            | Input::Attempt(..)
             | Input::Observed(_)
             | Input::ReadDone(_)
-            | Input::Reconciled(_)
+            | Input::Reconciled(..)
             | Input::Listed(_)
             | Input::ProverHealth(_)
             | Input::Tick => {}

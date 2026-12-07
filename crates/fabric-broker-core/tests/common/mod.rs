@@ -1238,6 +1238,17 @@ impl Harness {
     }
 
     pub fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Output {
+        self.attempt_with_view(order, report, None)
+    }
+
+    /// Plays the provider's answer `report` to `order` with the provider's view `view` of the
+    /// event it returned.
+    pub fn attempt_with_view(
+        &mut self,
+        order: &DispatchOrder,
+        report: AttemptReport,
+        view: Option<EventView>,
+    ) -> Output {
         let done = AttemptDone {
             order_id: order.order_id,
             request_id: order.request_id.clone(),
@@ -1247,7 +1258,7 @@ impl Harness {
             finished_at_ms: self.now,
             account_signal: None,
         };
-        self.handle(Input::Attempt(done))
+        self.handle(Input::Attempt(done, view))
     }
 
     // Flows.

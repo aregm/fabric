@@ -232,12 +232,15 @@ fn provider_answer(which: Option<usize>, now: u64) -> Input {
             finished_at_ms: now,
             account_signal: None,
         }),
-        Some(2) => Input::Reconciled(ReconcileDone {
-            order_id: 1,
-            read_back: ReadBack::NotFound,
-            finished_at_ms: now,
-            account_signal: None,
-        }),
+        Some(2) => Input::Reconciled(
+            ReconcileDone {
+                order_id: 1,
+                read_back: ReadBack::NotFound,
+                finished_at_ms: now,
+                account_signal: None,
+            },
+            None,
+        ),
         Some(_) => Input::Listed(ListDone {
             order_id: 1,
             account_id: id(ACCOUNT),

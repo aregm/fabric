@@ -1090,23 +1090,26 @@ fn details_carry_a_reason_only_when_undecided() {
         .expect("a dispatch order");
     let now = run.now;
     let reserved = order.provider_event_id.expect("a create's reserved id");
-    let _ = run.handle(Input::Attempt(AttemptDone {
-        order_id: order.order_id,
-        request_id: order.request_id,
-        effect_id: order.effect_id,
-        attempt: order.attempt,
-        report: AttemptReport::Applied {
-            event: Some(EventRef {
-                event_id: ProviderRef::new(reserved).unwrap(),
-                revision: ProviderRef::new("1").unwrap(),
-            }),
-            confirmed: true,
-            notification: Notification::NotRequested,
-            returned: None,
+    let _ = run.handle(Input::Attempt(
+        AttemptDone {
+            order_id: order.order_id,
+            request_id: order.request_id,
+            effect_id: order.effect_id,
+            attempt: order.attempt,
+            report: AttemptReport::Applied {
+                event: Some(EventRef {
+                    event_id: ProviderRef::new(reserved).unwrap(),
+                    revision: ProviderRef::new("1").unwrap(),
+                }),
+                confirmed: true,
+                notification: Notification::NotRequested,
+                returned: None,
+            },
+            finished_at_ms: now,
+            account_signal: None,
         },
-        finished_at_ms: now,
-        account_signal: None,
-    }));
+        None,
+    ));
     let (failed, _) = run.propose_on("call-5", "cal-unknown");
     let (undecided, output) = run.propose("call-6");
     let _ = run.prove(&jobs(&output).pop().unwrap(), "undecided", "proof-6");

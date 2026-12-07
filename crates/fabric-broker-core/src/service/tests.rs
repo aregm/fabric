@@ -222,7 +222,7 @@ impl Run {
             finished_at_ms: self.now,
             account_signal: None,
         };
-        self.step(|core| core.attempt_done(done).unwrap())
+        self.step(|core| core.attempt_done(done, None).unwrap())
     }
 
     fn state(&mut self, request_id: &Id) -> RequestState {

@@ -6,6 +6,7 @@
 
 use std::collections::btree_map;
 
+use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
     ApprovalCard, Attempt, AttemptOutcome, Authorization, Duration, Failure, GrantTerm,
@@ -20,14 +21,15 @@ use fabric_storage::{
 };
 
 use crate::broker::{
-    Attachments, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROVIDER_CALL_MS, RetryPolicy,
+    Attachments, Job, MAX_BEFORE_VIEW_BYTES, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS,
+    PROVIDER_CALL_MS, RetryPolicy,
 };
 use crate::ports::{
     AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause, ReturnedEvent,
 };
 use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
-use crate::service::observe::{evidence_digest, named_event, put_new_evidence};
+use crate::service::observe::{evidence_digest, fabric_created, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
@@ -953,8 +955,14 @@ impl Core {
     /// (D.5), and the matched order leaves them; an answer that matches none is ignored and not
     /// recorded. A matched answer is ignored too when its request is no longer in the state the
     /// order expects, or when its request, effect, account or attempt number is not the open
-    /// attempt's. The account signal is not read.
-    pub(crate) fn attempt_done(&mut self, done: AttemptDone) -> Result<(), StoreFault> {
+    /// attempt's. The account signal is not read. `view` is the provider's view of the event a
+    /// V23 answer returned; the commit checks it and keeps it in the attempt's evidence when it
+    /// names the answer's event and revision and fits the bounds (R5-56, R5-57).
+    pub(crate) fn attempt_done(
+        &mut self,
+        done: AttemptDone,
+        view: Option<EventView>,
+    ) -> Result<(), StoreFault> {
         let order = match self.orders.entry(done.order_id) {
             btree_map::Entry::Occupied(entry) if entry.get().kind == OrderKind::Dispatch => {
                 entry.remove()
@@ -997,7 +1005,7 @@ impl Core {
             None,
         );
         self.commit(meta, |tx, cx| {
-            finish_attempt(tx, cx, &effect, done, &policy)
+            finish_attempt(tx, cx, &effect, done, view, &policy)
         })
     }
 }
@@ -1270,13 +1278,58 @@ pub(crate) fn fit(
     }
 }
 
-/// The evidence of a V23 attempt in canonical form, `{"before": null, "raw": text}` (B.14):
-/// `None` when the returned bytes are not UTF-8 or the whole passes `MAX_EVIDENCE_BYTES`.
-#[must_use]
-pub(crate) fn returned_evidence(raw: &[u8]) -> Option<String> {
-    let raw = std::str::from_utf8(raw).ok()?;
+/// The evidence of a V23 attempt in canonical form (B.14, R5-57). With a kept view `after` of
+/// at most `MAX_BEFORE_VIEW_BYTES` and a whole of at most `MAX_EVIDENCE_BYTES`, it is
+/// `{"after": view, "before": null, "raw": text}`; otherwise `{"before": null, "raw": text}`
+/// when that is at most `MAX_EVIDENCE_BYTES`. `None` when the returned bytes are not UTF-8 or
+/// neither form fits.
+pub(crate) fn returned_evidence(
+    raw: &[u8],
+    after: Option<&EventView>,
+) -> Result<Option<String>, StoreFault> {
+    let Ok(raw) = std::str::from_utf8(raw) else {
+        return Ok(None);
+    };
+    if let Some(after) = after {
+        let view = serde_json::to_value(after).map_err(|_| invariant("a view serializes"))?;
+        if canonical(&view).len() <= MAX_BEFORE_VIEW_BYTES {
+            let content =
+                canonical(&serde_json::json!({"after": view, "before": null, "raw": raw}));
+            if content.len() <= MAX_EVIDENCE_BYTES {
+                return Ok(Some(content));
+            }
+        }
+    }
     let content = canonical(&serde_json::json!({"before": null, "raw": raw}));
-    (content.len() <= MAX_EVIDENCE_BYTES).then_some(content)
+    Ok((content.len() <= MAX_EVIDENCE_BYTES).then_some(content))
+}
+
+/// The provider's view of an event it returned, as the core keeps it (R5-56, R5-58). Its
+/// calendar becomes the effect's and its `fabric_created` the core's value: true for the
+/// request's own create under its reserved id, DD12's value otherwise. It is kept only when it
+/// names `target` and, when the answer names a `revision`, that revision; `None` otherwise.
+fn after_view(
+    r: &ReadTx<'_>,
+    effect: &EffectRow,
+    target: &str,
+    revision: Option<&str>,
+    mut view: EventView,
+) -> Result<Option<EventView>, StoreFault> {
+    let calendar = CalendarRef {
+        account_id: effect.account_id.clone(),
+        calendar_id: effect.calendar_id.clone(),
+    };
+    view.calendar_id = calendar.calendar_id.clone();
+    view.fabric_created = if effect.tool == ToolName::ProposeCreate
+        && effect.provider_event_id.as_deref() == Some(view.event_id.as_str())
+    {
+        true
+    } else {
+        fabric_created(r, &calendar, view.event_id.as_str())?
+    };
+    let fits = view.event_id.as_str() == target
+        && revision.is_none_or(|revision| view.revision.as_str() == revision);
+    Ok(fits.then_some(view))
 }
 
 /// The event `effect` targets, as the store computes it for its open effects.
@@ -1292,12 +1345,14 @@ fn open_target(tx: &WriteTx<'_>, effect: &EffectRow) -> Result<String, StoreFaul
 /// Finishes the open attempt and moves the request by the report (5.7). An `Applied` answer
 /// leads where B.14 says: a confirmed, fitting one records its event and settles the change; a
 /// fitting one that is not confirmed records its event and waits for the owner; an unconfirmed
-/// delete and an answer that does not fit leave the outcome unknown.
+/// delete and an answer that does not fit leave the outcome unknown. `view` is read only for a
+/// fitting answer that is not confirmed, and only with a returned event.
 fn finish_attempt(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
     effect: &EffectRow,
     done: AttemptDone,
+    view: Option<EventView>,
     policy: &RetryPolicy,
 ) -> Result<(), StoreFault> {
     let finish = |tx: &mut WriteTx<'_>, now_ms: i64, outcome| {
@@ -1347,7 +1402,20 @@ fn finish_attempt(
                 }
                 Fit::Differs => {
                     finish(tx, cx.now_ms, AttemptOutcome::Applied)?;
-                    let content = returned.as_ref().and_then(|r| returned_evidence(&r.raw));
+                    // A view never refuses the answer: the change has happened (R5-56).
+                    let content = match &returned {
+                        Some(returned) => {
+                            let revision = event.as_ref().map(|e| e.revision.as_str());
+                            let after = match view {
+                                Some(view) => {
+                                    after_view(&tx.read(), effect, &target, revision, view)?
+                                }
+                                None => None,
+                            };
+                            returned_evidence(&returned.raw, after.as_ref())?
+                        }
+                        None => None,
+                    };
                     let evidence_id = match content {
                         Some(content) => {
                             let digest = evidence_digest(&content)?;
@@ -2030,22 +2098,23 @@ mod tests {
         );
     }
 
-    /// B.14: the evidence of a V23 attempt is `{"before": null, "raw": text}` in canonical form,
-    /// kept only for UTF-8 bytes whose whole is at most `MAX_EVIDENCE_BYTES`.
+    /// B.14: with no view, the evidence of a V23 attempt is `{"before": null, "raw": text}` in
+    /// canonical form, kept only for UTF-8 bytes whose whole is at most `MAX_EVIDENCE_BYTES`.
     #[test]
     fn the_returned_event_is_kept_in_the_two_member_form_within_the_bound() {
+        let two = |raw: &[u8]| returned_evidence(raw, None).expect("no view to serialize");
         assert_eq!(
-            returned_evidence(br#"{"a":1}"#).as_deref(),
+            two(br#"{"a":1}"#).as_deref(),
             Some(r#"{"before":null,"raw":"{\"a\":1}"}"#)
         );
-        assert_eq!(returned_evidence(&[0xff, 0xfe]), None);
+        assert_eq!(two(&[0xff, 0xfe]), None);
         let frame = r#"{"before":null,"raw":""}"#.len();
         let fits = "x".repeat(MAX_EVIDENCE_BYTES - frame);
         assert_eq!(
-            returned_evidence(fits.as_bytes()).map(|c| c.len()),
+            two(fits.as_bytes()).map(|c| c.len()),
             Some(MAX_EVIDENCE_BYTES)
         );
         let past = "x".repeat(MAX_EVIDENCE_BYTES - frame + 1);
-        assert_eq!(returned_evidence(past.as_bytes()), None);
+        assert_eq!(two(past.as_bytes()), None);
     }
 }

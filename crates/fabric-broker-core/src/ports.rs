@@ -385,6 +385,12 @@ pub trait Provider: Send {
     fn reconcile(&mut self, order: &ReconcileOrder, until: Instant) -> ReconcileDone;
     /// Lists the calendars of one account.
     fn list(&mut self, order: &ListOrder, until: Instant) -> ListDone;
+    /// The owner's view of an event the provider returned: `raw` is the event as received from
+    /// the calendar `target`. `None` when the provider builds no view, which is the default.
+    fn view(&mut self, target: &CalendarTarget, raw: &[u8]) -> Option<EventView> {
+        let _ = (target, raw);
+        None
+    }
 }
 
 /// One calendar as the provider must name it. The core resolves it from the store.

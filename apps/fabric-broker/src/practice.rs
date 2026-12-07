@@ -159,6 +159,38 @@ impl Stored {
         }))
     }
 
+    /// The event whose canonical JSON is exactly `raw` ([`Stored::canonical`]), live and not
+    /// created by Fabric as far as the text says; `None` when `raw` is not that text.
+    fn from_canonical(raw: &[u8]) -> Option<Stored> {
+        let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+        let text = |name: &str| value.get(name)?.as_str();
+        let time = |name: &str| serde_json::from_value::<EventTime>(value.get(name)?.clone()).ok();
+        let optional = |name: &str| match value.get(name)? {
+            serde_json::Value::Null => Some(None),
+            serde_json::Value::String(text) => Some(Some(text.clone())),
+            _ => None,
+        };
+        let stored = Stored {
+            event_id: text("event_id")?.to_owned(),
+            revision: text("revision")?.parse().ok()?,
+            title: EventTitle::new(text("title")?).ok()?,
+            start: time("start")?,
+            end: time("end")?,
+            description: optional("description")?
+                .map(EventDescription::new)
+                .transpose()
+                .ok()?,
+            location: optional("location")?
+                .map(EventLocation::new)
+                .transpose()
+                .ok()?,
+            fabric_created: false,
+            request_id: None,
+            deleted: false,
+        };
+        (stored.canonical().as_bytes() == raw).then_some(stored)
+    }
+
     /// The observed event on `calendar`: its current revision and its own `fabric_created`; a
     /// practice event is timed, single, of the default type, no invitation, with no attendees.
     fn observed(&self, calendar: CalendarRef) -> ObservedEvent {
@@ -1020,6 +1052,14 @@ impl Provider for PracticeProvider {
         }
     }
 
+    /// The event of the canonical text `raw` on `target`'s calendar, built by the code of the
+    /// before-view: its ids, its title, start and end, and every other member null. Its
+    /// `fabric_created` is false, as the text does not say; the core sets its own value. `None`
+    /// when `raw` is not the canonical text of a practice event.
+    fn view(&mut self, target: &CalendarTarget, raw: &[u8]) -> Option<EventView> {
+        Stored::from_canonical(raw)?.before(&target.calendar.calendar_id)
+    }
+
     /// Rows C1 and C2, then the practice calendar for the synthetic account.
     fn list(&mut self, order: &ListOrder, until: Instant) -> ListDone {
         let answer = self.calendar.list_answer(order, until);
@@ -1850,6 +1890,90 @@ mod tests {
         // The fault is spent.
         let again = order("request-c", "effect-c", update(RESERVED, "2"));
         assert_eq!(dispatch(&calendar, &again), applied(RESERVED, "3"));
+    }
+
+    /// R5-55 and R5-79: the answer of the fault `applied_differs` to a create, pinned to the
+    /// byte, and the provider's view of the event it returned: its ids, its title, start and end
+    /// on the target's calendar, `fabric_created` false and every other member null; it is the
+    /// stored event's before-view but for `fabric_created`, which the core sets. A text that is
+    /// not exactly a practice event's canonical JSON has no view.
+    #[test]
+    fn the_practice_view_of_a_returned_event_holds_its_title_and_times() {
+        let calendar = with_faults(Faults {
+            applied_differs: 1,
+            ..Faults::default()
+        });
+        let mut provider = calendar.provider();
+        let raw = concat!(
+            r#"{"description":null,"#,
+            r#""end":{"date_time":"2026-11-27T17:00:00+00:00","zone":"Etc/UTC"},"#,
+            r#""event_id":"0123456789abcdefghijklmnop","location":null,"revision":"1","#,
+            r#""start":{"date_time":"2026-11-27T16:00:00+00:00","zone":"Etc/UTC"},"#,
+            r#""title":"Practice test block"}"#
+        );
+        let done = provider.dispatch(&order("request-a", "effect-a", create()), in_time());
+        assert_eq!(
+            done.report,
+            AttemptReport::Applied {
+                event: Some(EventRef {
+                    event_id: ProviderRef::new(RESERVED).expect("a valid reference"),
+                    revision: ProviderRef::new("1").expect("a valid reference"),
+                }),
+                confirmed: false,
+                notification: Notification::NotRequested,
+                returned: Some(ReturnedEvent {
+                    raw: raw.as_bytes().to_vec(),
+                    differs: vec!["practice_fault"],
+                }),
+            }
+        );
+        let utc = |text: &str| EventTime {
+            date_time: OffsetDateTime::new(text).expect("a valid time"),
+            zone: IanaZone::new("Etc/UTC").expect("a valid zone"),
+        };
+        let expected = EventView {
+            event_id: ProviderRef::new(RESERVED).expect("a valid reference"),
+            revision: ProviderRef::new("1").expect("a valid reference"),
+            calendar_id: id(CALENDAR_ID),
+            fabric_created: false,
+            occurrence: None,
+            time: Some(EventSpan::Timed {
+                start: utc("2026-11-27T16:00:00+00:00"),
+                end: utc("2026-11-27T17:00:00+00:00"),
+            }),
+            title: Some(ReadTitle::new("Practice test block").expect("a valid title")),
+            location: None,
+            description: None,
+            attendees: None,
+            organizer: None,
+            own_response: None,
+        };
+        let view = provider.view(&target(), raw.as_bytes());
+        assert_eq!(view.as_ref(), Some(&expected));
+        let stored = calendar
+            .lock()
+            .expect("not poisoned")
+            .find(RESERVED)
+            .expect("kept")
+            .before(&id(CALENDAR_ID))
+            .expect("a before-view");
+        assert_eq!(
+            Some(EventView {
+                fabric_created: false,
+                ..stored
+            }),
+            view
+        );
+        let spaced = raw.replace(',', ", ");
+        let padded = raw.replace(r#""revision":"1""#, r#""revision":"01""#);
+        for other in [
+            &b"{}"[..],
+            b"not json",
+            spaced.as_bytes(),
+            padded.as_bytes(),
+        ] {
+            assert_eq!(provider.view(&target(), other), None);
+        }
     }
 
     /// Row 8a is never for a delete: the delete is answered by row 9 and the fault waits for the

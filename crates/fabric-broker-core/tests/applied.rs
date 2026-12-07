@@ -8,8 +8,9 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::Output;
 use fabric_broker_core::ports::{AttemptReport, DispatchOrder, ReturnedEvent};
+use fabric_broker_core::{MAX_BEFORE_VIEW_BYTES, Output};
+use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::owner::{GrantEndReason, LifecycleStatus, ProofPurpose};
 use fabric_desktop_contracts::{RequestState, owner::AttemptOutcome};
@@ -118,6 +119,64 @@ fn practice_fault_answer(event_id: &str, revision: &str, raw: &str) -> AttemptRe
             differs: vec![PRACTICE_FAULT],
         }),
     )
+}
+
+/// A provider's view of `event_id` at `revision` that names `calendar_id` and `fabric_created`,
+/// with the practice event's title and times and every other member null.
+fn view_of(event_id: &str, revision: &str, calendar_id: &str, fabric_created: bool) -> Value {
+    json!({
+        "event_id": event_id, "revision": revision, "calendar_id": calendar_id,
+        "fabric_created": fabric_created, "occurrence": null,
+        "time": {"kind": "timed",
+                 "start": {"date_time": "2026-11-27T10:00:00+01:00", "zone": "Europe/Berlin"},
+                 "end": {"date_time": "2026-11-27T11:00:00+01:00", "zone": "Europe/Berlin"}},
+        "title": "Design review", "location": null, "description": null, "attendees": null,
+        "organizer": null, "own_response": null
+    })
+}
+
+/// A view of `event_id` at `revision` on `CALENDAR`, created by Fabric, whose canonical form
+/// takes exactly `bytes` bytes, filled with attendees of 320-byte addresses and a description.
+fn view_of_size(event_id: &str, revision: &str, bytes: usize) -> Value {
+    let label = |c: char| c.to_string().repeat(63);
+    let domain = format!(
+        "{}.{}.{}.{}",
+        label('d'),
+        label('e'),
+        label('f'),
+        label('g')
+    );
+    let mut view = view_of(event_id, revision, CALENDAR, true);
+    view["description"] = json!("");
+    view["attendees"] = json!([]);
+    let mut len = canonical(&view).len();
+    let mut attendees = Vec::new();
+    loop {
+        let address = format!("{:a>64}@{domain}", format!("v{}", attendees.len()));
+        assert_eq!(address.len(), 320);
+        let attendee = json!({"email": address, "response": "needs_action"});
+        let more = canonical(&attendee).len() + usize::from(!attendees.is_empty());
+        if len + more > bytes {
+            break;
+        }
+        len += more;
+        attendees.push(attendee);
+    }
+    view["attendees"] = json!(attendees);
+    view["description"] = json!("d".repeat(bytes - len));
+    assert_eq!(canonical(&view).len(), bytes);
+    view
+}
+
+/// The evidence a kept view gives: `{"after": view, "before": null, "raw": raw}` in canonical
+/// form.
+fn with_after(view: &Value, raw: &str) -> String {
+    canonical(&json!({"after": view, "before": null, "raw": raw}))
+}
+
+/// The evidence with no view: `{"before": null, "raw": raw}` in canonical form.
+fn without_after(raw: &str) -> String {
+    canonical(&json!({"before": null, "raw": raw}))
 }
 
 /// The one ledger row the answer wrote: its operation type and its operations.
@@ -408,7 +467,9 @@ fn a_fitting_unconfirmed_applied_waits_for_the_owner_with_its_event_recorded_and
 
 /// B.14 and V23: a returned event whose evidence passes `MAX_EVIDENCE_BYTES` in canonical form
 /// is recorded without evidence: the id and revision are stored, no evidence row is written, the
-/// audit row and the move are as for any V23 answer, and `private.after` is null.
+/// audit row and the move are as for any V23 answer, and `private.after` is null. A view alone
+/// past `MAX_BEFORE_VIEW_BYTES` is not kept, and the row is kept in the two-member form; a view
+/// of exactly that bound is kept in the three-member form (R5-57).
 #[test]
 fn a_returned_event_past_the_evidence_bound_is_recorded_without_evidence() {
     let mut h = Harness::new("applied-differs-large", isabelle());
@@ -444,7 +505,60 @@ fn a_returned_event_past_the_evidence_bound_is_recorded_without_evidence() {
         json!("needs_owner_resolution")
     );
     assert_eq!(details["private"]["after"], Value::Null, "{details}");
+
+    // A view one byte past its own bound with the core's calendar and `fabric_created`, beside
+    // a small returned event.
+    let (small, _, order) = dispatched_create(&mut h, "call-2");
+    let small_reserved = order_event_id(&order);
+    let small_raw = practice_raw(&small_reserved, "1", "Design review");
+    let view = view_of_size(&small_reserved, "1", MAX_BEFORE_VIEW_BYTES + 1);
+    let (head, rows) = (h.ledger_head(), evidence_rows(&h));
+    let output = h.attempt_with_view(
+        &order,
+        practice_fault_answer(&small_reserved, "1", &small_raw),
+        Some(record(&view)),
+    );
+    sends_nothing(&output);
+    assert_eq!(
+        one_row_after(&h, head),
+        (
+            "request.attempt".to_owned(),
+            DIFFERS.map(str::to_owned).to_vec()
+        )
+    );
+    assert_eq!(evidence_rows(&h), rows + 1);
+
+    // A view of exactly its bound is kept in the three-member form.
+    let (edge, _, order) = dispatched_create(&mut h, "call-3");
+    let edge_reserved = order_event_id(&order);
+    let edge_raw = practice_raw(&edge_reserved, "1", "Design review");
+    let edge_view = view_of_size(&edge_reserved, "1", MAX_BEFORE_VIEW_BYTES);
+    let (head, rows) = (h.ledger_head(), evidence_rows(&h));
+    let output = h.attempt_with_view(
+        &order,
+        practice_fault_answer(&edge_reserved, "1", &edge_raw),
+        Some(record(&edge_view)),
+    );
+    sends_nothing(&output);
+    assert_eq!(
+        one_row_after(&h, head),
+        (
+            "request.attempt".to_owned(),
+            DIFFERS.map(str::to_owned).to_vec()
+        )
+    );
+    assert_eq!(evidence_rows(&h), rows + 1);
+
     h.kill();
+    let stored_small = stored(&mut h, &small);
+    assert_eq!(stored_small.evidence, Some(without_after(&small_raw)));
+    assert_eq!(stored_small.cause, Some(ResolutionCause::AttemptDiffers));
+    let stored_edge = stored(&mut h, &edge);
+    assert_eq!(
+        stored_edge.evidence,
+        Some(with_after(&edge_view, &edge_raw))
+    );
+    assert_eq!(stored_edge.cause, Some(ResolutionCause::AttemptDiffers));
     let stored = stored(&mut h, &request_id);
     assert_eq!(
         stored.event,
@@ -455,6 +569,157 @@ fn a_returned_event_past_the_evidence_bound_is_recorded_without_evidence() {
     );
     assert_eq!(stored.evidence, None);
     assert_eq!(stored.cause, Some(ResolutionCause::AttemptDiffers));
+    h.verify();
+}
+
+/// R5-56 and R5-57: a view that names another event than the answer's, or another revision, is
+/// dropped; the answer is handled as if no view had come, and the row is kept in the two-member
+/// form, in a commit of the same operations.
+#[test]
+fn a_view_of_another_event_or_revision_is_dropped_and_the_row_is_kept() {
+    let mut h = Harness::new("applied-view-dropped", isabelle());
+    h.setup();
+    let mut kept = Vec::new();
+    for (call_id, (event_id, revision)) in [("call-1", ("fabricother", "1")), ("call-2", ("", "2"))]
+    {
+        let (request_id, _, order) = dispatched_create(&mut h, call_id);
+        let reserved = order_event_id(&order);
+        let event_id = if event_id.is_empty() {
+            reserved.as_str()
+        } else {
+            event_id
+        };
+        let raw = practice_raw(&reserved, "1", "Design review");
+        let head = h.ledger_head();
+        let output = h.attempt_with_view(
+            &order,
+            practice_fault_answer(&reserved, "1", &raw),
+            Some(record(&view_of(event_id, revision, CALENDAR, true))),
+        );
+        sends_nothing(&output);
+        assert_eq!(
+            one_row_after(&h, head),
+            (
+                "request.attempt".to_owned(),
+                DIFFERS.map(str::to_owned).to_vec()
+            ),
+            "{call_id}"
+        );
+        assert_eq!(h.state(&request_id), "needs_owner_resolution");
+        kept.push((request_id, raw));
+    }
+    h.kill();
+    for (request_id, raw) in kept {
+        let stored = stored(&mut h, &request_id);
+        assert_eq!(stored.evidence, Some(without_after(&raw)), "{request_id}");
+        assert_eq!(stored.cause, Some(ResolutionCause::AttemptDiffers));
+    }
+    h.verify();
+}
+
+/// R5-56: a V23 answer that names no event keeps a view whose id is the target's, whatever its
+/// revision, since the answer names none: the evidence holds the view beside the returned body.
+#[test]
+fn an_unconfirmed_applied_with_no_event_keeps_a_view_of_its_target() {
+    let mut h = Harness::new("applied-no-event-view", isabelle());
+    h.setup();
+    let (request_id, _, order) = dispatched_create(&mut h, "call-1");
+    let reserved = order_event_id(&order);
+    let raw = r#"{"id":"unreadable"}"#;
+    let view = view_of(&reserved, "7", CALENDAR, true);
+    let head = h.ledger_head();
+    let output = h.attempt_with_view(
+        &order,
+        applied_report(
+            None,
+            false,
+            Some(ReturnedEvent {
+                raw: raw.as_bytes().to_vec(),
+                differs: vec!["event"],
+            }),
+        ),
+        Some(record(&view)),
+    );
+    sends_nothing(&output);
+    assert_eq!(
+        one_row_after(&h, head),
+        (
+            "request.attempt".to_owned(),
+            DIFFERS.map(str::to_owned).to_vec()
+        )
+    );
+    h.kill();
+    let stored = stored(&mut h, &request_id);
+    assert_eq!(stored.event, Some((None, "not_requested".to_owned())));
+    assert_eq!(stored.evidence, Some(with_after(&view, raw)));
+    h.verify();
+}
+
+/// R5-57 and R5-58: the evidence of a kept view has exactly the members `after`, `before` (null)
+/// and `raw`, and the view's calendar and `fabric_created` are the core's values, whatever the
+/// provider said: the effect's calendar, true for the request's own create under its reserved
+/// id, and DD12's value (false) for an update of an event Fabric did not create.
+#[test]
+fn a_kept_view_is_stored_with_the_cores_calendar_and_fabric_created() {
+    let mut h = Harness::new("applied-view-kept", isabelle());
+    h.setup();
+    let (create, _, order) = dispatched_create(&mut h, "call-1");
+    let reserved = order_event_id(&order);
+    let create_raw = practice_raw(&reserved, "1", "Design review");
+    let (update, _, update_order) = dispatched_change(&mut h, UPDATE, "call-2");
+    let update_raw = practice_raw(EVENT, CHANGED, "Design review");
+    let answers = [
+        (
+            &order,
+            practice_fault_answer(&reserved, "1", &create_raw),
+            view_of(&reserved, "1", "cal-elsewhere", false),
+        ),
+        (
+            &update_order,
+            practice_fault_answer(EVENT, CHANGED, &update_raw),
+            view_of(EVENT, CHANGED, "cal-elsewhere", true),
+        ),
+    ];
+    for (order, answer, view) in answers {
+        let head = h.ledger_head();
+        let output = h.attempt_with_view(order, answer, Some(record(&view)));
+        sends_nothing(&output);
+        assert_eq!(
+            one_row_after(&h, head),
+            (
+                "request.attempt".to_owned(),
+                DIFFERS.map(str::to_owned).to_vec()
+            )
+        );
+    }
+    h.kill();
+    let expected = [
+        (
+            &create,
+            view_of(&reserved, "1", CALENDAR, true),
+            &create_raw,
+        ),
+        (
+            &update,
+            view_of(EVENT, CHANGED, CALENDAR, false),
+            &update_raw,
+        ),
+    ];
+    for (request_id, view, raw) in expected {
+        let stored = stored(&mut h, request_id);
+        let evidence = stored.evidence.expect("the evidence");
+        assert_eq!(evidence, with_after(&view, raw), "{request_id}");
+        let members: Value = serde_json::from_str(&evidence).expect("JSON evidence");
+        let names: Vec<&str> = members
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["after", "before", "raw"]);
+        let after: EventView = record(&members["after"]);
+        assert_eq!(after.calendar_id.as_str(), CALENDAR);
+    }
     h.verify();
 }
 
