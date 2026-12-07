@@ -19,8 +19,8 @@
 //!   account's primary calendar and only when its address is that calendar's id.
 //! - The observation of 6.5, which fails on a cut attendee list or an address the contract
 //!   cannot hold (PD25).
-//! - The bodies of 6.6 and 6.7, and `matches` and `confirmed` of 6.12, with the first member
-//!   that differs ([`Differs`]) and the closed list of [`NORMALISATIONS`], empty today (18.7
+//! - The bodies of 6.6 and 6.7, and `matches` and `confirmed` of 6.12, with every member that
+//!   differs ([`Differs`], W5-12) and the closed list of [`NORMALISATIONS`], empty today (18.7
 //!   point 2).
 //! - The span of each event of a read ([`crate::calendar::Span`]; 18.7 point 4).
 
@@ -42,7 +42,7 @@ use serde_json::{Map, Value, json};
 
 use crate::calendar::{CalendarTarget, ObservedEvent, Span};
 use crate::http::ids::{CalendarId, EventId};
-use crate::outcome::Differs;
+use crate::outcome::{Differs, in_order};
 use crate::time::{parse_rfc3339_ms, read_date_time, to_offset_date_time};
 
 /// The longest calendar name (6.2; the contract's `label`).
@@ -979,16 +979,16 @@ fn text_differs(
     .then_some(member)
 }
 
-/// The first member of Google's event that is not the approved change (6.12; 18.7 point 2),
-/// in this order: title, start, end, zone, description, place, attendees, own answer. `None`
-/// when every compared member is as approved. Only a create, an update, an invitation and a
-/// response are compared; for every other action there is nothing to compare and it gives
-/// `None` ([`matches`] answers `false` for them).
+/// Every member of Google's event that is not the approved change (6.12; 18.7 point 2; W5-12),
+/// each at most once, in the order of [`Differs::ALL`]: title, start, end, zone, description,
+/// place, attendees, own answer. Empty when every compared member is as approved. Only a
+/// create, an update, an invitation and a response are compared; for every other action there
+/// is nothing to compare and it is empty ([`matches`] answers `false` for them).
 pub(crate) fn differs(
     action: &Action,
     event: &GoogleEvent,
     target: &CalendarTarget,
-) -> Option<Differs> {
+) -> Vec<Differs> {
     match action {
         Action::ProposeCreate(a) => {
             let e = &a.event;
@@ -996,68 +996,63 @@ pub(crate) fn differs(
                 Some(summary) if same(Differs::Title, summary, e.title.as_str()) => None,
                 _ => Some(Differs::Title),
             };
-            title
-                .or_else(|| instant_differs(event.start.as_ref(), &e.start, Differs::Start))
-                .or_else(|| instant_differs(event.end.as_ref(), &e.end, Differs::End))
-                .or_else(|| zone_differs(event.start.as_ref(), &e.start))
-                .or_else(|| zone_differs(event.end.as_ref(), &e.end))
-                .or_else(|| {
+            in_order(
+                [
+                    title,
+                    instant_differs(event.start.as_ref(), &e.start, Differs::Start),
+                    instant_differs(event.end.as_ref(), &e.end, Differs::End),
+                    zone_differs(event.start.as_ref(), &e.start),
+                    zone_differs(event.end.as_ref(), &e.end),
                     text_differs(
                         event.description.as_ref(),
                         e.description.as_ref().map(|d| d.as_str()),
                         Differs::Description,
-                    )
-                })
-                .or_else(|| {
+                    ),
                     text_differs(
                         event.location.as_ref(),
                         e.location.as_ref().map(|l| l.as_str()),
                         Differs::Location,
-                    )
-                })
-                .or_else(|| (!event.attendees.is_empty()).then_some(Differs::Attendees))
+                    ),
+                    (!event.attendees.is_empty()).then_some(Differs::Attendees),
+                ]
+                .into_iter()
+                .flatten(),
+            )
         }
         Action::ProposeUpdate(a) => {
+            // Only the members the update names are compared.
             let c = &a.changes;
-            c.title
-                .as_ref()
-                .and_then(|t| {
-                    text_differs(event.summary.as_ref(), Some(t.as_str()), Differs::Title)
-                })
-                .or_else(|| {
+            in_order(
+                [
+                    c.title.as_ref().and_then(|t| {
+                        text_differs(event.summary.as_ref(), Some(t.as_str()), Differs::Title)
+                    }),
                     c.start
                         .as_ref()
-                        .and_then(|t| instant_differs(event.start.as_ref(), t, Differs::Start))
-                })
-                .or_else(|| {
+                        .and_then(|t| instant_differs(event.start.as_ref(), t, Differs::Start)),
                     c.end
                         .as_ref()
-                        .and_then(|t| instant_differs(event.end.as_ref(), t, Differs::End))
-                })
-                .or_else(|| {
+                        .and_then(|t| instant_differs(event.end.as_ref(), t, Differs::End)),
                     c.start
                         .as_ref()
-                        .and_then(|t| zone_differs(event.start.as_ref(), t))
-                })
-                .or_else(|| {
+                        .and_then(|t| zone_differs(event.start.as_ref(), t)),
                     c.end
                         .as_ref()
-                        .and_then(|t| zone_differs(event.end.as_ref(), t))
-                })
-                .or_else(|| {
+                        .and_then(|t| zone_differs(event.end.as_ref(), t)),
                     c.description.as_ref().and_then(|d| {
                         text_differs(
                             event.description.as_ref(),
                             Some(d.as_str()),
                             Differs::Description,
                         )
-                    })
-                })
-                .or_else(|| {
+                    }),
                     c.location.as_ref().and_then(|l| {
                         text_differs(event.location.as_ref(), Some(l.as_str()), Differs::Location)
-                    })
-                })
+                    }),
+                ]
+                .into_iter()
+                .flatten(),
+            )
         }
         Action::ProposeInvitation(a) => {
             let own = own_entry(event, target);
@@ -1071,7 +1066,7 @@ pub(crate) fn differs(
                     Some(key) => {
                         google.insert(key);
                     }
-                    None => return Some(Differs::Attendees),
+                    None => return vec![Differs::Attendees],
                 }
             }
             let approved: Option<HashSet<String>> = a
@@ -1080,19 +1075,25 @@ pub(crate) fn differs(
                 .filter(|e| own_address.is_none_or(|own| !same_address(own, e.as_str())))
                 .map(|e| address_key(e.as_str()))
                 .collect();
-            (approved.as_ref() != Some(&google)).then_some(Differs::Attendees)
+            (approved.as_ref() != Some(&google))
+                .then_some(Differs::Attendees)
+                .into_iter()
+                .collect()
         }
         Action::ProposeResponse(a) => {
             let answered = own_entry(event, target).is_some_and(|i| {
                 event.attendees[i].response.as_deref() == Some(response_text(a.response))
             });
-            (!answered).then_some(Differs::OwnResponse)
+            (!answered)
+                .then_some(Differs::OwnResponse)
+                .into_iter()
+                .collect()
         }
         Action::ProposeDelete(_)
         | Action::CalendarList(_)
         | Action::CalendarAvailability(_)
         | Action::CalendarRead(_)
-        | Action::RequestResult(_) => None,
+        | Action::RequestResult(_) => Vec::new(),
     }
 }
 
@@ -1112,30 +1113,30 @@ const fn is_compared(action: &Action) -> bool {
 /// bool for the read-back of section 7. A thin wrapper of [`differs`]. An action that changes
 /// no event never matches.
 pub(crate) fn matches(action: &Action, event: &GoogleEvent, target: &CalendarTarget) -> bool {
-    is_compared(action) && differs(action, event, target).is_none()
+    is_compared(action) && differs(action, event, target).is_empty()
 }
 
-/// For the answer to the adapter's own PATCH of a response (6.12): [`differs`], and then
-/// [`Differs::OtherAttendee`] when another attendee entry is not as it was read.
+/// For the answer to the adapter's own PATCH of a response (6.12): [`differs`], and
+/// [`Differs::OtherAttendee`] when another attendee entry is not as it was read, in the order
+/// of [`Differs::ALL`].
 pub(crate) fn response_differs(
     action: &Action,
     read: &GoogleEvent,
     after: &GoogleEvent,
     target: &CalendarTarget,
-) -> Option<Differs> {
-    differs(action, after, target).or_else(|| {
-        let others = |event: &GoogleEvent| -> Vec<Value> {
-            let own = own_entry(event, target);
-            event
-                .attendees
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| Some(*i) != own)
-                .map(|(_, a)| a.raw.clone())
-                .collect()
-        };
-        (others(read) != others(after)).then_some(Differs::OtherAttendee)
-    })
+) -> Vec<Differs> {
+    let others = |event: &GoogleEvent| -> Vec<Value> {
+        let own = own_entry(event, target);
+        event
+            .attendees
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != own)
+            .map(|(_, a)| a.raw.clone())
+            .collect()
+    };
+    let other = (others(read) != others(after)).then_some(Differs::OtherAttendee);
+    in_order(differs(action, after, target).into_iter().chain(other))
 }
 
 /// [`Differs::OriginalStart`] when an answer to one occurrence names an original start and the
@@ -1924,7 +1925,7 @@ mod tests {
                 &answered("accepted"),
                 &t
             ),
-            None
+            Vec::new()
         );
         let mut changed_other = answered("accepted");
         changed_other.attendees[1].raw =
@@ -1936,7 +1937,7 @@ mod tests {
                 &changed_other,
                 &t
             ),
-            Some(Differs::OtherAttendee)
+            vec![Differs::OtherAttendee]
         );
         assert_eq!(
             response_differs(
@@ -1945,15 +1946,15 @@ mod tests {
                 &changed_other,
                 &t
             ),
-            Some(Differs::OwnResponse),
-            "the own answer is named before another entry"
+            vec![Differs::OwnResponse, Differs::OtherAttendee],
+            "the own answer, then another entry"
         );
     }
 
-    /// 18.7 point 2: the comparison names the first member that differs, as a fixed label, in
+    /// 18.7 point 2; W5-12: the comparison names every member that differs, as fixed labels, in
     /// the order title, start, end, zone, description, place, attendees, own answer.
     #[test]
-    fn the_comparison_names_the_first_member_that_differs() {
+    fn the_comparison_names_every_member_that_differs() {
         let t = target(true);
         let create = create_action(Some("Agenda"), Some("Room"));
         let base = json!({"description": "Agenda", "location": "Room"});
@@ -1965,50 +1966,59 @@ mod tests {
             }
             created(v)
         };
-        assert_eq!(differs(&create, &with(json!({})), &t), None);
+        assert_eq!(differs(&create, &with(json!({})), &t), Vec::new());
         let cases = [
-            (json!({"summary": "Other"}), Differs::Title),
-            (json!({"summary": null}), Differs::Title),
+            (json!({"summary": "Other"}), vec![Differs::Title]),
+            (json!({"summary": null}), vec![Differs::Title]),
             (
                 json!({"start": {"dateTime": "2026-11-20T10:30:00+01:00"}}),
-                Differs::Start,
+                vec![Differs::Start],
             ),
-            (json!({"start": null}), Differs::Start),
+            (json!({"start": null}), vec![Differs::Start]),
             (
                 json!({"end": {"dateTime": "2026-11-20T11:30:00+01:00"}}),
-                Differs::End,
+                vec![Differs::End],
             ),
             (
                 json!({"end": {"dateTime": "2026-11-20T11:00:00+01:00", "timeZone": "Asia/Calcutta"}}),
-                Differs::Zone,
+                vec![Differs::Zone],
             ),
-            (json!({"description": "Agenda "}), Differs::Description),
-            (json!({"location": "Hall"}), Differs::Location),
+            (
+                json!({"description": "Agenda "}),
+                vec![Differs::Description],
+            ),
+            (json!({"location": "Hall"}), vec![Differs::Location]),
             (
                 json!({"attendees": [{"email": "a@example.com"}]}),
-                Differs::Attendees,
+                vec![Differs::Attendees],
             ),
-            // Two members differ: the first in the order is named.
+            // Two members differ: both are named, in the order of `Differs::ALL`.
             (
                 json!({"summary": "Other", "location": "Hall"}),
-                Differs::Title,
+                vec![Differs::Title, Differs::Location],
             ),
             (
                 json!({"description": "x", "start": {"dateTime": "2026-11-20T09:00:00+01:00"}}),
-                Differs::Start,
+                vec![Differs::Start, Differs::Description],
+            ),
+            // The zone of the start and of the end: one label.
+            (
+                json!({"start": {"dateTime": "2026-11-20T10:00:00+01:00", "timeZone": "Europe/Paris"},
+                    "end": {"dateTime": "2026-11-20T11:00:00+01:00", "timeZone": "Europe/Paris"}}),
+                vec![Differs::Zone],
             ),
         ];
         for (extra, want) in cases {
             let label = extra.to_string();
             let event = with(extra);
-            assert_eq!(differs(&create, &event, &t), Some(want), "{label}");
+            assert_eq!(differs(&create, &event, &t), want, "{label}");
             assert!(!matches(&create, &event, &t), "{label}");
         }
         let mut c = no_changes();
         c.start = Some(at("2026-11-20T10:00:00+01:00", "Asia/Kolkata"));
         assert_eq!(
             differs(&update_action(c), &created(json!({})), &t),
-            Some(Differs::Zone)
+            vec![Differs::Zone]
         );
         assert_eq!(
             differs(
@@ -2016,7 +2026,7 @@ mod tests {
                 &created(json!({})),
                 &t
             ),
-            Some(Differs::Attendees)
+            vec![Differs::Attendees]
         );
         assert_eq!(
             differs(
@@ -2024,7 +2034,7 @@ mod tests {
                 &created(json!({})),
                 &t
             ),
-            Some(Differs::OwnResponse)
+            vec![Differs::OwnResponse]
         );
         // The original start of an occurrence.
         let occurrence = created(
@@ -2048,8 +2058,42 @@ mod tests {
                 send_updates: SendUpdates::None,
                 task: Task::new("").expect("valid"),
             });
-        assert_eq!(differs(&delete, &created(json!({})), &t), None);
+        assert_eq!(differs(&delete, &created(json!({})), &t), Vec::new());
         assert!(!matches(&delete, &created(json!({})), &t));
+    }
+
+    /// W5-12: a create that differs in title, end and description names all three, in that
+    /// order; an update names only the members it sets.
+    #[test]
+    fn every_label_that_differs_is_given_and_an_update_compares_only_its_members() {
+        let t = target(true);
+        let create = create_action(Some("Agenda"), None);
+        let event = created(json!({
+            "summary": "Other",
+            "end": {"dateTime": "2026-11-20T11:30:00+01:00", "timeZone": "Europe/Berlin"},
+            "description": "Agenda  ",
+        }));
+        assert_eq!(
+            differs(&create, &event, &t),
+            vec![Differs::Title, Differs::End, Differs::Description]
+        );
+        // The update names the title and the place; the end and the description that differ
+        // are not its members.
+        let mut c = no_changes();
+        c.title = Some(EventTitle::new("Planning").expect("valid"));
+        c.location = Some(EventLocation::new("Hall").expect("valid"));
+        assert_eq!(
+            differs(&update_action(c.clone()), &event, &t),
+            vec![Differs::Title, Differs::Location]
+        );
+        assert_eq!(
+            differs(
+                &update_action(c),
+                &created(json!({"location": "Hall", "description": "x"})),
+                &t
+            ),
+            Vec::new()
+        );
     }
 
     /// 18.7 point 2: the list of normalisations is closed and empty until a live run (LV18)

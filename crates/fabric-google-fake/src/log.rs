@@ -48,6 +48,11 @@ pub struct LoggedRequest {
     /// The status the fake answered; `None` when it closed without an answer, or has not
     /// answered yet.
     pub answered: Option<u16>,
+    /// The body of the fake's answer as written (compressed when a `Gzip` fault fired), so a
+    /// test can compare what the adapter kept with what it was sent (W05 18.7 point 3); `None`
+    /// when the fake closed without an answer, answered with `Raw` bytes, or has not answered
+    /// yet.
+    pub answer_body: Option<Vec<u8>>,
 }
 
 impl LoggedRequest {

@@ -238,18 +238,26 @@ pub enum Observed {
         observation: ObservedEvent,
         /// The before-image (`private.before`), boxed: it is large beside `Absent`.
         before: Box<EventView>,
+        /// The body of the GET exactly as received, uncut, under the large read bound: the
+        /// raw event as evidence (18.7 point 3; W5-13).
+        evidence: Vec<u8>,
     },
     /// 404, 410, or `status: cancelled`.
     Absent,
 }
 
-/// Prints the case and the observation's flags; never content.
+/// Prints the case, the observation's flags and the length of the evidence; never content.
 impl fmt::Debug for Observed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Observed::Found { observation, .. } => f
+            Observed::Found {
+                observation,
+                evidence,
+                ..
+            } => f
                 .debug_struct("Found")
                 .field("observation", observation)
+                .field("evidence_bytes", &evidence.len())
                 .finish_non_exhaustive(),
             Observed::Absent => f.write_str("Absent"),
         }
@@ -342,6 +350,22 @@ impl Google {
         deadline_ms: u64,
         kind: ReadKind,
     ) -> Result<ReadAnswer, ReadFailure> {
+        self.send_read_keeping(account, token, request, deadline_ms, kind, false)
+            .map(|(answer, _)| answer)
+    }
+
+    /// [`Google::send_read`], and with `keep_raw` a copy of the body of a 2xx answer exactly
+    /// as received (W5-13). Only the single-event reads that give evidence keep it: a list page
+    /// may be 4 MiB and is never copied.
+    pub(crate) fn send_read_keeping(
+        &mut self,
+        account: &Id,
+        token: &Secret,
+        request: Request,
+        deadline_ms: u64,
+        kind: ReadKind,
+        keep_raw: bool,
+    ) -> Result<(ReadAnswer, Option<Vec<u8>>), ReadFailure> {
         let Ok(request) = request.bearer(token) else {
             return Err(ReadFailure::transient());
         };
@@ -351,7 +375,9 @@ impl Google {
             }
             Exchange::Answer(answer) => answer,
         };
-        self.read_answer(account, &answer, kind)
+        let read = self.read_answer(account, &answer, kind)?;
+        let raw = (keep_raw && matches!(read, ReadAnswer::Body(_))).then(|| answer.body().to_vec());
+        Ok((read, raw))
     }
 
     fn read_answer(

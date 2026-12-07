@@ -650,6 +650,7 @@ pub(crate) fn log_request(state: &mut State, request: &Request) -> usize {
         problem: None,
         faults: Vec::new(),
         answered: None,
+        answer_body: None,
     };
     state.log.push(entry);
     seq
@@ -679,6 +680,9 @@ fn dispatch(shared: &Shared, mut stream: TcpStream, request: Request) {
             Outcome::Close => None,
             Outcome::Raw(bytes) => crate::client::HttpResponse::parse(bytes).map(|r| r.status),
         };
+        if let Outcome::Answer(r) = &outcome {
+            state.log[seq].answer_body = Some(r.body.clone());
+        }
         (outcome, plan.delay)
     }));
     let (outcome, delay) = match handled {

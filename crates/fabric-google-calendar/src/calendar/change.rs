@@ -13,7 +13,8 @@
 //! A delete that Google answered 200 or 204 is followed by one read of the same event, which
 //! sets only `confirmed` (18.7 point 1). A create, an update, an invitation and a response
 //! answered 200 with the right id are `Applied` whatever the event holds; when it is not what
-//! was approved, `differs` names the first member that is not (18.7 point 2; 6.12).
+//! was approved, `differs` names every member that is not (18.7 point 2; 6.12; W5-12) and
+//! `returned` keeps Google's body as received (W5-16).
 
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{EventRef, FailureCode, SendUpdates};
@@ -26,7 +27,7 @@ use crate::http::ids::{EventId, Revision};
 use crate::http::{Answer, BodyBound, Exchange, Method, Request, Target};
 use crate::outcome::{
     ChangeKind, ChangeOutcome, ChangeReport, Differs, Notification, ReadFailure, Refusal, Sentence,
-    change_access_failure, change_refusal,
+    change_access_failure, change_refusal, in_order,
 };
 use crate::secret::Secret;
 use crate::translate::{
@@ -221,8 +222,9 @@ impl Google {
             return Ok(ChangeOutcome::Applied {
                 event: None,
                 confirmed,
-                differs: None,
+                differs: Vec::new(),
                 notification,
+                returned: None,
             }
             .into());
         }
@@ -236,50 +238,43 @@ impl Google {
         else {
             return Ok(ChangeOutcome::NoAnswer.into());
         };
-        let read_event = GoogleEvent::read(&body).ok();
-        let fitting = read_event
-            .as_ref()
-            .filter(|event| !event.cancelled)
-            .and_then(|event| {
-                let event_ref = event_ref(&event.id, &event.etag)?;
-                Some((event, event_ref))
-            });
-        let Some((after, event)) = fitting else {
-            // A cancelled event, or a body or revision that cannot be read: Applied, not what
-            // was approved. The event is named only when its revision fits the contract. No
-            // event named always gives `event`; `status` needs a named, cancelled event.
-            let event = body
-                .get("etag")
-                .and_then(Value::as_str)
-                .and_then(|etag| event_ref(expected_id, etag));
-            let cancelled = read_event.is_some_and(|event| event.cancelled);
-            let differs = if cancelled && event.is_some() {
-                Differs::Status
-            } else {
-                Differs::Event
-            };
-            return Ok(ChangeOutcome::Applied {
-                event,
-                confirmed: false,
-                differs: Some(differs),
-                notification,
+        // The event is named when its id and revision fit the contract, whatever else the body
+        // holds (18.7 point 2).
+        let event = body
+            .get("etag")
+            .and_then(Value::as_str)
+            .and_then(|etag| event_ref(expected_id, etag));
+        // 6.12; 18.7 point 2; W5-12: every member that is not what was approved. A body that
+        // cannot be read as an event names the event only; a readable one names what the
+        // comparison found, the original start of an occurrence, the status of a cancelled
+        // event, and the event when no revision can be held.
+        let labels = match GoogleEvent::read(&body) {
+            Err(_) => vec![Differs::Event],
+            Ok(after) => {
+                let compared = match (action, &read) {
+                    (Action::ProposeResponse(_), Some(read)) => {
+                        response_differs(action, read, &after, target)
+                    }
+                    _ => differs(action, &after, target),
+                };
+                in_order(
+                    compared
+                        .into_iter()
+                        .chain(occurrence_differs(&after, ids.original_start_ms))
+                        .chain(after.cancelled.then_some(Differs::Status))
+                        .chain(event.is_none().then_some(Differs::Event)),
+                )
             }
-            .into());
         };
-        // 6.12; 18.7 point 2: the comparison says whether the event is what was approved and,
-        // if not, names the first member that is not.
-        let differs = match (action, &read) {
-            (Action::ProposeResponse(_), Some(read)) => {
-                response_differs(action, read, after, target)
-            }
-            _ => differs(action, after, target),
-        }
-        .or_else(|| occurrence_differs(after, ids.original_start_ms));
+        let confirmed = labels.is_empty();
+        // W5-16: an answer that is not what was approved is kept as received, uncut.
+        let returned = (!confirmed).then(|| answer.body().to_vec());
         Ok(ChangeOutcome::Applied {
-            event: Some(event),
-            confirmed: differs.is_none(),
-            differs,
+            event,
+            confirmed,
+            differs: labels,
             notification,
+            returned,
         }
         .into())
     }
@@ -334,17 +329,18 @@ impl Google {
         original_start_ms: Option<i64>,
         deadline_ms: u64,
     ) -> Result<GoogleEvent, ChangeReport> {
+        // The read before a change keeps no bytes (W5-13).
         let event = match self
-            .get_event(account, token, target, id, deadline_ms)
+            .get_event(account, token, target, id, deadline_ms, false)
             .map_err(from_read)?
         {
             EventRead::Absent => {
                 return Err(rejected(FailureCode::RevisionConflict, Sentence::EventGone));
             }
-            EventRead::Event(event) if event.cancelled => {
+            EventRead::Event(event, _) if event.cancelled => {
                 return Err(rejected(FailureCode::RevisionConflict, Sentence::EventGone));
             }
-            EventRead::Event(event) => *event,
+            EventRead::Event(event, _) => *event,
         };
         if event.etag != revision.as_str() {
             return Err(rejected(

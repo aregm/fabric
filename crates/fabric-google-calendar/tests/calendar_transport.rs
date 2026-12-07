@@ -701,12 +701,13 @@ fn every_order_makes_at_most_one_changing_request_whatever_the_fault() {
             if !after.is_empty() {
                 assert!(
                     matches!(
-                        report.outcome,
+                        &report.outcome,
                         ChangeOutcome::Applied {
                             event: None,
-                            differs: None,
+                            differs,
+                            returned: None,
                             ..
-                        }
+                        } if differs.is_empty()
                     ),
                     "{fault:?}: {report:?}"
                 );
