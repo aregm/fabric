@@ -2125,4 +2125,47 @@ mod tests {
         let past = "x".repeat(MAX_EVIDENCE_BYTES - frame + 1);
         assert_eq!(two(past.as_bytes()), None);
     }
+
+    /// R5-57: a kept view within its own bound keeps the three-member form while the whole is
+    /// at most `MAX_EVIDENCE_BYTES`; one byte more falls to the two-member form, which still
+    /// fits. Raw that is not UTF-8 beside a view keeps nothing.
+    #[test]
+    fn the_returned_event_falls_to_the_two_member_form_when_the_whole_passes_the_bound() {
+        let view: EventView = fabric_desktop_contracts::decode_record(
+            br#"{"event_id": "evt-fabric-0042", "revision": "3181161799000000",
+                 "calendar_id": "cal-primary", "fabric_created": true, "occurrence": null,
+                 "time": {"kind": "timed",
+                          "start": {"date_time": "2026-11-27T10:00:00+01:00", "zone": "Europe/Berlin"},
+                          "end": {"date_time": "2026-11-27T11:00:00+01:00", "zone": "Europe/Berlin"}},
+                 "title": "Another title", "location": null, "description": null,
+                 "attendees": null, "organizer": null, "own_response": null}"#,
+        )
+        .unwrap();
+        let value = serde_json::to_value(&view).unwrap();
+        assert!(canonical(&value).len() <= MAX_BEFORE_VIEW_BYTES);
+        let frame =
+            canonical(&serde_json::json!({"after": value, "before": null, "raw": ""})).len();
+
+        let edge = "x".repeat(MAX_EVIDENCE_BYTES - frame);
+        let kept = returned_evidence(edge.as_bytes(), Some(&view))
+            .unwrap()
+            .expect("the three-member form at the bound is kept");
+        assert_eq!(kept.len(), MAX_EVIDENCE_BYTES);
+        assert_eq!(
+            kept,
+            canonical(&serde_json::json!({"after": value, "before": null, "raw": edge}))
+        );
+
+        let past = "x".repeat(MAX_EVIDENCE_BYTES - frame + 1);
+        let two = returned_evidence(past.as_bytes(), Some(&view))
+            .unwrap()
+            .expect("the two-member form still fits");
+        assert_eq!(
+            two,
+            canonical(&serde_json::json!({"before": null, "raw": past}))
+        );
+        assert_eq!(Some(two), returned_evidence(past.as_bytes(), None).unwrap());
+
+        assert_eq!(returned_evidence(&[0xff, 0xfe], Some(&view)).unwrap(), None);
+    }
 }

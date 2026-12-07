@@ -330,6 +330,45 @@ fn each_pending_approval_goes_stale_once() {
     h.verify();
 }
 
+/// R5-86: a newly ticked calendar alone is a change: nothing is taken out and Agent Drafts
+/// stays, so no grant ends and no approval goes stale, and the command raises the revocation
+/// epoch once.
+#[test]
+fn a_newly_ticked_calendar_alone_raises_the_epoch_once() {
+    let mut h = harness("select-tick");
+    let (_, grant, _) = h.approved_on(1, "call-1", ACCOUNT, CALENDAR, "one_request");
+    let waiting = h.pending_on(1, "call-2", ACCOUNT, SECOND);
+    let live = h.live_grants();
+    assert!(live.contains(&grant), "{live:?}");
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+
+    let (response, _) = select(
+        &mut h,
+        &[CALENDAR, SECOND, DRAFTS, SHARED, READ_ONLY],
+        Some(DRAFTS),
+    );
+    let answer = result(&response);
+    assert_eq!(
+        select_operations(&h, head),
+        ["counter_raised", "account_put", "command_answered"]
+    );
+    assert_eq!(revocation_epoch(&h), epoch + 1);
+    assert_eq!(
+        selection(&answer["account"]),
+        [
+            (CALENDAR.to_owned(), true, false),
+            (SECOND.to_owned(), true, false),
+            (DRAFTS.to_owned(), true, true),
+            (SHARED.to_owned(), true, false),
+            (READ_ONLY.to_owned(), true, false),
+        ]
+    );
+    assert_eq!(h.state(&waiting), "pending_approval");
+    assert_eq!(h.live_grants(), live);
+    h.verify();
+}
+
 /// R5-70: the same selection again changes nothing a proof reads: no epoch, no move, and the
 /// account's revision still rises by one with its notice.
 #[test]

@@ -622,6 +622,92 @@ fn a_view_of_another_event_or_revision_is_dropped_and_the_row_is_kept() {
     h.verify();
 }
 
+/// R5-57: a fitting, unconfirmed answer whose returned body is not UTF-8 keeps no evidence row
+/// and no view, even beside a valid view of its target. A create and an update each record the
+/// event with no evidence, write one `provider_differs` row naming the request, and move to
+/// `needs_owner_resolution` with the cause `attempt_differs`, in a commit of the V23 operations;
+/// the owner's `private.after` is null.
+#[test]
+fn a_returned_event_that_is_not_utf8_keeps_no_evidence_and_no_view() {
+    let mut h = Harness::new("applied-differs-not-utf8", isabelle());
+    h.setup();
+    let (create, _, create_order) = dispatched_create(&mut h, "call-1");
+    let reserved = order_event_id(&create_order);
+    let (update, _, update_order) = dispatched_change(&mut h, UPDATE, "call-2");
+    let not_utf8 = |event_id: &str, revision: &str| {
+        applied_report(
+            Some((event_id, revision)),
+            false,
+            Some(ReturnedEvent {
+                raw: vec![0xff, 0xfe],
+                differs: vec![PRACTICE_FAULT],
+            }),
+        )
+    };
+    let cases = [
+        (
+            &create,
+            &create_order,
+            not_utf8(&reserved, "1"),
+            view_of(&reserved, "1", CALENDAR, true),
+            (reserved.clone(), "1".to_owned()),
+        ),
+        (
+            &update,
+            &update_order,
+            not_utf8(EVENT, CHANGED),
+            view_of(EVENT, CHANGED, CALENDAR, false),
+            (EVENT.to_owned(), CHANGED.to_owned()),
+        ),
+    ];
+    let mut recorded = Vec::new();
+    for (request_id, order, answer, view, event) in cases {
+        let (head, audit, rows) = (h.ledger_head(), h.audit().len(), evidence_rows(&h));
+        let output = h.attempt_with_view(order, answer, Some(record(&view)));
+        sends_nothing(&output);
+        assert_eq!(
+            one_row_after(&h, head),
+            (
+                "request.attempt".to_owned(),
+                DIFFERS.map(str::to_owned).to_vec()
+            ),
+            "{request_id}"
+        );
+        assert_eq!(
+            evidence_rows(&h),
+            rows,
+            "an evidence row of bytes not UTF-8"
+        );
+        let audits = audit_after(&h, audit);
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0].kind, "provider_differs");
+        assert_eq!(audits[0].request_id.as_deref(), Some(request_id.as_str()));
+        let details = h.ok(
+            "get_request_details",
+            json!({"request_id": request_id, "redaction": "full"}),
+        );
+        assert_eq!(
+            details["request"]["status"]["state"],
+            json!("needs_owner_resolution")
+        );
+        assert_eq!(details["private"]["after"], Value::Null, "{details}");
+        recorded.push((request_id.clone(), event));
+    }
+    h.kill();
+    for (request_id, event) in recorded {
+        let stored = stored(&mut h, &request_id);
+        assert_eq!(
+            stored.event.map(|(event, _)| event),
+            Some(Some(event)),
+            "{request_id}"
+        );
+        assert_eq!(stored.evidence, None, "{request_id}");
+        assert_eq!(stored.cause, Some(ResolutionCause::AttemptDiffers));
+        assert_eq!(stored.state, RequestState::NeedsOwnerResolution);
+    }
+    h.verify();
+}
+
 /// R5-56: a V23 answer that names no event keeps a view whose id is the target's, whatever its
 /// revision, since the answer names none: the evidence holds the view beside the returned body.
 #[test]

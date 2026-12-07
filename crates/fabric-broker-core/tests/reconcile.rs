@@ -11,16 +11,17 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{
-    AttemptReport, DispatchOrder, OrderProof, ProverStatus, ReadBack, ReadFailure, ReconcileOrder,
-    ReturnedEvent, SystemProofJob,
+    AttemptReport, DispatchOrder, OrderProof, ProverIdentity, ProverKind, ProverStatus, ReadBack,
+    ReadFailure, ReconcileDone, ReconcileOrder, ReturnedEvent, SystemProofJob,
 };
 use fabric_broker_core::{
-    Input, ORDER_WATCHDOG_MARGIN_MS, Output, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
-    RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS,
+    Attachments, Input, ORDER_WATCHDOG_MARGIN_MS, Output, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
+    ProviderKind, RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, REOPEN_INTERVAL_MS,
 };
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::FailureCode;
 use fabric_desktop_contracts::owner::{Account, ProofPurpose};
+use fabric_desktop_contracts::scalar::Digest;
 use fabric_storage::{
     MAX_EVIDENCE_BYTES, Mutation, ObservationOutcome, ObservationPurpose, ObservationRow,
     SystemAction,
@@ -787,6 +788,97 @@ fn a_read_while_the_rule_checker_is_not_ready_waits_and_forgets_the_failed_reads
     h.verify();
 }
 
+/// R5-93: a prover status told while the store is unavailable is kept, and the reopened core
+/// starts from it. The run starts with the Isabelle checker starting and its store in use; the
+/// checker becomes ready before the store opens; once the store reopens, the change in doubt
+/// that recovery found is read at its due time with no further status, and the owner reads the
+/// checker as ready.
+#[test]
+fn a_rule_checker_ready_while_the_store_was_unavailable_is_ready_after_the_reopen() {
+    let mut h = Harness::new("reconcile-reopen-ready", isabelle());
+    h.setup();
+    let (request_id, _) = lost_create(&mut h, "call-1");
+    h.kill();
+    h.attachments = isabelle_starting();
+
+    let held = h.open_store();
+    h.advance(1_000);
+    let started = h.now;
+    sends_nothing(&h.start());
+    assert!(!h.broker().store_ready());
+    sends_nothing(&h.handle(Input::ProverHealth(ProverStatus::Ready)));
+    assert!(!h.broker().store_ready());
+
+    held.close().expect("release the store");
+    h.now = started + REOPEN_INTERVAL_MS + 1;
+    let reopened = now_ms(&h);
+    let (response, output) = h.owner("get_snapshot", json!({}));
+    sends_nothing(&output);
+    assert!(h.broker().store_ready());
+    assert_eq!(result(&response)["health"]["prover"], json!("ready"));
+    assert_eq!(h.state(&request_id), "outcome_unknown");
+    assert_eq!(
+        due_of(&h, &request_id),
+        Some(reopened + RECONCILE_FIRST_READ_DELAY_MS)
+    );
+
+    let head = h.ledger_head();
+    let output = tick_at(&mut h, reopened + RECONCILE_FIRST_READ_DELAY_MS);
+    let _ = reconcile_job(&output, &request_id);
+    assert_eq!(
+        rows_after(&h, head),
+        [row("request.advance", &READ_FROM_UNKNOWN)]
+    );
+    assert_eq!(h.state(&request_id), "reconciling");
+    h.verify();
+}
+
+/// R5-61 (3): only an Isabelle checker lets a read start. A run whose checker is the synthetic
+/// classifier, ready, and whose provider can carry the action out gives the read no due time:
+/// nothing is read and the request stays in `outcome_unknown`. The same holds for a run with the
+/// practice provider and no checker attached.
+#[test]
+fn a_read_in_a_run_whose_rule_checker_is_not_isabelle_waits_with_no_due_time() {
+    for (label, attachments) in [
+        (
+            "reconcile-synthetic",
+            Attachments {
+                prover: Some(ProverIdentity {
+                    kind: ProverKind::Synthetic,
+                    health: ProverStatus::Ready,
+                }),
+                provider: Some(ProviderKind::Practice),
+            },
+        ),
+        (
+            "reconcile-provider-only",
+            Attachments {
+                prover: None,
+                provider: Some(ProviderKind::Practice),
+            },
+        ),
+    ] {
+        let mut h = Harness::new(label, isabelle());
+        h.setup();
+        let (request_id, _) = lost_create(&mut h, "call-1");
+        h.kill();
+        h.attachments = attachments;
+        let started = now_ms(&h);
+        sends_nothing(&h.start());
+        let head = h.ledger_head();
+        let output = tick_at(&mut h, started + RECONCILE_FIRST_READ_DELAY_MS);
+        sends_nothing(&output);
+        assert_eq!(
+            rows_after(&h, head),
+            [row("request.advance", &SCHEDULED)],
+            "{label}"
+        );
+        assert_eq!(h.state(&request_id), "outcome_unknown", "{label}");
+        assert_eq!(due_of(&h, &request_id), None, "{label}");
+        h.verify();
+    }
+}
+
 /// R5-61: a paused agent and a calendar no longer selected do not stop a read: the theory asks
 /// neither of `System_reconcile`. The read's system proof starts and its permit sends the order.
 #[test]
@@ -955,24 +1047,87 @@ fn the_reconcile_orders_watchdog_ends_it_as_a_failed_read() {
     h.verify();
 }
 
+/// R5-62: a reconcile answer is matched by its order's id and kind. One that names a dispatch
+/// order in flight, or an observe order in flight, changes nothing: no row, no job, no halt, and
+/// the order stays, so its own answer is then handled as usual.
+#[test]
+fn a_reconcile_answer_that_names_an_order_of_another_kind_changes_nothing() {
+    let mut h = Harness::new("reconcile-other-kind", isabelle());
+    h.setup();
+
+    // A dispatch order in flight.
+    let (create, order) = dispatched_create(&mut h, "call-1");
+    let head = h.ledger_head();
+    let output = h.handle(Input::Reconciled(
+        ReconcileDone {
+            order_id: order.order_id,
+            read_back: ReadBack::NotFound,
+            finished_at_ms: h.now,
+            account_signal: None,
+        },
+        None,
+    ));
+    sends_nothing(&output);
+    assert_eq!(
+        h.ledger_head(),
+        head,
+        "a reconcile answer to a dispatch was stored"
+    );
+    assert_eq!(h.state(&create), "dispatching");
+    sends_nothing(&h.attempt(&order, applied_as_approved(&order)));
+    assert_eq!(h.state(&create), "reconciled");
+
+    // An observe order in flight, on the system proof of an event-naming call.
+    let (reply, output) = h.call(1, "call-2", UPDATE, params(UPDATE));
+    let update = request_id_of(&reply);
+    let jobs = system_jobs(&output);
+    assert_eq!(jobs.len(), 1, "expected one system job");
+    let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));
+    let observes = observe_orders(&permitted);
+    assert_eq!(observes.len(), 1, "expected one observe order");
+    let observe = &observes[0];
+    let state = h.state(&update);
+    let head = h.ledger_head();
+    let output = h.handle(Input::Reconciled(
+        ReconcileDone {
+            order_id: observe.order_id,
+            read_back: ReadBack::NotFound,
+            finished_at_ms: h.now,
+            account_signal: None,
+        },
+        None,
+    ));
+    sends_nothing(&output);
+    assert_eq!(
+        h.ledger_head(),
+        head,
+        "a reconcile answer to an observe was stored"
+    );
+    assert_eq!(h.state(&update), state);
+    let output = h.answer_observe(observe, found(observe, NAMED));
+    let _ = job_for(&output, &update, ProofPurpose::Classification);
+    h.verify();
+}
+
 /// R5-62 and R5-63: a reconcile's system proof that does not permit is a failed read in its
 /// `system.proof` commit, never `undecided`: a block, a need for approval and an undecided
-/// verdict are recorded; a result with no report records nothing; a proof past its deadline
-/// ends by its watchdog, after its deadline and not at it, and its late result is ignored. Each
-/// request stays in `reconciling`, due at the plan's first wait, and no order is sent.
+/// verdict are recorded; a result with no report records nothing, and so does a permit bound to
+/// another action digest; a proof past its deadline ends by its watchdog, after its deadline and
+/// not at it, and its late result is ignored. Each request stays in `reconciling`, due at the
+/// plan's first wait, and no order is sent.
 #[test]
 fn a_reconcile_proof_that_does_not_permit_is_a_failed_read() {
     let mut h = Harness::new("reconcile-refused", isabelle());
     h.setup();
     let mut requests = Vec::new();
-    for n in 1..=4 {
+    for n in 1..=5 {
         let (request_id, _) = lost_create(&mut h, &format!("call-{n}"));
         requests.push(request_id);
     }
     h.advance(u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).expect("fits"));
     let output = h.tick();
     let jobs = system_jobs(&output);
-    assert_eq!(jobs.len(), 4);
+    assert_eq!(jobs.len(), 5);
     let job_of = |request_id: &str| {
         jobs.iter()
             .find(|j| j.serves.as_ref().map(|r| r.as_str()) == Some(request_id))
@@ -993,6 +1148,15 @@ fn a_reconcile_proof_that_does_not_permit_is_a_failed_read() {
             &RECORDED[..],
         ),
         (system_no_report(&job_of(&requests[3])), &SCHEDULED[..]),
+        (
+            {
+                let mut unbound = system_done(&job_of(&requests[4]), Outcome::Permit);
+                unbound.action_digest =
+                    Some(Digest::new(format!("sha256:{}", "e".repeat(64))).expect("a digest"));
+                unbound
+            },
+            &SCHEDULED[..],
+        ),
     ];
     for (request_id, (done, operations)) in requests.iter().zip(results) {
         let head = h.ledger_head();
@@ -1914,6 +2078,67 @@ fn observe_evidence_is_never_reused_and_a_second_reconcile_row_reuses_the_first(
         second, first,
         "the first reconcile row's evidence was not reused"
     );
+    assert_eq!(evidence_rows(&h), evidence + 1);
+    h.verify();
+}
+
+/// R5-82: evidence is reused only from the latest found observation of the event, of any
+/// purpose. An observe row of the same event, revision and content written between two equal
+/// reconcile rows makes the second reconcile row put a new evidence row of the same content: it
+/// names neither the first reconcile row's evidence nor the observe's.
+#[test]
+fn an_observe_row_between_two_equal_reconcile_rows_costs_a_new_evidence_row() {
+    let mut h = Harness::new("reconcile-evidence-between", isabelle());
+    h.setup();
+    let (request_id, answered) = lost(&mut h, UPDATE, "call-1");
+    let raw = practice_raw(EVENT, NAMED, "Old title");
+    let order = read_at(
+        &mut h,
+        &request_id,
+        answered + RECONCILE_FIRST_READ_DELAY_MS,
+    );
+    let written = answer(&mut h, &order, found_back(EVENT, NAMED, false, "Old title"));
+    assert_eq!(written, row("request.reconcile", &NOT_YET));
+    let first = assert_reconcile_row(&h, &request_id, &order, "found", Some(NAMED), Some(false))
+        .expect("the row names its evidence");
+    assert_eq!(evidence_of(&h, &first), without_after(&raw));
+
+    // An observe row of the event at `NAMED` with the same content, written by hand after the
+    // first reconcile row.
+    h.kill();
+    let observed = h.read(|r| r.observations_of(&id(&request_id)));
+    let observe = observed
+        .iter()
+        .rev()
+        .find(|o| o.purpose == ObservationPurpose::Observe)
+        .expect("an observe row")
+        .clone();
+    assert_eq!(observe.outcome, ObservationOutcome::Found);
+    assert_eq!(observe.revision.as_deref(), Some(NAMED));
+    let hand = id("evidence-observe-between");
+    h.write_with_evidence(
+        vec![Mutation::ObservationRecorded {
+            observation: ObservationRow {
+                observation_id: id("observation-between"),
+                facts: None,
+                evidence_id: Some(hand.clone()),
+                observed_at_ms: now_ms(&h),
+                ..observe
+            },
+        }],
+        vec![(hand.clone(), without_after(&raw))],
+    );
+    let _ = h.start();
+    let evidence = evidence_rows(&h);
+    let due = due_of(&h, &request_id).expect("recovery makes the read due");
+    let order = read_at(&mut h, &request_id, due);
+    let written = answer(&mut h, &order, found_back(EVENT, NAMED, false, "Old title"));
+    assert_eq!(written, row("request.reconcile", &ABSENT_READ));
+    let second = assert_reconcile_row(&h, &request_id, &order, "found", Some(NAMED), Some(false))
+        .expect("the row names its evidence");
+    assert_ne!(second, first, "evidence was reused past an observe row");
+    assert_ne!(second, hand.as_str(), "an observe's evidence was reused");
+    assert_eq!(evidence_of(&h, &second), without_after(&raw));
     assert_eq!(evidence_rows(&h), evidence + 1);
     h.verify();
 }

@@ -697,12 +697,14 @@ fn private_after_is_null_when_the_two_views_pass_their_joint_bound() {
 
 /// D.7.5 check 3 (P2-34): `absent` is refused at `/params/resolution` for a change whose reason
 /// is `applied_differs`, by V23 or by a create found with other content; nothing is written,
-/// and `applied` is then accepted.
+/// and `applied` is then accepted. After it the full details still show the reason
+/// `applied_differs` and the kept view as `private.after` (R5-84).
 #[test]
 fn resolve_outcome_refuses_absent_for_a_request_that_applied_and_differs() {
     let mut h = Harness::new("resolve-applied-differs", isabelle());
     h.setup();
-    let (v23, _, _) = create_that_differs(&mut h, "call-1", None);
+    let given = view_of("RESERVED", "1", "cal-elsewhere", false);
+    let (v23, _, v23_reserved) = create_that_differs(&mut h, "call-1", Some(given));
     let (found, order) = first_order(&mut h, CREATE, "call-2");
     let found_reserved = order.event_id.as_str().to_owned();
     let read_back = ReadBack::Found {
@@ -710,8 +712,22 @@ fn resolve_outcome_refuses_absent_for_a_request_that_applied_and_differs() {
         matches_approved: false,
         evidence: practice_raw(&found_reserved, "2", "Another title").into_bytes(),
     };
-    sends_nothing(&h.answer_reconcile(&order, read_back));
-    for request_id in [&v23, &found] {
+    let view = view_of(&found_reserved, "2", "cal-elsewhere", false);
+    sends_nothing(&h.answer_reconcile_with_view(&order, read_back, Some(record(&view))));
+    let cases = [
+        (
+            &v23,
+            "attempt_differs",
+            view_of(&v23_reserved, "1", CALENDAR, true),
+        ),
+        (
+            &found,
+            "created_found_differs",
+            view_of(&found_reserved, "2", CALENDAR, true),
+        ),
+    ];
+    for (request_id, cause, after) in cases {
+        let _ = waits_with(&mut h, request_id, cause, "applied_differs");
         let params = resolve_params(&mut h, request_id, "absent");
         let head = h.ledger_head();
         let refusal = h.refused("resolve_outcome", params);
@@ -731,6 +747,18 @@ fn resolve_outcome_refuses_absent_for_a_request_that_applied_and_differs() {
             resolved["request"]["status"]["state"],
             json!("resolved_as_applied")
         );
+        let details = full(&mut h, request_id);
+        assert_eq!(
+            details["request"]["status"]["state"],
+            json!("resolved_as_applied"),
+            "{details}"
+        );
+        assert_eq!(
+            details["owner_resolution_reason"],
+            json!("applied_differs"),
+            "{details}"
+        );
+        assert_eq!(details["private"]["after"], after, "{details}");
     }
     h.verify();
 }

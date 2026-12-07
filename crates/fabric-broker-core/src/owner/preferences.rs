@@ -1,4 +1,4 @@
-//! `save_preferences` (design 6.1, DD10): the owner's settings, stored now and used by CD-W09.
+//! `save_preferences` (design 6.1, DD10): the owner's settings, which the store keeps.
 //! Warning calendars are facts a proof reads, so a changed set raises the revocation epoch.
 
 use fabric_desktop_contracts::common::CalendarRef;
@@ -19,7 +19,7 @@ fn same_calendars(a: &[CalendarRef], b: &[CalendarRef]) -> bool {
 }
 
 /// `save_preferences`: a revision check, then the whole settings replaced. A warning calendar
-/// must name a calendar the store holds. Zones are checked by their pattern only (CD-W09). A
+/// must name a calendar the store holds. Zones are checked by their pattern only. A
 /// changed set of warning calendars raises the revocation epoch once; a reordered list is no
 /// change (DD10).
 pub(crate) fn save_preferences(

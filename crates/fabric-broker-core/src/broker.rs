@@ -252,6 +252,8 @@ pub struct Broker {
     owner: OwnerChannel,
     opener: Opener,
     settings: Settings,
+    /// The attachments the next `Core::open` starts from; while the store is unavailable, the
+    /// prover's health is the latest status told (R5-93).
     attachments: Attachments,
     /// The fault of a failed write: the run is over (D7); every later call answers it again.
     halted: Option<StoreFault>,
@@ -465,8 +467,15 @@ impl Broker {
             | Input::ReadDone(_)
             | Input::Reconciled(..)
             | Input::Listed(_)
-            | Input::ProverHealth(_)
             | Input::Tick => {}
+            // Kept for the next `Core::open` (R5-93): the reopened core starts from the latest
+            // status, so the reconcile gate and R5-67 never read a stale one. The core must not
+            // depend on the shell starting the Isabelle worker only once the store is open.
+            Input::ProverHealth(status) => {
+                if let Some(prover) = self.attachments.prover.as_mut() {
+                    prover.health = status;
+                }
+            }
         }
         Ok(())
     }

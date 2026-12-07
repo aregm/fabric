@@ -2688,6 +2688,53 @@ fn a_failed_read_on_an_account_that_is_not_connected_is_not_counted() {
     }
 }
 
+/// R5-85: a read-back that succeeds is recorded and judged whatever the account's state at its
+/// commit. After the same hand commit as above, a create found as approved is recorded as a
+/// reconcile row and settles `reconciled`, on a disconnected account and on one in another
+/// state.
+#[test]
+fn a_read_back_on_an_account_that_is_not_connected_is_recorded_and_judged() {
+    use fabric_storage::ObservationPurpose;
+    for state in ["disconnected", "reauthentication_required"] {
+        let mut run = Run::new();
+        run.setup();
+        let request_id = lost_answer(&mut run);
+        run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+        let out = run.tick();
+        let system = system_jobs(&out).remove(0);
+        let out = run.prove_system(system_permit(&system));
+        let order = reconciles(&out).remove(0);
+        let mut changed = account(ACCOUNT, state, &[(CALENDAR, true)]);
+        changed.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+        commit_as(&mut run, "broker.seed", Actor::broker(), None, |tx| {
+            let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+            tx.apply(Mutation::AccountPut { account: changed })
+        });
+        assert_eq!(run.state(&request_id), RequestState::Reconciling);
+
+        let head = run.ledger_head();
+        let done = crate::ports::ReconcileDone {
+            order_id: order.order_id,
+            read_back: crate::ports::ReadBack::Found {
+                revision: "1".to_owned(),
+                matches_approved: true,
+                evidence: br#"{"a":1}"#.to_vec(),
+            },
+            finished_at_ms: run.now,
+            account_signal: None,
+        };
+        let out = run.step(|core| core.reconciled(done, None).unwrap());
+        assert!(out.jobs.is_empty(), "{state}");
+        assert_eq!(run.ledger_head(), head + 1, "{state}");
+        assert_eq!(run.state(&request_id), RequestState::Reconciled, "{state}");
+        let observations = run.core().read(|r| r.observations_of(&request_id)).unwrap();
+        assert_eq!(observations.len(), 1, "{state}");
+        assert_eq!(observations[0].purpose, ObservationPurpose::Reconcile);
+        assert_eq!(observations[0].matches_approved, Some(true));
+        run.verify();
+    }
+}
+
 /// D.9.4's store: request A queued under an authorization issued in this run, and request B's
 /// classification proof in flight. B's proof starts while A's fresh proof is in flight, then
 /// A's permit is handled with no pump, so nothing hands A off. Returns A, B and A's grant.
@@ -2739,8 +2786,8 @@ fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Va
         // Names Agent Drafts and ends no grant: the command's own raise.
         OwnerMethod::SelectCalendars => json!({"account_id": ACCOUNT, "expected_revision": 1,
                                                "selected": [CALENDAR], "agent_drafts": CALENDAR}),
-        // Both answer `unknown_method` in this build: `remove_agent` is built with the agents,
-        // `connect_google` with the sign-in.
+        // Both answer `unknown_method`: this build runs neither `remove_agent` nor
+        // `connect_google`.
         OwnerMethod::RemoveAgent | OwnerMethod::ConnectGoogle => return None,
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
@@ -2760,8 +2807,8 @@ fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Va
 /// D.9.4 and P10: every owner method is in exactly one of the two lists, and every narrowing
 /// command this build runs changes the fence of a proof in flight and voids a queued
 /// authorization `fence_changed` at its handoff. Each command goes through the owner's own path
-/// with no pump around it. The broker commits of `NARROWING_COMMITS` are not built in this
-/// build.
+/// with no pump around it. This build makes none of the narrowing commits that are not owner
+/// commands (the design's `NARROWING_COMMITS`).
 #[test]
 fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
     use super::epochs::{NARROWING_COMMANDS, NOT_NARROWING, fence_holds, fence_now};
