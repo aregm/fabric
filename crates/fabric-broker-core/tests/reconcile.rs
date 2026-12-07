@@ -11,8 +11,9 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{
-    AttemptReport, DispatchOrder, OrderProof, ProverIdentity, ProverKind, ProverStatus, ReadBack,
-    ReadFailure, ReconcileDone, ReconcileOrder, ReturnedEvent, SystemProofJob,
+    AttemptReport, DispatchOrder, ObserveAnswer, OrderProof, ProverIdentity, ProverKind,
+    ProverStatus, ReadBack, ReadFailure, ReconcileDone, ReconcileOrder, ReturnedEvent,
+    SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Input, ORDER_WATCHDOG_MARGIN_MS, Output, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
@@ -2083,9 +2084,11 @@ fn observe_evidence_is_never_reused_and_a_second_reconcile_row_reuses_the_first(
 }
 
 /// R5-82: evidence is reused only from the latest found observation of the event, of any
-/// purpose. An observe row of the same event, revision and content written between two equal
-/// reconcile rows makes the second reconcile row put a new evidence row of the same content: it
-/// names neither the first reconcile row's evidence nor the observe's.
+/// purpose. A change in `reconciling` reads its event back unchanged (a "not yet" row); a
+/// second call names the same event, and the broker writes its observe row of the event at the
+/// same revision with the same raw text; the next read-back of the change then answers as the
+/// first and puts a new evidence row of the same content: it names neither the first reconcile
+/// row's evidence nor the observe's.
 #[test]
 fn an_observe_row_between_two_equal_reconcile_rows_costs_a_new_evidence_row() {
     let mut h = Harness::new("reconcile-evidence-between", isabelle());
@@ -2097,48 +2100,63 @@ fn an_observe_row_between_two_equal_reconcile_rows_costs_a_new_evidence_row() {
         &request_id,
         answered + RECONCILE_FIRST_READ_DELAY_MS,
     );
+    let not_yet = now_ms(&h);
     let written = answer(&mut h, &order, found_back(EVENT, NAMED, false, "Old title"));
     assert_eq!(written, row("request.reconcile", &NOT_YET));
     let first = assert_reconcile_row(&h, &request_id, &order, "found", Some(NAMED), Some(false))
         .expect("the row names its evidence");
     assert_eq!(evidence_of(&h, &first), without_after(&raw));
 
-    // An observe row of the event at `NAMED` with the same content, written by hand after the
-    // first reconcile row.
-    h.kill();
-    let observed = h.read(|r| r.observations_of(&id(&request_id)));
-    let observe = observed
-        .iter()
-        .rev()
-        .find(|o| o.purpose == ObservationPurpose::Observe)
-        .expect("an observe row")
-        .clone();
-    assert_eq!(observe.outcome, ObservationOutcome::Found);
-    assert_eq!(observe.revision.as_deref(), Some(NAMED));
-    let hand = id("evidence-observe-between");
-    h.write_with_evidence(
-        vec![Mutation::ObservationRecorded {
-            observation: ObservationRow {
-                observation_id: id("observation-between"),
-                facts: None,
-                evidence_id: Some(hand.clone()),
-                observed_at_ms: now_ms(&h),
-                ..observe
-            },
-        }],
-        vec![(hand.clone(), without_after(&raw))],
-    );
-    let _ = h.start();
+    // A second call names the same event; its observe finds it at `NAMED` with the same raw
+    // text, after the first reconcile row.
+    h.advance(1_000);
+    let (reply, output) = h.call(1, "call-2", UPDATE, params(UPDATE));
+    let other = request_id_of(&reply);
+    let jobs = system_jobs(&output);
+    assert_eq!(jobs.len(), 1, "expected the observe's system job");
+    let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));
+    let orders = observe_orders(&permitted);
+    assert_eq!(orders.len(), 1, "expected one observe order");
     let evidence = evidence_rows(&h);
-    let due = due_of(&h, &request_id).expect("recovery makes the read due");
-    let order = read_at(&mut h, &request_id, due);
+    let output = h.answer_observe(
+        &orders[0],
+        ObserveAnswer::Found {
+            event: observed_event(&orders[0], NAMED),
+            before: before_view(&orders[0], NAMED),
+            evidence: raw.clone().into_bytes(),
+        },
+    );
+    let observe = latest_row(&h, &other);
+    assert_eq!(observe["purpose"], "observe", "{observe}");
+    assert_eq!(observe["outcome"], "found", "{observe}");
+    assert_eq!(observe["revision"], NAMED, "{observe}");
+    assert_eq!(observe["event_id"], EVENT, "{observe}");
+    assert_eq!(observe["observed_at_ms"], now_ms(&h), "{observe}");
+    let observed = observe["evidence_id"]
+        .as_str()
+        .expect("the observe row names its evidence")
+        .to_owned();
+    assert_ne!(
+        observed, first,
+        "an observe reused a reconcile row's evidence"
+    );
+    let kept: Value = serde_json::from_str(&evidence_of(&h, &observed)).expect("JSON evidence");
+    assert_eq!(kept["raw"], raw.as_str());
+    assert_eq!(evidence_rows(&h), evidence + 1);
+    // The second call is blocked, so that it holds no job while the change waits for its read.
+    let job = job_for(&output, &other, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::Block, &[]);
+    assert_eq!(h.state(&request_id), "reconciling");
+
+    let evidence = evidence_rows(&h);
+    let order = read_at(&mut h, &request_id, not_yet + RECONCILE_SECOND_READ_MS);
     let written = answer(&mut h, &order, found_back(EVENT, NAMED, false, "Old title"));
     assert_eq!(written, row("request.reconcile", &ABSENT_READ));
     let second = assert_reconcile_row(&h, &request_id, &order, "found", Some(NAMED), Some(false))
         .expect("the row names its evidence");
     assert_ne!(second, first, "evidence was reused past an observe row");
-    assert_ne!(second, hand.as_str(), "an observe's evidence was reused");
-    assert_eq!(evidence_of(&h, &second), without_after(&raw));
+    assert_ne!(second, observed, "an observe's evidence was reused");
+    assert_eq!(evidence_of(&h, &second), evidence_of(&h, &first));
     assert_eq!(evidence_rows(&h), evidence + 1);
     h.verify();
 }

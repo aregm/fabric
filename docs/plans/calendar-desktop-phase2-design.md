@@ -5448,7 +5448,8 @@ approved (V13, P5); C.2.1 says how a store written before migration 2 gets it on
 
 From step P5a a confirmed change ends `applied -> reconciled` in the attempt's commit (V7), so the script never sees
 `applied`. `Practice::a_event` (BR `synthetic.rs:232-242`) therefore accepts `reconciled` as well as `applied` for
-step A; otherwise the script skips C and D. The script's unit tests (BR `synthetic.rs:871-913`, `:948-995`) and the
+step A (as built: `reconciled` only, see below); otherwise the script skips C and D.
+The script's unit tests (BR `synthetic.rs:871-913`, `:948-995`) and the
 live test `the_practice_script_is_asked_approved_permitted_applied_and_blocked`
 (`apps/fabric-broker/tests/live.rs:713-800`, which waits for `RequestState::Applied` at `:735`, `:791` and `:800`)
 change in the same pull request.

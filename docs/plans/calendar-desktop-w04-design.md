@@ -1901,6 +1901,8 @@ makes `Job::Reconcile` and handles `Input::Reconciled` (phase 2 design D.7.2, ru
 `List` job and ignores `ReadDone` and `Listed`. `Input::Attempt` and `Input::Reconciled` each carry a second member,
 `Option<EventView>`: the provider's view of the event it returned (10.3, ruling R5-55). The constants also include
 `RECONCILE_FIRST_READ_DELAY_MS` (10 000) and `RECONCILE_SECOND_READ_MS` (60 000) (rulings R5-59 and R5-66).
+While the store is unavailable the broker keeps the latest prover status it is told (`Input::ProverHealth`) and opens
+the core with it, so a core that opens later never starts from a stale status (phase 2 design D.7.2, ruling R5-93).
 
 ### 10.5 Service and owner channel (crate-private)
 
