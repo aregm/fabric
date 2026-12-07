@@ -1300,6 +1300,7 @@ fn revoke_before_a_live_retry_blocks_the_retry() {
     let faults = Faults {
         lose_answers: 0,
         transient: 1,
+        ..Faults::default()
     };
     let mut live = Live::start("revoke-retry", faults, |_| {});
     live.subscribe();
@@ -1935,6 +1936,7 @@ fn a_lost_answer_is_outcome_unknown_and_never_sent_again() {
     let faults = Faults {
         lose_answers: 1,
         transient: 0,
+        ..Faults::default()
     };
     let mut live = Live::start("lost", faults, |_| {});
     live.subscribe();
@@ -1971,6 +1973,7 @@ fn a_transient_failure_is_proved_again_before_the_retry() {
     let faults = Faults {
         lose_answers: 0,
         transient: 1,
+        ..Faults::default()
     };
     let mut live = Live::start("transient", faults, |_| {});
     live.subscribe();

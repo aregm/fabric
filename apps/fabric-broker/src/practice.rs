@@ -13,20 +13,24 @@
 //! "PW" numbers, such as PW 4.3, refer to
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use fabric_broker_core::format_timestamp;
 use fabric_broker_core::ports::{
     AttemptDone, AttemptReport, CalendarTarget, DispatchOrder, Notification, ObservedEvent,
-    OrderProof, Provider,
+    OrderProof, Provider, ReturnedEvent,
 };
 use fabric_desktop_contracts::agent::{self, Action};
-use fabric_desktop_contracts::common::{CalendarRef, EventRef, EventTime, FailureCode};
-use fabric_desktop_contracts::scalar::{
-    EventTitle, Explanation, IanaZone, Id, OffsetDateTime, ProviderRef,
+use fabric_desktop_contracts::canonical;
+use fabric_desktop_contracts::common::{
+    CalendarRef, EventRef, EventTime, FailureCode, SendUpdates,
 };
+use fabric_desktop_contracts::scalar::{
+    EventDescription, EventLocation, EventTitle, Explanation, IanaZone, Id, OffsetDateTime,
+    ProviderRef, Timestamp,
+};
+use serde_json::json;
 
 use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
 
@@ -47,6 +51,13 @@ const ID_TAKEN: &str = "an event with this id exists";
 const NO_SUCH_EVENT: &str = "no such event";
 /// The rejection of an update or delete written against another revision.
 const CHANGED: &str = "the event changed";
+/// The rejection of an update or delete that asks the provider to notify someone.
+const NOTIFIES_NOBODY: &str =
+    "the practice calendar notifies nobody; propose with send_updates none";
+/// The rejection of an update whose start would not be before its end.
+const START_NOT_BEFORE_END: &str = "the new start is not before the end";
+/// The label of a returned event that the fault `applied_differs` reports as different.
+const PRACTICE_FAULT: &str = "practice_fault";
 
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
@@ -57,8 +68,15 @@ const DAY_MS: u64 = 24 * HOUR_MS;
 pub struct Faults {
     /// How many of the next applied changes are kept but answered with no answer.
     pub lose_answers: u32,
-    /// How many of the next dispatches fail with a transient failure and change nothing.
+    /// How many of the next dispatches that pass rows 5 and 5a fail with a transient failure
+    /// and change nothing.
     pub transient: u32,
+    /// How many of the next dispatches that reach row 6a change nothing and are answered with
+    /// no answer.
+    pub unknown_not_applied: u32,
+    /// How many of the next applied creates and updates are kept but answered as not
+    /// confirmed, with the event returned as different.
+    pub applied_differs: u32,
 }
 
 /// One event of the practice calendar, as tests see it.
@@ -76,7 +94,8 @@ pub struct PracticeEvent {
     pub deleted: bool,
 }
 
-/// One stored event. Title and times are the contract values as received, never parsed.
+/// One stored event. Title, times, description and location are the contract values as
+/// received; times are parsed only to compare them.
 #[derive(Clone)]
 struct Stored {
     event_id: String,
@@ -84,6 +103,8 @@ struct Stored {
     title: EventTitle,
     start: EventTime,
     end: EventTime,
+    description: Option<EventDescription>,
+    location: Option<EventLocation>,
     fabric_created: bool,
     request_id: Option<Id>,
     deleted: bool,
@@ -108,17 +129,35 @@ impl Stored {
             revision: ProviderRef::new(self.revision.to_string()).ok()?,
         })
     }
+
+    /// The event's canonical JSON: the contract's canonical form of an object with exactly the
+    /// members `event_id`, `revision` (a string), `title`, `start`, `end`, `description` and
+    /// `location`, the last two a string or null.
+    fn canonical(&self) -> String {
+        let time =
+            |t: &EventTime| json!({"date_time": t.date_time.as_str(), "zone": t.zone.as_str()});
+        canonical(&json!({
+            "event_id": self.event_id,
+            "revision": self.revision.to_string(),
+            "title": self.title.as_str(),
+            "start": time(&self.start),
+            "end": time(&self.end),
+            "description": self.description.as_ref().map(|d| d.as_str()),
+            "location": self.location.as_ref().map(|l| l.as_str()),
+        }))
+    }
 }
 
-/// The practice calendar's state: the events in insertion order, the applied effects, the
-/// faults still to inject and the dispatch counter.
+/// The practice calendar's state: the events in insertion order, the faults still to inject,
+/// and the counters.
 #[derive(Default)]
 struct State {
     events: Vec<Stored>,
-    /// Effect id -> the event reference its applied answer named.
-    effects: HashMap<Id, EventRef>,
     faults: Faults,
+    /// Calls of `dispatch`.
     dispatches: u32,
+    /// Calls of every method of the provider, `dispatch` included.
+    calls: u32,
 }
 
 impl std::fmt::Debug for State {
@@ -126,9 +165,9 @@ impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("State")
             .field("events", &self.events.len())
-            .field("effects", &self.effects.len())
             .field("faults", &self.faults)
             .field("dispatches", &self.dispatches)
+            .field("calls", &self.calls)
             .finish()
     }
 }
@@ -148,7 +187,7 @@ impl State {
 /// it and holds one.
 #[derive(Clone, Debug)]
 pub struct PracticeCalendar {
-    /// The events, the applied effects and the dispatch counter.
+    /// The events, the faults and the counters.
     state: Arc<Mutex<State>>,
 }
 
@@ -163,6 +202,8 @@ impl PracticeCalendar {
             title: EventTitle::new(FOREIGN_TITLE).expect("a valid practice title"),
             start: utc_time(start_ms),
             end: utc_time(start_ms + HOUR_MS),
+            description: None,
+            location: None,
             fabric_created: false,
             request_id: None,
             deleted: false,
@@ -239,6 +280,12 @@ impl PracticeCalendar {
         self.lock().map_or(0, |state| state.dispatches)
     }
 
+    /// Calls of every method of the provider so far, `dispatch` included.
+    #[must_use]
+    pub fn calls(&self) -> u32 {
+        self.lock().map_or(0, |state| state.calls)
+    }
+
     /// The state, or `None` when a holder panicked.
     fn lock(&self) -> Option<MutexGuard<'_, State>> {
         self.state.lock().ok()
@@ -251,6 +298,7 @@ impl PracticeCalendar {
             return AttemptReport::NoAnswer;
         };
         state.dispatches = state.dispatches.saturating_add(1);
+        state.calls = state.calls.saturating_add(1);
         // Row C1: nothing is started past `until`.
         if Instant::now() >= until {
             return AttemptReport::Transient {
@@ -265,16 +313,16 @@ impl PracticeCalendar {
         if !is_practice_target(&order.target) {
             return rejected(FailureCode::ProviderRejected, ONLY_SYNTHETIC);
         }
-        // Row 4.
-        if let Some(event) = state.effects.get(&order.effect_id) {
-            return applied(Some(event.clone()));
-        }
         // Row 5.
         if !matches!(
             order.action,
             Action::ProposeCreate(_) | Action::ProposeUpdate(_) | Action::ProposeDelete(_)
         ) {
             return rejected(FailureCode::ProviderRejected, ONLY_CHANGES);
+        }
+        // Row 5a: the practice calendar notifies nobody.
+        if !notifies_nobody(&order.action) {
+            return rejected(FailureCode::ProviderRejected, NOTIFIES_NOBODY);
         }
         // Row 6.
         if state.faults.transient > 0 {
@@ -283,26 +331,62 @@ impl PracticeCalendar {
                 retry_after_ms: None,
             };
         }
+        // Row 6a.
+        if state.faults.unknown_not_applied > 0 {
+            state.faults.unknown_not_applied -= 1;
+            return AttemptReport::NoAnswer;
+        }
         // Row 7.
-        let reference = match change(&mut state, order) {
-            Ok(reference) => reference,
+        let stored = match change(&mut state, order) {
+            Ok(stored) => stored,
             Err(report) => return report,
         };
-        state
-            .effects
-            .insert(order.effect_id.clone(), reference.clone());
+        let is_delete = matches!(order.action, Action::ProposeDelete(_));
+        let event = if is_delete {
+            None
+        } else {
+            // The checks before a change make every reference valid. The change is made, so a
+            // reference that does not build leaves the outcome unknown to the caller.
+            let Some(reference) = stored.reference() else {
+                return AttemptReport::NoAnswer;
+            };
+            Some(reference)
+        };
         // Row 8.
         if state.faults.lose_answers > 0 {
             state.faults.lose_answers -= 1;
             return AttemptReport::NoAnswer;
         }
-        // Row 9.
-        applied(Some(reference))
+        // Row 8a: a create or an update only.
+        if !is_delete && state.faults.applied_differs > 0 {
+            state.faults.applied_differs -= 1;
+            return AttemptReport::Applied {
+                event,
+                confirmed: false,
+                notification: Notification::NotRequested,
+                returned: Some(ReturnedEvent {
+                    raw: stored.canonical().into_bytes(),
+                    differs: vec![PRACTICE_FAULT],
+                }),
+            };
+        }
+        // Row 9: a delete names no event.
+        applied(event)
     }
 }
 
-/// Makes the change of a create, update or delete, or the rejection.
-fn change(state: &mut State, order: &DispatchOrder) -> Result<EventRef, AttemptReport> {
+/// True unless the action is an update or a delete that asks the provider to notify someone.
+fn notifies_nobody(action: &Action) -> bool {
+    match action {
+        Action::ProposeUpdate(a) => a.send_updates == SendUpdates::None,
+        Action::ProposeDelete(a) => a.send_updates == SendUpdates::None,
+        _ => true,
+    }
+}
+
+/// Makes the change of a create, update or delete and gives the event as it is after it, or
+/// the rejection.
+fn change(state: &mut State, order: &DispatchOrder) -> Result<Stored, AttemptReport> {
     let stored = match &order.action {
         Action::ProposeCreate(a) => {
             // `holds_together` checked that a create carries a valid reserved id.
@@ -318,6 +402,8 @@ fn change(state: &mut State, order: &DispatchOrder) -> Result<EventRef, AttemptR
                 title: a.event.title.clone(),
                 start: a.event.start.clone(),
                 end: a.event.end.clone(),
+                description: a.event.description.clone(),
+                location: a.event.location.clone(),
                 fabric_created: true,
                 request_id: Some(order.request_id.clone()),
                 deleted: false,
@@ -326,6 +412,15 @@ fn change(state: &mut State, order: &DispatchOrder) -> Result<EventRef, AttemptR
         }
         Action::ProposeUpdate(a) => {
             let stored = live(state, &a.event)?;
+            // A start or an end the update leaves out is the event's own.
+            let start = a.changes.start.as_ref().unwrap_or(&stored.start);
+            let end = a.changes.end.as_ref().unwrap_or(&stored.end);
+            if !matches!((time_ms(start), time_ms(end)), (Some(s), Some(e)) if s < e) {
+                return Err(rejected(
+                    FailureCode::InvalidArguments,
+                    START_NOT_BEFORE_END,
+                ));
+            }
             if let Some(title) = &a.changes.title {
                 stored.title = title.clone();
             }
@@ -334,6 +429,12 @@ fn change(state: &mut State, order: &DispatchOrder) -> Result<EventRef, AttemptR
             }
             if let Some(end) = &a.changes.end {
                 stored.end = end.clone();
+            }
+            if let Some(description) = &a.changes.description {
+                stored.description = Some(description.clone());
+            }
+            if let Some(location) = &a.changes.location {
+                stored.location = Some(location.clone());
             }
             stored.revision += 1;
             Some(stored.clone())
@@ -346,10 +447,23 @@ fn change(state: &mut State, order: &DispatchOrder) -> Result<EventRef, AttemptR
         }
         _ => None,
     };
-    stored
-        .as_ref()
-        .and_then(Stored::reference)
-        .ok_or_else(|| rejected(FailureCode::ProviderRejected, ONLY_CHANGES))
+    stored.ok_or_else(|| rejected(FailureCode::ProviderRejected, ONLY_CHANGES))
+}
+
+/// UTC milliseconds of a stored event time, `YYYY-MM-DDTHH:MM:SS±HH:MM`; `None` when the time
+/// does not parse, such as a day that its month does not have.
+fn time_ms(time: &EventTime) -> Option<i64> {
+    let text = time.date_time.as_str();
+    let local = Timestamp::new(format!("{}.000Z", text.get(..19)?)).ok()?;
+    let offset = text.get(19..)?;
+    let sign = match offset.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i64 = offset.get(1..3)?.parse().ok()?;
+    let minutes: i64 = offset.get(4..6)?.parse().ok()?;
+    Some(local.unix_millis()? - sign * (hours * 60 + minutes) * 60_000)
 }
 
 /// The live event an update or delete names, at the revision it was written against.
@@ -358,7 +472,7 @@ fn live<'s>(state: &'s mut State, event: &EventRef) -> Result<&'s mut Stored, At
         .find_mut(event.event_id.as_str())
         .filter(|s| !s.deleted)
     else {
-        return Err(rejected(FailureCode::InvalidArguments, NO_SUCH_EVENT));
+        return Err(rejected(FailureCode::RevisionConflict, NO_SUCH_EVENT));
     };
     if stored.revision.to_string() != event.revision.as_str() {
         return Err(rejected(FailureCode::RevisionConflict, CHANGED));
@@ -568,33 +682,46 @@ mod tests {
     }
 
     fn update(event_id: &str, revision: &str) -> Action {
+        update_with(
+            event_id,
+            revision,
+            json!({
+                "title": null,
+                "start": time("2026-11-27T16:30:00+00:00"),
+                "end": time("2026-11-27T17:30:00+00:00"),
+                "description": null,
+                "location": null
+            }),
+            "none",
+        )
+    }
+
+    fn update_with(event_id: &str, revision: &str, changes: Value, send_updates: &str) -> Action {
         action(
             "fabric_calendar_propose_update",
             json!({
                 "account_id": ACCOUNT_ID,
                 "calendar_id": CALENDAR_ID,
                 "event": {"event_id": event_id, "revision": revision},
-                "changes": {
-                    "title": null,
-                    "start": time("2026-11-27T16:30:00+00:00"),
-                    "end": time("2026-11-27T17:30:00+00:00"),
-                    "description": null,
-                    "location": null
-                },
-                "send_updates": "none",
+                "changes": changes,
+                "send_updates": send_updates,
                 "task": "test"
             }),
         )
     }
 
     fn delete(event_id: &str, revision: &str) -> Action {
+        delete_with(event_id, revision, "none")
+    }
+
+    fn delete_with(event_id: &str, revision: &str, send_updates: &str) -> Action {
         action(
             "fabric_calendar_propose_delete",
             json!({
                 "account_id": ACCOUNT_ID,
                 "calendar_id": CALENDAR_ID,
                 "event": {"event_id": event_id, "revision": revision},
-                "send_updates": "none",
+                "send_updates": send_updates,
                 "task": "test"
             }),
         )
@@ -602,6 +729,10 @@ mod tests {
 
     fn calendar() -> PracticeCalendar {
         PracticeCalendar::new(NOW_MS, Faults::default())
+    }
+
+    fn with_faults(faults: Faults) -> PracticeCalendar {
+        PracticeCalendar::new(NOW_MS, faults)
     }
 
     fn applied(event_id: &str, revision: &str) -> AttemptReport {
@@ -614,6 +745,26 @@ mod tests {
             notification: Notification::NotRequested,
             returned: None,
         }
+    }
+
+    /// The answer of an applied delete: confirmed, and no event.
+    fn deleted() -> AttemptReport {
+        AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: Notification::NotRequested,
+            returned: None,
+        }
+    }
+
+    /// The stored event's canonical JSON.
+    fn canonical_of(calendar: &PracticeCalendar, event_id: &str) -> String {
+        calendar
+            .lock()
+            .expect("not poisoned")
+            .find(event_id)
+            .expect("there")
+            .canonical()
     }
 
     /// A bound in time: a minute from now.
@@ -691,19 +842,27 @@ mod tests {
         assert_eq!(calendar.dispatches(), 2);
     }
 
+    /// E.1.4, D.12: no row answers a resend of an applied effect by itself; it meets row 7 and
+    /// is refused, as at Google, and changes nothing.
     #[test]
-    fn a_retry_of_an_applied_effect_is_applied_once() {
+    fn a_resend_of_an_applied_effect_is_refused_by_row_7() {
         let calendar = with_created();
         let mut retry = order("request-a", "effect-a", create());
         retry.attempt = 2;
         let done = calendar.provider().dispatch(&retry, in_time());
         assert_eq!(done.attempt, 2);
-        assert_eq!(done.report, applied(RESERVED, "1"));
+        assert_eq!(
+            done.report,
+            rejection(FailureCode::ProviderRejected, ID_TAKEN)
+        );
         assert_eq!(calendar.lock().expect("not poisoned").events.len(), 2);
 
         let update = order("request-c", "effect-c", update(RESERVED, "1"));
         assert_eq!(dispatch(&calendar, &update), applied(RESERVED, "2"));
-        assert_eq!(dispatch(&calendar, &update), applied(RESERVED, "2"));
+        assert_eq!(
+            dispatch(&calendar, &update),
+            rejection(FailureCode::RevisionConflict, CHANGED)
+        );
         assert_eq!(calendar.event(RESERVED).expect("there").revision, "2");
         assert_eq!(calendar.dispatches(), 4);
     }
@@ -721,7 +880,7 @@ mod tests {
         let missing = order("request-d", "effect-d", update("no-such-event", "1"));
         assert_eq!(
             dispatch(&calendar, &missing),
-            rejection(FailureCode::InvalidArguments, NO_SUCH_EVENT)
+            rejection(FailureCode::RevisionConflict, NO_SUCH_EVENT)
         );
 
         let current = order("request-e", "effect-e", update(RESERVED, "1"));
@@ -737,7 +896,7 @@ mod tests {
     fn delete_leaves_a_tombstone() {
         let calendar = with_created();
         let first = order("request-d", "effect-d", delete(RESERVED, "1"));
-        assert_eq!(dispatch(&calendar, &first), applied(RESERVED, "2"));
+        assert_eq!(dispatch(&calendar, &first), deleted());
         let event = calendar.event(RESERVED).expect("kept as a tombstone");
         assert!(event.deleted);
         assert_eq!(event.revision, "2");
@@ -746,12 +905,12 @@ mod tests {
         let again = order("request-e", "effect-e", delete(RESERVED, "2"));
         assert_eq!(
             dispatch(&calendar, &again),
-            rejection(FailureCode::InvalidArguments, NO_SUCH_EVENT)
+            rejection(FailureCode::RevisionConflict, NO_SUCH_EVENT)
         );
         let update = order("request-f", "effect-f", update(RESERVED, "2"));
         assert_eq!(
             dispatch(&calendar, &update),
-            rejection(FailureCode::InvalidArguments, NO_SUCH_EVENT)
+            rejection(FailureCode::RevisionConflict, NO_SUCH_EVENT)
         );
         // The tombstone keeps its id taken.
         let create = order("request-g", "effect-g", create());
@@ -898,30 +1057,27 @@ mod tests {
 
     #[test]
     fn a_lost_answer_applies_and_answers_no_answer() {
-        let calendar = PracticeCalendar::new(
-            NOW_MS,
-            Faults {
-                lose_answers: 1,
-                transient: 0,
-            },
-        );
+        let calendar = with_faults(Faults {
+            lose_answers: 1,
+            ..Faults::default()
+        });
         let create = order("request-a", "effect-a", create());
         assert_eq!(dispatch(&calendar, &create), AttemptReport::NoAnswer);
         assert_eq!(calendar.event(RESERVED).expect("applied").revision, "1");
-        // The fault is spent, and the same effect is not applied twice.
-        assert_eq!(dispatch(&calendar, &create), applied(RESERVED, "1"));
+        // The fault is spent, and a resend meets row 7: the effect is not applied twice.
+        assert_eq!(
+            dispatch(&calendar, &create),
+            rejection(FailureCode::ProviderRejected, ID_TAKEN)
+        );
         assert_eq!(calendar.lock().expect("not poisoned").events.len(), 2);
     }
 
     #[test]
     fn transient_changes_nothing() {
-        let calendar = PracticeCalendar::new(
-            NOW_MS,
-            Faults {
-                lose_answers: 0,
-                transient: 2,
-            },
-        );
+        let calendar = with_faults(Faults {
+            transient: 2,
+            ..Faults::default()
+        });
         let delete = order("request-a", "effect-a", delete(FOREIGN_EVENT_ID, "1"));
         for _ in 0..2 {
             assert_eq!(
@@ -934,7 +1090,7 @@ mod tests {
             assert!(!foreign.deleted);
             assert_eq!(foreign.revision, "1");
         }
-        assert_eq!(dispatch(&calendar, &delete), applied(FOREIGN_EVENT_ID, "2"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
         assert_eq!(calendar.dispatches(), 3);
     }
 
@@ -977,8 +1133,8 @@ mod tests {
         }
         assert_eq!(calendar.observation(&other), None);
 
-        let deleted = order("request-d", "effect-d", delete(RESERVED, "1"));
-        assert_eq!(dispatch(&calendar, &deleted), applied(RESERVED, "2"));
+        let delete_order = order("request-d", "effect-d", delete(RESERVED, "1"));
+        assert_eq!(dispatch(&calendar, &delete_order), deleted());
         assert_eq!(calendar.observation(&delete(RESERVED, "2")), None);
         assert_eq!(calendar.observation(&update(RESERVED, "2")), None);
     }
@@ -1002,5 +1158,395 @@ mod tests {
         assert_eq!(calendar.observation(&update(RESERVED, "1")), None);
         assert_eq!(calendar.event(RESERVED), None);
         assert_eq!(calendar.dispatches(), 0);
+        assert_eq!(calendar.calls(), 0);
+    }
+
+    /// The answer of row 8a: the change kept, not confirmed, the event returned as different.
+    fn differs(calendar: &PracticeCalendar, event_id: &str, revision: &str) -> AttemptReport {
+        AttemptReport::Applied {
+            event: Some(EventRef {
+                event_id: ProviderRef::new(event_id).expect("a valid reference"),
+                revision: ProviderRef::new(revision).expect("a valid reference"),
+            }),
+            confirmed: false,
+            notification: Notification::NotRequested,
+            returned: Some(ReturnedEvent {
+                raw: canonical_of(calendar, event_id).into_bytes(),
+                differs: vec![PRACTICE_FAULT],
+            }),
+        }
+    }
+
+    /// An update of `event_id` at `revision` that sets only the members `changes` names.
+    fn update_of(event_id: &str, revision: &str, changes: Value) -> Action {
+        let mut all = json!({
+            "title": null,
+            "start": null,
+            "end": null,
+            "description": null,
+            "location": null
+        });
+        for (name, value) in changes.as_object().expect("an object") {
+            all[name] = value.clone();
+        }
+        update_with(event_id, revision, all, "none")
+    }
+
+    /// e12 (E.1.4, D.12): dispatch rows 5 to 9 answer in their order. Rows 5 and 5a refuse
+    /// before any fault is spent; row 6 comes before row 6a and neither changes anything; row 7
+    /// refuses before rows 8 and 8a; row 8 comes before row 8a; a resend of an applied effect
+    /// is refused by row 7; a delete is answered with no event, confirmed.
+    #[test]
+    fn e12_the_dispatch_rows_answer_in_their_order() {
+        let calendar = with_faults(Faults {
+            lose_answers: 1,
+            transient: 1,
+            unknown_not_applied: 1,
+            applied_differs: 1,
+        });
+        // Row 5.
+        let invitation = action(
+            "fabric_calendar_propose_invitation",
+            json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+                "attendees": ["someone@example.com"],
+                "send_updates": "none",
+                "task": "test"
+            }),
+        );
+        assert_eq!(
+            dispatch(&calendar, &order("request-i", "effect-i", invitation)),
+            rejection(FailureCode::ProviderRejected, ONLY_CHANGES)
+        );
+        // Row 5a.
+        let notifying = order(
+            "request-n",
+            "effect-n",
+            delete_with(FOREIGN_EVENT_ID, "1", "all"),
+        );
+        assert_eq!(
+            dispatch(&calendar, &notifying),
+            rejection(FailureCode::ProviderRejected, NOTIFIES_NOBODY)
+        );
+        // Row 6, then row 6a: nothing changes.
+        let create = order("request-a", "effect-a", create());
+        assert_eq!(
+            dispatch(&calendar, &create),
+            AttemptReport::Transient {
+                retry_after_ms: None
+            }
+        );
+        assert_eq!(calendar.event(RESERVED), None);
+        assert_eq!(dispatch(&calendar, &create), AttemptReport::NoAnswer);
+        assert_eq!(calendar.event(RESERVED), None);
+        // Row 7 refuses before rows 8 and 8a spend a fault.
+        let stale = order("request-s", "effect-s", update(FOREIGN_EVENT_ID, "2"));
+        assert_eq!(
+            dispatch(&calendar, &stale),
+            rejection(FailureCode::RevisionConflict, CHANGED)
+        );
+        // Row 8 before row 8a: the change is kept and not answered.
+        assert_eq!(dispatch(&calendar, &create), AttemptReport::NoAnswer);
+        assert_eq!(calendar.event(RESERVED).expect("kept").revision, "1");
+        // A resend meets row 7.
+        assert_eq!(
+            dispatch(&calendar, &create),
+            rejection(FailureCode::ProviderRejected, ID_TAKEN)
+        );
+        // Row 8a.
+        let moved = order("request-u", "effect-u", update(RESERVED, "1"));
+        assert_eq!(
+            dispatch(&calendar, &moved),
+            differs(&calendar, RESERVED, "2")
+        );
+        // Row 9: a delete names no event.
+        let delete = order("request-d", "effect-d", delete(RESERVED, "2"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+        assert!(calendar.event(RESERVED).expect("a tombstone").deleted);
+        let foreign = order("request-f", "effect-f", update(FOREIGN_EVENT_ID, "1"));
+        assert_eq!(
+            dispatch(&calendar, &foreign),
+            applied(FOREIGN_EVENT_ID, "2")
+        );
+
+        assert_eq!(
+            calendar.lock().expect("not poisoned").faults,
+            Faults::default()
+        );
+        assert_eq!(calendar.dispatches(), 10);
+        assert_eq!(calendar.calls(), 10);
+    }
+
+    /// Row 5a: an update or a delete that asks to notify anyone is refused and changes nothing.
+    #[test]
+    fn row_5a_an_update_or_delete_that_notifies_is_refused() {
+        let calendar = with_created();
+        let refused = rejection(FailureCode::ProviderRejected, NOTIFIES_NOBODY);
+        for send_updates in ["all", "external_only"] {
+            let changes = json!({
+                "title": "Moved",
+                "start": null,
+                "end": null,
+                "description": null,
+                "location": null
+            });
+            let update = update_with(RESERVED, "1", changes, send_updates);
+            assert_eq!(
+                dispatch(&calendar, &order("request-b", "effect-b", update)),
+                refused
+            );
+            let delete = delete_with(FOREIGN_EVENT_ID, "1", send_updates);
+            assert_eq!(
+                dispatch(&calendar, &order("request-c", "effect-c", delete)),
+                refused
+            );
+        }
+        assert_eq!(calendar.event(RESERVED).expect("there").revision, "1");
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("there");
+        assert!(!foreign.deleted);
+        assert_eq!(foreign.revision, "1");
+        assert_eq!(calendar.dispatches(), 5);
+    }
+
+    /// Row 6a: the fault `unknown_not_applied` answers no answer and changes nothing, once per
+    /// count.
+    #[test]
+    fn row_6a_unknown_not_applied_answers_no_answer_and_changes_nothing() {
+        let calendar = with_faults(Faults {
+            unknown_not_applied: 2,
+            ..Faults::default()
+        });
+        let create = order("request-a", "effect-a", create());
+        assert_eq!(dispatch(&calendar, &create), AttemptReport::NoAnswer);
+        assert_eq!(calendar.event(RESERVED), None);
+        let delete = order("request-b", "effect-b", delete(FOREIGN_EVENT_ID, "1"));
+        assert_eq!(dispatch(&calendar, &delete), AttemptReport::NoAnswer);
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("there");
+        assert!(!foreign.deleted);
+        assert_eq!(foreign.revision, "1");
+        // The faults are spent.
+        assert_eq!(dispatch(&calendar, &create), applied(RESERVED, "1"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+    }
+
+    /// Row 7: a missing event and a stale revision are revision conflicts; an update whose
+    /// start would not be before its end, with a member it leaves out taken from the event, is
+    /// invalid, and so is one whose time does not parse (R4-26). None changes anything.
+    #[test]
+    fn row_7_refuses_a_missing_event_a_stale_revision_and_a_start_not_before_the_end() {
+        let calendar = with_created();
+        let no_such_event = rejection(FailureCode::RevisionConflict, NO_SUCH_EVENT);
+        let changed = rejection(FailureCode::RevisionConflict, CHANGED);
+        let not_before = rejection(FailureCode::InvalidArguments, START_NOT_BEFORE_END);
+        let cases = [
+            (update("no-such-event", "1"), no_such_event.clone()),
+            (delete("no-such-event", "1"), no_such_event),
+            (update(RESERVED, "2"), changed.clone()),
+            (delete(RESERVED, "2"), changed),
+            // The start equals the end.
+            (
+                update_of(
+                    RESERVED,
+                    "1",
+                    json!({
+                        "start": time("2026-11-27T17:00:00+00:00"),
+                        "end": time("2026-11-27T17:00:00+00:00")
+                    }),
+                ),
+                not_before.clone(),
+            ),
+            // A start after the event's own end.
+            (
+                update_of(
+                    RESERVED,
+                    "1",
+                    json!({"start": time("2026-11-27T18:00:00+00:00")}),
+                ),
+                not_before.clone(),
+            ),
+            // An end before the event's own start.
+            (
+                update_of(
+                    RESERVED,
+                    "1",
+                    json!({"end": time("2026-11-27T15:00:00+00:00")}),
+                ),
+                not_before.clone(),
+            ),
+            // A day its month does not have.
+            (
+                update_of(
+                    RESERVED,
+                    "1",
+                    json!({"start": time("2026-02-30T10:00:00+00:00")}),
+                ),
+                not_before,
+            ),
+        ];
+        let before = canonical_of(&calendar, RESERVED);
+        for (index, (action, answer)) in cases.into_iter().enumerate() {
+            let effect = format!("effect-{index}");
+            let sent = order("request-b", &effect, action);
+            assert_eq!(dispatch(&calendar, &sent), answer, "case {index}");
+            assert_eq!(canonical_of(&calendar, RESERVED), before, "case {index}");
+        }
+        // Times are compared in UTC: 11:30 at -05:00 is after the start at 16:00 UTC.
+        let later = update_of(
+            RESERVED,
+            "1",
+            json!({"end": {"date_time": "2026-11-27T11:30:00-05:00", "zone": "America/New_York"}}),
+        );
+        assert_eq!(
+            dispatch(&calendar, &order("request-c", "effect-c", later)),
+            applied(RESERVED, "2")
+        );
+    }
+
+    /// Row 8a: the fault `applied_differs` keeps a create's and an update's change and answers
+    /// not confirmed, returning the event's canonical JSON with the practice label.
+    #[test]
+    fn row_8a_applied_differs_keeps_a_create_and_an_update() {
+        let calendar = with_faults(Faults {
+            applied_differs: 2,
+            ..Faults::default()
+        });
+        let create = order("request-a", "effect-a", create());
+        assert_eq!(
+            dispatch(&calendar, &create),
+            differs(&calendar, RESERVED, "1")
+        );
+        assert_eq!(calendar.event(RESERVED).expect("kept").revision, "1");
+        let moved = order("request-b", "effect-b", update(RESERVED, "1"));
+        assert_eq!(
+            dispatch(&calendar, &moved),
+            differs(&calendar, RESERVED, "2")
+        );
+        assert!(canonical_of(&calendar, RESERVED).contains("2026-11-27T16:30:00+00:00"));
+        // The fault is spent.
+        let again = order("request-c", "effect-c", update(RESERVED, "2"));
+        assert_eq!(dispatch(&calendar, &again), applied(RESERVED, "3"));
+    }
+
+    /// Row 8a is never for a delete: the delete is answered by row 9 and the fault waits for the
+    /// next create or update.
+    #[test]
+    fn row_8a_is_never_for_a_delete() {
+        let calendar = with_faults(Faults {
+            applied_differs: 1,
+            ..Faults::default()
+        });
+        let delete = order("request-a", "effect-a", delete(FOREIGN_EVENT_ID, "1"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+        assert!(
+            calendar
+                .event(FOREIGN_EVENT_ID)
+                .expect("a tombstone")
+                .deleted
+        );
+        let create = order("request-b", "effect-b", create());
+        assert_eq!(
+            dispatch(&calendar, &create),
+            differs(&calendar, RESERVED, "1")
+        );
+    }
+
+    /// Row 9: a delete is answered applied with no event, confirmed, no notice asked and no
+    /// event returned, and the answer carries the order back.
+    #[test]
+    fn row_9_a_delete_answers_no_event() {
+        let calendar = calendar();
+        let delete = order("request-a", "effect-a", delete(FOREIGN_EVENT_ID, "1"));
+        let done = calendar.provider().dispatch(&delete, in_time());
+        assert_eq!(done.effect_id, id("effect-a"));
+        assert_eq!(
+            done.report,
+            AttemptReport::Applied {
+                event: None,
+                confirmed: true,
+                notification: Notification::NotRequested,
+                returned: None,
+            }
+        );
+        let foreign = calendar.event(FOREIGN_EVENT_ID).expect("a tombstone");
+        assert!(foreign.deleted);
+        assert_eq!(foreign.revision, "2");
+    }
+
+    /// R4-21: the canonical JSON of the seeded foreign event, byte for byte.
+    #[test]
+    fn the_canonical_json_of_the_seeded_foreign_event_is_fixed() {
+        assert_eq!(
+            canonical_of(&calendar(), FOREIGN_EVENT_ID),
+            concat!(
+                r#"{"description":null,"#,
+                r#""end":{"date_time":"2026-11-27T10:00:00+00:00","zone":"Etc/UTC"},"#,
+                r#""event_id":"practice-foreign-1","location":null,"revision":"1","#,
+                r#""start":{"date_time":"2026-11-27T09:00:00+00:00","zone":"Etc/UTC"},"#,
+                r#""title":"Practice: dentist (not made by Fabric)"}"#
+            )
+        );
+    }
+
+    /// R4-22: the practice calendar keeps a create's description and location and an update's
+    /// changes to them; a member the update leaves out stays as it was.
+    #[test]
+    fn description_and_location_are_kept() {
+        let calendar = calendar();
+        let create = action(
+            "fabric_calendar_propose_create",
+            json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {
+                    "title": "Practice test block",
+                    "start": time("2026-11-27T16:00:00+00:00"),
+                    "end": time("2026-11-27T17:00:00+00:00"),
+                    "description": "Bring the forms",
+                    "location": "Room 4"
+                },
+                "task": "test"
+            }),
+        );
+        let sent = order("request-a", "effect-a", create);
+        assert_eq!(dispatch(&calendar, &sent), applied(RESERVED, "1"));
+        assert_eq!(
+            canonical_of(&calendar, RESERVED),
+            concat!(
+                r#"{"description":"Bring the forms","#,
+                r#""end":{"date_time":"2026-11-27T17:00:00+00:00","zone":"Etc/UTC"},"#,
+                r#""event_id":"0123456789abcdefghijklmnop","location":"Room 4","revision":"1","#,
+                r#""start":{"date_time":"2026-11-27T16:00:00+00:00","zone":"Etc/UTC"},"#,
+                r#""title":"Practice test block"}"#
+            )
+        );
+
+        let moved = update_of(RESERVED, "1", json!({"location": "Room 5"}));
+        let sent = order("request-b", "effect-b", moved);
+        assert_eq!(dispatch(&calendar, &sent), applied(RESERVED, "2"));
+        let updated: Value =
+            serde_json::from_str(&canonical_of(&calendar, RESERVED)).expect("JSON");
+        assert_eq!(updated["description"], "Bring the forms");
+        assert_eq!(updated["location"], "Room 5");
+        assert_eq!(updated["title"], "Practice test block");
+    }
+
+    /// R4-20: `dispatches()` and `calls()` count every call of `dispatch`, a refused one and
+    /// one past its bound included.
+    #[test]
+    fn every_dispatch_counts_one_dispatch_and_one_call() {
+        let calendar = calendar();
+        let create = order("request-a", "effect-a", create());
+        calendar.provider().dispatch(&create, Instant::now());
+        let notifying = order(
+            "request-b",
+            "effect-b",
+            delete_with(FOREIGN_EVENT_ID, "1", "all"),
+        );
+        dispatch(&calendar, &notifying);
+        dispatch(&calendar, &create);
+        assert_eq!(calendar.dispatches(), 3);
+        assert_eq!(calendar.calls(), 3);
     }
 }
