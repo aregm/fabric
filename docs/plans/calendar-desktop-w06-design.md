@@ -170,8 +170,8 @@ fabric-mcp-bridge --version
   alone or `--key-dir` alone, and both together are a wrong command line. `--key-dir` with a `--socket` that is
   the installed socket's path is a wrong command line (phase 2: 14.1 B6; phase 1 took the two together or not at
   all). A debug build without them behaves as a release build does, with the Keychain's debug service (14.1 B7).
-- A wrong command line prints one line to stderr and exits 64, before anything is read from stdin. Arguments
-  must be UTF-8, because they end up in JSON and TOML.
+- A wrong command line prints its reason and one usage line to stderr and exits 64, before anything is read
+  from stdin. The usage line names no debug flag. Arguments must be UTF-8, because they end up in JSON and TOML.
 - No argument and no environment variable carries a secret. The bridge reads one variable, `HOME`, to find the
   installed socket (4.1).
 

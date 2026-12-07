@@ -108,7 +108,7 @@ pub fn load_or_create<O: KeychainOps + ?Sized>(
     service: &str,
     id: &Id,
     new_seed: impl FnOnce() -> Result<Zeroizing<[u8; 32]>, KeyError>,
-) -> Result<AgentKey, KeyError> {
+) -> Result<Box<AgentKey>, KeyError> {
     let account = id.as_str();
     match ops.find(service, account) {
         Ok(bytes) => return Ok(AgentKey::from_seed(&*seed_of(&bytes)?)),
@@ -128,8 +128,8 @@ pub fn load_or_create<O: KeychainOps + ?Sized>(
 
 /// The real operations, through `security-framework` (copied from
 /// `crates/fabric-storage/src/keychain.rs`). The store can be made only from a
-/// [`Listening`](super::socket::Listening), which a successful connect gives and the making
-/// uses up (W06 14.1 B9, B14).
+/// [`Listening`](super::socket::Listening), which a successful connect gives, and one read
+/// uses the store up: every read needs a connect of its own (W06 14.1 B9, B14).
 #[cfg(target_os = "macos")]
 pub mod system {
     use fabric_desktop_contracts::scalar::Id;
@@ -164,7 +164,7 @@ pub mod system {
         }
     }
 
-    /// The Keychain store of one service.
+    /// The Keychain store of one service, good for one read.
     pub struct KeychainStore {
         service: &'static str,
     }
@@ -177,14 +177,15 @@ pub mod system {
             KeychainStore { service }
         }
 
-        /// The key of `id`: the stored one, or a new one when there is no item.
-        pub fn load_or_create(&self, id: &Id) -> Result<AgentKey, KeyError> {
+        /// The key of `id`: the stored one, or a new one when there is no item. The read uses
+        /// the store up.
+        pub fn load_or_create(self, id: &Id) -> Result<Box<AgentKey>, KeyError> {
             super::load_or_create(&SystemKeychain, self.service, id, new_seed)
         }
 
         /// Adds an item of `id` holding `seed`, for the owner's test k06 only.
         #[cfg(test)]
-        pub(crate) fn add(&self, id: &Id, seed: &[u8; 32]) -> Result<(), KeyError> {
+        pub(crate) fn add(self, id: &Id, seed: &[u8; 32]) -> Result<(), KeyError> {
             SystemKeychain
                 .add(self.service, id.as_str(), seed)
                 .map_err(super::status_error)
@@ -380,15 +381,16 @@ mod tests {
     fn k06_keychain() {
         use crate::broker::socket::tests_support::listening_in_scratch;
         let id = Id::new("agent-k06-fixed").unwrap();
-        let store = system::KeychainStore::new(listening_in_scratch("k06"), TEST_SERVICE);
-        let first = store.load_or_create(&id).unwrap();
-        let again = store.load_or_create(&id).unwrap();
+        // Each read uses up a store, and each store a connect of its own.
+        let store = || system::KeychainStore::new(listening_in_scratch("k06"), TEST_SERVICE);
+        let first = store().load_or_create(&id).unwrap();
+        let again = store().load_or_create(&id).unwrap();
         assert_eq!(first.public_key(), again.public_key());
         assert_eq!(
-            store.add(&id, &[0; 32]).unwrap_err(),
+            store().add(&id, &[0; 32]).unwrap_err(),
             KeyError::Failed { status: DUPLICATE }
         );
-        let after = store.load_or_create(&id).unwrap();
+        let after = store().load_or_create(&id).unwrap();
         assert_eq!(after.public_key(), first.public_key());
     }
 }

@@ -1016,6 +1016,17 @@ mod tests {
     // refused.
     #[test]
     fn b11_key_wait() {
+        // A handshake that was running when the 20 s ended: its approved outcome at 21 s
+        // sends the call to the broker, and the call is not answered KeyWait (W06 14.2).
+        let mut b = bridge();
+        assert!(b.handle(status_call(1), 0).contains(&Effect::Connect));
+        let up = b.handle(approved(false), 21_000);
+        assert_eq!(frames_of(&up).len(), 1);
+        assert!(stdout_of(&up).is_empty());
+        assert_eq!(b.next_deadline(), Some(51_000));
+        assert!(stdout_of(&b.handle(Event::Tick, 21_001)).is_empty());
+        assert_eq!(b.calls_in_flight(), 1);
+
         let mut b = bridge();
         let first = b.handle(status_call(1), 1_000);
         assert!(first.contains(&Effect::Connect));

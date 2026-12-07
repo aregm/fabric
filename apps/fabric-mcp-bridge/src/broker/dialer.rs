@@ -32,7 +32,7 @@ pub trait OpenKey: Send + Sync {
     /// Whether this system has a key store for this source (W06 14.1 B7).
     fn exists(&self) -> bool;
     /// Opens the store and reads or makes the key of `id`.
-    fn read(&self, listening: Listening, id: &Id) -> Result<AgentKey, KeyError>;
+    fn read(&self, listening: Listening, id: &Id) -> Result<Box<AgentKey>, KeyError>;
 }
 
 /// Where the key is (W06 14.1 B7).
@@ -52,7 +52,7 @@ impl OpenKey for KeySource {
         !matches!(self, KeySource::None)
     }
 
-    fn read(&self, listening: Listening, id: &Id) -> Result<AgentKey, KeyError> {
+    fn read(&self, listening: Listening, id: &Id) -> Result<Box<AgentKey>, KeyError> {
         match self {
             KeySource::Dir(dir) => {
                 let _used = listening;
@@ -78,12 +78,10 @@ pub struct ReadJob {
 }
 
 impl ReadJob {
-    /// Opens the key store and reads the key. The key goes straight to the heap, where it
-    /// stays for the life of the process (W06 14.1 B10).
+    /// Opens the key store and reads the key. The key is made on the heap and stays there
+    /// for the life of the process (W06 14.1 B10).
     pub fn run(self) -> Result<Box<AgentKey>, KeyError> {
-        self.keys
-            .read(self.listening, &self.enrollment)
-            .map(Box::new)
+        self.keys.read(self.listening, &self.enrollment)
     }
 }
 
@@ -277,7 +275,7 @@ mod tests {
             true
         }
 
-        fn read(&self, listening: Listening, id: &Id) -> Result<AgentKey, KeyError> {
+        fn read(&self, listening: Listening, id: &Id) -> Result<Box<AgentKey>, KeyError> {
             let _used = listening;
             self.calls.lock().unwrap().push(id.as_str().to_owned());
             let answer = self.answers.lock().unwrap().remove(0);
@@ -581,12 +579,24 @@ mod tests {
         assert_eq!(store.calls(), 1);
         assert!(dialer.key_read(result, 3).is_none());
         // A key that comes when no call waits starts no connection: the dialer connected
-        // nowhere, and the bridge asks for no connect.
+        // nowhere, and a bridge whose link is connecting, with its only call answered
+        // KeyWait at 20 s, asks for no connect when the key comes.
         assert!(listener.accept().is_err());
         let mut bridge = Bridge::new(Box::new(|| Some([1; 16])));
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "fabric_request_status", "arguments": {"request_id": "req-1"},
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                          "io.modelcontextprotocol/clientCapabilities": {}}},
+        });
+        let asked = bridge.handle(Event::McpLine(call.to_string().into_bytes()), 0);
+        assert!(asked.contains(&Effect::Connect));
+        let expired = bridge.handle(Event::Tick, 20_000);
+        assert!(expired.iter().any(|e| matches!(e, Effect::Stdout(_))));
+        assert_eq!(bridge.calls_in_flight(), 0);
         assert!(
             bridge
-                .handle(Event::KeyCame, 4)
+                .handle(Event::KeyCame, 20_001)
                 .iter()
                 .all(|e| *e != Effect::Connect)
         );

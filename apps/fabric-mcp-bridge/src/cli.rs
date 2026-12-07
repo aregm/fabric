@@ -231,9 +231,98 @@ fn seams(
     }
 }
 
+/// Whether a command with `--key-dir` names the installed socket after links and `..` are
+/// resolved (W06 14.1 B6): the check after [`parse`], which compares the paths as written
+/// only. It reads the file system, so it runs where serving and `config` start, before stdin
+/// is read. A match is the same wrong command line, [`CliError::KeyDirInstalled`].
+#[must_use]
+pub fn key_dir_reaches_installed(command: &Command, installed_socket: Option<&Path>) -> bool {
+    let seams = match command {
+        Command::Serve { seams, .. } | Command::Config { seams, .. } => seams.as_ref(),
+        Command::Code { .. } | Command::Version => None,
+    };
+    match (seams, installed_socket) {
+        (
+            Some(Seams {
+                socket,
+                key_dir: Some(_),
+            }),
+            Some(installed),
+        ) => same_socket(socket, installed),
+        _ => false,
+    }
+}
+
+/// Whether two socket paths name the same socket: their directories both exist and are the
+/// same after links and `..` are resolved, and their file names are equal.
+#[must_use]
+pub fn same_socket(given: &Path, installed: &Path) -> bool {
+    let resolved = |p: &Path| p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    match (resolved(given), resolved(installed)) {
+        (Some(a), Some(b)) => a == b && given.file_name() == installed.file_name(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a01 (more): --key-dir with a socket that reaches the installed socket's directory
+    // through `..` or a symbolic link is refused; another directory passes; a directory that
+    // does not exist passes (the parser's check alone applies).
+    #[cfg(unix)]
+    #[test]
+    fn a01_installed_socket_resolved() {
+        let root = std::env::temp_dir().join(format!(
+            "fmb-a01r-{}",
+            crate::hex(&crate::random_128().unwrap()[..4])
+        ));
+        let run = root.join("home/broker/run");
+        let other = root.join("other/run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(root.join("home"), root.join("link")).unwrap();
+        let installed = run.join("agent.sock");
+        let dotted = root.join("home/broker/run/../run/agent.sock");
+        let linked = root.join("link/broker/run/agent.sock");
+        assert!(same_socket(&dotted, &installed));
+        assert!(same_socket(&linked, &installed));
+        assert!(!same_socket(&other.join("agent.sock"), &installed));
+        assert!(!same_socket(&run.join("other.sock"), &installed));
+        assert!(!same_socket(&root.join("missing/agent.sock"), &installed));
+        let serve = |socket: PathBuf, key_dir: Option<PathBuf>| Command::Serve {
+            enrollment: Id::new("agent-1").unwrap(),
+            seams: Some(Seams { socket, key_dir }),
+        };
+        let k = Some(root.join("keys"));
+        assert!(key_dir_reaches_installed(
+            &serve(linked.clone(), k.clone()),
+            Some(&installed)
+        ));
+        assert!(key_dir_reaches_installed(
+            &Command::Config {
+                client: Client::Codex,
+                enrollment: Id::new("agent-1").unwrap(),
+                seams: Some(Seams {
+                    socket: dotted.clone(),
+                    key_dir: k.clone()
+                }),
+            },
+            Some(&installed)
+        ));
+        // Without --key-dir, another directory, or no installed path: no match.
+        assert!(!key_dir_reaches_installed(
+            &serve(linked.clone(), None),
+            Some(&installed)
+        ));
+        assert!(!key_dir_reaches_installed(
+            &serve(other.join("agent.sock"), k.clone()),
+            Some(&installed)
+        ));
+        assert!(!key_dir_reaches_installed(&serve(linked, k), None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn args(line: &[&str]) -> Vec<OsString> {
         line.iter().map(OsString::from).collect()

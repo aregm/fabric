@@ -83,6 +83,13 @@ fn main() -> ExitCode {
             return ExitCode::from(error.exit_code());
         }
     };
+    // The installed-socket check of B6 again, after links and `..` are resolved.
+    if cli::key_dir_reaches_installed(&command, installed.as_deref()) {
+        let error = cli::CliError::KeyDirInstalled;
+        log(error.as_str());
+        let _ = writeln!(io::stderr(), "{}", cli::USAGE);
+        return ExitCode::from(error.exit_code());
+    }
     match command {
         Command::Version => print_out(&format!("{NAME} {VERSION}\n")),
         Command::Code {
@@ -147,7 +154,8 @@ fn print_code(
 fn keychain_key(
     enrollment: &Id,
     listening: fabric_mcp_bridge::broker::socket::Listening,
-) -> Result<fabric_mcp_bridge::broker::key::AgentKey, fabric_mcp_bridge::broker::key::KeyError> {
+) -> Result<Box<fabric_mcp_bridge::broker::key::AgentKey>, fabric_mcp_bridge::broker::key::KeyError>
+{
     use fabric_mcp_bridge::broker::keychain::{service, system::KeychainStore};
     KeychainStore::new(listening, service(cfg!(debug_assertions))).load_or_create(enrollment)
 }
@@ -156,7 +164,8 @@ fn keychain_key(
 fn keychain_key(
     _enrollment: &Id,
     listening: fabric_mcp_bridge::broker::socket::Listening,
-) -> Result<fabric_mcp_bridge::broker::key::AgentKey, fabric_mcp_bridge::broker::key::KeyError> {
+) -> Result<Box<fabric_mcp_bridge::broker::key::AgentKey>, fabric_mcp_bridge::broker::key::KeyError>
+{
     let _used = listening;
     Err(fabric_mcp_bridge::broker::key::KeyError::NoStore)
 }
@@ -452,7 +461,9 @@ fn serve(enrollment: Id, seams: Option<Seams>) -> ExitCode {
             // End of input, or stdin can no longer be read: the client is gone (W06 2.3).
             Ok(Input::Client(Line::End) | Input::ClientFailed) => return ExitCode::SUCCESS,
             #[cfg(unix)]
-            Ok(Input::Key(result)) => net.key_read(result, now),
+            // The time after the receive, which can block for minutes: a refusal is
+            // remembered for 60 s from when it came (W06 14.1 B10).
+            Ok(Input::Key(result)) => net.key_read(result, millis(start)),
             #[cfg(unix)]
             Ok(Input::Broker { generation, line }) => {
                 if !net.is_current(generation) {

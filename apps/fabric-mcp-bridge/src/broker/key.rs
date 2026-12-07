@@ -13,8 +13,10 @@ use fabric_desktop_contracts::scalar::{PairingCode, PublicKey, Signature};
 
 use crate::mcp::render::BridgeFault;
 
-/// An agent's signing key. Once read, the bridge keeps it boxed, in one place on the heap,
-/// and `SigningKey` wipes it when it is dropped (W06 14.1 B10).
+/// An agent's signing key. It is made on the heap ([`AgentKey::from_seed`] returns it boxed),
+/// so that afterwards only the pointer moves; `SigningKey` wipes it when it is dropped (W06
+/// 14.1 B10). The copies `ed25519_dalek` makes while it builds the key from the seed, and the
+/// moves before it reaches the heap, are on a stack and cannot be wiped.
 pub struct AgentKey {
     signing: SigningKey,
 }
@@ -26,12 +28,12 @@ impl fmt::Debug for AgentKey {
 }
 
 impl AgentKey {
-    /// The key of a seed.
+    /// The key of a seed, on the heap.
     #[must_use]
-    pub fn from_seed(seed: &[u8; 32]) -> AgentKey {
-        AgentKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Box<AgentKey> {
+        Box::new(AgentKey {
             signing: SigningKey::from_bytes(seed),
-        }
+        })
     }
 
     /// `ed25519:` and the 32-byte public key in 64 lowercase hexadecimal digits.
@@ -220,7 +222,7 @@ pub mod file {
 
         /// The key of `id`: the stored one, or a new one when there is none. Only "there is
         /// no key" leads to a new key; any other failure is an error (W06 5.4).
-        pub fn load_or_create(&self, id: &Id) -> Result<AgentKey, KeyError> {
+        pub fn load_or_create(&self, id: &Id) -> Result<Box<AgentKey>, KeyError> {
             self.check_directory()?;
             match self.load(id)? {
                 Some(key) => Ok(key),
@@ -248,7 +250,7 @@ pub mod file {
         }
 
         /// Reads the stored key, or `None` when there is no file.
-        fn load(&self, id: &Id) -> Result<Option<AgentKey>, KeyError> {
+        fn load(&self, id: &Id) -> Result<Option<Box<AgentKey>>, KeyError> {
             let path = self.path(id);
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
@@ -280,7 +282,7 @@ pub mod file {
         /// Stores `seed` as the key of `id` without replacing: a temporary file of mode 0600 in
         /// the directory, linked to its name. When the name exists, another maker won the race,
         /// and the stored key is read instead (W06 5.4).
-        pub fn store_new(&self, id: &Id, seed: &[u8; 32]) -> Result<AgentKey, KeyError> {
+        pub fn store_new(&self, id: &Id, seed: &[u8; 32]) -> Result<Box<AgentKey>, KeyError> {
             self.check_directory()?;
             let suffix = crate::random_128().ok_or(KeyError::Random)?;
             let temporary = self
