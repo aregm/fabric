@@ -1,7 +1,7 @@
 // What needs the owner now, and the facts of the Status screen, in words. Pure: no DOM.
 import type { Calendar } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Model } from "./model.ts";
-import { ACCESS_TEXT, ACCOUNT_TEXT, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, bannerText, formatTimeOfDay, proverProblemText } from "./text.ts";
+import { ACCESS_TEXT, ACCOUNT_TEXT, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, accessLine, bannerText, formatTimeOfDay, proverProblemText } from "./text.ts";
 
 export interface AttentionItem {
   readonly key: string;
@@ -153,5 +153,6 @@ export function calendarLine(c: Calendar): string {
   const parts = [`${c.name}: ${ACCESS_TEXT[c.access]}`];
   if (c.selected) parts.push("agents may use it");
   if (c.agent_drafts) parts.push("this is the Agent Drafts calendar");
-  return parts.join("; ");
+  const line = accessLine(c.access);
+  return line === null ? parts.join("; ") : `${parts.join("; ")}. ${line}`;
 }

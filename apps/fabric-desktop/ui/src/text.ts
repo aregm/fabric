@@ -156,6 +156,28 @@ export const ACCESS_TEXT: Record<CalendarAccess, string> = {
   free_busy_reader: "you can see only when it is free or busy",
 };
 
+// Whether Fabric writes to a calendar of this access: only owner and writer (contract README,
+// select_calendars). Only such a calendar can be the Agent Drafts calendar.
+export function fabricWrites(access: CalendarAccess): boolean {
+  return access === "owner" || access === "writer";
+}
+
+// The line of a calendar whose events the account may change and Fabric does not (today only
+// writer_without_private_access), on the Status screen and under Accounts and calendars; null otherwise.
+export const NO_WRITE_LINE = "Fabric does not change events in this calendar in this version.";
+const ACCOUNT_MAY_CHANGE: ReadonlySet<CalendarAccess> = new Set(["owner", "writer", "writer_without_private_access"]);
+export function accessLine(access: CalendarAccess): string | null {
+  return ACCOUNT_MAY_CHANGE.has(access) && !fabricWrites(access) ? NO_WRITE_LINE : null;
+}
+
+// An account's heading: its address, or its id while the broker knows no address.
+export function accountTitle(a: Pick<Account, "account_id" | "email">): string {
+  return a.email ?? `Account ${a.account_id}`;
+}
+
+// The Status screen's line about connecting accounts: the text before the link, the link, the text after it.
+export const ACCOUNTS_LINK_LINE = ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."] as const;
+
 export const PROVER_TEXT: Record<Health["prover"], string> = {
   ready: "Running",
   starting: "Starting",

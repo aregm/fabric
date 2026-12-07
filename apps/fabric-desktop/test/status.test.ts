@@ -5,7 +5,7 @@ import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/s
 import {
   ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, practiceShown, proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
-import { PROVER_PROBLEM } from "../ui/src/text.ts";
+import { ACCOUNTS_LINK_LINE, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
 import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
 
 const keys = (s: ReturnType<typeof setup>): string[] => attention(s.model).map((i) => i.key);
@@ -187,6 +187,22 @@ test("a calendar line names its access and its flags", () => {
     "Agent Drafts: you own it; agents may use it; this is the Agent Drafts calendar");
   assert.equal(calendarLine({ calendar_id: "c", name: "Holidays", access: "reader", selected: false, agent_drafts: false }),
     "Holidays: you can see its events");
+});
+
+test("a calendar of the fifth access level: its line says Fabric does not change its events; only owner and writer are written to", () => {
+  assert.equal(calendarLine({ calendar_id: "c", name: "Family", access: "writer_without_private_access", selected: true, agent_drafts: false }),
+    "Family: you can change its events, but you see private ones without their details; agents may use it. Fabric does not change events in this calendar in this version.");
+  assert.equal(NO_WRITE_LINE, "Fabric does not change events in this calendar in this version.");
+  assert.equal(calendarLine({ calendar_id: "c", name: "Team", access: "writer", selected: false, agent_drafts: false }), "Team: you can change its events");
+  assert.deepEqual((["owner", "writer", "writer_without_private_access", "reader", "free_busy_reader"] as const).map(fabricWrites),
+    [true, true, false, false, false]);
+  assert.deepEqual((["owner", "writer", "writer_without_private_access", "reader", "free_busy_reader"] as const).map(accessLine),
+    [null, null, NO_WRITE_LINE, null, null]);
+});
+
+test("the Status screen's note on accounts: connecting is not in this build, calendars are chosen under the new screen", () => {
+  assert.deepEqual(ACCOUNTS_LINK_LINE, ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."]);
+  assert.equal(ACCOUNTS_LINK_LINE.join(""), "Connecting an account is not in this build. Calendars are chosen under Accounts and calendars.");
 });
 
 test("the practice line: only while the broker of the current run named practice_calendar; not while it is away", () => {

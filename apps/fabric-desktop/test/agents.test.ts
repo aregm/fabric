@@ -52,13 +52,13 @@ function item(agents: AgentsModel, id: string): AgentItem {
 
 const facts = (list: readonly { term: string; values: readonly string[] }[]) => Object.fromEntries(list.map((f) => [f.term, f.values]));
 
-test("the navigation: Agents is the third of six screens", () => {
+test("the navigation: Agents is the third of seven screens, Accounts and calendars the fourth", () => {
   assert.deepEqual(SCREENS.map((s) => [s.id, s.title]), [
-    ["review", "Review agent actions"], ["permissions", "Agent permissions"], ["agents", "Agents"], ["contacts", "Contacts"],
-    ["preferences", "Calendar preferences"], ["status", "Status"],
+    ["review", "Review agent actions"], ["permissions", "Agent permissions"], ["agents", "Agents"], ["accounts", "Accounts and calendars"],
+    ["contacts", "Contacts"], ["preferences", "Calendar preferences"], ["status", "Status"],
   ]);
   assert.equal(screenFromHash("#agents"), "agents");
-  assert.equal(screenFromHash("#accounts"), "review", "not a screen of this build yet");
+  assert.equal(screenFromHash("#accounts"), "accounts");
 });
 
 // ---- Add an agent ----

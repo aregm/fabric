@@ -9,6 +9,7 @@ import {
 import type { Action, Grant, ProofReport, RecipientSet, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import * as agentWords from "../ui/src/agents.ts";
+import * as calendarWords from "../ui/src/calendars.ts";
 import { approvalAllows, destinationNotice } from "../ui/src/agents.ts";
 import {
   ACCESS_TEXT, ACCOUNT_TEXT, AGENTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, NO_APPROVED_AGENT,
@@ -19,7 +20,7 @@ import {
   ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
   MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
   RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
-  RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, calendarsFact, listCardLines, releaseLine, resolveAnswer,
+  RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
   VERDICT_TEXT, bannerText, cardFacts, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, termText,
 } from "../ui/src/text.ts";
 import { assertValid, details, request } from "./support.ts";
@@ -256,6 +257,13 @@ test("no text that a practice run can show names Google", () => {
       agentWords.removeQuestion(a.registered_name), agentWords.bridgeCommand(a.agent_id), agentWords.removedHeading(2, 1));
   }
   for (const g of rich.grants) texts.push(grantTitle(g));
+  // Accounts and calendars, and the Status screen's account lines: every constant, and the words made from each account and calendar.
+  for (const value of Object.values(calendarWords)) if (typeof value === "string") texts.push(value);
+  texts.push(...ACCOUNTS_LINK_LINE, NO_WRITE_LINE, ...Object.values(ACCOUNT_TEXT), ...CALENDAR_ACCESS.map((a) => accessLine(a)).filter((l): l is string => l !== null));
+  for (const a of rich.accounts) {
+    texts.push(accountTitle(a), accountTitle({ ...a, email: null }), calendarWords.savedText(accountTitle(a)));
+    for (const c of a.calendars) for (const access of CALENDAR_ACCESS) texts.push(calendarWords.calendarLabel({ ...c, access }));
+  }
   const create = details(request("pending_approval", 4));
   const cards = [create, ...(["all", "external_only", "none"] as const).flatMap((u) => [waiting(moveTime(u)), waiting(remove(u))])];
   // The same cards once the request no longer waits: the event as it was before the change.

@@ -11,7 +11,7 @@ import {
   ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, practiceShown, proverCauseText, proverText, storeText,
 } from "./status.ts";
 import type { AttentionItem } from "./status.ts";
-import { ACCOUNT_TEXT } from "./text.ts";
+import { ACCOUNTS_LINK_LINE, ACCOUNT_TEXT, accountTitle } from "./text.ts";
 
 interface ItemDom {
   readonly node: HTMLLIElement;
@@ -110,10 +110,12 @@ export class Shell {
     this.accountsHeading = accounts.heading;
     this.accountsEmpty = make("p", "", "No account is connected.");
     this.accounts = make("div", "list");
-    accounts.part.append(
-      make("p", "note", "Connecting an account, choosing calendars and naming the Agent Drafts calendar are not in this build."),
-      this.accountsEmpty, this.accounts,
-    );
+    const [before, linkText, after] = ACCOUNTS_LINK_LINE;
+    const link = make("a", "", linkText);
+    link.href = "#accounts";
+    const line = make("p", "note", before);
+    line.append(link, after);
+    accounts.part.append(line, this.accountsEmpty, this.accounts);
 
     const activity = part(section, "Activity");
     this.activityHeading = activity.heading;
@@ -235,7 +237,7 @@ export class Shell {
   private updateAccount(node: HTMLElement, a: Account): void {
     const dom = this.accountNodes.get(node);
     if (dom === undefined) return;
-    setText(dom.heading, a.email ?? `Account ${a.account_id}`);
+    setText(dom.heading, accountTitle(a));
     setText(dom.state, `${ACCOUNT_TEXT[a.state]}.`);
     const lines = a.calendars.length === 0 ? ["No calendar is known for this account."] : a.calendars.map(calendarLine);
     const key = JSON.stringify(lines);
