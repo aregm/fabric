@@ -296,6 +296,52 @@ fn c1_a_passed_bound_starts_no_order() {
     assert!(world.fake.log().is_empty(), "nothing was sent");
 }
 
+/// C1 answers first: for each of the five methods, an order that is late and whose proof does
+/// not hold answers as C1, not as C2, and nothing is sent (phase 2 design E.1.4).
+#[test]
+fn c1_answers_before_c2_for_a_late_order_whose_proof_does_not_hold() {
+    let (world, alice, event_id, etag) = with_meeting();
+    let mut provider = provider(&world);
+    let p = &alice.primary;
+    let refresh = system_proof(&SystemAction::Refresh {
+        calendar: p.calendar.clone(),
+    });
+
+    let mut order = dispatch_order(p, create(p), Some(reserved(1)));
+    order.proof = refresh.clone();
+    let done = provider.dispatch(&order, Instant::now());
+    assert_eq!(
+        done.report,
+        AttemptReport::Transient {
+            retry_after_ms: None
+        }
+    );
+    assert_eq!(done.account_signal, None);
+
+    let mut order = observe_order(p, &event_id);
+    order.proof = agent_proof("request-1", &create(p));
+    let done = provider.observe(&order, Instant::now());
+    assert_eq!(done.answer, ObserveAnswer::Failed(read_late()));
+
+    let mut order = read_order(&[p], availability(&[p]));
+    order.proof = refresh;
+    let done = provider.read(&order, Instant::now());
+    assert_eq!(done.answer, ReadAnswer::Failed(read_late()));
+
+    let action = delete(p, event_ref(&event_id, &etag), SendUpdates::None);
+    let mut order = reconcile_order(p, &event_id, action.clone());
+    order.proof = agent_proof("request-1", &action);
+    let done = provider.reconcile(&order, Instant::now());
+    assert_eq!(done.read_back, ports::ReadBack::Failed(read_late()));
+
+    let mut order = list_order(&alice.id);
+    order.proof = agent_proof("request-1", &create(p));
+    let done = provider.list(&order, Instant::now());
+    assert_eq!(done.answer, ListAnswer::Failed(read_late()));
+
+    assert!(world.fake.log().is_empty(), "nothing was sent");
+}
+
 /// C2 for a dispatch: each condition answers Rejected `provider_rejected` with its sentence,
 /// and nothing is sent.
 #[test]
@@ -436,8 +482,7 @@ fn c2_a_system_order_whose_proof_does_not_hold_is_refused() {
     });
     // The proof holds for the order's event, which is not the event the action names.
     let not_the_actions = reconcile_order(p, "another1", action.clone());
-    let mut other_calendar = reconcile_order(&other, &event_id, action);
-    other_calendar.target = port_target(&other);
+    let other_calendar = reconcile_order(&other, &event_id, action);
     for (label, order) in [
         ("a proof of the other kind", kind),
         ("a digest of another action", digest),
@@ -740,7 +785,8 @@ fn an_events_read_gives_one_span_per_event_and_stops_between_pages() {
         ]
     );
 
-    // Two pages: allowed before the first, not before the second.
+    // Two pages: allowed at the start of the read and before the first page, not before the
+    // second.
     for n in 0..300 {
         put(
             &world,
@@ -752,12 +798,16 @@ fn an_events_read_gives_one_span_per_event_and_stops_between_pages() {
     let asked = Cell::new(0);
     let allowed = || {
         asked.set(asked.get() + 1);
-        asked.get() == 1
+        asked.get() <= 2
     };
     let done = world.as_account_on(&alice, || provider.read_while(&order, in_time(), &allowed));
     assert_eq!(done.answer, ReadAnswer::Stopped);
     assert_eq!(done.account_signal, None);
-    assert_eq!(asked.get(), 2);
+    assert_eq!(
+        asked.get(),
+        3,
+        "at the start, before page one, before page two"
+    );
     assert_eq!(
         world.fake.log().len(),
         before + 1,
@@ -927,6 +977,41 @@ fn a_refresh_answered_invalid_grant_signals_auth_lost() {
     );
     assert!(rig.fake.log().calendar().is_empty(), "no Calendar request");
     assert_eq!(rig.token_requests("refresh_token"), 1);
+}
+
+/// A read whose flag is false when it starts answers `Stopped` and sends nothing, not even the
+/// refresh of an access token the cache does not hold (R4-27), for both read tools.
+#[test]
+fn a_read_whose_flag_is_false_at_the_start_sends_nothing_not_even_a_refresh() {
+    use oauth_common::{Rig, account};
+    let rig = Rig::new();
+    rig.connect(1, fabric_google_fake::Decision::allow());
+    // Not a forget: the next call would refresh.
+    rig.cache.drop_token(&account(1));
+    let mut provider = GoogleProvider::new(Arc::clone(&rig.transport), Box::new(rig.access()));
+    let target = CalendarTarget {
+        calendar: CalendarRef {
+            account_id: account(1),
+            calendar_id: id("cal-1"),
+        },
+        provider_id: fabric_google_calendar::CalendarId::new("ann@example.com").expect("an id"),
+        time_zone: IanaZone::new(ZONE).expect("a zone"),
+        primary: true,
+    };
+    let before = rig.fake.log().len();
+    for action in [
+        events_read(&[&target], &[EventField::Title]),
+        availability(&[&target]),
+    ] {
+        let mut order = read_order(&[&target], action);
+        order.still_allowed = Arc::new(AtomicBool::new(false));
+        let done = provider.read(&order, in_time());
+        assert_eq!(done.answer, ReadAnswer::Stopped);
+        assert_eq!(done.account_signal, None);
+    }
+    assert_eq!(rig.fake.log().len(), before, "the fake logged nothing");
+    assert_eq!(rig.token_requests("refresh_token"), 0, "no refresh");
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
 }
 
 /// The provider and the link share the token store and the access cache (phase 2 design

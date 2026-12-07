@@ -189,13 +189,30 @@ mod tests {
         );
     }
 
+    /// Deletes the test item when dropped, so that a failed assertion leaves nothing in the
+    /// Keychain.
+    struct DeleteOnDrop {
+        store: KeychainTokenStore,
+        account: Id,
+    }
+
+    impl Drop for DeleteOnDrop {
+        fn drop(&mut self) {
+            let _ = self.store.delete(&self.account);
+        }
+    }
+
     /// The one test that opens the Keychain: write, read, replace, delete, delete again, under
-    /// a service of its own.
+    /// a service of its own. The test item is deleted also when an assertion fails.
     #[test]
     #[ignore = "opens the macOS Keychain; the owner runs it"]
     fn a_token_round_trips_through_the_keychain() {
         let mut store = KeychainTokenStore::with_service("ai.paracels.fabric.calendar.google.test");
         let account = Id::new(format!("account-{:032x}", 1)).expect("an id");
+        let _cleanup = DeleteOnDrop {
+            store: store.clone(),
+            account: account.clone(),
+        };
         store.delete(&account).expect("a clean start");
         assert!(store.read(&account).expect("read").is_none());
         store

@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use fabric_broker_core::ports::{
     AccountLink, ConnectOrder, ConnectOutcome, ConnectProblem, ConnectResult, RevokeOutcome,
@@ -202,6 +203,13 @@ impl<S: TokenStore + Clone> GoogleLink<S> {
             ));
             pending
         };
+        // Clears the registry of this flow when the sign-in returns, and also when `wait`
+        // unwinds.
+        let _running = Running {
+            registry: Arc::clone(&self.registry),
+            account: account.clone(),
+            generation: order.generation,
+        };
         let GoogleLink {
             store,
             cache,
@@ -213,17 +221,29 @@ impl<S: TokenStore + Clone> GoogleLink<S> {
             // Checked under the lock above; a handle never gains or loses its browser.
             None => oauth::ConnectOutcome::Cancelled(CancelReason::BrowserNotOpened),
         };
-        {
-            let mut registry = lock(&self.registry);
-            if registry
-                .running
-                .as_ref()
-                .is_some_and(|(a, g, _)| a == account && *g == order.generation)
-            {
-                registry.running = None;
-            }
-        }
         connect_result(outcome, account)
+    }
+}
+
+/// The registry's entry of one sign-in, cleared when this value is dropped: when the sign-in
+/// returns or unwinds (phase 2 design D.2). An entry that names another account or another
+/// generation, a later sign-in's, stays.
+struct Running {
+    registry: Arc<Mutex<Registry>>,
+    account: Id,
+    generation: u64,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut registry = lock(&self.registry);
+        if registry
+            .running
+            .as_ref()
+            .is_some_and(|(a, g, _)| *a == self.account && *g == self.generation)
+        {
+            registry.running = None;
+        }
     }
 }
 
@@ -278,7 +298,9 @@ impl<S: TokenStore + Clone> AccountLink for GoogleLink<S> {
     fn unlink(&mut self, account_id: &Id, revoke: bool) -> Option<RevokeOutcome> {
         self.cache.drop_token(account_id);
         let outcome = revoke.then(|| {
-            let deadline = self.transport.now_ms().saturating_add(REVOKE_MS);
+            // A bound on the monotonic clock: a step of the wall clock neither cuts nor
+            // stretches it (phase 2 design B.13).
+            let deadline = Instant::now() + Duration::from_millis(REVOKE_MS);
             match oauth::revoke(&self.transport, &self.store, account_id, deadline) {
                 Revocation::Revoked => RevokeOutcome::Revoked,
                 Revocation::NotConfirmed => RevokeOutcome::NotConfirmed,
@@ -496,6 +518,41 @@ mod tests {
         assert_eq!(
             connect_result(oauth::ConnectOutcome::AccountMismatch, &account()),
             ConnectResult::AccountMismatch
+        );
+    }
+
+    #[test]
+    fn the_running_guard_clears_its_own_entry_and_leaves_another_generation() {
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let entry = |generation: u64| (account(), generation, Supersede::default());
+        let guard = |generation: u64| Running {
+            registry: Arc::clone(&registry),
+            account: account(),
+            generation,
+        };
+
+        lock(&registry).running = Some(entry(3));
+        drop(guard(3));
+        assert!(lock(&registry).running.is_none(), "its own entry is gone");
+
+        lock(&registry).running = Some(entry(4));
+        drop(guard(3));
+        assert!(
+            lock(&registry)
+                .running
+                .as_ref()
+                .is_some_and(|(_, g, _)| *g == 4),
+            "an entry of another generation stays"
+        );
+        let other = Id::new(format!("account-{:032x}", 8)).expect("an id");
+        drop(Running {
+            registry: Arc::clone(&registry),
+            account: other,
+            generation: 4,
+        });
+        assert!(
+            lock(&registry).running.is_some(),
+            "an entry of another account stays"
         );
     }
 

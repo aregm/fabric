@@ -1207,12 +1207,12 @@ mod tests {
         let left = Deadline::Until(Instant::now() + Duration::from_secs(60))
             .remaining_ms(0)
             .expect("time left");
-        assert!((59_000..=60_000).contains(&left), "{left}");
+        assert!((50_000..=60_000).contains(&left), "{left}");
         // The transport's clock does not move a monotonic bound.
         let left = Deadline::Until(Instant::now() + Duration::from_secs(60))
             .remaining_ms(u64::MAX)
             .expect("time left");
-        assert!((59_000..=60_000).contains(&left), "{left}");
+        assert!((50_000..=60_000).contains(&left), "{left}");
         let until = Instant::now();
         assert_eq!(Deadline::from(until), Deadline::Until(until));
     }

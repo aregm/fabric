@@ -19,8 +19,9 @@
 //! [`Sentence::OrderMismatch`] for every other condition of C2 and for C3.
 //!
 //! After the checks the adapter is called with [`Deadline::Until`] of the order's `until`, so
-//! every request is bounded by what is left of it when it is sent (phase 2 design B.13).
-//! `finished_at_ms` is the transport's clock when the method returns.
+//! every request is bounded by what is left of it when it is sent (phase 2 design B.13). A read
+//! asks its flag after the checks, before its first request, and answers `Stopped` when it is
+//! false (R4-27). `finished_at_ms` is the transport's clock when the method returns.
 
 use std::fmt;
 use std::sync::Arc;
@@ -318,8 +319,9 @@ impl GoogleProvider {
         GoogleProvider::new(Arc::clone(&parts.transport), Box::new(access))
     }
 
-    /// [`Provider::read`] with the order's flag read through `still_allowed`, before each page
-    /// (R4-27): `read` passes `order.still_allowed`; a test may answer true, then false.
+    /// [`Provider::read`] with the order's flag read through `still_allowed` once after rows C1
+    /// to C3, before the first request of either tool, and again before each page of an events
+    /// read (R4-27): `read` passes `order.still_allowed`; a test may answer true, then false.
     pub fn read_while(
         &mut self,
         order: &ReadOrder,
@@ -423,19 +425,21 @@ impl GoogleProvider {
             .iter()
             .map(target)
             .collect::<Result<Vec<_>, _>>()?;
+        // The flag is asked once before the first request of either tool, so a read stopped
+        // before it began sends nothing, not even a token refresh (R4-27); an events read asks
+        // it again before each page.
+        if !still_allowed() {
+            return Ok((ports::ReadAnswer::Stopped, None));
+        }
         let deadline = Deadline::Until(until);
         let read = match &order.action {
-            Action::CalendarAvailability(a) => {
-                if !still_allowed() {
-                    return Ok((ports::ReadAnswer::Stopped, None));
-                }
-                self.google
-                    .free_busy(account, &targets, &a.window, deadline)
-                    .map(|result| ports::ReadAnswer::Done {
-                        result,
-                        spans: Vec::new(),
-                    })
-            }
+            Action::CalendarAvailability(a) => self
+                .google
+                .free_busy(account, &targets, &a.window, deadline)
+                .map(|result| ports::ReadAnswer::Done {
+                    result,
+                    spans: Vec::new(),
+                }),
             Action::CalendarRead(a) => {
                 // The events Fabric created in the targets, by the broker's calendar id; a pair
                 // of another calendar or with an id that is no provider reference is left out.
@@ -599,8 +603,8 @@ impl Provider for GoogleProvider {
         }
     }
 
-    /// Rows C1 to C3, then [`Google::free_busy`] or [`Google::read_events`], asking the
-    /// order's flag before each page.
+    /// Rows C1 to C3, the order's flag, then [`Google::free_busy`] or [`Google::read_events`],
+    /// asking the flag again before each page.
     fn read(&mut self, order: &ReadOrder, until: Instant) -> ReadDone {
         let flag = Arc::clone(&order.still_allowed);
         self.read_while(order, until, &move || flag.load(Ordering::SeqCst))

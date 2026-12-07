@@ -818,23 +818,28 @@ fn finish(
     }
     // The last check and the write under the turn's lock, which `Flow::start` takes too: a
     // newer start either comes first and this flow writes nothing, or comes after the write
-    // and the newer flow owns the account from then on (PD5, 3.3).
+    // and the newer flow owns the account from then on (PD5, 3.3). The store's write and the
+    // new access token go in one section under the cache's lock, which raises the account's
+    // generation: a refresh of the old refresh token under way on the provider worker keeps
+    // nothing, writes no rotated token over the new one and forgets nothing (section 4,
+    // `AccessCache::sign_in_with`). Lock order: the turn's, then the cache's, then the store,
+    // as the forget of `wait`.
     let now = {
         let mut turn = lock(&flow.turn);
         if ours.superseded(&turn) {
             return Cancelled(CancelReason::Superseded);
         }
-        if let Err(error) = store.write(&job.account, refresh_token) {
+        let now = flow.clock.now_ms();
+        if let Err(error) = cache.sign_in_with(
+            &job.account,
+            Secret::from(answer.access_token.expose()),
+            now.saturating_add(answer.expires_in_s.saturating_mul(1000)),
+            || store.write(&job.account, refresh_token),
+        ) {
             return Cancelled(CancelReason::TokenStore(error));
         }
         // Ended: a supersede from now on finds nothing to supersede (18.7 point 5(a)).
         turn.ended = true;
-        let now = flow.clock.now_ms();
-        cache.put(
-            &job.account,
-            Secret::from(answer.access_token.expose()),
-            now.saturating_add(answer.expires_in_s.saturating_mul(1000)),
-        );
         drop(turn);
         now
     };

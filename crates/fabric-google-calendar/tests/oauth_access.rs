@@ -186,11 +186,13 @@ fn g14_a_new_refresh_token_in_the_answer_replaces_the_stored_one() {
     rig.check_log();
 }
 
-/// Section 4: a forget after a refresh that rotated the refresh token removes the rotated
-/// token from the store and the access token from the cache (the delete runs under the cache's
-/// lock, `AccessCache::forget_with`).
+/// Section 4: after a refresh that rotated the refresh token, a forget leaves nothing for the
+/// account: the rotated token is gone from the store and the access token from the cache. The
+/// two run one after the other; the races of a forget or a sign-in with a refresh under way
+/// are shown by the unit tests of `tokens` and `oauth::access` and by
+/// `g14_a_refresh_under_way_when_the_account_is_forgotten_stores_nothing_and_is_auth_lost`.
 #[test]
-fn g14_a_forget_after_a_rotating_refresh_leaves_nothing_for_the_account() {
+fn g14_after_a_refresh_that_rotated_a_forget_leaves_nothing_for_the_account() {
     let rig = connected();
     let old = rig.store.token(&account(1)).expect("stored");
     rig.cache.drop_account(&account(1));
