@@ -22,10 +22,12 @@ use crate::broker::{
 use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause};
 use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
+use crate::service::observe::named_event;
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
+use crate::service::system::{Attached, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
 
 /// The `undecided_reason` of a result naming a grant outside its job's facts (D17).
@@ -134,7 +136,7 @@ pub(crate) fn order_overdue(order_deadline_ms: u64, now_ms: u64) -> bool {
 }
 
 /// The due time of a request whose order has `order_deadline_ms`: the order's watchdog.
-fn order_watchdog_ms(order_deadline_ms: u64) -> Result<i64, StoreFault> {
+pub(crate) fn order_watchdog_ms(order_deadline_ms: u64) -> Result<i64, StoreFault> {
     i64::try_from(order_deadline_ms.saturating_add(ORDER_WATCHDOG_MARGIN_MS))
         .map_err(|_| invariant("a watchdog time fits"))
 }
@@ -304,7 +306,7 @@ fn bound_to(report: &ProofReport, job: &InFlight) -> bool {
 /// True when this run's provider can carry out an order on the account `action` names
 /// (`provider::can_carry_out`). False for an action that names no account and for an account the
 /// store does not hold.
-fn carries_out(
+pub(crate) fn carries_out(
     r: &ReadTx<'_>,
     attachments: &Attachments,
     action: &fabric_desktop_contracts::agent::Action,
@@ -514,13 +516,16 @@ fn invalid_arguments(
     Ok(None)
 }
 
-/// A received (or, after a restart, validating) request: validated, then classified (5.7).
+/// A received (or, after a restart, validating) request: validated, then classified (5.7). A
+/// request whose action names an event goes on to its observation first (D.6.1): it stays in
+/// `validating` while a system proof and the observe run.
 fn classify(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
     request_id: &Id,
-    prover: Option<ProverKind>,
+    attached: &Attached,
 ) -> Result<(), StoreFault> {
+    let prover = attached.prover();
     let record = record_of(tx, request_id)?;
     if record.row.request.status.state() == RequestState::Received {
         advance(tx, cx, request_id, Event::Advance, None, None)?;
@@ -542,6 +547,9 @@ fn classify(
                 Some(failure),
                 None,
             )
+        }
+        None if named_event(&record.row.action).is_some() => {
+            begin_observe(tx, cx, request_id, attached)
         }
         None => {
             advance(
@@ -627,10 +635,43 @@ impl Core {
         let state = record.row.request.status.state();
         let prover = self.prover_kind();
         let now = self.now;
+        if matches!(
+            state,
+            RequestState::Validating
+                | RequestState::ProvingClassification
+                | RequestState::ProvingFreshPermit
+        ) && self.step_waiting(&record)?
+        {
+            return Ok(());
+        }
         match state {
             RequestState::Received | RequestState::Validating => {
+                if state == RequestState::Received {
+                    // The request newly enters `validating`: its observe need starts afresh.
+                    self.observe_tries.remove(&request_id);
+                }
+                // A request whose observe of this run failed passed its argument checks before
+                // that observe: it goes on through the gate alone (D.6.3, R5-13).
+                let retry = self.observe_tries.contains_key(&request_id);
+                let attached = self.attached();
                 let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
-                self.commit(meta, |tx, cx| classify(tx, cx, &request_id, prover))
+                self.commit(meta, |tx, cx| {
+                    if retry {
+                        begin_observe(tx, cx, &request_id, &attached)
+                    } else {
+                        classify(tx, cx, &request_id, &attached)
+                    }
+                })?;
+                if retry
+                    && !self
+                        .system_in_flight
+                        .values()
+                        .any(|j| j.serves.as_ref() == Some(&request_id))
+                {
+                    // The gate started no system proof: the observe need is over.
+                    self.observe_tries.remove(&request_id);
+                }
+                Ok(())
             }
             RequestState::ProvingClassification | RequestState::ProvingFreshPermit => {
                 let purpose = match state {

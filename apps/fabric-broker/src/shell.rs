@@ -31,13 +31,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
+#[cfg(debug_assertions)]
+use fabric_broker_core::ports::Prover;
 use fabric_broker_core::ports::{
     AttemptDone, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone,
     ProofJob, ProverStatus, Provider, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder,
     SystemProofDone, SystemProofJob,
 };
-#[cfg(debug_assertions)]
-use fabric_broker_core::ports::{ProofAction, Prover};
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::owner::{ProofPurpose, ProverHealth, ProverProblem};
 use fabric_desktop_contracts::scalar::Id;
@@ -311,9 +311,6 @@ pub struct Shell<W: Write> {
     stale_work_dir: Option<std::path::PathBuf>,
     /// The provider worker's jobs; `None` when no provider is attached.
     provider: Option<Sender<ProviderJob>>,
-    /// The practice calendar, for the observation of an update or delete.
-    #[cfg(debug_assertions)]
-    practice: Option<crate::practice::PracticeCalendar>,
     /// The synthetic agent.
     #[cfg(debug_assertions)]
     agent: Option<crate::synthetic::SyntheticAgent>,
@@ -366,8 +363,6 @@ impl<W: Write> Shell<W> {
             stale_work_dir: Some(plan.work_dir),
             provider,
             #[cfg(debug_assertions)]
-            practice: plan.practice,
-            #[cfg(debug_assertions)]
             agent: plan.agent,
             pending_health: None,
             pending_results: Vec::new(),
@@ -404,10 +399,10 @@ impl<W: Write> Shell<W> {
     }
 
     /// Once `broker.store_ready()`: removes what a killed broker left in the prover's work
-    /// directory, then starts the Isabelle worker. Hands `Prove` jobs (with the practice
-    /// observation) and `ProveSystem` jobs to the prover, and the provider's orders (`Dispatch`,
-    /// `Observe`, `Read`, `Reconcile`, `List`) to the provider, each stamped here with
-    /// `Instant::now()`: the provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
+    /// directory, then starts the Isabelle worker. Hands `Prove` and `ProveSystem` jobs to the
+    /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
+    /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
+    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -457,19 +452,9 @@ impl<W: Write> Shell<W> {
     /// Hands one proof job to the prover. A job it cannot hand over is answered at once with
     /// `NOT_RUNNING`, so the request ends `undecided` in the next turn, not by its watchdog: when
     /// the Isabelle worker is lost, the classifier's channel is closed, or no prover runs
-    /// (PW 2.2). Only the Isabelle worker's loss changes the status.
-    #[cfg_attr(
-        not(debug_assertions),
-        allow(unused_mut, reason = "the observation is debug only")
-    )]
-    fn prove(&mut self, mut job: ProofJob) {
-        #[cfg(debug_assertions)]
-        if let Some(calendar) = &self.practice
-            && job.facts.event.is_none()
-            && let ProofAction::Agent(action) = &job.action
-        {
-            job.facts.event = calendar.observation(action);
-        }
+    /// (PW 2.2). Only the Isabelle worker's loss changes the status. The job goes as the core
+    /// made it: its facts are the core's alone.
+    fn prove(&mut self, job: ProofJob) {
         let (job_id, request_id, purpose) = (job.job_id, job.request_id.clone(), job.purpose);
         let mut lost = false;
         let handed = match &self.prover {
@@ -1965,6 +1950,49 @@ mod tests {
             fabric_desktop_contracts::owner::ProofOutcome::Undecided
         );
         assert_eq!(done.action_digest, None);
+        assert!(shell.stop(&events));
+    }
+
+    /// e13 (E.1.12, R5-29): in a practice run `Shell::prove` hands a job whose `facts.event` is
+    /// `None` to the prover unchanged, also for a delete of a live practice event: the shell
+    /// adds no observation of its own.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e13_prove_passes_a_job_with_no_event_unchanged_in_a_practice_run() {
+        use crate::practice::{FOREIGN_EVENT_ID, Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+
+        let dir = TempDir::new("e13");
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let plan = Plan {
+            prover: ProverChoice::None,
+            work_dir: dir.data().join("prover"),
+            practice: Some(PracticeCalendar::new(now_ms(), Faults::default())),
+            agent: None,
+        };
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        let (jobs, received) = mpsc::channel();
+        shell.prover = ProverSlot::Classifier(jobs);
+        let delete: fabric_desktop_contracts::agent::Action =
+            serde_json::from_value(serde_json::json!({
+                "tool": "fabric_calendar_propose_delete",
+                "arguments": {
+                    "account_id": ACCOUNT_ID,
+                    "calendar_id": CALENDAR_ID,
+                    "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+                    "send_updates": "none",
+                    "task": "Drop it."
+                }
+            }))
+            .expect("a delete");
+        let job = crate::prover::map::tests::job_of(delete);
+        assert_eq!(job.facts.event, None);
+        shell.prove(job.clone());
+        let Ok(ProverJob::Agent(sent)) = received.try_recv() else {
+            panic!("the job did not reach the prover");
+        };
+        assert_eq!(*sent, job, "the shell changed the job");
+        assert!(shell.pending_results.is_empty());
         assert!(shell.stop(&events));
     }
 

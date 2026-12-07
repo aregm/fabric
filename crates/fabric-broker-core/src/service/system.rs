@@ -1,0 +1,511 @@
+//! System proofs (B.11): the proof of an action the broker takes itself, here the refresh of a
+//! calendar before the core observes the event a request names (D.6.1). The gate that decides
+//! whether one starts (R5-13), its job in flight, its result in one `system.proof` commit and
+//! its watchdog.
+
+use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::agent::Action;
+use fabric_desktop_contracts::common::CalendarAccess;
+use fabric_desktop_contracts::owner::{
+    AccountState, Mode, ProfileRows, ProofOutcome, ProofPurpose,
+};
+use fabric_desktop_contracts::scalar::Id;
+use fabric_storage::{
+    Actor, Mutation, ProverKind, ReadTx, RequestRecord, StoreFault, SystemAction,
+    SystemProofRecord, SystemProofRow, UndecidedCause, WriteTx,
+};
+
+use crate::broker::{Attachments, Job, MAX_REPROOFS, PROVIDER_CALL_MS};
+use crate::ports::{ObserveOrder, OrderProof, ProverStatus, SystemProofDone};
+use crate::service::core::{Core, OrderKind, SystemInFlight};
+use crate::service::observe::{NamedEvent, fabric_created, named_event};
+use crate::service::pipeline::{
+    advance, carries_out, order_overdue, order_watchdog_ms, start_proof, undecide,
+};
+use crate::service::provider::resolve_target;
+use crate::service::reducer::Event;
+use crate::service::requests::record_of;
+use crate::service::{Cx, epochs, facts, invariant};
+
+/// What this run attached and the prover's status now: what the gate reads besides the store.
+#[derive(Clone, Debug)]
+pub(crate) struct Attached {
+    /// The prover and the provider of this run.
+    pub(crate) attachments: Attachments,
+    /// The prover's status.
+    pub(crate) status: ProverStatus,
+}
+
+impl Attached {
+    /// The prover's kind; `None` when no prover is attached.
+    pub(crate) fn prover(&self) -> Option<ProverKind> {
+        self.attachments.prover.as_ref().map(|p| p.kind)
+    }
+}
+
+/// What the gate decides for a request whose action names an event (R5-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// A system proof on `Refresh { calendar }` starts; its permit sends the observe.
+    Observe,
+    /// No system proof and no observe: the request's own proof starts at once.
+    ProveNow,
+    /// The Isabelle prover is not ready: the request is handled as a system proof that does not
+    /// permit, with this cause.
+    NotReady(UndecidedCause),
+}
+
+/// True when the profile `profile` blocks the row of `action` as D.6.1 reads it, from facts
+/// that need no event: `respond_to_invitation` for a response, `send_or_change_invitations`
+/// for an invitation, both edit rows for an update. A delete's row always asks.
+#[must_use]
+pub(crate) fn row_blocks(profile: &ProfileRows, action: &Action) -> bool {
+    match action {
+        Action::ProposeResponse(_) => profile.respond_to_invitation == Mode::Block,
+        Action::ProposeInvitation(_) => profile.send_or_change_invitations == Mode::Block,
+        Action::ProposeUpdate(_) => {
+            profile.edit_fabric_created_event == Mode::Block
+                && profile.edit_preexisting_event == Mode::Block
+        }
+        _ => false,
+    }
+}
+
+/// True when the request's agent is paused or the profile in force blocks its action's row
+/// (D.6.1): then no event is observed for it.
+pub(crate) fn held_back(r: &ReadTx<'_>, record: &RequestRecord) -> Result<bool, StoreFault> {
+    let paused = r
+        .agent(&record.row.request.agent_id)?
+        .is_none_or(|a| a.paused);
+    Ok(paused || row_blocks(&r.active_profile()?.2, &record.row.action))
+}
+
+/// The gate of R5-13, in its order: the checks of D.6.1 (the agent not paused, the row not
+/// blocked, the calendar writable), the account connected and the calendar selected, a
+/// provider that can carry out an order on the account, an Isabelle prover, and its status.
+pub(crate) fn gate(
+    r: &ReadTx<'_>,
+    attached: &Attached,
+    record: &RequestRecord,
+    named: &NamedEvent,
+) -> Result<Gate, StoreFault> {
+    if held_back(r, record)? {
+        return Ok(Gate::ProveNow);
+    }
+    let Some(account) = r.account(&named.calendar.account_id)? else {
+        return Ok(Gate::ProveNow);
+    };
+    let calendar = account
+        .calendars
+        .iter()
+        .find(|c| c.calendar_id == named.calendar.calendar_id);
+    let writable = calendar
+        .is_some_and(|c| matches!(c.access, CalendarAccess::Owner | CalendarAccess::Writer));
+    if !writable {
+        return Ok(Gate::ProveNow);
+    }
+    if account.state != AccountState::Connected || !calendar.is_some_and(|c| c.selected) {
+        return Ok(Gate::ProveNow);
+    }
+    if !carries_out(r, &attached.attachments, &record.row.action)? {
+        return Ok(Gate::ProveNow);
+    }
+    if attached.prover() != Some(ProverKind::Isabelle) {
+        return Ok(Gate::ProveNow);
+    }
+    Ok(match attached.status {
+        ProverStatus::Ready => Gate::Observe,
+        ProverStatus::Starting => Gate::NotReady(UndecidedCause::ProverStarting),
+        ProverStatus::Unavailable(_) => Gate::NotReady(UndecidedCause::ProverNotRunning),
+    })
+}
+
+/// The request, in `validating`, goes on to the observation of the event its action names,
+/// through the gate: a system proof starts and the request stays where it is; or its own proof
+/// starts at once; or it is handled as a system proof that does not permit.
+pub(crate) fn begin_observe(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+    attached: &Attached,
+) -> Result<(), StoreFault> {
+    let record = record_of(tx, request_id)?;
+    let named =
+        named_event(&record.row.action).ok_or(invariant("an observed request names an event"))?;
+    match gate(&tx.read(), attached, &record, &named)? {
+        Gate::Observe => start_system_proof(tx, cx, &record, &named),
+        Gate::ProveNow => prove_now(tx, cx, &record, attached.prover()),
+        Gate::NotReady(cause) => does_not_permit(tx, cx, request_id, cause),
+    }
+}
+
+/// The request's own proof starts at once, with the facts of its stored observation: the
+/// classification from `validating`, the fresh permit in `proving_fresh_permit`.
+pub(crate) fn prove_now(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    record: &RequestRecord,
+    prover: Option<ProverKind>,
+) -> Result<(), StoreFault> {
+    let request_id = &record.row.request.request_id;
+    match record.row.request.status.state() {
+        RequestState::Validating => {
+            advance(
+                tx,
+                cx,
+                request_id,
+                Event::Checked { valid: true },
+                None,
+                None,
+            )?;
+            start_proof(
+                tx,
+                cx,
+                request_id,
+                ProofPurpose::Classification,
+                prover,
+                record.reproofs,
+            )
+        }
+        RequestState::ProvingFreshPermit => start_proof(
+            tx,
+            cx,
+            request_id,
+            ProofPurpose::FreshPermit,
+            prover,
+            record.reproofs,
+        ),
+        _ => Err(invariant(
+            "a request is observed in validating or a fresh permit",
+        )),
+    }
+}
+
+/// D.6.3's row "the system proof does not permit": `undecided` with `cause`. From `validating`,
+/// which has no edge to `undecided`, the request first passes its argument checks to
+/// `proving_classification` in the same commit.
+pub(crate) fn does_not_permit(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+    cause: UndecidedCause,
+) -> Result<(), StoreFault> {
+    if record_of(tx, request_id)?.row.request.status.state() == RequestState::Validating {
+        advance(
+            tx,
+            cx,
+            request_id,
+            Event::Checked { valid: true },
+            None,
+            None,
+        )?;
+    }
+    undecide(tx, cx, request_id, cause)
+}
+
+/// Starts a system proof on `Refresh` of the named calendar for the request, which stays in its
+/// state: the facts are read here, the request is due at the job's deadline plus 1, and the job
+/// is handed out after commit.
+fn start_system_proof(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    record: &RequestRecord,
+    named: &NamedEvent,
+) -> Result<(), StoreFault> {
+    let request_id = &record.row.request.request_id;
+    let job = facts::system_proof_job(
+        &tx.read(),
+        cx.now_ms,
+        SystemAction::Refresh {
+            calendar: named.calendar.clone(),
+        },
+        Some(request_id.clone()),
+        Some(record.row.request.status.state()),
+    )?;
+    let deadline = i64::try_from(job.deadline_ms).map_err(|_| invariant("a deadline fits"))?;
+    tx.apply(Mutation::RequestScheduled {
+        request_id: request_id.clone(),
+        due_at_ms: Some(deadline + 1),
+        reproofs: record.reproofs,
+    })?;
+    cx.after.job(Job::ProveSystem(job));
+    Ok(())
+}
+
+/// How a matched system proof result is handled (B.11.3, R5-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// No report, or a report bound to another digest: nothing is recorded; refused.
+    NoReport,
+    /// Recorded; another prover kind or an outcome other than `Permit`: refused.
+    Refused,
+    /// Recorded; a permit whose fence changed: a new system proof for the same need.
+    FenceChanged,
+    /// Recorded; a permit whose fence changed after the re-proofs are spent: refused.
+    Spent,
+    /// Recorded; the order follows in the same commit.
+    Accepted,
+}
+
+/// Judges a matched result in one read (R5-11): the digest first, then the prover's kind, the
+/// outcome and the fence, which names no event revision.
+fn judge_system(
+    r: &ReadTx<'_>,
+    job: &SystemInFlight,
+    done: &SystemProofDone,
+    kind: Option<ProverKind>,
+) -> Result<Verdict, StoreFault> {
+    if done.proof_id.is_none() || done.action_digest.as_ref() != Some(&job.action_digest) {
+        return Ok(Verdict::NoReport);
+    }
+    if kind != Some(ProverKind::Isabelle) || done.outcome != ProofOutcome::Permit {
+        return Ok(Verdict::Refused);
+    }
+    let now = epochs::fence_now(r.counters()?, None);
+    if !epochs::fence_holds(&job.fence, &now) {
+        return Ok(Verdict::FenceChanged);
+    }
+    Ok(Verdict::Accepted)
+}
+
+/// The account a system action reads.
+fn account_of(action: &SystemAction) -> &Id {
+    match action {
+        SystemAction::Refresh { calendar } | SystemAction::Reconcile { calendar, .. } => {
+            &calendar.account_id
+        }
+        SystemAction::ListCalendars { account_id } => account_id,
+    }
+}
+
+/// Files the report of a system proof in `system_proofs`, with the job's digest.
+fn record_system_proof(
+    tx: &mut WriteTx<'_>,
+    cx: &Cx<'_>,
+    job: &SystemInFlight,
+    done: &SystemProofDone,
+    proof_id: Id,
+    kind: ProverKind,
+) -> Result<(), StoreFault> {
+    tx.apply(Mutation::SystemProofRecorded {
+        proof: SystemProofRow {
+            proof_id,
+            action_kind: job.action.kind(),
+            account_id: account_of(&job.action).clone(),
+            serves_request_id: job.serves.clone(),
+            action_digest: job.action_digest.clone(),
+            prover_kind: kind,
+            record: SystemProofRecord {
+                action: job.action.clone(),
+                outcome: done.outcome,
+                failing_rule: done.failing_rule.clone(),
+                fence: job.fence.clone(),
+                undecided_reason: done.undecided_reason.clone(),
+                check_theory_text: done.check_theory_text.clone(),
+            },
+            recorded_at_ms: cx.now_ms,
+        },
+    })
+}
+
+/// Sends the observe order an accepted system proof permits, in its commit: the named event of
+/// the request's action on the calendar's target, DD12's mark, the proof, and the request due
+/// at the order's watchdog. The order is numbered and kept in flight after commit.
+fn send_observe(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+    job: &SystemInFlight,
+    proof_id: Id,
+    attachments: &Attachments,
+) -> Result<(), StoreFault> {
+    let record = record_of(tx, request_id)?;
+    let named =
+        named_event(&record.row.action).ok_or(invariant("an observed request names an event"))?;
+    let target = resolve_target(&tx.read(), &named.calendar, attachments)?;
+    let fabric_created = fabric_created(&tx.read(), &named.calendar, named.event_id.as_str())?;
+    let deadline_ms = u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS;
+    tx.apply(Mutation::RequestScheduled {
+        request_id: request_id.clone(),
+        due_at_ms: Some(order_watchdog_ms(deadline_ms)?),
+        reproofs: record.reproofs,
+    })?;
+    let order = ObserveOrder {
+        order_id: 0,
+        request_id: request_id.clone(),
+        target,
+        event_id: named.event_id,
+        fabric_created,
+        proof: OrderProof::System {
+            proof_id,
+            action_digest: job.action_digest.clone(),
+        },
+        deadline_ms,
+    };
+    cx.after
+        .order(Job::Observe(order), record.row.request.status.state());
+    Ok(())
+}
+
+impl Core {
+    /// What this run attached and the prover's status now.
+    pub(in crate::service) fn attached(&self) -> Attached {
+        Attached {
+            attachments: self.attachments.clone(),
+            status: self.prover_health,
+        }
+    }
+
+    /// A prover's result for a system job (B.11.3): one `system.proof` commit. A result whose
+    /// job is not in flight, or whose request is no longer in the state the job expects, is
+    /// ignored and not recorded. Every other result with a report is recorded. An accepted
+    /// permit sends the observe in the same commit; a permit whose fence changed starts a new
+    /// system proof through the gate, at most `MAX_REPROOFS` times per request and kind in this
+    /// run; every other result is handled as a system proof that does not permit.
+    pub(crate) fn system_proof_done(&mut self, done: SystemProofDone) -> Result<(), StoreFault> {
+        let Some(job) = self.system_in_flight.remove(&done.job_id) else {
+            return Ok(());
+        };
+        let (Some(request_id), Some(expects)) = (job.serves.clone(), job.expects) else {
+            return Ok(());
+        };
+        let kind = self.prover_kind();
+        let judged = self.store.read(|r| {
+            let waiting = r
+                .request(&request_id)?
+                .is_some_and(|q| q.row.request.status.state() == expects);
+            if !waiting {
+                return Ok(None);
+            }
+            judge_system(r, &job, &done, kind).map(Some)
+        })?;
+        let Some(verdict) = judged else {
+            return Ok(());
+        };
+        let verdict = if verdict == Verdict::FenceChanged {
+            let count = self
+                .system_reproofs
+                .entry((request_id.clone(), job.action.kind().name()))
+                .or_insert(0);
+            if *count < MAX_REPROOFS {
+                *count += 1;
+                Verdict::FenceChanged
+            } else {
+                Verdict::Spent
+            }
+        } else {
+            verdict
+        };
+        if matches!(
+            verdict,
+            Verdict::NoReport | Verdict::Refused | Verdict::Spent
+        ) {
+            self.observe_tries.remove(&request_id);
+        }
+        let report = match (&done.proof_id, kind) {
+            (Some(proof_id), Some(kind)) if verdict != Verdict::NoReport => {
+                Some((proof_id.clone(), kind))
+            }
+            _ => None,
+        };
+        let attached = self.attached();
+        let causation = report.as_ref().map(|(p, _)| p.as_str().to_owned());
+        let meta = self.meta(
+            "system.proof",
+            Actor::broker(),
+            Some(&request_id),
+            causation,
+        );
+        self.commit(meta, |tx, cx| {
+            if let Some((proof_id, kind)) = report.clone() {
+                record_system_proof(tx, cx, &job, &done, proof_id, kind)?;
+            }
+            match (verdict, report) {
+                (Verdict::Accepted, Some((proof_id, _))) => {
+                    send_observe(tx, cx, &request_id, &job, proof_id, &attached.attachments)
+                }
+                (Verdict::FenceChanged, _) => begin_observe(tx, cx, &request_id, &attached),
+                _ => does_not_permit(tx, cx, &request_id, UndecidedCause::ObservationFailed),
+            }
+        })
+    }
+
+    /// The step of a due request in `validating` or a proving state that waits for a system
+    /// proof or an observe of this run (R5-30); `false` when it waits for neither. A system
+    /// proof past its deadline ends by its watchdog in a `system.proof` commit, as a system
+    /// proof that does not permit (R5-14); an observe past its watchdog ends as a transient
+    /// failure in a `provider.observation` commit (D.5). Before that, the request is made due
+    /// again at the watchdog. A job or an order whose request left the state it expects is
+    /// forgotten.
+    pub(in crate::service) fn step_waiting(
+        &mut self,
+        record: &RequestRecord,
+    ) -> Result<bool, StoreFault> {
+        let request_id = record.row.request.request_id.clone();
+        let state = record.row.request.status.state();
+        let now = self.now;
+        let job = self
+            .system_in_flight
+            .iter()
+            .find(|(_, j)| j.serves.as_ref() == Some(&request_id))
+            .map(|(job_id, j)| (*job_id, j.expects, j.deadline_ms));
+        if let Some((job_id, expects, deadline)) = job {
+            if expects != Some(state) {
+                self.system_in_flight.remove(&job_id);
+            } else if now > deadline {
+                self.system_in_flight.remove(&job_id);
+                self.observe_tries.remove(&request_id);
+                let meta = self.meta("system.proof", Actor::broker(), Some(&request_id), None);
+                self.commit(meta, |tx, cx| {
+                    does_not_permit(tx, cx, &request_id, UndecidedCause::ObservationFailed)
+                })?;
+                return Ok(true);
+            } else {
+                self.reschedule(record, deadline + 1)?;
+                return Ok(true);
+            }
+        }
+        let order = self
+            .orders
+            .iter()
+            .find(|(_, o)| o.kind == OrderKind::Observe && o.request_id == request_id)
+            .map(|(order_id, o)| (*order_id, o.expects, o.deadline_ms));
+        if let Some((order_id, expects, deadline)) = order {
+            if expects != state {
+                self.orders.remove(&order_id);
+            } else if order_overdue(deadline, u64::try_from(now).unwrap_or(0)) {
+                // The watchdog: a late answer is then ignored by its order id.
+                let order = self
+                    .orders
+                    .remove(&order_id)
+                    .ok_or(invariant("the order is in flight"))?;
+                self.settle_observe(
+                    &order,
+                    record.clone(),
+                    crate::ports::ObserveAnswer::Failed(crate::ports::ReadFailure::Transient {
+                        retry_after_ms: None,
+                    }),
+                )?;
+                return Ok(true);
+            } else {
+                self.reschedule(record, order_watchdog_ms(deadline)?)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Makes the request due again at `due_ms`, in one `request.advance` commit.
+    fn reschedule(&mut self, record: &RequestRecord, due_ms: i64) -> Result<(), StoreFault> {
+        let request_id = record.row.request.request_id.clone();
+        let reproofs = record.reproofs;
+        let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
+        self.commit(meta, |tx, _| {
+            tx.apply(Mutation::RequestScheduled {
+                request_id: request_id.clone(),
+                due_at_ms: Some(due_ms),
+                reproofs,
+            })
+        })
+    }
+}

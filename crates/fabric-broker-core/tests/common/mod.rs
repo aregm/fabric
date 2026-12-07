@@ -3,9 +3,11 @@
 //! Every test runs the broker in process with the public test key, in its own temporary
 //! directory, and moves its clock by hand. It drives the broker through `Broker::handle`, plays
 //! the prover and the provider from `Output.jobs`, and reads the store through the public API of
-//! `fabric-storage` once the broker is stopped. A second SQLite connection, keyed with the test
-//! key, injects faults (design 7.2) and reads the ledger and audit tables of section 3.5. No
-//! test touches the Keychain or the network.
+//! `fabric-storage` once the broker is stopped. A call that names an event is observed before
+//! its classification: the test plays the system proof and the provider's observe answer by
+//! hand (`Harness::observe`), as it plays the prover. A second SQLite connection, keyed with
+//! the test key, injects faults (design 7.2) and reads the ledger and audit tables of section
+//! 3.5. No test touches the Keychain or the network.
 
 #![allow(
     dead_code,
@@ -16,17 +18,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, OrderProof, ProofDone,
-    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, ObserveAnswer,
+    ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofDone, ProofJob, ProverCause,
+    ProverIdentity, ProverKind, ProverStatus, SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
     format_timestamp,
 };
-use fabric_desktop_contracts::agent::Action;
+use fabric_desktop_contracts::agent::{Action, EventView};
 use fabric_desktop_contracts::common::{FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
-    Account, Authorization, Destination, ProofPurpose, ProofReport, ProverProblem, Ruling,
+    Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
+    Ruling,
 };
 use fabric_desktop_contracts::scalar::{Explanation, Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
@@ -413,6 +417,126 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
             | Job::List(_) => None,
         })
         .collect()
+}
+
+/// The system proof jobs in `output`.
+#[must_use]
+pub fn system_jobs(output: &Output) -> Vec<SystemProofJob> {
+    output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::ProveSystem(s) => Some(s.clone()),
+            Job::Prove(_)
+            | Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
+        })
+        .collect()
+}
+
+/// The observe orders in `output`.
+#[must_use]
+pub fn observe_orders(output: &Output) -> Vec<ObserveOrder> {
+    output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Observe(o) => Some(o.clone()),
+            Job::Prove(_)
+            | Job::ProveSystem(_)
+            | Job::Dispatch(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
+        })
+        .collect()
+}
+
+/// A result for the system job `job` with `outcome` and a report bound to the job's digest, as
+/// the Isabelle prover gives one.
+#[must_use]
+pub fn system_done(job: &SystemProofJob, outcome: Outcome) -> SystemProofDone {
+    let n = NEXT_PROOF.fetch_add(1, Ordering::Relaxed);
+    let (outcome, failing_rule) = match outcome {
+        Outcome::Permit => (ProofOutcome::Permit, None),
+        Outcome::NeedApproval => (ProofOutcome::NeedApproval, Some(RULE.to_owned())),
+        Outcome::Block => (ProofOutcome::Block, Some(RULE.to_owned())),
+        Outcome::Undecided => (ProofOutcome::Undecided, None),
+    };
+    SystemProofDone {
+        job_id: job.job_id,
+        proof_id: Some(id(&format!("sysproof-{}-{n}", job.job_id))),
+        outcome,
+        action_digest: Some(job.action_digest.clone()),
+        failing_rule,
+        undecided_reason: None,
+        check_theory_text: None,
+    }
+}
+
+/// A result for the system job `job` with no report.
+#[must_use]
+pub fn system_no_report(job: &SystemProofJob) -> SystemProofDone {
+    SystemProofDone {
+        job_id: job.job_id,
+        proof_id: None,
+        outcome: ProofOutcome::Undecided,
+        action_digest: None,
+        failing_rule: None,
+        undecided_reason: Some("the test prover did not check".to_owned()),
+        check_theory_text: None,
+    }
+}
+
+/// The facts of the event `order` names, found at `revision`. Its calendar and its Fabric mark
+/// are the provider's own guess; the core puts its own values in their place.
+#[must_use]
+pub fn observed_event(order: &ObserveOrder, revision: &str) -> ObservedEvent {
+    ObservedEvent {
+        calendar: order.target.calendar.clone(),
+        event_id: order.event_id.as_str().to_owned(),
+        revision: revision.to_owned(),
+        fabric_created: false,
+        recurring: false,
+        default_type: true,
+        timed: true,
+        invitation: false,
+        attendees: Vec::new(),
+        occurrence_start_ms: None,
+    }
+}
+
+/// The event `order` names as the agent would see it, at `revision`.
+#[must_use]
+pub fn before_view(order: &ObserveOrder, revision: &str) -> EventView {
+    record(&json!({
+        "event_id": order.event_id.as_str(),
+        "revision": revision,
+        "calendar_id": order.target.calendar.calendar_id,
+        "fabric_created": false,
+        "occurrence": null,
+        "time": null,
+        "title": null,
+        "location": null,
+        "description": null,
+        "attendees": null,
+        "organizer": null,
+        "own_response": null
+    }))
+}
+
+/// The answer of a provider that found the event `order` names at `revision`.
+#[must_use]
+pub fn found(order: &ObserveOrder, revision: &str) -> ObserveAnswer {
+    ObserveAnswer::Found {
+        event: observed_event(order, revision),
+        before: before_view(order, revision),
+        evidence: serde_json::to_vec(&json!({"id": order.event_id.as_str(), "etag": revision}))
+            .expect("a JSON value serializes"),
+    }
 }
 
 /// The agent's authorization a dispatch order carries.
@@ -1030,6 +1154,34 @@ impl Harness {
 
     pub fn prove(&mut self, job: &ProofJob, outcome: Outcome, grants: &[&str]) -> Output {
         self.prove_with(proof_done(job, outcome, grants))
+    }
+
+    /// A prover's result for a system job.
+    pub fn prove_system(&mut self, done: SystemProofDone) -> Output {
+        self.handle(Input::SystemProofDone(done))
+    }
+
+    /// The provider's answer to the observe `order`.
+    pub fn answer_observe(&mut self, order: &ObserveOrder, answer: ObserveAnswer) -> Output {
+        let done = ObserveDone {
+            order_id: order.order_id,
+            answer,
+            finished_at_ms: self.now,
+            account_signal: None,
+        };
+        self.handle(Input::Observed(done))
+    }
+
+    /// Plays the observation an event-naming call started (R5-32): an Isabelle `Permit` for the
+    /// one system job in `output`, then a provider that found the event at `revision`. Returns
+    /// the output of the answer, which holds the classification job.
+    pub fn observe(&mut self, output: &Output, revision: &str) -> Output {
+        let jobs = system_jobs(output);
+        assert_eq!(jobs.len(), 1, "expected one system job");
+        let permitted = self.prove_system(system_done(&jobs[0], Outcome::Permit));
+        let orders = observe_orders(&permitted);
+        assert_eq!(orders.len(), 1, "expected one observe order");
+        self.answer_observe(&orders[0], found(&orders[0], revision))
     }
 
     pub fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Output {

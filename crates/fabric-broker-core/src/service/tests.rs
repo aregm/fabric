@@ -25,12 +25,13 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, Seed,
-    SeedAgent,
+    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, RetryPolicy,
+    Seed, SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
-    DispatchOrder, Notification, OrderProof, ProofDone, ProofJob,
+    DispatchOrder, Notification, ObserveAnswer, ObserveDone, ObserveOrder, OrderProof, ProofDone,
+    ProofJob, ReadFailure, SystemProofDone, SystemProofJob,
 };
 
 const AGENT: &str = "agent-a";
@@ -196,6 +197,21 @@ impl Run {
         self.step(|core| core.proof_done(done).unwrap())
     }
 
+    fn prove_system(&mut self, done: SystemProofDone) -> Outbox {
+        self.step(|core| core.system_proof_done(done).unwrap())
+    }
+
+    /// The provider's answer to the observe `order`.
+    fn observed(&mut self, order: &ObserveOrder, answer: ObserveAnswer) -> Outbox {
+        let done = ObserveDone {
+            order_id: order.order_id,
+            answer,
+            finished_at_ms: self.now,
+            account_signal: None,
+        };
+        self.step(|core| core.observed(done).unwrap())
+    }
+
     fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Outbox {
         let done = AttemptDone {
             order_id: order.order_id,
@@ -347,6 +363,28 @@ fn job(out: &Outbox, request_id: &Id, purpose: ProofPurpose) -> ProofJob {
     found.into_iter().next().unwrap()
 }
 
+/// The system proof jobs in an outbox.
+fn system_jobs(out: &Outbox) -> Vec<SystemProofJob> {
+    out.jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::ProveSystem(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The observe orders in an outbox.
+fn observes(out: &Outbox) -> Vec<ObserveOrder> {
+    out.jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Observe(o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 static PROOFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A result for `job` with `outcome` and `grants` as its authorizing grants.
@@ -378,6 +416,45 @@ fn done(job: &ProofJob, outcome: &str, grants: &[&Id]) -> ProofDone {
         check_theory_text: None,
         cause: None,
     }
+}
+
+/// An Isabelle permit for the system job `job`, bound to its digest.
+fn system_permit(job: &SystemProofJob) -> SystemProofDone {
+    let n = PROOFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SystemProofDone {
+        job_id: job.job_id,
+        proof_id: Some(id(&format!("system-proof-{n}"))),
+        outcome: fabric_desktop_contracts::owner::ProofOutcome::Permit,
+        action_digest: Some(job.action_digest.clone()),
+        failing_rule: None,
+        undecided_reason: None,
+        check_theory_text: None,
+    }
+}
+
+/// The answer of a provider that found `EVENT` at `revision`.
+fn found(revision: &str) -> ObserveAnswer {
+    ObserveAnswer::Found {
+        event: observed_event(revision),
+        before: record(&json!({
+            "event_id": EVENT, "revision": revision, "calendar_id": CALENDAR,
+            "fabric_created": false, "occurrence": null, "time": null, "title": null,
+            "location": null, "description": null, "attendees": null, "organizer": null,
+            "own_response": null
+        })),
+        evidence: format!("{{\"id\":\"{EVENT}\",\"etag\":\"{revision}\"}}").into_bytes(),
+    }
+}
+
+/// Plays the observation the update in `out` started: a permit for its system job, then a
+/// provider that found `EVENT` at `revision`. Returns the answer's outbox.
+fn observe_update(run: &mut Run, out: &Outbox, revision: &str) -> Outbox {
+    let jobs = system_jobs(out);
+    assert_eq!(jobs.len(), 1, "expected one system job");
+    let permitted = run.prove_system(system_permit(&jobs[0]));
+    let orders = observes(&permitted);
+    assert_eq!(orders.len(), 1, "expected one observe order");
+    run.observed(&orders[0], found(revision))
 }
 
 fn ruling() -> Ruling {
@@ -1131,6 +1208,8 @@ fn an_agent_paused_while_queued_voids_the_authorization() {
 
 /// The event an update names in the tests of the fence.
 const EVENT: &str = "evt-fabric-0042";
+/// The revision the update names.
+const NAMED: &str = "3181161799000000";
 
 /// A `propose_update` of `EVENT` on the test calendar; returns the request id and the output.
 fn propose_update(run: &mut Run) -> (Id, Outbox) {
@@ -1141,7 +1220,7 @@ fn propose_update(run: &mut Run) -> (Id, Outbox) {
         &call_id,
         "fabric_calendar_propose_update",
         json!({"account_id": ACCOUNT, "calendar_id": CALENDAR,
-               "event": {"event_id": EVENT, "revision": "3181161799000000"},
+               "event": {"event_id": EVENT, "revision": NAMED},
                "changes": {"title": "Design review", "start": null, "end": null,
                            "description": null, "location": null},
                "send_updates": "none", "task": "Rename the event."}),
@@ -1240,9 +1319,14 @@ fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
     let mut run = Run::new();
     run.setup();
     let (request_id, out) = propose_update(&mut run);
+    assert!(
+        jobs(&out).is_empty(),
+        "the update was classified before its observation"
+    );
+    let out = observe_update(&mut run, &out, NAMED);
     let first = job(&out, &request_id, ProofPurpose::Classification);
-    assert_eq!(first.facts.event, None);
-    assert_eq!(first.fence.event_revision, None);
+    assert_eq!(first.facts.event, Some(observed_event(NAMED)));
+    assert_eq!(first.fence.event_revision.as_deref(), Some(NAMED));
 
     // An observation stored while the first proof runs: its result is discarded and the
     // re-proof carries the stored event and revision.
@@ -1472,6 +1556,61 @@ fn applied() -> AttemptReport {
 #[test]
 fn every_order_kind_is_watched_and_a_late_answer_is_ignored() {
     a_dispatch_is_watched();
+    an_observe_is_watched();
+}
+
+/// The observe of o01: the commit of the system proof that sends it makes the request due at
+/// the watchdog; there the observe ends as a transient failure in one `provider.observation`
+/// row, the request stays in `validating`, due at the first retry, and the pump does not
+/// repeat it. The late answer stores nothing; at the retry a new system proof starts.
+fn an_observe_is_watched() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let system = system_jobs(&out).remove(0);
+    let out = run.prove_system(system_permit(&system));
+    let order = observes(&out).remove(0);
+    assert_eq!(order.deadline_ms, run.now + PROVIDER_CALL_MS);
+    let watchdog = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(watchdog).unwrap())
+    );
+
+    // One millisecond before the watchdog the order still waits.
+    run.now = watchdog - 1;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head, "the watchdog fired early");
+    assert_eq!(run.state(&request_id), RequestState::Validating);
+
+    // At the watchdog: one ledger row, and nothing more on the next tick.
+    run.now = watchdog;
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "the watchdog sent a job");
+    assert_eq!(run.ledger_head(), head + 1, "one watchdog writes one row");
+    assert_eq!(run.state(&request_id), RequestState::Validating);
+    let retry = i64::try_from(watchdog).unwrap() + RetryPolicy::PLAN.backoff_ms[0] as i64;
+    assert_eq!(due_of(&mut run, &request_id), Some(retry));
+    assert!(run.core().orders.is_empty(), "the watchdog kept the order");
+    let _ = run.tick();
+    assert_eq!(run.ledger_head(), head + 1, "the watchdog repeated");
+
+    // The late answer is ignored and stores nothing.
+    let out = run.observed(&order, found(NAMED));
+    assert!(out.jobs.is_empty());
+    assert!(out.notices.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "a late answer was recorded");
+    let observations = run.core().read(|r| r.observations_of(&request_id)).unwrap();
+    assert!(observations.is_empty(), "a late answer was stored");
+
+    // At the retry the observe starts again under a new system proof.
+    run.now = u64::try_from(retry).unwrap();
+    let out = run.tick();
+    assert_eq!(system_jobs(&out).len(), 1);
+    assert_eq!(run.state(&request_id), RequestState::Validating);
+    run.verify();
 }
 
 /// The dispatch of o01: the sending commit makes the request due at the watchdog; there the
@@ -1688,4 +1827,209 @@ fn an_order_is_overdue_from_its_deadline_plus_the_margin() {
     assert!(order_overdue(1_000, 1_000 + ORDER_WATCHDOG_MARGIN_MS));
     assert!(order_overdue(1_000, u64::MAX));
     assert!(!order_overdue(u64::MAX, u64::MAX - 1));
+}
+
+/// Makes `request_id` due now, in one commit with no pump around it.
+fn due_now(run: &mut Run, request_id: &Id) {
+    let reproofs = run
+        .core()
+        .read(|r| r.request(request_id))
+        .unwrap()
+        .expect("the request")
+        .reproofs;
+    let early = i64::try_from(run.now).unwrap();
+    commit_as(
+        run,
+        "request.advance",
+        Actor::broker(),
+        Some(request_id),
+        |tx| {
+            tx.apply(Mutation::RequestScheduled {
+                request_id: request_id.clone(),
+                due_at_ms: Some(early),
+                reproofs,
+            })
+        },
+    );
+}
+
+/// R5-30: a `validating` request that falls due while its system proof or its observe runs is
+/// not validated or proved again: it is made due again at the system proof's deadline plus 1,
+/// then at the observe's watchdog, in one `request.advance` row each, and the job and the order
+/// stay in flight.
+#[test]
+fn a_request_due_while_its_system_proof_or_observe_runs_waits_for_it() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let system = system_jobs(&out).remove(0);
+    let deadline = i64::try_from(system.deadline_ms).unwrap();
+    assert_eq!(due_of(&mut run, &request_id), Some(deadline + 1));
+
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a second job started");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(deadline + 1));
+    assert_eq!(run.core().system_in_flight.len(), 1);
+
+    let out = run.prove_system(system_permit(&system));
+    let order = observes(&out).remove(0);
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).unwrap();
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a job started while the observe runs");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(watchdog));
+    assert_eq!(
+        run.core().orders.len(),
+        1,
+        "the reschedule dropped the order"
+    );
+
+    let out = run.observed(&order, found(NAMED));
+    let _ = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
+    run.verify();
+}
+
+/// R5-14: a system proof with no result is ended by its watchdog after its deadline, not at it,
+/// in one `system.proof` row: the request passes its argument checks and ends `undecided` with
+/// the cause `observation_failed`. The late result is then ignored.
+#[test]
+fn a_system_proof_past_its_deadline_ends_observation_failed() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let system = system_jobs(&out).remove(0);
+    run.now = system.deadline_ms;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(
+        run.ledger_head(),
+        head,
+        "the watchdog fired at the deadline"
+    );
+    run.now = system.deadline_ms + 1;
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "one watchdog writes one row");
+    assert_eq!(run.state(&request_id), RequestState::Undecided);
+    let cause = run
+        .core()
+        .read(|r| r.undecided_cause_of(&request_id))
+        .unwrap();
+    assert_eq!(cause, Some(UndecidedCause::ObservationFailed));
+    assert!(run.core().system_in_flight.is_empty());
+
+    let out = run.prove_system(system_permit(&system));
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "a late result was recorded");
+    let proofs = run
+        .core()
+        .read(|r| r.system_proofs_of(&request_id, 10))
+        .unwrap();
+    assert!(proofs.is_empty());
+    run.verify();
+}
+
+/// D.6.3, R5-26: the retries of an observe count in memory per need: a transient failure is
+/// observed again at 2, 4 and 8 s, each under a new system proof, and the fourth ends the
+/// request `terminal_failure` `retry_budget_exhausted` with its fixed explanation. Nothing is
+/// stored for a failed observe.
+#[test]
+fn a_transient_observe_is_observed_again_until_the_retries_are_spent() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, mut out) = propose_update(&mut run);
+    for (n, wait) in [2_000_u64, 4_000, 8_000, 0].into_iter().enumerate() {
+        let system = system_jobs(&out).remove(0);
+        let permitted = run.prove_system(system_permit(&system));
+        let order = observes(&permitted).remove(0);
+        let _ = run.observed(
+            &order,
+            ObserveAnswer::Failed(ReadFailure::Transient {
+                retry_after_ms: None,
+            }),
+        );
+        if wait == 0 {
+            break;
+        }
+        assert_eq!(run.state(&request_id), RequestState::Validating, "try {n}");
+        assert_eq!(
+            due_of(&mut run, &request_id),
+            Some(i64::try_from(run.now + wait).unwrap())
+        );
+        assert_eq!(run.core().observe_tries[&request_id].failed, n as u32 + 1);
+        run.now += wait;
+        out = run.tick();
+    }
+    let record = run
+        .core()
+        .read(|r| r.request(&request_id))
+        .unwrap()
+        .expect("the request");
+    let LifecycleStatus::TerminalFailure { failure } = record.row.request.status else {
+        panic!("not a terminal failure");
+    };
+    assert_eq!(
+        failure.code,
+        fabric_desktop_contracts::common::FailureCode::RetryBudgetExhausted
+    );
+    assert_eq!(
+        failure.explanation.as_str(),
+        "The calendar could not be read to look at the event. Nothing was changed."
+    );
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    let observations = run.core().read(|r| r.observations_of(&request_id)).unwrap();
+    assert!(observations.is_empty());
+    run.verify();
+}
+
+/// D.6.3, R5-13 (2): a retry of a failed observe goes through the gate alone. When the account
+/// was disconnected after the first try, no system proof starts and the classification starts
+/// at once with no event; the argument checks are not run again.
+#[test]
+fn a_retry_after_a_disconnect_starts_the_classification_at_once() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let system = system_jobs(&out).remove(0);
+    let permitted = run.prove_system(system_permit(&system));
+    let order = observes(&permitted).remove(0);
+    let _ = run.observed(
+        &order,
+        ObserveAnswer::Failed(ReadFailure::Transient {
+            retry_after_ms: None,
+        }),
+    );
+    assert_eq!(run.state(&request_id), RequestState::Validating);
+    let mut disconnected = account(ACCOUNT, "disconnected", &[(CALENDAR, true)]);
+    disconnected.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+    commit_now(&mut run, "owner.disconnect_google", |tx| {
+        let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+        tx.apply(Mutation::AccountPut {
+            account: disconnected,
+        })
+    });
+    run.now += 2_000;
+    let out = run.tick();
+    assert!(system_jobs(&out).is_empty() && observes(&out).is_empty());
+    let jobs: Vec<ProofJob> = out
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Prove(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].purpose, ProofPurpose::Classification);
+    assert_eq!(jobs[0].facts.event, None);
+    assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    run.verify();
 }

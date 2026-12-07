@@ -133,7 +133,7 @@ pub enum Input {
     Agent(AgentInput),
     /// A prover worker's result.
     ProofDone(ProofDone),
-    /// A prover worker's result for a system job; the core ignores it.
+    /// A prover worker's result for a system job.
     SystemProofDone(SystemProofDone),
     /// A provider worker's result.
     Attempt(AttemptDone),
@@ -141,7 +141,7 @@ pub enum Input {
     ProverHealth(ProverStatus),
     /// Due work only.
     Tick,
-    /// A provider worker's answer to an observe order; the core ignores it.
+    /// A provider worker's answer to an observe order.
     Observed(ObserveDone),
     /// A provider worker's answer to a read order; the core ignores it.
     ReadDone(ReadDone),
@@ -280,14 +280,10 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done) => core.attempt_done(done)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
-        // No code makes a system job or an observe, read, reconcile or list order: an answer
-        // changes nothing.
-        Input::SystemProofDone(_)
-        | Input::Observed(_)
-        | Input::ReadDone(_)
-        | Input::Reconciled(_)
-        | Input::Listed(_)
-        | Input::Tick => {}
+        Input::SystemProofDone(done) => core.system_proof_done(done)?,
+        Input::Observed(done) => core.observed(done)?,
+        // No code makes a read, reconcile or list order: an answer changes nothing.
+        Input::ReadDone(_) | Input::Reconciled(_) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;

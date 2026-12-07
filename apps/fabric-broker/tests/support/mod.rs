@@ -5,8 +5,11 @@
 //! It is a small copy of the core's own test harness (`crates/fabric-broker-core/tests/common`):
 //! the public test key, a temporary data directory of its own, a clock the test moves, an
 //! Isabelle prover and the practice provider attached, and a scripted classification. No prover
-//! runs here: the test answers the classification itself and takes the fresh-permit job from the
-//! output.
+//! and no provider run here: the test answers the classification itself and takes the
+//! fresh-permit job from the output. A call that names an event is observed before its
+//! classification, so the driver plays that too, by hand: an Isabelle `Permit` for the system
+//! proof, bound to its digest, and a provider that found the event at the revision the call
+//! names.
 //! Seeding is for debug builds only (`fabric_broker_core::Seed`), so every user of this driver
 //! is too.
 
@@ -19,13 +22,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, ConnectionId, ProofDone, ProofJob, ProverIdentity, ProverKind, ProverStatus,
+    AgentInput, ConnectionId, ObserveAnswer, ObserveDone, ObservedEvent, ProofDone, ProofJob,
+    ProverIdentity, ProverKind, ProverStatus, SystemProofDone,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Output, ProviderKind, Seed, SeedAgent, Settings,
     format_timestamp,
 };
-use fabric_desktop_contracts::owner::{Account, Destination, ProofPurpose, ProofReport, Ruling};
+use fabric_desktop_contracts::agent::EventView;
+use fabric_desktop_contracts::owner::{
+    Account, Destination, ProofOutcome, ProofPurpose, ProofReport, Ruling,
+};
 use fabric_desktop_contracts::scalar::{Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
 use fabric_storage::{OpenOptions, Store, TestKey};
@@ -289,7 +296,7 @@ impl Core {
             "protocol": "fabric-desktop/1",
             "id": call_id,
             "method": tool,
-            "params": params
+            "params": &params
         }))
         .expect("a JSON value serializes");
         let request = match decode(Entry::AgentRequest, &line) {
@@ -310,6 +317,11 @@ impl Core {
             .as_str()
             .unwrap_or_else(|| panic!("the reply names no request: {reply}"))
             .to_owned();
+        let observed = output.jobs.iter().any(|j| matches!(j, Job::ProveSystem(_)));
+        let output = match named_revision(&params) {
+            Some(revision) if observed => self.observe(&output, revision),
+            _ => output,
+        };
         let job = job_for(&output, &request_id, ProofPurpose::Classification);
         let _ = self.handle(Input::ProofDone(need_approval(&job)));
         assert_eq!(
@@ -318,6 +330,79 @@ impl Core {
             "{tool}"
         );
         request_id
+    }
+
+    /// Plays the observation of the event a call names: an Isabelle `Permit` for the one
+    /// system job in `output`, bound to its digest, then a provider that found the event at
+    /// `revision`. Returns the output of the answer, which holds the classification job.
+    fn observe(&mut self, output: &Output, revision: &str) -> Output {
+        let jobs: Vec<_> = output
+            .jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::ProveSystem(job) => Some(job.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jobs.len(), 1, "expected one system job");
+        let permit = SystemProofDone {
+            job_id: jobs[0].job_id,
+            proof_id: Some(id(&format!("sysproof-{}", jobs[0].job_id))),
+            outcome: ProofOutcome::Permit,
+            action_digest: Some(jobs[0].action_digest.clone()),
+            failing_rule: None,
+            undecided_reason: None,
+            check_theory_text: None,
+        };
+        let permitted = self.handle(Input::SystemProofDone(permit));
+        let orders: Vec<_> = permitted
+            .jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Observe(order) => Some(order.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(orders.len(), 1, "expected one observe order");
+        let order = &orders[0];
+        let event = ObservedEvent {
+            calendar: order.target.calendar.clone(),
+            event_id: order.event_id.as_str().to_owned(),
+            revision: revision.to_owned(),
+            fabric_created: false,
+            recurring: false,
+            default_type: true,
+            timed: true,
+            invitation: false,
+            attendees: Vec::new(),
+            occurrence_start_ms: None,
+        };
+        let before: EventView = decode_record(&bytes(&json!({
+            "event_id": order.event_id.as_str(),
+            "revision": revision,
+            "calendar_id": order.target.calendar.calendar_id,
+            "fabric_created": false,
+            "occurrence": null,
+            "time": null,
+            "title": null,
+            "location": null,
+            "description": null,
+            "attendees": null,
+            "organizer": null,
+            "own_response": null
+        })))
+        .expect("an event view");
+        let evidence = bytes(&json!({"id": order.event_id.as_str(), "etag": revision}));
+        self.handle(Input::Observed(ObserveDone {
+            order_id: order.order_id,
+            answer: ObserveAnswer::Found {
+                event,
+                before,
+                evidence,
+            },
+            finished_at_ms: self.now,
+            account_signal: None,
+        }))
     }
 
     /// Approves a pending request for `duration` at its current revision and digest; returns
@@ -374,6 +459,15 @@ pub fn job_for(output: &Output, request_id: &str, purpose: ProofPurpose) -> Proo
         "expected one {purpose:?} job for {request_id}"
     );
     jobs[0].clone()
+}
+
+/// The revision of the event a call's arguments name: an update's, an invitation's, a delete's
+/// or a response's; `None` for a call that names no event.
+fn named_revision(params: &Value) -> Option<&str> {
+    params["event"]["revision"]
+        .as_str()
+        .or_else(|| params["target"]["event"]["revision"].as_str())
+        .or_else(|| params["target"]["occurrence"]["revision"].as_str())
 }
 
 /// A scripted `need_approval` result for `job`, as the core's tests write one.

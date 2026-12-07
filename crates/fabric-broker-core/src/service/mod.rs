@@ -19,6 +19,7 @@ pub(crate) mod epochs;
 pub(crate) mod facts;
 pub(crate) mod grants;
 pub(crate) mod limits;
+pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
 pub(crate) mod recovery;
@@ -26,6 +27,7 @@ pub(crate) mod reducer;
 pub(crate) mod relied;
 pub(crate) mod requests;
 pub(crate) mod sessions;
+pub(crate) mod system;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
