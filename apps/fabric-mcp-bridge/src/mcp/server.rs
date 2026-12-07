@@ -483,7 +483,7 @@ mod tests {
                         "Fabric Calendar is not running.",
                     ),
                     pairing_code: None,
-                    reason: "test",
+                    reason: "test".to_owned(),
                 }),
                 0,
             );

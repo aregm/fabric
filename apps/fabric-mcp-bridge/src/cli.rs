@@ -1,20 +1,23 @@
 //! The command line (W06 2.2).
 //!
 //! ```text
-//! fabric-mcp-bridge --enrollment <id> [--socket <path> --key-dir <dir>]
-//! fabric-mcp-bridge code --enrollment <id> [--key-dir <dir>]
+//! fabric-mcp-bridge --enrollment <id> [--socket <path> [--key-dir <dir>]]
+//! fabric-mcp-bridge code --enrollment <id> [--socket <path> | --key-dir <dir>]
 //! fabric-mcp-bridge config --client <claude-desktop|claude-code|codex> --enrollment <id>
-//!                   [--socket <path> --key-dir <dir>]
+//!                   [--socket <path> [--key-dir <dir>]]
 //! fabric-mcp-bridge --version
 //! ```
 //!
-//! `--socket` and `--key-dir` exist only in debug builds (A23); whether this is one is a
-//! parameter of [`parse`], so both behaviours are tested in one run. A wrong command line is
-//! exit 64 before anything is read from stdin.
+//! `--socket` and `--key-dir` exist only in debug builds (A23, W06 14.1 B6). Serving and
+//! `config` take no flag, `--socket` alone, or both; `code` takes no flag or one of them.
+//! `--key-dir` with the installed socket's path is refused: a key in a file must not reach an
+//! installed broker. Whether this is a debug build and the installed socket's path are
+//! parameters of [`parse`], so every form is tested in one run. A wrong command line is exit
+//! 64 before anything is read from stdin.
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fabric_desktop_contracts::scalar::Id;
 
@@ -23,11 +26,11 @@ use crate::config_text::Client;
 /// The exit code for a wrong command line (`EX_USAGE`).
 pub const EXIT_USAGE: u8 = 64;
 
-/// The two debug seams, which come together or not at all.
+/// The debug seams of serving and `config`: the socket, and the key directory only with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seams {
     pub socket: PathBuf,
-    pub key_dir: PathBuf,
+    pub key_dir: Option<PathBuf>,
 }
 
 /// What the command line asks for.
@@ -38,9 +41,12 @@ pub enum Command {
         enrollment: Id,
         seams: Option<Seams>,
     },
-    /// Print the pairing code.
+    /// Print the pairing code: from the key file of `key_dir`, or, without it, from the
+    /// Keychain after a connect to `socket` or the installed socket (W06 14.1 B12). At most
+    /// one of the two is given.
     Code {
         enrollment: Id,
+        socket: Option<PathBuf>,
         key_dir: Option<PathBuf>,
     },
     /// Print the configuration text.
@@ -66,7 +72,9 @@ pub enum CliError {
     BadClient,
     DebugOnly,
     NotAbsolute,
-    SeamsApart,
+    KeyDirAlone,
+    CodeBoth,
+    KeyDirInstalled,
 }
 
 impl CliError {
@@ -89,7 +97,9 @@ impl CliError {
             CliError::BadClient => "--client is not claude-desktop, claude-code or codex",
             CliError::DebugOnly => "--socket and --key-dir exist only in debug builds",
             CliError::NotAbsolute => "--socket and --key-dir take absolute paths",
-            CliError::SeamsApart => "--socket and --key-dir come together or not at all",
+            CliError::KeyDirAlone => "--key-dir needs --socket",
+            CliError::CodeBoth => "code takes --socket or --key-dir, not both",
+            CliError::KeyDirInstalled => "--key-dir cannot go with the installed socket",
         }
     }
 }
@@ -113,8 +123,13 @@ struct Options {
     client: Option<String>,
 }
 
-/// Parses the arguments after the program's name.
-pub fn parse<I>(args: I, debug_build: bool) -> Result<Command, CliError>
+/// Parses the arguments after the program's name. `installed_socket` is the installed
+/// socket's path, when `HOME` gives one.
+pub fn parse<I>(
+    args: I,
+    debug_build: bool,
+    installed_socket: Option<&Path>,
+) -> Result<Command, CliError>
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -146,11 +161,12 @@ where
     let key_dir = options.key_dir.map(absolute).transpose()?;
     match mode {
         "code" => {
-            if socket.is_some() {
-                return Err(CliError::Unknown);
+            if socket.is_some() && key_dir.is_some() {
+                return Err(CliError::CodeBoth);
             }
             Ok(Command::Code {
                 enrollment,
+                socket,
                 key_dir,
             })
         }
@@ -162,12 +178,12 @@ where
             Ok(Command::Config {
                 client,
                 enrollment,
-                seams: seams(socket, key_dir)?,
+                seams: seams(socket, key_dir, installed_socket)?,
             })
         }
         _ => Ok(Command::Serve {
             enrollment,
-            seams: seams(socket, key_dir)?,
+            seams: seams(socket, key_dir, installed_socket)?,
         }),
     }
 }
@@ -200,11 +216,18 @@ fn absolute(path: String) -> Result<PathBuf, CliError> {
     }
 }
 
-fn seams(socket: Option<PathBuf>, key_dir: Option<PathBuf>) -> Result<Option<Seams>, CliError> {
+fn seams(
+    socket: Option<PathBuf>,
+    key_dir: Option<PathBuf>,
+    installed_socket: Option<&Path>,
+) -> Result<Option<Seams>, CliError> {
     match (socket, key_dir) {
-        (Some(socket), Some(key_dir)) => Ok(Some(Seams { socket, key_dir })),
+        (Some(socket), Some(_)) if Some(socket.as_path()) == installed_socket => {
+            Err(CliError::KeyDirInstalled)
+        }
+        (Some(socket), key_dir) => Ok(Some(Seams { socket, key_dir })),
         (None, None) => Ok(None),
-        _ => Err(CliError::SeamsApart),
+        (None, Some(_)) => Err(CliError::KeyDirAlone),
     }
 }
 
@@ -221,11 +244,22 @@ mod tests {
         std::env::temp_dir().join(p).to_string_lossy().into_owned()
     }
 
-    // a01: a wrong command line is exit 64; a release build refuses --socket and --key-dir.
+    // a01: a wrong command line is exit 64; a release build refuses --socket and --key-dir;
+    // the ids .., a/b, .hidden and the empty one are refused before any file is touched.
+    // Phase 2 (W06 14.5): serving and config with --socket alone are accepted in a debug
+    // build; --key-dir alone is refused; code takes its three forms and refuses both flags
+    // together; --key-dir with the installed socket's path is refused; a release build
+    // refuses every form with a flag.
     #[test]
     fn a01_command_line() {
         let s = abs("s/agent.sock");
         let k = abs("k");
+        let installed = abs(
+            "home/Library/Application Support/ai.paracels.fabric.calendar/broker/run/agent.sock",
+        );
+        let parse =
+            |line: &[&str], debug: bool| parse(args(line), debug, Some(Path::new(&installed)));
+        let agent = || Id::new("agent-1").unwrap();
         for debug in [true, false] {
             let wrong: Vec<Vec<&str>> = vec![
                 vec![],
@@ -248,56 +282,147 @@ mod tests {
                     "--key-dir",
                     &k,
                 ],
-                vec!["--enrollment", "a", "--socket", &s],
+                vec!["--enrollment", "a", "--socket", "relative/agent.sock"],
                 vec!["--enrollment", "a", "--key-dir", &k],
-                vec!["code", "--enrollment", "a", "--socket", &s],
+                vec![
+                    "config",
+                    "--client",
+                    "codex",
+                    "--enrollment",
+                    "a",
+                    "--key-dir",
+                    &k,
+                ],
+                vec!["code", "--enrollment", "a", "--socket", &s, "--key-dir", &k],
+                vec!["--enrollment", "a", "--socket", &installed, "--key-dir", &k],
+                vec![
+                    "config",
+                    "--client",
+                    "codex",
+                    "--enrollment",
+                    "a",
+                    "--socket",
+                    &installed,
+                    "--key-dir",
+                    &k,
+                ],
             ];
             for line in wrong {
-                let e = parse(args(&line), debug).unwrap_err();
+                let e = parse(&line, debug).unwrap_err();
                 assert_eq!(e.exit_code(), 64, "{line:?} {debug}");
             }
-            assert_eq!(parse(args(&["--version"]), debug), Ok(Command::Version));
+            assert_eq!(parse(&["--version"], debug), Ok(Command::Version));
             assert_eq!(
-                parse(args(&["--enrollment", "agent-1"]), debug),
+                parse(&["--enrollment", "agent-1"], debug),
                 Ok(Command::Serve {
-                    enrollment: Id::new("agent-1").unwrap(),
+                    enrollment: agent(),
                     seams: None
                 })
             );
             assert_eq!(
-                parse(args(&["code", "--enrollment", "agent-1"]), debug),
+                parse(&["code", "--enrollment", "agent-1"], debug),
                 Ok(Command::Code {
-                    enrollment: Id::new("agent-1").unwrap(),
+                    enrollment: agent(),
+                    socket: None,
                     key_dir: None
                 })
             );
             assert_eq!(
                 parse(
-                    args(&["config", "--client", "codex", "--enrollment", "agent-1"]),
+                    &["config", "--client", "codex", "--enrollment", "agent-1"],
                     debug
                 ),
                 Ok(Command::Config {
                     client: Client::Codex,
-                    enrollment: Id::new("agent-1").unwrap(),
+                    enrollment: agent(),
                     seams: None
                 })
             );
         }
-        let with_seams = ["--enrollment", "agent-1", "--socket", &s, "--key-dir", &k];
+        // The reasons, in a debug build.
         assert_eq!(
-            parse(args(&with_seams), true),
+            parse(&["--enrollment", "a", "--key-dir", &k], true),
+            Err(CliError::KeyDirAlone)
+        );
+        assert_eq!(
+            parse(
+                &["code", "--enrollment", "a", "--socket", &s, "--key-dir", &k],
+                true
+            ),
+            Err(CliError::CodeBoth)
+        );
+        assert_eq!(
+            parse(
+                &["--enrollment", "a", "--socket", &installed, "--key-dir", &k],
+                true
+            ),
+            Err(CliError::KeyDirInstalled)
+        );
+
+        // Serving: --socket alone, and both.
+        let socket_alone = ["--enrollment", "agent-1", "--socket", &s];
+        assert_eq!(
+            parse(&socket_alone, true),
             Ok(Command::Serve {
-                enrollment: Id::new("agent-1").unwrap(),
+                enrollment: agent(),
                 seams: Some(Seams {
                     socket: PathBuf::from(&s),
-                    key_dir: PathBuf::from(&k)
+                    key_dir: None
                 })
             })
         );
-        assert_eq!(parse(args(&with_seams), false), Err(CliError::DebugOnly));
+        // The installed socket's path alone is accepted (a debug broker with the Keychain).
+        assert!(parse(&["--enrollment", "agent-1", "--socket", &installed], true).is_ok());
+        let with_seams = ["--enrollment", "agent-1", "--socket", &s, "--key-dir", &k];
+        assert_eq!(
+            parse(&with_seams, true),
+            Ok(Command::Serve {
+                enrollment: agent(),
+                seams: Some(Seams {
+                    socket: PathBuf::from(&s),
+                    key_dir: Some(PathBuf::from(&k))
+                })
+            })
+        );
+        // code: --socket alone, --key-dir alone.
+        assert_eq!(
+            parse(&["code", "--enrollment", "agent-1", "--socket", &s], true),
+            Ok(Command::Code {
+                enrollment: agent(),
+                socket: Some(PathBuf::from(&s)),
+                key_dir: None
+            })
+        );
         let code = ["code", "--enrollment", "agent-1", "--key-dir", &k];
-        assert!(parse(args(&code), true).is_ok());
-        assert_eq!(parse(args(&code), false), Err(CliError::DebugOnly));
+        assert_eq!(
+            parse(&code, true),
+            Ok(Command::Code {
+                enrollment: agent(),
+                socket: None,
+                key_dir: Some(PathBuf::from(&k))
+            })
+        );
+        // config: --socket alone, and both.
+        let config_socket = [
+            "config",
+            "--client",
+            "claude-code",
+            "--enrollment",
+            "agent-1",
+            "--socket",
+            &s,
+        ];
+        assert_eq!(
+            parse(&config_socket, true),
+            Ok(Command::Config {
+                client: Client::ClaudeCode,
+                enrollment: agent(),
+                seams: Some(Seams {
+                    socket: PathBuf::from(&s),
+                    key_dir: None
+                })
+            })
+        );
         let config = [
             "config",
             "--client",
@@ -309,8 +434,21 @@ mod tests {
             "--key-dir",
             &k,
         ];
-        assert!(parse(args(&config), true).is_ok());
-        assert_eq!(parse(args(&config), false), Err(CliError::DebugOnly));
+        assert!(parse(&config, true).is_ok());
+        // A release build refuses every form with a flag.
+        for line in [
+            &socket_alone[..],
+            &with_seams[..],
+            &["code", "--enrollment", "agent-1", "--socket", &s][..],
+            &code[..],
+            &config_socket[..],
+            &config[..],
+            &["--enrollment", "a", "--key-dir", &k][..],
+        ] {
+            assert_eq!(parse(line, false), Err(CliError::DebugOnly), "{line:?}");
+        }
+        // Without HOME there is no installed path, and nothing to compare with.
+        assert!(super::parse(args(&with_seams), true, None).is_ok());
         // Ids that are not contract ids are a wrong command line in every form, before any
         // file is touched: parsing reads no file, and the key directory named is not made.
         let untouched = abs(&format!(
@@ -324,7 +462,7 @@ mod tests {
                 vec!["config", "--client", "codex", "--enrollment", bad],
             ];
             for form in forms {
-                let e = parse(args(&form), true).unwrap_err();
+                let e = parse(&form, true).unwrap_err();
                 assert_eq!(e, CliError::BadEnrollment, "{form:?}");
                 assert_eq!(e.exit_code(), 64);
             }

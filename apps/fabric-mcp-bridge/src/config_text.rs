@@ -41,11 +41,12 @@ impl Client {
     }
 }
 
-/// The debug seams a practice run's text carries (W06 6, A23).
+/// The debug seams a practice run's text carries (W06 6, A23, 14.1 B13): the socket, and the
+/// key directory when there is one. Without it the text carries `--socket` alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebugPaths {
     pub socket: String,
-    pub key_dir: String,
+    pub key_dir: Option<String>,
 }
 
 /// Which paths a text may name: a release build only a bridge under `/Applications/` or
@@ -167,22 +168,33 @@ pub fn shell_word(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The arguments the client passes to the bridge.
-fn arguments(id: &Id, extras: Option<&DebugPaths>) -> Vec<String> {
-    let mut args = vec!["--enrollment".to_owned(), id.as_str().to_owned()];
+/// What an argument is, which decides how the shell line writes it (W06 14.1 B13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Flag,
+    Id,
+    Path,
+}
+
+/// The arguments the client passes to the bridge, each with its kind.
+fn arguments(id: &Id, extras: Option<&DebugPaths>) -> Vec<(Kind, String)> {
+    let mut args = vec![
+        (Kind::Flag, "--enrollment".to_owned()),
+        (Kind::Id, id.as_str().to_owned()),
+    ];
     if let Some(extras) = extras {
-        args.extend([
-            "--socket".to_owned(),
-            extras.socket.clone(),
-            "--key-dir".to_owned(),
-            extras.key_dir.clone(),
-        ]);
+        args.push((Kind::Flag, "--socket".to_owned()));
+        args.push((Kind::Path, extras.socket.clone()));
+        if let Some(key_dir) = &extras.key_dir {
+            args.push((Kind::Flag, "--key-dir".to_owned()));
+            args.push((Kind::Path, key_dir.clone()));
+        }
     }
     args
 }
 
-fn json_entry(bridge_path: &str, args: &[String], indent: &str) -> String {
-    let list: Vec<String> = args.iter().map(|a| json_string(a)).collect();
+fn json_entry(bridge_path: &str, args: &[(Kind, String)], indent: &str) -> String {
+    let list: Vec<String> = args.iter().map(|(_, a)| json_string(a)).collect();
     format!(
         "{indent}{}: {{\n{indent}  \"command\": {},\n{indent}  \"args\": [{}]\n{indent}}}",
         json_string(SERVER_NAME),
@@ -206,7 +218,9 @@ pub fn config_text(
             return Err(ConfigError::DebugOnly);
         }
         check_text(&extras.socket)?;
-        check_text(&extras.key_dir)?;
+        if let Some(key_dir) = &extras.key_dir {
+            check_text(key_dir)?;
+        }
     }
     if !rule.debug_build {
         check_installed(bridge_path, rule.home.as_deref())?;
@@ -234,13 +248,13 @@ pub fn config_text(
                 "claude mcp add --scope project {SERVER_NAME} -- {}",
                 shell_word(bridge_path)
             );
-            for (i, a) in args.iter().enumerate() {
+            for (kind, a) in &args {
                 line.push(' ');
-                // The flags and the id are plain words; the paths are quoted.
-                if i % 2 == 0 || i == 1 {
-                    line.push_str(a);
-                } else {
-                    line.push_str(&shell_word(a));
+                // The flags and the id are plain words (an id has no character the shell
+                // reads); the paths are quoted.
+                match kind {
+                    Kind::Flag | Kind::Id => line.push_str(a),
+                    Kind::Path => line.push_str(&shell_word(a)),
                 }
             }
             text.push_str(&line);
@@ -248,7 +262,7 @@ pub fn config_text(
         }
         Client::Codex => {
             text.push_str("Add this to .codex/config.toml in a folder of its own, used only for calendar work; Codex reads it for a trusted project. ~/.codex/config.toml also works, but the ChatGPT desktop application, the Codex command line and the editor extension all share it, so the folder is the safer place.\n\n");
-            let list: Vec<String> = args.iter().map(|a| toml_string(a)).collect();
+            let list: Vec<String> = args.iter().map(|(_, a)| toml_string(a)).collect();
             text.push_str(&format!(
                 "[mcp_servers.{SERVER_NAME}]\ncommand = {}\nargs = [{}]\n",
                 toml_string(bridge_path),
@@ -411,7 +425,7 @@ mod tests {
     fn c01_escaping() {
         let extras = DebugPaths {
             socket: "/tmp/a b/'s\"/run/agent.sock".to_owned(),
-            key_dir: "/tmp/k $x `y` \\z".to_owned(),
+            key_dir: Some("/tmp/k $x `y` \\z".to_owned()),
         };
         for rule in [release(), debug()] {
             let extra = rule.debug_build.then_some(&extras);
@@ -425,7 +439,7 @@ mod tests {
                         "--socket".to_owned(),
                         e.socket.clone(),
                         "--key-dir".to_owned(),
-                        e.key_dir.clone(),
+                        e.key_dir.clone().unwrap(),
                     ]);
                 }
                 assert_eq!(args, expected);
@@ -471,7 +485,7 @@ mod tests {
             }
             let extras = DebugPaths {
                 socket: "/s/run/agent.sock".to_owned(),
-                key_dir: "/k".to_owned(),
+                key_dir: Some("/k".to_owned()),
             };
             let with = config_text(client, p1, &id(), Some(&extras), &debug()).unwrap();
             assert!(with.contains("--socket") && with.contains("/s/run/agent.sock"));
@@ -503,10 +517,18 @@ mod tests {
             }
             let bad_extras = DebugPaths {
                 socket: "/s/\n/agent.sock".to_owned(),
-                key_dir: "/k".to_owned(),
+                key_dir: Some("/k".to_owned()),
             };
             assert_eq!(
                 config_text(client, p1, &id(), Some(&bad_extras), &debug()),
+                Err(ConfigError::ForbiddenCharacter)
+            );
+            let bad_key_dir = DebugPaths {
+                socket: "/s/run/agent.sock".to_owned(),
+                key_dir: Some("/k\u{202E}".to_owned()),
+            };
+            assert_eq!(
+                config_text(client, p1, &id(), Some(&bad_key_dir), &debug()),
                 Err(ConfigError::ForbiddenCharacter)
             );
             for outside in [
@@ -537,6 +559,55 @@ mod tests {
             assert_eq!(
                 config_text(client, "relative/fabric-mcp-bridge", &id(), None, &debug()),
                 Err(ConfigError::NotAbsolute)
+            );
+        }
+    }
+
+    // c03: the text with --socket alone, for the three clients: it holds --socket and its
+    // path once, no --key-dir, and parses back to the same path (JSON, TOML and the shell
+    // line).
+    #[test]
+    fn c03_socket_alone() {
+        let socket = "/Users/some one/Library/Application Support/x 'y' \"z\" $w/run/agent.sock";
+        let extras = DebugPaths {
+            socket: socket.to_owned(),
+            key_dir: None,
+        };
+        for client in Client::ALL {
+            let text = config_text(client, ODD, &id(), Some(&extras), &debug()).unwrap();
+            assert!(!text.contains("--key-dir"), "{}", client.as_str());
+            let expected = vec![
+                "--enrollment".to_owned(),
+                id().as_str().to_owned(),
+                "--socket".to_owned(),
+                socket.to_owned(),
+            ];
+            let (command, args) = command_and_args(client, &text);
+            assert_eq!(command, ODD);
+            assert_eq!(args, expected, "{}", client.as_str());
+            let entry_args: Vec<&String> =
+                args.iter().filter(|a| a.as_str() == "--socket").collect();
+            assert_eq!(entry_args.len(), 1);
+            assert_eq!(args.iter().filter(|a| a.as_str() == socket).count(), 1);
+            if client == Client::ClaudeCode {
+                let line = text
+                    .lines()
+                    .find(|l| l.starts_with("claude mcp add"))
+                    .unwrap();
+                assert_eq!(line.matches("--socket").count(), 1);
+                let words = shell_split(line);
+                let mut want: Vec<String> = "claude mcp add --scope project fabric-calendar --"
+                    .split(' ')
+                    .map(str::to_owned)
+                    .collect();
+                want.push(ODD.to_owned());
+                want.extend(expected.clone());
+                assert_eq!(words, want);
+            }
+            // A release build refuses the seams, with or without a key directory.
+            assert_eq!(
+                config_text(client, ODD, &id(), Some(&extras), &release()),
+                Err(ConfigError::DebugOnly)
             );
         }
     }
