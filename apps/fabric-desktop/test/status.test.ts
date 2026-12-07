@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import { ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, proverCauseText, proverText, storeText } from "../ui/src/status.ts";
+import {
+  ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, practiceShown, proverCauseText, proverText, storeText,
+} from "../ui/src/status.ts";
 import { PROVER_PROBLEM } from "../ui/src/text.ts";
 import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
 
@@ -185,4 +187,26 @@ test("a calendar line names its access and its flags", () => {
     "Agent Drafts: you own it; agents may use it; this is the Agent Drafts calendar");
   assert.equal(calendarLine({ calendar_id: "c", name: "Holidays", access: "reader", selected: false, agent_drafts: false }),
     "Holidays: you can see its events");
+});
+
+test("the practice line: only while the broker of the current run named practice_calendar; not while it is away", () => {
+  const PRACTICE = fixture("accept-owner-response-hello-practice.json").result;
+  const s = setup();
+  assert.equal(practiceShown(s.model), false, "before any broker");
+  connect(s.host, 1, snapshot(0));
+  assert.equal(practiceShown(s.model), false, "a broker without the capability");
+  s.host.state({ name: "connected" }, 2);
+  s.host.reply("hello", PRACTICE);
+  assert.equal(practiceShown(s.model), true);
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" }, 2);
+  assert.equal(practiceShown(s.model), false, "the broker away");
+  s.host.state({ name: "connected" }, 3);
+  assert.equal(practiceShown(s.model), false, "another run whose broker has not answered hello yet");
+  s.host.reply("hello", HELLO_RESULT);
+  assert.equal(practiceShown(s.model), false, "another run whose broker does not name it");
+  // The decision reads nothing else: not the build string.
+  const fake = { connection: { name: "connected" } as const, run: 4, helloRun: 4 };
+  assert.equal(practiceShown({ ...fake, broker: { ...HELLO_RESULT, broker: { name: "Fabric broker", build: "practice" } } }), false);
+  assert.equal(practiceShown({ ...fake, broker: PRACTICE }), true);
+  assert.equal(practiceShown({ ...fake, helloRun: 3, broker: PRACTICE }), false);
 });

@@ -4,7 +4,7 @@
 import type { AgentClient } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
   ADD_BUTTON, ADD_INTRO, ALLOWS_HEADING, AgentsModel, CLIENT_LEGEND, CLIENT_NOTE, COPY_BUTTON, ENDED_HEADING, KEEP_IT, NAME_HINT, NAME_LABEL,
-  NO_AGENT, NO_PERMISSION, OPEN_REQUESTS_HEADING, PARTS, PERMISSIONS_HEADING, REMOVED_NOTE, ROOM_NOTE, SIGN_IN_LINE, TICK_LABEL,
+  NO_PERMISSION, OPEN_REQUESTS_HEADING, PARTS, PERMISSIONS_HEADING, REMOVED_NOTE, ROOM_NOTE, SIGN_IN_LINE, TICK_LABEL,
 } from "./agents.ts";
 import type { AgentItem, ConfigurationView, GrantItem, RemovedItem, UnknownItem } from "./agents.ts";
 import { button, byId, keyed, make, renderFacts, setDisabled, setText, show, textLine, uid } from "./dom.ts";
@@ -215,7 +215,7 @@ export class AgentsView {
     // ---- The agents ----
     const agents = part(section, PARTS.agents);
     this.listHeading = agents.heading;
-    this.empty = make("p", "", NO_AGENT);
+    this.empty = make("p");
     this.list = make("div", "list");
     this.unknownList = make("div", "list");
     agents.part.append(make("p", "note", PAUSE_NOTE), make("p", "note", REVOKE_NOTE), this.empty, this.list, this.unknownList);
@@ -248,7 +248,7 @@ export class AgentsView {
       this.headings.delete(id);
       this.removeButtons.delete(id);
     }
-    show(this.empty, items.length === 0, this.listHeading);
+    textLine(this.empty, a.noAgent, this.listHeading);
     keyed(this.unknownList, a.unknown, (u) => u.id, () => this.createUnknown(), (node, u) => this.updateUnknown(node, u), this.listHeading);
 
     const title = a.removedTitle;

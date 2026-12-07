@@ -16,6 +16,10 @@ import {
   DURATIONS, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, GRANT_END_TEXT, LIST_PROBLEM_TEXT, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
   PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
+  ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
+  MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
+  RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
+  RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, calendarsFact, listCardLines, releaseLine, resolveAnswer,
   VERDICT_TEXT, bannerText, cardFacts, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, termText,
 } from "../ui/src/text.ts";
 import { assertValid, details, request } from "./support.ts";
@@ -227,6 +231,17 @@ test("no text that a practice run can show names Google", () => {
     PROVER_PROBLEM_UNKNOWN, UNDECIDED_REASON_UNKNOWN, DURATION_ONLY, DURATION_NOTE,
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
     SESSION_NOTE, UNKNOWN_METHOD, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL,
+    // The card for a calendar list, resolving an outcome and the releases.
+    ...[BEFORE_TERMS, RETURNED_TERMS, RELEASE_TEXT, ...Object.values(RESOLUTION_TEXT)].flatMap((words) => Object.values(words)),
+    CARD_ALL_SELECTED, LIST_SEES_TERM, LIST_SEES, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_LASTING,
+    ...DURATION_KINDS.flatMap((p) => DURATION_KINDS.flatMap((d) => listCardLines(p, d))),
+    WHY_ASKED_TERM, OWNER_RESOLUTION_REASON_UNKNOWN, ALLOWED_HEADING, RETURNED_HEADING, RETURNED_MISSING, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED,
+    RESOLVE_QUESTION, RESOLVE_CONFIRM, RESOLVE_BACK, RESOLVE_DONE, RESOLVE_STALE, RESOLVE_NOT_KNOWN, RESOLVE_REFUSED,
+    ...Object.values(RESOLUTION_TEXT).flatMap((w) => Object.values(w).map(resolveAnswer)),
+    RELEASES_HEADING, NO_RELEASE, MORE_RELEASES,
+    ...(["calendars", "availability", "events", "effect"] as const).map((kind) => releaseLine({
+      release_id: "release-1", request_id: "request-1", kind, proof_id: "proof-1", grant_ids: [], released_at: "2026-11-20T16:00:00.000Z",
+    }, "America/Chicago")),
   ];
   // The Agents screen: every constant, and every sentence made from an agent of each program and destination.
   for (const value of Object.values(agentWords)) {
@@ -243,6 +258,8 @@ test("no text that a practice run can show names Google", () => {
   for (const g of rich.grants) texts.push(grantTitle(g));
   const create = details(request("pending_approval", 4));
   const cards = [create, ...(["all", "external_only", "none"] as const).flatMap((u) => [waiting(moveTime(u)), waiting(remove(u))])];
+  // The same cards once the request no longer waits: the event as it was before the change.
+  cards.push(...cards.map((d) => ({ ...d, request: { ...d.request, revision: 5, status: { state: "applied" as const } } })));
   for (const d of cards) {
     for (const f of cardFacts(d, NAMES)) if (f.untrusted !== true) texts.push(f.term, ...f.values);
   }
@@ -265,4 +282,13 @@ test("the durations in the contract's order, and which lie within a proposed one
   assert.equal(durationWithin("until_revoked", "session"), false);
   assert.equal(durationWithin("session", "until_revoked"), true);
   assert.equal(durationWithin("until_revoked", "until_revoked"), true);
+});
+
+test("a scope that names no calendar: one rule, each place in its own words", () => {
+  const scope = { calendars: [], window: null, fields: null, recipients: null, send_updates: null };
+  assert.deepEqual(calendarsFact(scope, NAMES).values, []);
+  assert.deepEqual(calendarsFact(scope, NAMES, CARD_ALL_SELECTED).values, ["Every calendar you have selected"]);
+  assert.deepEqual(scopeFacts(scope, NAMES, new Map(), ALL_SELECTED_CALENDARS)[0]?.values, ["Every calendar you have selected, also those you select later"]);
+  const named = { ...scope, calendars: [{ account_id: "spike-account", calendar_id: "spike-calendar" }] };
+  assert.deepEqual(calendarsFact(named, NAMES, CARD_ALL_SELECTED).values, ["spike-calendar"]);
 });

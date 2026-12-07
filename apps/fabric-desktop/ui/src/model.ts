@@ -9,7 +9,7 @@ import type {
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
   ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STATE_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
-  durationWithin, lastingCoversText, proverProblemText, requestTitle,
+  durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle,
 } from "./text.ts";
 import type { Names } from "./text.ts";
 
@@ -96,6 +96,7 @@ export class Model {
   problem: string | null = null; // a problem of the connection as a whole
   syncFailure: Failure | null = null; // why hello, snapshot or subscribe failed (phase "failed")
   broker: ResultHello | null = null;
+  helloRun = -1; // the run whose broker gave `broker`
   checking = false;
   lastCheck: { readonly ms: number; readonly at: number } | null = null;
   restarting = false;
@@ -247,8 +248,8 @@ export class Model {
 
   // A duration the card does not offer is not taken, nor "session" while the request's agent has no
   // live session (the broker would refuse either); the views render again, so that a radio the owner
-  // pressed shows the choice that holds. A choice that was taken and lasts longer than the request
-  // is followed by what it covers.
+  // pressed shows the choice that holds. A choice that was taken is followed by the lines under the
+  // durations, when it has any.
   chooseDuration(requestId: string, kind: DurationKind): void {
     const e = this.requests.get(requestId);
     if (e === undefined || this.cardStatus(e).kind === "closed") return;
@@ -324,6 +325,14 @@ export class Model {
     return true;
   }
 
+  // Reads a request's open details again now, as after a command that found the request changed.
+  readAgain(requestId: string): void {
+    const e = this.requests.get(requestId);
+    if (e === undefined || !e.detailsOpen || !this.ready || e.reading) return;
+    this.readDetails(e);
+    this.deps.changed();
+  }
+
   // ---- What the views ask ----
 
   cardStatus(e: Entry): CardStatus {
@@ -371,10 +380,20 @@ export class Model {
     return DURATIONS.filter((kind) => durationWithin(kind, ceiling));
   }
 
-  // What the permission would cover beyond this request, in words, while the duration that a
-  // decision would send lasts longer than the request; null for "only this request".
+  // The lines under a card's durations: what the permission would cover beyond this request while
+  // the duration that a decision would send lasts longer than it; none for "only this request".
+  // A calendar list's card has its own lines, by its proposed and its selected duration.
+  coverLines(e: Entry): string[] {
+    if (e.request.tool === "fabric_calendar_list") {
+      return listCardLines(e.details?.card?.proposed_duration.kind ?? "one_request", this.duration(e));
+    }
+    return this.duration(e) === "one_request" ? [] : [lastingCoversText(e.request.tool)];
+  }
+
+  // The same lines as one text, for the live region; null when there is none.
   lastingCovers(e: Entry): string | null {
-    return this.duration(e) === "one_request" ? null : lastingCoversText(e.request.tool);
+    const lines = this.coverLines(e);
+    return lines.length === 0 ? null : lines.join(" ");
   }
 
   // The owner's decision of the request's current round; null when there is none. An approval of a
@@ -485,6 +504,7 @@ export class Model {
       const at = this.deps.now();
       this.checking = false;
       this.broker = result;
+      this.helloRun = this.run;
       this.lastCheck = { ms: at - sent, at };
       then?.();
     }, (f) => {

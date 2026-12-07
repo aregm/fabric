@@ -15,6 +15,7 @@ export interface CommandWords {
   readonly refused: string; // followed by the broker's text
   readonly held: () => number; // the revision the page holds of what the command names
   readonly invalid?: (pointer: string) => string | null; // the words for invalid_params at a pointer, when it has its own
+  readonly stale?: string; // the words for stale_request, for a command that names a request
 }
 
 export class Commands {
@@ -63,6 +64,7 @@ export function failureText(f: Failure, words: Omit<CommandWords, "held">): stri
   const e = f.error;
   if (e?.code === "unknown_method") return UNKNOWN_METHOD;
   if (e?.code === "conflict") return words.conflict;
+  if (e?.code === "stale_request" && words.stale !== undefined) return words.stale;
   const invalid = e?.code === "invalid_params" ? words.invalid?.(e.detail.pointer) ?? null : null;
   if (invalid !== null) return invalid;
   if (f.code === null) return `${words.unanswered} (${f.text})`;

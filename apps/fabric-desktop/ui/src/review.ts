@@ -2,13 +2,15 @@
 // state of "Pause all agents", the counts, and what each request shows. Each agent and the
 // permissions given to it are on the Agents screen (agents.ts). The page decides nothing about
 // permissions: it shows what the broker reports and sends the owner's commands through `model.command`.
-import type { ProofReport } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { ProofReport, RequestState, Resolution } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { Commands } from "./commands.ts";
 import type { CommandState } from "./commands.ts";
 import type { Entry, Model } from "./model.ts";
 import {
-  NO_APPROVED_AGENT, NO_PROOF, OWNER_CAN_DO, TERMINAL, UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, approvalFacts, approvalHolds,
-  askedFacts, attemptFacts, authorizationFacts, formatInstant, proofFacts, requestTitle as titleOf,
+  MORE_RELEASES, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, OWNER_CAN_DO, OWNER_RESOLUTION_REASON, OWNER_RESOLUTION_REASON_UNKNOWN, RESOLUTION_TEXT,
+  RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_MISSING, TERMINAL,
+  UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, WHY_ASKED_TERM, approvalFacts, approvalHolds, askedFacts, attemptFacts, authorizationFacts,
+  comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -36,7 +38,26 @@ export interface DetailsParts {
   readonly authorization: readonly Fact[]; // empty when there is none
   readonly attempts: readonly { readonly number: number; readonly facts: readonly Fact[]; readonly proofId: string }[];
   readonly event: readonly Fact[]; // empty when the calendar has no event for it
+  // For the reason applied_differs, from details read in full: what was allowed and what the calendar
+  // returned; `returned` is null with `missing` when Fabric kept no event.
+  readonly comparison: { readonly allowed: readonly Fact[]; readonly returned: readonly Fact[] | null; readonly missing: string | null } | null;
+  // What was released to the agent, in the broker's order; null when the list is not shown.
+  readonly releases: { readonly lines: readonly string[]; readonly empty: string | null; readonly more: string | null } | null;
 }
+
+// The owner's answer about an outcome, offered in the loaded details of a request in needs_owner_resolution.
+export interface ResolveView {
+  readonly note: string;
+  readonly choices: readonly { readonly resolution: Resolution; readonly label: string }[];
+  readonly only: string | null; // why only one answer is offered
+  readonly confirming: { readonly answer: string; readonly question: string } | null; // the second step
+  readonly blocked: string | null; // why the answer cannot be sent now
+}
+
+// The states whose details say why Fabric asked the owner.
+const ASKED_STATES: ReadonlySet<RequestState> = new Set(["needs_owner_resolution", "resolved_as_applied", "resolved_as_absent"]);
+// The tools whose result is released to the agent; with no record, their details say so.
+const RELEASED_RESULTS: ReadonlySet<string> = new Set(["fabric_calendar_availability", "fabric_calendar_read"]);
 
 export interface Counts {
   readonly waiting: number;
@@ -46,6 +67,7 @@ export interface Counts {
 }
 
 const ALL = "all";
+const resolveKey = (requestId: string): string => `resolve:${requestId}`;
 
 export function requestTitle(m: Model, e: Entry): string {
   return titleOf(m.names, e.request);
@@ -54,6 +76,7 @@ export function requestTitle(m: Model, e: Entry): string {
 export class ReviewModel {
   readonly proofs = new Map<string, ProofState>(); // per proof id
   private readonly shownProofs = new Set<string>(); // per place: "<where>\n<proof id>"
+  private confirming: { readonly requestId: string; readonly resolution: Resolution } | null = null; // an answer waiting for its second step
   private readonly commands: Commands;
   private readonly model: Model;
 
@@ -141,8 +164,14 @@ export class ReviewModel {
     const names = m.names;
     const z = names.zone;
     const r = d.request;
-    const why: Fact[] = r.status.state !== "undecided" ? []
-      : [{ term: "Why it was not decided", values: [d.undecided_reason === null ? UNDECIDED_REASON_UNKNOWN : UNDECIDED_REASON[d.undecided_reason]] }];
+    const why: Fact[] = r.status.state === "undecided"
+      ? [{ term: "Why it was not decided", values: [d.undecided_reason === null ? UNDECIDED_REASON_UNKNOWN : UNDECIDED_REASON[d.undecided_reason]] }]
+      : ASKED_STATES.has(r.status.state)
+      ? [{ term: WHY_ASKED_TERM, values: [d.owner_resolution_reason === null ? OWNER_RESOLUTION_REASON_UNKNOWN : OWNER_RESOLUTION_REASON[d.owner_resolution_reason]] }]
+      : [];
+    const comparison = comparisonFacts(d, names);
+    const released = d.releases.length > 0
+      || (RELEASED_RESULTS.has(r.tool) && (r.status.state === "applied" || r.status.state === "reconciled"));
     return {
       general: [
         { term: "Received", values: [formatInstant(r.received_at, z)] },
@@ -160,7 +189,95 @@ export class ReviewModel {
         { term: "Event in the calendar", values: [d.provider_event.event_id] },
         { term: "Its version in the calendar", values: [d.provider_event.revision] },
       ],
+      comparison: comparison === null ? null
+        : { allowed: comparison.allowed, returned: comparison.returned, missing: comparison.returned === null ? RETURNED_MISSING : null },
+      releases: !released ? null : {
+        lines: d.releases.map((x) => releaseLine(x, z)),
+        empty: d.releases.length === 0 ? NO_RELEASE : null,
+        more: d.more_releases ? MORE_RELEASES : null,
+      },
     };
+  }
+
+  // ---- Resolving an outcome by hand (SR-18) ----
+
+  // Offered only in open details read in this run of the request's current revision, while it is in
+  // needs_owner_resolution; never from the list row. For applied_differs only "applied".
+  resolveView(e: Entry): ResolveView | null {
+    const d = e.details;
+    const r = e.request;
+    if (!e.detailsOpen || !e.available || d === null || e.detailsRun !== this.model.run || d.request.revision !== r.revision
+      || r.status.state !== "needs_owner_resolution" || !isChangeTool(r.tool)) return null;
+    const words = RESOLUTION_TEXT[r.tool];
+    const only = d.owner_resolution_reason === "applied_differs";
+    const resolutions: Resolution[] = only ? ["applied"] : ["applied", "absent"];
+    const c = this.confirming;
+    return {
+      note: RESOLVE_NOTE,
+      choices: resolutions.map((resolution) => ({ resolution, label: words[resolution] })),
+      only: only ? RESOLVE_ONLY_APPLIED : null,
+      confirming: c !== null && c.requestId === r.request_id && resolutions.includes(c.resolution)
+        ? { answer: resolveAnswer(words[c.resolution]), question: RESOLVE_QUESTION } : null,
+      blocked: this.resolveBlocked(r.request_id),
+    };
+  }
+
+  resolveBlocked(requestId: string): string | null {
+    return this.commands.inFlight(resolveKey(requestId)) ? "Sending…" : this.model.notReadyText;
+  }
+
+  // The last problem of an answer about this request.
+  resolveNote(requestId: string): string | null {
+    return this.commands.state(resolveKey(requestId))?.note ?? null;
+  }
+
+  // The first step: the answer waits for "Record it".
+  askResolve(requestId: string, resolution: Resolution): boolean {
+    const e = this.model.requests.get(requestId);
+    const v = e === undefined ? null : this.resolveView(e);
+    if (v === null || v.blocked !== null || !v.choices.some((c) => c.resolution === resolution)) return false;
+    this.confirming = { requestId, resolution };
+    this.model.changed();
+    return true;
+  }
+
+  cancelResolve(): void {
+    if (this.confirming === null) return;
+    this.confirming = null;
+    this.model.changed();
+  }
+
+  // The second step: one command with the revision of the details shown.
+  confirmResolve(): boolean {
+    const c = this.confirming;
+    const e = c === null ? undefined : this.model.requests.get(c.requestId);
+    const v = e === undefined ? null : this.resolveView(e);
+    if (c === null || e === undefined || v === null || v.confirming === null || v.blocked !== null) return false;
+    const m = this.model;
+    const id = c.requestId;
+    const params = { request_id: id, expected_revision: e.request.revision, resolution: c.resolution };
+    this.commands.run(resolveKey(id), (ok, fail) => m.command("resolve_outcome", params, (result) => {
+      if (result.request.revision >= e.request.revision) e.request = result.request;
+      ok();
+    }, fail), {
+      done: RESOLVE_DONE,
+      conflict: RESOLVE_STALE, // not an answer of resolve_outcome; a changed request answers stale_request
+      stale: RESOLVE_STALE,
+      unanswered: RESOLVE_NOT_KNOWN,
+      refused: RESOLVE_REFUSED,
+      held: () => e.request.revision,
+    }, {
+      done: () => {
+        if (this.confirming?.requestId === id) this.confirming = null;
+        m.readAgain(id);
+      },
+      failed: (f) => {
+        // After an answer only a new first step may send again; without one the same answer may.
+        if (f.code !== null && this.confirming?.requestId === id) this.confirming = null;
+        if (f.code === "stale_request") m.readAgain(id);
+      },
+    });
+    return true;
   }
 
   // ---- Proofs, shown in place under what asked for them ----

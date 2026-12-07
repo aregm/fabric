@@ -318,6 +318,11 @@ export class AgentsModel {
     }));
   }
 
+  // "No agent yet." only while the part "Agents" lists nothing at all, also no agent the page does not know.
+  get noAgent(): string | null {
+    return this.agents.length === 0 && this.unknown.length === 0 ? NO_AGENT : null;
+  }
+
   // Removed agents, newest removal first.
   get removed(): RemovedItem[] {
     return this.removedAgents().map((a) => this.removedItem(a));

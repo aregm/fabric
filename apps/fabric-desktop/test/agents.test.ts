@@ -750,3 +750,13 @@ test("every command and query of the screen sends a valid owner request", async 
   ]));
   assertRequestsValid(host);
 });
+
+test("\"No agent yet.\" only while the part lists no agent at all, also none the page does not know", () => {
+  const { agents, notice } = live({ ...RICH, agents: [], grants: [], requests: [] });
+  assert.equal(agents.noAgent, "No agent yet.");
+  notice({ kind: "grant", grant: ENROLLMENT_GRANT }); // of agent-cursor, which the page does not know
+  assert.equal(agents.unknown.length, 1);
+  assert.equal(agents.noAgent, null);
+  const rich = live();
+  assert.equal(rich.agents.noAgent, null);
+});

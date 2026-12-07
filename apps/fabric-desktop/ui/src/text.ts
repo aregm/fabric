@@ -3,10 +3,12 @@
 import type {
   Account, AccountState, Action, Agent, AgentChannelProblem, AgentChannelState, AgentClient, Approval, Attempt, Authorization,
   CalendarAccess, CalendarRef, Change, ConnectProblem, DurationKind, EventField, EventTime, EventView, Grant, GrantEndReason, GrantTerm,
-  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, RecipientSet, Request, RequestDetails, RequestState,
-  ResponseStatus, Revocation, Scope, SendUpdates, SystemActionKind, ToolName, UndecidedReason, Window as TimeWindow,
+  Health, ListProblem, Notification, OwnerResolutionReason, ProofReport, ProverProblem, RecipientSet, ReleaseKind, ReleaseRecord, Request,
+  RequestDetails, RequestState, Resolution, ResponseStatus, Revocation, Scope, SendUpdates, SystemActionKind, ToolName, UndecidedReason,
+  Window as TimeWindow,
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { HostState } from "./host.ts";
+import { ROW_NAME } from "./profiles.ts";
 
 // Every state has a text; the Record type makes the compiler check that.
 export const STATE_TEXT: Record<RequestState, string> = {
@@ -103,6 +105,25 @@ const LASTING_COVERS_OTHER = "This permission covers more than the request shown
 
 export function lastingCoversText(tool: ToolName): string {
   return LASTING_COVERS[tool] ?? LASTING_COVERS_OTHER;
+}
+
+// The lines of a calendar list's card under its durations (SR-7, SR-16), from the card's proposed
+// duration and the selected one only: never from the profile or the permissions.
+const LIST_ROW = ROW_NAME.list_and_availability;
+export const LIST_NO_LIST = "Whatever you choose, this request gives the agent no list: its call was answered when this card opened. To get the list the agent must ask again.";
+export const LIST_ONE_REQUEST = "Allowing only this request lets nothing through, and the permission ends with this request.";
+export const LIST_ONLY_WHILE = `An agent gets the list only while your profile allows "${LIST_ROW}".`;
+export const LIST_LASTING = `For as long as this permission lasts, and while your profile allows "${LIST_ROW}", this agent's later lists need no approval. Each list shows the calendars selected at that time, including calendars you select and accounts you connect later.`;
+
+export function listCardLines(proposed: DurationKind, selected: DurationKind): string[] {
+  const only = proposed === "one_request";
+  if (only) return [LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE];
+  return [LIST_NO_LIST, selected === "one_request" ? LIST_ONE_REQUEST : LIST_LASTING];
+}
+
+// The general note about longer permissions under a card's durations; a calendar list's card has none.
+export function durationNote(tool: ToolName): string | null {
+  return tool === "fabric_calendar_list" ? null : DURATION_NOTE;
 }
 
 const NOTIFIED: Record<SendUpdates, string> = {
@@ -341,22 +362,44 @@ const RESPONSE_TEXT: Record<ResponseStatus, string> = {
   needs_action: "has not answered", accepted: "accepted", declined: "declined", tentative: "maybe",
 };
 
-// The event as it is now in the calendar, before the change ("Now: title", …, "Guests now").
-// A field the broker did not read is null and left out.
-function beforeFacts(e: EventView, zone: string): Fact[] {
+// The terms of an event's facts: as it is now, as it was before a change, as the calendar returned it.
+interface EventTerms {
+  readonly title: string;
+  readonly starts: string;
+  readonly ends: string;
+  readonly dates: string;
+  readonly place: string;
+  readonly description: string;
+  readonly guests: string;
+}
+const NOW_TERMS: EventTerms = {
+  title: "Now: title", starts: "Now: starts", ends: "Now: ends", dates: "Now: dates", place: "Now: place", description: "Now: description",
+  guests: "Guests now",
+};
+export const BEFORE_TERMS: EventTerms = {
+  title: "Before: title", starts: "Before: starts", ends: "Before: ends", dates: "Before: dates", place: "Before: place",
+  description: "Before: description", guests: "Guests before",
+};
+export const RETURNED_TERMS: EventTerms = {
+  title: "Title", starts: "Starts", ends: "Ends", dates: "Dates", place: "Place", description: "Description", guests: "Guests",
+};
+
+// An event's facts, by default as it is now in the calendar, before the change ("Now: title", …,
+// "Guests now"). A field the broker did not read is null and left out.
+function eventFacts(e: EventView, zone: string, terms: EventTerms = NOW_TERMS): Fact[] {
   const facts: Fact[] = [];
   const add = (term: string, ...values: string[]): void => void facts.push({ term, values });
-  if (e.title !== null) add("Now: title", e.title === "" ? "No title" : e.title);
+  if (e.title !== null) add(terms.title, e.title === "" ? "No title" : e.title);
   if (e.time?.kind === "timed") {
-    add("Now: starts", formatEventTime(e.time.start, zone));
-    add("Now: ends", formatEventTime(e.time.end, zone));
+    add(terms.starts, formatEventTime(e.time.start, zone));
+    add(terms.ends, formatEventTime(e.time.end, zone));
   } else if (e.time?.kind === "all_day") {
-    add("Now: dates", `All day, from ${e.time.start_date} until ${e.time.end_date}`);
+    add(terms.dates, `All day, from ${e.time.start_date} until ${e.time.end_date}`);
   }
-  if (e.location !== null) add("Now: place", e.location === "" ? "None" : e.location);
-  if (e.description !== null) add("Now: description", e.description === "" ? "None" : e.description);
+  if (e.location !== null) add(terms.place, e.location === "" ? "None" : e.location);
+  if (e.description !== null) add(terms.description, e.description === "" ? "None" : e.description);
   if (e.attendees !== null) {
-    add("Guests now", ...(e.attendees.length === 0 ? ["Nobody"] : e.attendees.map((a) => `${a.email} (${RESPONSE_TEXT[a.response]})`)));
+    add(terms.guests, ...(e.attendees.length === 0 ? ["Nobody"] : e.attendees.map((a) => `${a.email} (${RESPONSE_TEXT[a.response]})`)));
   }
   return facts;
 }
@@ -367,7 +410,9 @@ const NAMES_EVENT: ReadonlySet<Action["tool"]> = new Set([
   "fabric_calendar_propose_delete",
 ]);
 
-function actionFacts(action: Action, before: EventView | null, names: Names): Fact[] {
+// `pending`: the request waits for a decision, so the event before the change is the event as it is
+// now; in every other state it is the event as it was before the change.
+function actionFacts(action: Action, before: EventView | null, names: Names, pending: boolean): Fact[] {
   const a = action.arguments;
   const z = names.zone;
   const facts: Fact[] = [];
@@ -375,8 +420,10 @@ function actionFacts(action: Action, before: EventView | null, names: Names): Fa
   if ("account_id" in a) add("Account", accountName(names, a.account_id));
   if ("calendar_id" in a) add("Calendar", calendarName(names, { account_id: a.account_id, calendar_id: a.calendar_id }));
   if ("calendar_ids" in a) add("Calendars", ...a.calendar_ids.map((id) => calendarName(names, { account_id: a.account_id, calendar_id: id })));
-  if (before !== null) facts.push(...beforeFacts(before, z));
-  else if (NAMES_EVENT.has(action.tool)) add("The event as it is now", "The broker did not send it. Only the event's id is shown.");
+  if (before !== null) facts.push(...eventFacts(before, z, pending ? NOW_TERMS : BEFORE_TERMS));
+  else if (NAMES_EVENT.has(action.tool)) {
+    add(pending ? "The event as it is now" : "The event as it was before the change", "The broker did not send it. Only the event's id is shown.");
+  }
   switch (action.tool) {
     case "fabric_calendar_availability":
       add("Time span", formatWindow(action.arguments.window, z));
@@ -440,17 +487,27 @@ export function destinationText(agent: Agent | undefined): string {
     : `Leaves this computer: ${agent.destination.processor}`;
 }
 
-// The facts of an approval card, in reading order up to "who is notified".
+export const LIST_SEES_TERM = "What the agent would see";
+export const LIST_SEES = "Your selected calendars: their names, their accounts and whether you can write to them. No events.";
+
+// The facts of an approval card, in reading order up to "who is notified". A calendar list's card
+// also says what the agent would see and which calendars, before who is notified.
 export function cardFacts(details: RequestDetails, names: Names): Fact[] {
+  const asked = askedFacts(details, names);
+  if (details.request.tool === "fabric_calendar_list" && details.card !== null) {
+    const at = asked.findIndex((f) => f.term === "Who is notified");
+    asked.splice(at < 0 ? asked.length : at, 0, { term: LIST_SEES_TERM, values: [LIST_SEES] },
+      calendarsFact(details.card.scope, names, CARD_ALL_SELECTED));
+  }
   return [
     { term: "Who asks", values: [requestAgentName(names, details.request.agent_id)] },
     { term: "Where its data goes", values: [destinationText(names.agents.get(details.request.agent_id))] },
-    ...askedFacts(details, names),
+    ...asked,
   ];
 }
 
-// What was asked: the agent's words (untrusted), the operation, the event now and the change, the
-// warnings and who is notified.
+// What was asked: the agent's words (untrusted), the operation, the event before the change ("Now"
+// only while the request waits for a decision) and the change, the warnings and who is notified.
 export function askedFacts(details: RequestDetails, names: Names): Fact[] {
   const facts: Fact[] = [];
   const action = details.private?.action;
@@ -463,7 +520,7 @@ export function askedFacts(details: RequestDetails, names: Names): Fact[] {
     facts.push({ term: "In the agent's own words (not checked by Fabric)", values: [action.arguments.task], untrusted: true });
   }
   facts.push({ term: "What it wants to do", values: [OPERATION[action.tool]] });
-  facts.push(...actionFacts(action, details.private?.before ?? null, names));
+  facts.push(...actionFacts(action, details.private?.before ?? null, names, details.request.status.state === "pending_approval"));
   for (const w of details.private?.warnings ?? []) facts.push({ term: "Warning", values: [w.explanation] });
   facts.push({ term: "Who is notified", values: [notified(action)] });
   return facts;
@@ -473,9 +530,76 @@ export function askedFacts(details: RequestDetails, names: Names): Fact[] {
 
 // What the owner can do today for a request whose outcome Fabric does not know (plan S05).
 export const OWNER_CAN_DO: Partial<Record<RequestState, string>> = {
-  outcome_unknown: "Look in your calendar to see whether the change is there. Fabric keeps asking the calendar. This build has no way to mark it as resolved.",
-  needs_owner_resolution: "Look in your calendar to see whether the change is there. This build has no way to mark it as resolved.",
+  outcome_unknown: "Look in your calendar to see whether the change is there. Fabric keeps asking the calendar; if it cannot settle it, it asks you.",
+  needs_owner_resolution: "Look in your calendar, then say in the details below what you found.",
 };
+
+// ---- Resolving an outcome by hand (SR-18) ----
+
+export const WHY_ASKED_TERM = "Why Fabric asked you";
+export const OWNER_RESOLUTION_REASON_UNKNOWN = "The broker did not record why.";
+export const ALLOWED_HEADING = "What was allowed";
+export const RETURNED_HEADING = "What the calendar returned";
+export const RETURNED_MISSING = "Fabric did not keep the event the calendar returned, so it cannot be shown here.";
+export const RESOLVE_NOTE = "Your answer records what you saw in the calendar. Fabric sends nothing to the calendar and does not try again. The agent gets no result for this request either way. The answer cannot be changed afterwards.";
+export const RESOLVE_ONLY_APPLIED = "The calendar made this change, so this is the only answer.";
+export const RESOLVE_QUESTION = "Record this answer? It cannot be changed afterwards.";
+export const RESOLVE_CONFIRM = "Record it";
+export const RESOLVE_BACK = "Go back";
+export const RESOLVE_DONE = "Your answer was recorded.";
+export const RESOLVE_STALE = "This request changed just now, so nothing was recorded. It was read again.";
+export const RESOLVE_NOT_KNOWN = "It is not known whether your answer was recorded. Recording it again is safe.";
+export const RESOLVE_REFUSED = "The broker did not record your answer:";
+export const resolveAnswer = (label: string): string => `Your answer: ${label}.`;
+
+// The tools that change the calendar, whose outcome the owner may be asked to settle.
+export type ChangeTool = Extract<ToolName, `fabric_calendar_propose_${string}`>;
+
+// The two answers, by tool: the change is in the calendar (`applied`) or it is not (`absent`).
+export const RESOLUTION_TEXT: Record<ChangeTool, Record<Resolution, string>> = {
+  fabric_calendar_propose_create: { applied: "The event is in the calendar", absent: "The event is not in the calendar" },
+  fabric_calendar_propose_update: { applied: "The change is in the calendar", absent: "The change is not in the calendar" },
+  fabric_calendar_propose_invitation: { applied: "The change of who is invited is in the calendar", absent: "It is not in the calendar" },
+  fabric_calendar_propose_response: { applied: "The answer is in the calendar", absent: "The answer is not in the calendar" },
+  fabric_calendar_propose_delete: { applied: "The event is gone from the calendar", absent: "The event is still in the calendar" },
+};
+
+export function isChangeTool(tool: ToolName): tool is ChangeTool {
+  return tool in RESOLUTION_TEXT;
+}
+
+// The tools whose "before" belongs to what was allowed: the change was made to that event.
+const ALLOWED_WITH_BEFORE: ReadonlySet<ToolName> = new Set([
+  "fabric_calendar_propose_update", "fabric_calendar_propose_invitation", "fabric_calendar_propose_response",
+]);
+
+// What was allowed beside what the calendar returned, for the reason applied_differs. Null when the
+// reason is another or the details were read redacted. `returned` is null when Fabric kept no event.
+export function comparisonFacts(details: RequestDetails, names: Names): { readonly allowed: Fact[]; readonly returned: Fact[] | null } | null {
+  const p = details.private;
+  if (details.owner_resolution_reason !== "applied_differs" || p === null) return null;
+  const before = ALLOWED_WITH_BEFORE.has(p.action.tool) ? p.before : null;
+  return {
+    allowed: [{ term: "What it wants to do", values: [OPERATION[p.action.tool]] }, ...actionFacts(p.action, before, names, false)],
+    returned: p.after === null ? null : eventFacts(p.after, names.zone, RETURNED_TERMS),
+  };
+}
+
+// ---- Releases of a result to the agent (SR-10) ----
+
+export const RELEASES_HEADING = "Released to the agent";
+export const RELEASE_TEXT: Record<ReleaseKind, string> = {
+  calendars: "The list of calendars",
+  availability: "When you are free or busy",
+  events: "The events that were read",
+  effect: "How the change went",
+};
+export const NO_RELEASE = "No release of this result is recorded.";
+export const MORE_RELEASES = "Older releases are not shown.";
+
+export function releaseLine(r: ReleaseRecord, zone: string): string {
+  return `${RELEASE_TEXT[r.kind]} released at ${formatInstant(r.released_at, zone)}, asked for by request ${r.request_id}`;
+}
 
 export const SESSION_UNAVAILABLE = "This agent is not connected now, so there is no session to tie the permission to.";
 export const DURATION_NOTE = "Fabric offers a longer permission only where it would also serve later requests. Elsewhere it offers only this request.";
@@ -558,10 +682,17 @@ export function proofFacts(p: ProofReport, zone: string): Fact[] {
   ];
 }
 
+// A scope's calendars by name. A scope that names none covers every selected calendar; each place
+// that shows one says so in its own words (`none`), or shows no value when it gives none.
+export function calendarsFact(scope: Scope, names: Names, none: string | null = null): Fact {
+  const values = scope.calendars.map((c) => calendarName(names, c));
+  return { term: "Calendars", values: values.length === 0 && none !== null ? [none] : values };
+}
+
 // A scope in words: calendars by name, the dates, the fields, the guests or the groups by name, who
-// is notified. A member that is null is left out: it covers nothing.
-export function scopeFacts(scope: Scope, names: Names, groups: ReadonlyMap<string, RecipientSet>): Fact[] {
-  const facts: Fact[] = [{ term: "Calendars", values: scope.calendars.map((c) => calendarName(names, c)) }];
+// is notified. A member that is null is left out: it covers nothing. `none`: as in calendarsFact.
+export function scopeFacts(scope: Scope, names: Names, groups: ReadonlyMap<string, RecipientSet>, none: string | null = null): Fact[] {
+  const facts: Fact[] = [calendarsFact(scope, names, none)];
   if (scope.window !== null) facts.push({ term: "Dates", values: [formatWindow(scope.window, names.zone)] });
   if (scope.fields !== null) facts.push({ term: "What it may read", values: [scope.fields.map((f) => FIELD_TEXT[f]).join(", ")] });
   const r = scope.recipients;
@@ -583,7 +714,9 @@ export function approvalFacts(a: Approval, names: Names, groups: ReadonlyMap<str
   ];
   if (a.decision === "approve") {
     facts.push({ term: "How long it lasts", values: [DURATION_TEXT[a.duration.kind]] });
-    facts.push(...scopeFacts(a.scope, names, groups).map((f) => ({ ...f, term: `Approved: ${f.term.toLowerCase()}` })));
+    // A scope that names no calendar: as on the card for one request, with later ones for a lasting permission.
+    const none = a.duration.kind === "one_request" ? CARD_ALL_SELECTED : ALL_SELECTED_CALENDARS;
+    facts.push(...scopeFacts(a.scope, names, groups, none).map((f) => ({ ...f, term: `Approved: ${f.term.toLowerCase()}` })));
     facts.push({ term: "Permission it created", values: [a.grant_id] });
   }
   facts.push({ term: "Approval digest", values: [a.approval_digest] });
@@ -618,6 +751,8 @@ export function grantTitle(g: Grant): string {
 }
 
 export const ALL_SELECTED_CALENDARS = "Every calendar you have selected, also those you select later";
+// The same scope on a calendar list's card.
+export const CARD_ALL_SELECTED = "Every calendar you have selected";
 export const GIVEN_AT_APPROVAL = "When you approved this agent";
 
 // A permission: the agent's purpose (untrusted; left out when empty), the operations, the scope, how
@@ -627,8 +762,7 @@ export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, R
   const over = g.ended !== null;
   const given = formatInstant(g.created_at, names.zone);
   // A scope that names no calendar covers the calendar list's every selected calendar.
-  const scope = scopeFacts(g.scope, names, groups)
-    .map((f) => (f.term === "Calendars" && f.values.length === 0 ? { ...f, values: [ALL_SELECTED_CALENDARS] } : f));
+  const scope = scopeFacts(g.scope, names, groups, ALL_SELECTED_CALENDARS);
   const facts: Fact[] = [
     ...(g.purpose === "" ? [] : [{ term: "Its purpose, in the agent's own words (not checked by Fabric)", values: [g.purpose], untrusted: true }]),
     { term: over ? "What it allowed" : "What it may do", values: g.tools.map((t) => OPERATION[t]) },
