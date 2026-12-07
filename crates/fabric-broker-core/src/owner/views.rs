@@ -5,7 +5,7 @@
 //! committed (PLAN 11 para 5).
 
 use fabric_desktop_contracts::agent::EventView;
-use fabric_desktop_contracts::common::UndecidedReason;
+use fabric_desktop_contracts::common::{OwnerResolutionReason, UndecidedReason};
 use fabric_desktop_contracts::error::OwnerFault;
 use fabric_desktop_contracts::owner::{
     self, GetProofParams, GetRequestDetailsParams, OwnerMethod, OwnerResult, PrivateDetails,
@@ -14,12 +14,13 @@ use fabric_desktop_contracts::owner::{
 use fabric_desktop_contracts::scalar::{Count, Id, List};
 use fabric_desktop_contracts::{Frame, RequestState, canonical};
 use fabric_storage::{
-    Actor, AuditEntry, ProverKind, ReadTx, StoreFault, SystemAction, SystemProofRow, UndecidedCause,
+    Actor, AuditEntry, Notification, ObservationPurpose, ProverKind, ReadTx, ResolutionCause,
+    StoreFault, SystemAction, SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
 use super::frames::{refuse, result_frame};
-use crate::broker::MAX_BEFORE_VIEW_BYTES;
+use crate::broker::{MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES};
 use crate::service::core::Core;
 use crate::service::sessions::agent_view;
 use crate::service::{Activity, invariant, timestamp};
@@ -101,7 +102,9 @@ fn any_list<T: serde::Serialize>(
 }
 
 /// `get_request_details`: the request, its card, approval, Isabelle proof ids (newest first),
-/// latest authorization and attempts. `full` adds the action after its audit row commits.
+/// latest authorization, attempts, system proofs, the event its change recorded with the
+/// attendees' notification, and why it waits for the owner. `full` adds the action and the
+/// views of the event after its audit row commits.
 pub(crate) fn details(
     core: &mut Core,
     frame_id: Id,
@@ -144,7 +147,8 @@ fn read_details(
     let authorization = r
         .latest_authorization_of(&p.request_id)?
         .map(|a| a.authorization);
-    let attempts = match r.effect_of(&p.request_id)? {
+    let effect = r.effect_of(&p.request_id)?;
+    let attempts = match &effect {
         Some(effect) => r
             .attempts(&effect.effect_id)?
             .into_iter()
@@ -153,6 +157,24 @@ fn read_details(
             .collect(),
         None => Vec::new(),
     };
+    // The event the change recorded and whether its attendees were notified: both null for a
+    // request with no effect or nothing recorded; the event is null for a delete and for an
+    // answer that named none.
+    let (provider_event, notification) = match &effect {
+        Some(effect) => match r.effect_event(&effect.effect_id)? {
+            Some((event, notification)) => (event, Some(notification_of(notification))),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    // Null unless the request waits for the owner or was resolved by the owner (D.7.6): the
+    // reason is the stored cause's, derived from nothing else.
+    let cause = if shows_resolution_reason(record.row.request.status.state()) {
+        r.resolution_cause(&p.request_id)?
+    } else {
+        None
+    };
+    let owner_resolution_reason = cause.map(resolution_reason_of);
     // Null unless the request is undecided (README.md section 7): a stored cause is read only
     // then, so a cause on a move the request left is never shown.
     let undecided_reason = if record.row.request.status.state() == RequestState::Undecided {
@@ -174,10 +196,26 @@ fn read_details(
     let more_system_proofs = system_proofs.len() > MAX_DETAIL_SYSTEM_PROOFS;
     system_proofs.truncate(MAX_DETAIL_SYSTEM_PROOFS);
     let system_proofs = system_proofs.into_iter().map(system_proof_report).collect();
-    // The before-image is read only for a full answer, the only one that carries it.
-    let before = match p.redaction {
-        Redaction::Full => before_view(r, &p.request_id)?,
-        Redaction::Redacted => None,
+    // The views are read only for a full answer, the only one that carries them.
+    let (before, after) = match p.redaction {
+        Redaction::Full => {
+            let before = before_view(r, &p.request_id)?;
+            let after = match (cause, &effect) {
+                (Some(cause), Some(effect)) => {
+                    after_view(r, &p.request_id, &effect.effect_id, cause)?
+                }
+                _ => None,
+            };
+            match (before, after) {
+                // Together past their bound, the after-view is left out and the before-view
+                // stays.
+                (Some((before, b)), Some((_, a))) if b + a > MAX_DETAIL_VIEWS_BYTES => {
+                    (Some(before), None)
+                }
+                (before, after) => (before.map(|(v, _)| v), after.map(|(v, _)| v)),
+            }
+        }
+        Redaction::Redacted => (None, None),
     };
     Ok(Some(RequestDetails {
         request: record.row.request,
@@ -185,8 +223,7 @@ fn read_details(
         private: Some(PrivateDetails {
             action: record.row.action,
             before,
-            // This build compares no applied event with the approval.
-            after: None,
+            after,
             // The broker checks no warning (CD-W09).
             warnings: List::new(Vec::new()).map_err(|_| invariant("no warnings"))?,
         }),
@@ -195,44 +232,85 @@ fn read_details(
         proof_ids: List::new(proof_ids).map_err(|_| invariant("distinct proof ids"))?,
         authorization,
         attempts: List::new(attempts).map_err(|_| invariant("at most 20 attempts"))?,
-        provider_event: None,
+        provider_event,
         undecided_reason,
-        // This build hands no request to the owner to resolve.
-        owner_resolution_reason: None,
-        // The broker records no notification and no release.
-        notification: None,
+        owner_resolution_reason,
+        notification,
         system_proofs: List::new(system_proofs)
             .map_err(|_| invariant("at most 200 system proofs"))?,
         more_system_proofs,
+        // No release exists.
         releases: List::new(Vec::new()).map_err(|_| invariant("no releases"))?,
         more_releases: false,
     }))
 }
 
-/// The before-image of the request's event: the member `before` of the evidence of its latest
-/// observe that found the event. `None` when there is none, or when the view passes
-/// `MAX_BEFORE_VIEW_BYTES` in canonical form.
-fn before_view(r: &ReadTx<'_>, request_id: &Id) -> Result<Option<EventView>, StoreFault> {
+/// The before-image of the request's event, with its size in canonical form: the member
+/// `before` of the evidence of its latest observe that found the event. `None` when there is
+/// none, or when the view passes `MAX_BEFORE_VIEW_BYTES` in canonical form.
+fn before_view(r: &ReadTx<'_>, request_id: &Id) -> Result<Option<(EventView, usize)>, StoreFault> {
     let Some(evidence_id) = r
         .latest_observation(request_id)?
         .and_then(|o| o.evidence_id)
     else {
         return Ok(None);
     };
-    let Some(content) = r.evidence(&evidence_id)? else {
+    view_in(r, &evidence_id, "before")
+}
+
+/// What the provider holds of a change that applied otherwise than approved, with its size in
+/// canonical form: the member `after` of the V23 attempt's evidence (`attempt_differs`) or of
+/// the latest reconcile row's evidence (`created_found_differs`). `None` for every other cause,
+/// and when there is no such evidence or view, or the view passes `MAX_BEFORE_VIEW_BYTES`.
+fn after_view(
+    r: &ReadTx<'_>,
+    request_id: &Id,
+    effect_id: &Id,
+    cause: ResolutionCause,
+) -> Result<Option<(EventView, usize)>, StoreFault> {
+    let evidence_id = match cause {
+        ResolutionCause::AttemptDiffers => r.effect_evidence(effect_id)?,
+        ResolutionCause::CreatedFoundDiffers => r
+            .observations_of(request_id)?
+            .into_iter()
+            .rev()
+            .find(|o| o.purpose == ObservationPurpose::Reconcile)
+            .and_then(|o| o.evidence_id),
+        ResolutionCause::CreatedFoundCancelled
+        | ResolutionCause::FoundChanged
+        | ResolutionCause::FoundGone
+        | ResolutionCause::ReadsFailed
+        | ResolutionCause::AccountDisconnected => None,
+    };
+    match evidence_id {
+        Some(evidence_id) => view_in(r, &evidence_id, "after"),
+        None => Ok(None),
+    }
+}
+
+/// The view held in the member `member` of the evidence row `evidence_id`, with its size in
+/// canonical form. `None` when the row, the member or the view is missing, when the view does
+/// not decode, or when it passes `MAX_BEFORE_VIEW_BYTES`.
+fn view_in(
+    r: &ReadTx<'_>,
+    evidence_id: &Id,
+    member: &str,
+) -> Result<Option<(EventView, usize)>, StoreFault> {
+    let Some(content) = r.evidence(evidence_id)? else {
         return Ok(None);
     };
     let Some(view) = serde_json::from_slice::<Value>(&content)
         .ok()
-        .and_then(|mut evidence| evidence.get_mut("before").map(Value::take))
+        .and_then(|mut evidence| evidence.get_mut(member).map(Value::take))
         .filter(|view| !view.is_null())
     else {
         return Ok(None);
     };
-    if canonical(&view).len() > MAX_BEFORE_VIEW_BYTES {
+    let bytes = canonical(&view).len();
+    if bytes > MAX_BEFORE_VIEW_BYTES {
         return Ok(None);
     }
-    Ok(serde_json::from_value(view).ok())
+    Ok(serde_json::from_value(view).ok().map(|view| (view, bytes)))
 }
 
 /// The contract's report of a stored system proof (0.5.2): the stored action, an enum tagged by
@@ -301,6 +379,45 @@ pub(crate) const fn reason_of(cause: UndecidedCause) -> Option<UndecidedReason> 
     }
 }
 
+/// The contract's `owner_resolution_reason` of a stored cause (D.7.6, P2-31). Exhaustive and
+/// total: a new cause must be given its value here.
+#[must_use]
+pub(crate) const fn resolution_reason_of(cause: ResolutionCause) -> OwnerResolutionReason {
+    match cause {
+        ResolutionCause::AttemptDiffers | ResolutionCause::CreatedFoundDiffers => {
+            OwnerResolutionReason::AppliedDiffers
+        }
+        ResolutionCause::CreatedFoundCancelled | ResolutionCause::FoundGone => {
+            OwnerResolutionReason::EventGone
+        }
+        ResolutionCause::FoundChanged => OwnerResolutionReason::EventChanged,
+        ResolutionCause::ReadsFailed => OwnerResolutionReason::ReadsFailed,
+        ResolutionCause::AccountDisconnected => OwnerResolutionReason::AccountDisconnected,
+    }
+}
+
+/// Whether the details show the stored resolution cause of a request in `state` (D.7.6): only
+/// while it waits for the owner and once the owner resolved it.
+#[must_use]
+const fn shows_resolution_reason(state: RequestState) -> bool {
+    matches!(
+        state,
+        RequestState::NeedsOwnerResolution
+            | RequestState::ResolvedAsApplied
+            | RequestState::ResolvedAsAbsent
+    )
+}
+
+/// The contract's `notification` of the store's value. Exhaustive and total.
+#[must_use]
+const fn notification_of(notification: Notification) -> owner::Notification {
+    match notification {
+        Notification::Sent => owner::Notification::Sent,
+        Notification::NotRequested => owner::Notification::NotRequested,
+        Notification::Unknown => owner::Notification::Unknown,
+    }
+}
+
 /// `get_proof`: the newest report with the id; `not_found` for none and for a synthetic report,
 /// which is no live Isabelle check (CCR-10).
 pub(crate) fn proof(core: &Core, frame_id: Id, p: &GetProofParams) -> Result<Frame, StoreFault> {
@@ -357,6 +474,62 @@ mod tests {
         for (cause, reason) in table {
             assert!(C::ALL.contains(&cause), "{cause:?}");
             assert_eq!(reason_of(cause), reason, "{cause:?}");
+        }
+    }
+
+    /// D.7.6: every stored resolution cause maps to its contract value, one row per cause, and
+    /// every value of the contract is reached.
+    #[test]
+    fn each_resolution_cause_reads_its_contract_value() {
+        use OwnerResolutionReason as R;
+        use ResolutionCause as C;
+        let table = [
+            (C::AttemptDiffers, R::AppliedDiffers),
+            (C::CreatedFoundDiffers, R::AppliedDiffers),
+            (C::CreatedFoundCancelled, R::EventGone),
+            (C::FoundChanged, R::EventChanged),
+            (C::FoundGone, R::EventGone),
+            (C::ReadsFailed, R::ReadsFailed),
+            (C::AccountDisconnected, R::AccountDisconnected),
+        ];
+        assert_eq!(table.len(), C::ALL.len());
+        for cause in C::ALL {
+            assert!(table.iter().any(|(c, _)| *c == cause), "{cause:?}");
+        }
+        for (cause, reason) in table {
+            assert_eq!(resolution_reason_of(cause), reason, "{cause:?}");
+        }
+        for reason in R::ALL {
+            assert!(table.iter().any(|(_, r)| *r == reason), "{reason:?}");
+        }
+    }
+
+    /// D.7.6: the resolution reason is shown in `needs_owner_resolution`, `resolved_as_applied`
+    /// and `resolved_as_absent`, and in no other state.
+    #[test]
+    fn the_resolution_reason_is_shown_only_in_the_three_states() {
+        let shown = [
+            RequestState::NeedsOwnerResolution,
+            RequestState::ResolvedAsApplied,
+            RequestState::ResolvedAsAbsent,
+        ];
+        for state in RequestState::ALL {
+            assert_eq!(
+                shows_resolution_reason(state),
+                shown.contains(&state),
+                "{state:?}"
+            );
+        }
+    }
+
+    /// Every stored notification maps to the contract value of the same name.
+    #[test]
+    fn each_notification_reads_its_contract_value() {
+        for notification in Notification::ALL {
+            assert_eq!(
+                serde_json::to_value(notification_of(notification)).expect("a value"),
+                serde_json::to_value(notification).expect("a value"),
+            );
         }
     }
 }

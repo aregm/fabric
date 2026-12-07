@@ -68,6 +68,11 @@ also sends the practice calendar an observe order, which exists only after an ac
 changes nothing; a dispatch order is still the only order that changes it (practice rule P3; phase 2 design, D.6 and
 B.11).
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The core
+also sends the practice calendar a reconcile order, which exists only after an accepted Isabelle system proof of
+`SystemAction::Reconcile` and changes nothing; a dispatch order is still the only order that changes it (phase 2
+design, D.7.2).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. Decisions
@@ -138,10 +143,16 @@ in this run, which the practice line under the title says.
 | 0 | Build line "Development build. Broker: fabric-broker, build 0.1.0 CD-W04 synthetic practice."; under it the practice line. The strip: "The rule checker is starting." (the first start can build Isabelle's session heap for several minutes) | - |
 | 1 | The strip's entry goes; Status shows "Running." under "Rule checker"; "Synthetic agent (test build)" is connected. The agent proposes only once the prover is ready | - |
 | 2 | A `propose_create`: "Received, checking", then "Waiting for your decision"; the card names "Rule: authority", and "Show the proof" opens the Isabelle proof | Allow, only this request |
-| 3 | A: "You allowed it; Fabric checks it once more before it is done", "Fabric checks it once more before it is done", "Allowed; waiting to be sent to the calendar", "Being sent to the calendar", "Done: the calendar accepted it. Fabric has not confirmed it by reading it back yet" (no confirmation comes before CD-W05) | - |
+| 3 | A: "You allowed it; Fabric checks it once more before it is done", "Fabric checks it once more before it is done", "Allowed; waiting to be sent to the calendar", "Being sent to the calendar", "Done and confirmed" (the change is applied and settled to `reconciled` in the attempt's commit) | - |
 | 4 | B `propose_delete` of the seeded event Fabric did not make: "Blocked by a rule", `Rule fabric_created: Only events that Fabric created may be deleted.`, and the proof's id; "Show the proof" shows outcome "Blocked" | - |
 | 5 | C `propose_update` of A's event (30 minutes later, nobody notified): card, Allow once, then done as A | Allow |
-| 6 | D `propose_delete` of A's event (nobody notified): card (a delete always asks, theory `mode_of`), Allow once, then done | Allow |
+| 6 | D `propose_delete` of A's event (nobody notified): card (a delete always asks, theory `mode_of`), Allow once, then done as A | Allow |
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Rows 3 and
+6 changed. Row 3 ended on the text of `applied`, "Done: the calendar accepted it. Fabric has not confirmed it by
+reading it back yet" (no confirmation came before CD-W05), and row 6 ended "then done". A confirmed change that fits
+is now applied and settled to `reconciled` in its attempt's commit, so A, C and D end "Done and confirmed" (phase 2
+design, B.14).
 
 Failure views: the three variables absent (and no Isabelle installed in the scratch folder, 10.2): a synthetic run keeps
 the classifier (W04: a card, then "Not done: Fabric
@@ -697,6 +708,17 @@ A broker restart starts a fresh practice calendar, while the store keeps its `ap
 K6). The README tells the person to use a new scratch directory per practice run; on a reused one, earlier requests
 show done for events the practice calendar no longer holds.
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). No request
+rests in `applied` now: a confirmed change that fits is settled to `reconciled` in its attempt's commit (phase 2
+design, B.14), and at start the store's `applied` requests are settled to `reconciled` with no event recorded (ruling
+R5-60). A change in doubt at a restart is read back from the fresh practice calendar by the table of the phase 2
+design's D.7.3 (ruling R5-76): a create of the earlier run ends `absence_confirmed` after two reads; an update of an
+event Fabric created waits for the owner with the reason `event_gone`; a delete of such an event ends `reconciled`;
+an update of the reseeded foreign event approved at its first revision ends `absence_confirmed`, and one approved at
+a later revision waits for the owner with the reason `event_changed`; a delete of it at its first revision ends
+`absence_confirmed`. The advice of a new scratch directory per run stands: on a reused one, requests that ended done
+before the restart still show done for events the practice calendar no longer holds.
+
 ### 4.3 `Provider::dispatch`, on the provider worker (`shell.rs`)
 
 Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request). Since step P4 of
@@ -761,6 +783,22 @@ classification proof and before each fresh-permit proof, when the checks of D.6.
 system proof of `SystemAction::Refresh`, and acts on its answer (phase 2 design, D.6 and B.11). It still makes no
 read, reconcile or list order.
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Since
+the second half of step P5a the core also makes a reconcile order for a request in `outcome_unknown`, under an
+accepted Isabelle system proof of `SystemAction::Reconcile` (the theory's `System_reconcile`), and acts on its answer
+(phase 2 design, D.7.2 and D.7.3). The sentence of step P4 above, that the core ignores their answers, no longer
+holds for a reconcile answer. The core still makes no read or list order. The trait `Provider` gained one method with
+a default body, `view`, which is not an order: the owner's view of an event a provider returned. The shell calls it
+on the provider worker for a dispatch answer `Applied` that is not confirmed and has `returned: Some`, and for a
+reconcile answer `Found` that does not match the approved action of a create (rulings R5-55 and R5-81). The practice
+provider implements it: it reads text that is exactly a practice event's canonical JSON back into the event and
+builds the view with the code of its before-view; any other text has no view. The paragraph "Reconcile" above is amended
+too: `matches_approved` also compares description and location, for a create and for an update, with an absent text
+equal to an empty one. After row C3 the order's event is checked: for a tool other than create it must be the event
+the action names; for a create an event under the order's event id must be one the order's request created, and no event
+under that id answers `NotFound`. A mismatch answers `Failed(ReadFailure::Rejected { code: ProviderRejected })` (rulings
+R5-75 and R5-91).
+
 ### 4.4 Observation hook (X6)
 
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Removed in
@@ -785,23 +823,37 @@ when CD-W05 adds the core's observation port.
 
 - `SyntheticAgent::new()` is unchanged (W04: two creates with the classifier; its limit field is `PROPOSALS_PER_RUN`,
   2). `SyntheticAgent::practice(calendar)` runs the script below with the limit `PRACTICE_PROPOSALS`, 4.
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+  The signature is now `SyntheticAgent::practice(calendar, isabelle)`: `isabelle` is true when the run's rule checker
+  is Isabelle, and `Plan::of` passes it (ruling R5-90).
 - In practice mode it proposes only once the page has subscribed and the store is ready, and while the last health from
   `set_prover_health` is `Ready`. A request is done when it is terminal or `applied` (`applied` stays open until
   CD-W05).
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+  A request is now done when it is terminal or `needs_owner_resolution`, or `outcome_unknown` in a run whose rule
+  checker is not Isabelle, where nothing reads it back; `applied`, `reconciling` and the other open states keep the
+  script waiting (rulings R5-77 and R5-90).
 - Seed: `SyntheticAgent::seed()` is unchanged (the agent and the synthetic account).
 - The agent remembers A's request id (from the reply) and A's start (it computed it for the proposal).
 
 | Step | Proposal | Expected | Owner |
 |---|---|---|---|
-| A | `propose_create` as in W04 (title `TITLE`) | `need_approval`, rule `authority`; card; a fresh Permit on the one-request grant; `queued`, `dispatching`, `applied` | Allow once |
+| A | `propose_create` as in W04 (title `TITLE`) | `need_approval`, rule `authority`; card; a fresh Permit on the one-request grant; `queued`, `dispatching`, `applied`, `reconciled` | Allow once |
 | B | `propose_delete` of `FOREIGN_EVENT_ID` at its revision, `send_updates: none` | `blocked`, failing rule `fabric_created` (the first failing block rule in the theory's order) | - |
-| C | `propose_update` of A's event (`calendar.event_of_request(A)`: id, revision), start and end 30 minutes later, `send_updates: none` | `need_approval`, Allow, `applied`, revision 2 | Allow once |
-| D | `propose_delete` of A's event at revision 2, `send_updates: none` | `need_approval` (a delete always asks), Allow, `applied` | Allow once |
+| C | `propose_update` of A's event (`calendar.event_of_request(A)`: id, revision), start and end 30 minutes later, `send_updates: none` | `need_approval`, Allow, `reconciled`, revision 2 | Allow once |
+| D | `propose_delete` of A's event at revision 2, `send_updates: none` | `need_approval` (a delete always asks), Allow, `reconciled` | Allow once |
 
 If A ends any other way, or A's practice event is missing, C and D are skipped (stderr `synthetic agent: step A ended
 <state>; steps C and D are skipped`) and B still runs; then `synthetic agent: script finished`. Event ids taken from the
 practice state are test-build knowledge (W4D D33: no read results yet). `applied` requests stay open and count toward
 the 25 open requests per agent (W4D 5.9): about eight runs per scratch directory before `busy`.
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Rows A, C
+and D expected `applied` before; a confirmed change that fits is now applied and settled to `reconciled` in its
+attempt's commit (phase 2 design, B.14). C and D run only when A ended `reconciled` and its practice event is still
+there (ruling R5-77); otherwise the stderr line above names the state A ended in. The last sentence above becomes:
+"Practice changes end `reconciled` once applied (phase 2, V7), so they no longer stay open." The count of about eight
+runs per scratch directory before `busy` no longer holds.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -846,6 +898,8 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 - S7: the whole path in the window: received and checking, the card, approval, a fresh Permit, queued, dispatching,
   applied, with the proof id and theory hash on each report, and a blocked request whose denial keeps its failing rule
   (DEF-7).
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+  The path now goes on to `reconciled` in the attempt's commit (phase 2 design, B.14).
 
 ### 7.1 Unit, CI (`sh scripts/run.sh cargo test`)
 
@@ -969,10 +1023,21 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 |---|---|---|---|
 | sy01 | `the_practice_script_is_create_block_update_delete` | section 5 | S7 |
 | sy02 | `it_proposes_only_while_the_prover_is_ready` | section 5 | - |
-| sy03 | `applied_counts_as_done` | section 5 | - |
+| sy03 | `the_scripts_wait_follows_the_rule_checker_of_the_run` (`applied_counts_as_done` until 2026-12-07) | section 5: `applied` and `reconciling` keep the script polling; `reconciled` and `needs_owner_resolution` end the wait, and `outcome_unknown` ends it only in a run whose rule checker is not Isabelle | - |
 | sy04 | `an_unexpected_end_of_a_skips_c_and_d` | section 5 | - |
 | sy05 | `without_practice_the_w04_script_is_unchanged` | X14 | - |
 | sy06 | `practice_updates_and_deletes_notify_nobody` | P2 | S6 |
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Row sy03
+changed: its test was `applied_counts_as_done`, which counted `applied` and `outcome_unknown` as done; the script now
+waits as section 5 says (rulings R5-77 and R5-90). The tests of sy01 and sy04 now expect `reconciled` where they
+expected `applied`. Added: in `synthetic.rs`, `after_step_a_is_reconciled_the_script_proposes_c_and_d` and
+`the_scripts_wait_ends_on_a_terminal_state_and_on_needs_owner_resolution`; in `practice.rs`,
+`the_practice_view_of_a_returned_event_holds_its_title_and_times`,
+`e11_reconcile_compares_a_stored_description_and_location` and
+`e11_reconcile_refuses_an_order_whose_event_is_not_its_actions`; in `shell.rs`,
+`the_provider_is_asked_for_a_view_of_a_differing_applied_and_a_differing_create_only` (rulings R5-55, R5-75 and
+R5-79).
 
 The relay and the host:
 
@@ -1026,11 +1091,11 @@ whole mode took about seven minutes on one Mac: the corpus about 210 s, the live
 
 | Id | Test | Shows | Plan |
 |---|---|---|---|
-| L1 | `the_practice_script_is_asked_approved_permitted_applied_and_blocked` | the practice script: three `applied`, one `blocked` on `fabric_created`; `get_proof` reports with Isabelle `Isabelle2025-2`, the theory hash `sha256:` and `built_theory_sha256()`, 18 verdicts; the practice event created, at revision 2, deleted; the foreign event untouched; after quit no file under `<data_dir>/prover`; no calendar text (titles; account, calendar, agent and event ids, plain and as the check theory's byte lists) in a file changed during the test under the work directory, the user home or Isabelle's temporary prefix; since 2026-12-07 (step P5a) also the system proofs in each request's details, none for A, one for B and two each for C and D, each of kind `refresh` and a `Permit` by Isabelle, and the before-view of the event B, C and D name (phase 2 design, D.6 and B.11) | S7, DEF-7, R06, R13 |
+| L1 | `the_practice_script_is_asked_approved_permitted_applied_and_blocked` | the practice script: three `reconciled`, one `blocked` on `fabric_created`; `get_proof` reports with Isabelle `Isabelle2025-2`, the theory hash `sha256:` and `built_theory_sha256()`, 18 verdicts; the practice event created, at revision 2, deleted; the foreign event untouched; after quit no file under `<data_dir>/prover`; no calendar text (titles; account, calendar, agent and event ids, plain and as the check theory's byte lists) in a file changed during the test under the work directory, the user home or Isabelle's temporary prefix; since 2026-12-07 (step P5a) also the system proofs in each request's details, none for A, one for B and two each for C and D, each of kind `refresh` and a `Permit` by Isabelle, and the before-view of the event B, C and D name (phase 2 design, D.6 and B.11); A's `provider_event` names its practice event at revision 1 | S7, DEF-7, R06, R13 |
 | L2 | `killing_isabelle_mid_check_is_undecided_then_ready_again` | the server killed while A's fresh-permit check theory is on disk: A ends `undecided` with no dispatch and no authorization, no check theory is left, A's reason `failed`, health `unavailable` with `failed_will_retry`, then `starting` and `ready` with no problem, the next request is decided | S1 |
 | L3 | `a_check_over_budget_is_undecided` | a 1 ms check limit: Isabelle ends the check at its first look; outcome Undecided within 500 ms (the test prints the time; a full check takes 1.0 s to 1.8 s), no failing rule, no grant, no authorization, no dispatch, the reason `out_of_time` (the check took its whole limit, 2.3), the gate kept; since 2026-12-07 (step P5a) the delete that follows names an event, so its system proof is checked first and ends undecided: the event is not observed, and the delete ends `undecided` with the reason `out_of_time`, one system proof and no proof of its own (phase 2 design, D.6; ruling R5-36) | S1 |
 | L4 | `a_killed_broker_restarts_with_an_empty_work_dir_and_one_server` | the built broker killed with SIGKILL mid-run; the next start on the same directory empties `prover/`, finds the orphan server by its name or starts one, never a second, reports ready, and leaves nothing at quit; it is the test of K1 case 4 (a reused server): it prints the second broker's quit time and a drop guard declared before both brokers kills any server still listed when the test ends, so a failure leaves nothing running | R12, K1 |
-| L5 | `a_lost_answer_is_outcome_unknown_and_never_sent_again` | `Faults { lose_answers: 1 }`: the calendar changes once, the request ends `outcome_unknown` and is never sent again | PLAN 14 "Google accepted insert; response lost" (no reconciliation yet), R12 |
+| L5 | `a_lost_answer_is_outcome_unknown_and_never_sent_again` | `Faults { lose_answers: 1 }`: the calendar changes once and the attempt ends `outcome_unknown`; the change is read back under one `reconcile` system proof on its event that Isabelle permits, and the request ends `reconciled`; it is never sent again | PLAN 14 "Google accepted insert; response lost" (phase 2 design, D.7.2 and D.7.3), R12 |
 | L6 | `a_transient_failure_is_proved_again_before_the_retry` | `Faults { transient: 1 }`: two attempts, each on its own Isabelle permit, the second applied | PLAN 5 "a fresh proof per retry" |
 | L7 | `revoke_during_a_live_proof_dispatches_nothing` | revoke while the fresh proof runs: the result is not used, the request is proved again and blocked on `relied_grant_live`, with a fresh Isabelle denial proof | S3, R08 |
 | L8 | not written | `pause_while_queued_voids_the_authorization` cannot be live: the core dispatches an accepted permit in the same step, so `queued` has no public entry. Covered with a gate double by `crates/fabric-broker-core/tests/races.rs` `pause_while_queued_refuses_the_handoff` and `revoke_before_a_retry_refuses_the_retry`, and `crates/fabric-broker-core/src/service/tests.rs` `a_fence_changed_while_queued_voids_the_authorization`, `a_grant_ended_while_queued_voids_the_authorization`, `an_agent_paused_while_queued_voids_the_authorization` | S3 |
@@ -1048,6 +1113,14 @@ whole mode took about seven minutes on one Mac: the corpus about 210 s, the live
 | L20 | `quit_kills_a_server_that_does_not_answer` | the built broker, its server's processes stopped with SIGSTOP once it is ready; end of input: the broker exits within the relay's drain, no server is left 500 ms later, and `prover/` is gone; it prints the quit time; a drop guard made right after the SIGSTOP kills the stopped processes, so a failure leaves nothing stopped | X9, K1 |
 | L21 | `quit_during_a_gate_start_leaves_no_server` | the built broker; once a process names its server and a snapshot still reports the prover `starting` with no problem, end of input: the broker exits within the relay's drain, no server is left 500 ms later, and `prover/` is gone; it prints the quit time; a prover already `ready` at the snapshot fails the test, since no quit during a start was tried; a drop guard declared before the broker kills any server still listed when the test ends | X9, K1 |
 | L22 | `quit_during_a_check_kills_its_server` | in process, as L2: once ready and A's classification check has ended, the server's processes are stopped with SIGSTOP and A is approved; a check theory in the work directory, still there just before the stop, shows the fresh permit's check running; the stop is acknowledged within `QUIT_BOUND` and not before 1.2 s (`GATE_STOP_BOUND`), no server is left 500 ms later, and the work directory is gone; it prints the stop time; a drop guard made right after the SIGSTOP kills the stopped processes | X9, K1 |
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Rows L1 and
+L5 changed. L1 read "three `applied`"; L5 read "the request ends `outcome_unknown`", with "(no reconciliation yet)"
+in its Plan column. A confirmed change that fits now ends `reconciled` in its attempt's commit (phase 2 design, B.14),
+and a change whose outcome is unknown is read back (D.7.2). The tests of L6, L14 and p51 (10.7) now wait for
+`reconciled` where they waited for `applied`, and those of L7 and L15 assert that the request is neither `applied`
+nor `reconciled`; their rows stay true. The settle check of the live tests counts `outcome_unknown` and `reconciling`
+as unsettled (ruling R5-77).
 
 S5 (audit failure, a locked database) does not depend on the prover and is left to the W04 core tests (which of them
 cover it was not checked).
@@ -1101,6 +1174,10 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   phase 2, X6);
   `PracticeProvider`, which implements the core's `Provider`.
 - `synthetic` (`synthetic.rs`, debug builds): `SyntheticAgent::practice`, `set_prover_health`, `PRACTICE_PROPOSALS`.
+- Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+  `PracticeProvider` also implements the method `view` of the core's trait `Provider` (4.3), and
+  `SyntheticAgent::practice` takes `isabelle` as its second argument (section 5). The shell's `Event::Attempt` and
+  `Event::Reconciled` carry the provider's view beside the answer (ruling R5-55).
 - `shell` (`shell.rs`): `QUEUED_EVENTS`, `now_ms`, `Event`, `ProverChoice { None, Classifier (debug), Isabelle }`,
   `Plan { prover, work_dir, practice (debug), agent (debug) }` with `Plan::of` (main's only way to make one) and
   `attachments`; `opener`, `build_label`, `next_event`, `input_of`; `Shell` with `new`, `emit`, `route`, `turn`,
@@ -1189,6 +1266,11 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   transaction (phase 2 design, D.6 and B.11).
 - K6 `applied` never reconciles before CD-W05: `busy` after about eight runs per scratch directory, and a restart shows
   done for events the practice calendar lost (the README says so).
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+  Its first clause no longer holds: a confirmed practice change settles to `reconciled` in its attempt's commit, so
+  practice runs no longer fill the agent's open-request limit. Still true: the practice calendar is in memory, so on a
+  reused scratch directory a restart shows done for events the new practice calendar does not hold. A change still in
+  doubt at the restart is read back by the table of the phase 2 design's D.7.3 (ruling R5-76).
 - K7 Isabelle's server logs are not read; they go with `prover/` at every start and stop. L1 scans the work directory,
   the user home and Isabelle's temporary prefix (files changed during the test) for the calendar data a check theory
   carries: the account, calendar and agent ids and the event ids, plain and as byte lists, and the titles. It does not
@@ -1395,8 +1477,15 @@ For the owner of the screens (CD-W08); nothing here is built in this step:
    model or the contract (E3).
 2. `applied` never ends in this build (no reconciliation before CD-W05): practice requests A, C and D count as in
    progress for ever, and their one-request permissions stay "In force." Nothing on the page says why.
+   Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+   Answered by V7 (phase 2 design, E.1.9): practice requests A, C and D end `reconciled`, and their one-request
+   permissions end `consumed`.
 3. `get_request_details` always has `provider_event` empty (the core's views), so "Event in the calendar" never shows
    the practice event, although the practice calendar made one.
+   Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+   Answered by `EffectEventRecorded` and request details (phase 2 design, E.1.9): `provider_event` names the event an
+   applied create or update recorded, so "Event in the calendar" shows the practice event; it stays null for a
+   delete.
 4. For a partial or relative prover setting, the strip says "Fabric Calendar is not installed correctly. ... Installing
    the app again may fix it." That advice is wrong for a test run started from a terminal; the test-key and
    scratch-directory refusals have the same text (older than this step).

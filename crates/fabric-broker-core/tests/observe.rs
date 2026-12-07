@@ -1758,8 +1758,8 @@ fn two_observations_of_one_event_at_one_revision_leave_one_evidence_row() {
 /// D.6.3's absent row and R5-27: an event Fabric created a moment ago that the provider does not
 /// show is observed again as for a transient failure, at 2, 4 and 8 s, with nothing stored;
 /// when the tries end, the absence is stored and the request ends `invalid_arguments` "There is
-/// no such event." Once the create moved to `applied` `FRESH_CREATE_ABSENT_MS` ago, an absent
-/// answer ends the request at once.
+/// no such event." Once the create was applied `FRESH_CREATE_ABSENT_MS` ago, an absent answer
+/// ends the request at once.
 #[test]
 fn an_absent_fresh_create_is_observed_again_until_its_tries_end() {
     let mut h = Harness::new("obs-fresh-create", isabelle());
@@ -1767,16 +1767,8 @@ fn an_absent_fresh_create_is_observed_again_until_its_tries_end() {
     let (create, grant, fresh) = h.approved(1, "call-create", "one_request");
     let order = h.dispatch(&fresh, &[&grant]);
     let created = order.provider_event_id.clone().expect("a reserved id");
-    let _ = h.attempt(
-        &order,
-        fabric_broker_core::ports::AttemptReport::Applied {
-            event: None,
-            confirmed: true,
-            notification: fabric_broker_core::ports::Notification::NotRequested,
-            returned: None,
-        },
-    );
-    assert_eq!(h.state(&create), "applied");
+    let _ = h.attempt(&order, applied_as_approved(&order));
+    assert_eq!(h.state(&create), "reconciled");
     let applied_at = h.now;
 
     let (request_id, mut output) = call(&mut h, UPDATE, params(UPDATE, &created, NAMED));
@@ -1958,9 +1950,24 @@ fn private_before_is_the_latest_found_view_and_null_with_none_or_past_its_bound(
     h.verify();
 }
 
-/// D.6.2's frame test, ruled by the lead (R5-34, R5-35): the largest `get_request_details`
-/// answer fits `MAX_FRAME_BYTES`. A real invitation, observed, approved and applied, then the
-/// members the broker does not fill in this build put in as stand-ins of their largest size.
+/// `done` with the proof id `proof-{job}-{n}`, the form the harness gives the first proofs of a
+/// run, so that the size measured does not depend on how many proofs the other tests made.
+fn numbered(mut done: ProofDone, n: usize) -> ProofDone {
+    let proof_id = id(&format!("proof-{}-{n}", done.job_id));
+    if let Some(report) = done.report.as_mut() {
+        report.proof_id = proof_id.clone();
+    }
+    if let Some(ruling) = done.ruling.as_mut() {
+        ruling.proof_id = proof_id;
+    }
+    done
+}
+
+/// D.6.2's frame test, ruled by the lead (R5-34, R5-35, R5-48, R5-74): the largest
+/// `get_request_details` answer fits `MAX_FRAME_BYTES`, at 999 128 bytes. A real invitation,
+/// observed, approved and applied by Google with other content than approved (V23) with a small
+/// view of the event, whose details fill `private.after`, `provider_event`, `notification` and
+/// `owner_resolution_reason` on the real path; then every member is held at its largest size.
 ///
 /// Values from outside the broker take the longest canonical form their schema allows:
 /// - the agent's task: 1000 code points of U+0001, which canonical JSON writes in 6 bytes each;
@@ -2015,7 +2022,7 @@ fn the_largest_request_details_answer_fits_one_frame() {
     let (request_id, output) = call(&mut h, INVITATION, arguments);
     let output = h.observe(&output, &provider_ref());
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
-    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let _ = h.prove_with(numbered(proof_done(&job, Outcome::NeedApproval, &[]), 0));
     let pending = h.details(&request_id)["request"].clone();
     let (response, output) = h.send(
         &frame_id("decide-"),
@@ -2035,21 +2042,48 @@ fn the_largest_request_details_answer_fits_one_frame() {
         .to_owned();
     let output = h.observe(&output, &provider_ref());
     let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
-    let order = h.dispatch(&fresh, &[&grant]);
-    let _ = h.attempt(
+    let output = h.prove_with(numbered(proof_done(&fresh, Outcome::Permit, &[&grant]), 1));
+    let order = dispatches(&output).pop().expect("a dispatch order");
+    // Google applied the invitation with other content than approved (V23) and its view of the
+    // event came with the answer: the details fill every member of the change on the real path.
+    let raw = canonical(&json!({"id": provider_ref(), "etag": OTHER}));
+    let mut after = view_of_size(&provider_ref(), OTHER, 4096);
+    after["calendar_id"] = json!(calendar);
+    let _ = h.attempt_with_view(
         &order,
         fabric_broker_core::ports::AttemptReport::Applied {
-            event: None,
-            confirmed: true,
+            event: Some(fabric_desktop_contracts::common::EventRef {
+                event_id: ProviderRef::new(provider_ref()).expect("an event id"),
+                revision: ProviderRef::new(OTHER).expect("a revision"),
+            }),
+            confirmed: false,
             notification: fabric_broker_core::ports::Notification::Sent,
-            returned: None,
+            returned: Some(fabric_broker_core::ports::ReturnedEvent {
+                raw: raw.into_bytes(),
+                differs: vec!["title"],
+            }),
         },
+        Some(record(&after)),
     );
     let (mut response, _) = h.send(
         &frame_id("details-"),
         "get_request_details",
         json!({"request_id": request_id, "redaction": "full"}),
     );
+    let real = &response["result"];
+    assert_eq!(
+        real["request"]["status"]["state"],
+        json!("needs_owner_resolution"),
+        "{real}"
+    );
+    assert_eq!(real["private"]["after"], after);
+    assert_eq!(
+        real["provider_event"],
+        json!({"event_id": provider_ref(), "revision": OTHER})
+    );
+    assert_eq!(real["notification"], json!("sent"));
+    assert_eq!(real["owner_resolution_reason"], json!("applied_differs"));
+    assert!(real["private"]["before"].is_object(), "{real}");
     let at = timestamp(h.now);
     let hex = |tag: &str, n: usize| format!("{tag}{n:032x}");
     let proof_id = |n: usize| format!("{n:064x}");
@@ -2139,6 +2173,7 @@ fn the_largest_request_details_answer_fits_one_frame() {
     );
     eprintln!("{parts}");
     assert!(bytes <= MAX_FRAME_BYTES, "{parts}");
+    assert_eq!(bytes, 999_128, "{parts}");
     let frame = decode(Entry::OwnerResponse, canonical(&response).as_bytes())
         .unwrap_or_else(|refusal| panic!("not a contract frame: {refusal}"));
     assert_eq!(frame.to_line().len() - 1, bytes);

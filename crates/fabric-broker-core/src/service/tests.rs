@@ -3,12 +3,12 @@
 //! the way `decide_request` writes it, with the service's own helpers.
 
 use fabric_desktop_contracts::agent::AgentRequest;
-use fabric_desktop_contracts::common::CalendarRef;
+use fabric_desktop_contracts::common::{CalendarRef, EventRef};
 use fabric_desktop_contracts::owner::{
     Account, Approval, Approved, AttemptOutcome, Authorization, Duration, DurationKind,
-    GrantEndReason, LifecycleStatus, OwnerNotice, ProofPurpose, ProofReport, Ruling,
+    GrantEndReason, LifecycleStatus, OwnerMethod, OwnerNotice, ProofPurpose, ProofReport, Ruling,
 };
-use fabric_desktop_contracts::scalar::{IanaZone, Id, Label};
+use fabric_desktop_contracts::scalar::{IanaZone, Id, Label, ProviderRef};
 use fabric_desktop_contracts::{Decision, Entry, Frame, RequestState, approval_digest};
 use fabric_storage::{
     Actor, AuthorizationState, Mutation, ProverKind, StoreFault, TxError, UndecidedCause,
@@ -25,8 +25,8 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, RetryPolicy,
-    Seed, SeedAgent,
+    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
+    RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
@@ -222,7 +222,7 @@ impl Run {
             finished_at_ms: self.now,
             account_signal: None,
         };
-        self.step(|core| core.attempt_done(done).unwrap())
+        self.step(|core| core.attempt_done(done, None).unwrap())
     }
 
     fn state(&mut self, request_id: &Id) -> RequestState {
@@ -1083,6 +1083,34 @@ fn handoff_at(run: &mut Run, request_id: &Id, raw_now: u64) -> Option<VoidReason
     }
 }
 
+/// The reason the store holds for the voided authorization `authorization_id`, read on a
+/// second connection because no reader of the store returns it.
+fn stored_void_reason(run: &Run, authorization_id: &Id) -> VoidReason {
+    let connection =
+        rusqlite::Connection::open(run.dir.data().join(fabric_storage::DATABASE_FILE)).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let hex: String = fabric_storage::TEST_KEY
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        connection
+            .execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+            .unwrap();
+    }
+    connection
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let reason: String = connection
+        .query_row(
+            "SELECT void_reason FROM authorizations WHERE authorization_id = ?1",
+            [authorization_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_value(json!(reason)).unwrap()
+}
+
 /// One commit of `operation_type` by the owner, with no pump around it.
 fn commit_now(
     run: &mut Run,
@@ -1555,10 +1583,17 @@ fn attempt_outcomes(run: &mut Run, request_id: &Id) -> Vec<Option<AttemptOutcome
         .collect()
 }
 
-/// A confirmed `Applied` with no event.
-fn applied() -> AttemptReport {
+/// A confirmed `Applied` of the create `order` carries out: its reserved event at revision 1.
+fn applied(order: &DispatchOrder) -> AttemptReport {
+    let event_id = order
+        .provider_event_id
+        .as_deref()
+        .expect("a create's reserved id");
     AttemptReport::Applied {
-        event: None,
+        event: Some(EventRef {
+            event_id: ProviderRef::new(event_id).unwrap(),
+            revision: ProviderRef::new("1").unwrap(),
+        }),
         confirmed: true,
         notification: Notification::NotRequested,
         returned: None,
@@ -1567,7 +1602,8 @@ fn applied() -> AttemptReport {
 
 /// o01. B.13, D.5 and R5-17 to R5-20: an order whose answer is withheld is ended by its
 /// watchdog at `deadline_ms + ORDER_WATCHDOG_MARGIN_MS` and not one millisecond before, in one
-/// commit; the late answer is then ignored and stores nothing. One part per kind of order.
+/// commit; the late answer is then ignored and stores nothing. One part for a dispatch and one
+/// for an observe; `tests/reconcile.rs` watches a reconcile.
 #[test]
 fn every_order_kind_is_watched_and_a_late_answer_is_ignored() {
     a_dispatch_is_watched();
@@ -1629,8 +1665,9 @@ fn an_observe_is_watched() {
 }
 
 /// The dispatch of o01: the sending commit makes the request due at the watchdog; there the
-/// open attempt finishes `outcome_unknown` and the request moves to `outcome_unknown` with no
-/// due time, in one ledger row, and the pump does not repeat it.
+/// open attempt finishes `outcome_unknown` and the request moves to `outcome_unknown`, due for
+/// its first read `RECONCILE_FIRST_READ_DELAY_MS` later, in one ledger row, and the pump does
+/// not repeat it.
 fn a_dispatch_is_watched() {
     let mut run = Run::new();
     run.setup();
@@ -1659,7 +1696,10 @@ fn a_dispatch_is_watched() {
     assert!(out.jobs.is_empty(), "the watchdog sent a job");
     assert_eq!(run.ledger_head(), head + 1, "one watchdog writes one row");
     assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
-    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(watchdog).unwrap() + RECONCILE_FIRST_READ_DELAY_MS)
+    );
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::OutcomeUnknown)]
@@ -1669,7 +1709,7 @@ fn a_dispatch_is_watched() {
     assert_eq!(run.ledger_head(), head + 1, "the watchdog repeated");
 
     // The late answer is ignored and stores nothing.
-    let out = run.attempt(&order, applied());
+    let out = run.attempt(&order, applied(&order));
     assert!(out.jobs.is_empty());
     assert!(out.notices.is_empty());
     assert_eq!(run.ledger_head(), head + 1, "a late answer was recorded");
@@ -1701,7 +1741,7 @@ fn an_answer_is_matched_by_its_order_id() {
         order_id: order.order_id + 1,
         ..order.clone()
     };
-    let out = run.attempt(&stray, applied());
+    let out = run.attempt(&stray, applied(&stray));
     assert_eq!(outbox_shape(&out), outbox_shape(&tick));
     assert_eq!(
         run.ledger_head(),
@@ -1712,16 +1752,16 @@ fn an_answer_is_matched_by_its_order_id() {
     assert_eq!(attempt_outcomes(&mut run, &request_id), vec![None]);
 
     // The order's own answer.
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(run.ledger_head(), head + 1);
-    assert_eq!(run.state(&request_id), RequestState::Applied);
+    assert_eq!(run.state(&request_id), RequestState::Reconciled);
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::Applied)]
     );
 
     // It left the orders in flight: the same answer again is ignored.
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(
         run.ledger_head(),
         head + 1,
@@ -1730,8 +1770,9 @@ fn an_answer_is_matched_by_its_order_id() {
     run.verify();
 }
 
-/// R5-20: a `dispatching` request that falls due with no order in flight (here, the orders of
-/// this run were forgotten) is ended as the watchdog ends it, in one `request.attempt` commit.
+/// R5-20, R5-59: a `dispatching` request that falls due with no order in flight (here, the
+/// orders of this run were forgotten) is ended as the watchdog ends it, in one
+/// `request.attempt` commit, due for its first read.
 #[test]
 fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
     let mut run = Run::new();
@@ -1747,12 +1788,15 @@ fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
     assert!(out.jobs.is_empty());
     assert_eq!(run.ledger_head(), head + 1);
     assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
-    assert_eq!(due_of(&mut run, &request_id), None);
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(run.now).unwrap() + RECONCILE_FIRST_READ_DELAY_MS)
+    );
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::OutcomeUnknown)]
     );
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(
         run.ledger_head(),
         head + 1,
@@ -1807,8 +1851,8 @@ fn an_early_due_dispatch_is_rescheduled_to_its_watchdog() {
     let _ = run.tick();
     assert_eq!(run.ledger_head(), head + 1, "the reschedule repeated");
 
-    let _ = run.attempt(&order, applied());
-    assert_eq!(run.state(&request_id), RequestState::Applied);
+    let _ = run.attempt(&order, applied(&order));
+    assert_eq!(run.state(&request_id), RequestState::Reconciled);
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::Applied)]
@@ -2327,4 +2371,530 @@ fn the_tries_of_a_fresh_permit_start_afresh_at_a_void_or_missing_handoff() {
         }
         run.verify();
     }
+}
+
+/// The reconcile orders in `out`.
+fn reconciles(out: &Outbox) -> Vec<crate::ports::ReconcileOrder> {
+    out.jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Reconcile(o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A change approved until revoked, handed off and answered with no answer: its request, due
+/// for its first read.
+fn lost_answer(run: &mut Run) -> Id {
+    let request_id = run.pending();
+    let (grant, fresh) = run.approve(&request_id, DurationKind::UntilRevoked);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = orders(&out).remove(0);
+    let _ = run.attempt(&order, AttemptReport::NoAnswer);
+    assert_eq!(run.state(&request_id), RequestState::OutcomeUnknown);
+    request_id
+}
+
+/// R5-62: a `reconciling` request that falls due while its reconcile's system proof or its
+/// reconcile order runs starts no second proof and no second order: it is made due again at the
+/// system proof's deadline plus 1, then at the order's watchdog, in one `request.advance` row
+/// each, and the job and the order stay in flight.
+#[test]
+fn a_reconciling_request_due_while_its_system_proof_or_order_runs_waits_for_it() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let system = system_jobs(&out).remove(0);
+    assert_eq!(run.state(&request_id), RequestState::Reconciling);
+    let deadline = i64::try_from(system.deadline_ms).unwrap();
+
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a second system proof started");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(deadline + 1));
+    assert_eq!(run.core().system_in_flight.len(), 1);
+
+    let out = run.prove_system(system_permit(&system));
+    let order = reconciles(&out).remove(0);
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).unwrap();
+    due_now(&mut run, &request_id);
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty(), "a job started while the order runs");
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(watchdog));
+    assert_eq!(
+        run.core().orders.len(),
+        1,
+        "the reschedule dropped the order"
+    );
+    assert!(run.core().system_in_flight.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Reconciling);
+    run.verify();
+}
+
+/// D.7.4 and R5-64: the due time of the next read after a failed read is `retry_due` of the
+/// plan with the count of the earlier failed reads plus 1, from the time of the first, and the
+/// provider's hint when it is longer than the plan's wait; `None` once the budget is spent.
+#[test]
+fn the_next_read_after_a_failed_read_follows_the_plan_and_the_providers_hint() {
+    use super::core::FailedReads;
+    let mut run = Run::new();
+    let request_id = id("request-1");
+    let now = i64::try_from(run.now).unwrap();
+    let core = run.core();
+    core.now = now;
+    assert_eq!(core.next_read(&request_id, None).1, Some(now + 2_000));
+    assert_eq!(
+        core.next_read(&request_id, Some(9_000)).1,
+        Some(now + 9_000)
+    );
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 2,
+            first_ms: now - 6_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, Some(now + 8_000));
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 3,
+            first_ms: now - 14_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, None);
+    core.failed_reads.insert(
+        request_id.clone(),
+        FailedReads {
+            failed: 1,
+            first_ms: now - 119_000,
+        },
+    );
+    assert_eq!(core.next_read(&request_id, None).1, None);
+}
+
+/// R5-64: quit forgets the failed reads of the run and the re-proof counts of their reads.
+#[test]
+fn quit_forgets_the_failed_reads() {
+    let mut run = Run::new();
+    run.setup();
+    let request_id = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let system = system_jobs(&out).remove(0);
+    let _ = run.prove_system(SystemProofDone {
+        proof_id: None,
+        outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+        action_digest: None,
+        ..system_permit(&system)
+    });
+    assert_eq!(run.core().failed_reads[&request_id].failed, 1);
+    run.core().quit().unwrap();
+    assert!(run.core().failed_reads.is_empty());
+    run.verify();
+}
+
+/// D.8.3 step 3 and R5-69: `disconnect_google`, run through the owner's path, ends the work in
+/// memory of every change it moves: the reconcile order of one, the reconcile system proof and
+/// the failed reads of another, and nothing of the change it moves from `outcome_unknown`
+/// stays. The observe order of a change it does not move, and that change's observe tries,
+/// stay.
+#[test]
+fn a_disconnect_ends_the_work_in_memory_of_the_changes_it_moves() {
+    let mut run = Run::new();
+    run.setup();
+    let proving = lost_answer(&mut run);
+    let ordered = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let systems = system_jobs(&out);
+    assert_eq!(systems.len(), 2);
+    let job_of = |request_id: &Id| {
+        systems
+            .iter()
+            .find(|j| j.serves.as_ref() == Some(request_id))
+            .cloned()
+            .unwrap()
+    };
+    let out = run.prove_system(system_permit(&job_of(&ordered)));
+    assert_eq!(reconciles(&out).len(), 1);
+    let _ = run.prove_system(SystemProofDone {
+        proof_id: None,
+        outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+        action_digest: None,
+        ..system_permit(&job_of(&proving))
+    });
+    assert_eq!(run.core().failed_reads[&proving].failed, 1);
+    run.now += 2_000;
+    let out = run.tick();
+    assert_eq!(
+        system_jobs(&out).len(),
+        1,
+        "the next read of the failed one"
+    );
+    let unknown = lost_answer(&mut run);
+    let (observing, out) = propose_update(&mut run);
+    let permitted = run.prove_system(system_permit(&system_jobs(&out).remove(0)));
+    assert_eq!(observes(&permitted).len(), 1);
+    let serves = |core: &mut Core, request_id: &Id| {
+        core.orders.values().any(|o| &o.request_id == request_id)
+            || core
+                .system_in_flight
+                .values()
+                .any(|j| j.serves.as_ref() == Some(request_id))
+    };
+    assert!(serves(run.core(), &proving) && serves(run.core(), &ordered));
+
+    let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1", "id": "command-9",
+        "method": "disconnect_google",
+        "params": {"account_id": ACCOUNT, "expected_revision": 1,
+                   "revoke_provider_token": false}}))
+    .unwrap();
+    let Ok(Frame::OwnerRequest(request)) =
+        fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+    else {
+        panic!("not an owner request");
+    };
+    let _ = run.step(|core| {
+        let _ = crate::owner::dedup::command(core, &request).unwrap();
+    });
+
+    for request_id in [&proving, &ordered, &unknown] {
+        assert_eq!(
+            run.state(request_id),
+            RequestState::NeedsOwnerResolution,
+            "{request_id}"
+        );
+        let core = run.core();
+        assert!(!serves(core, request_id), "{request_id}");
+        assert!(!core.failed_reads.contains_key(request_id), "{request_id}");
+        assert!(!core.observe_tries.contains_key(request_id), "{request_id}");
+        assert!(
+            !core.system_reproofs.keys().any(|(id, _)| id == request_id),
+            "{request_id}"
+        );
+    }
+    let core = run.core();
+    assert_eq!(core.orders.len(), 1);
+    assert!(core.orders.values().all(|o| o.request_id == observing));
+    assert!(core.system_in_flight.is_empty());
+    assert!(core.observe_tries.contains_key(&observing));
+    assert_eq!(run.state(&observing), RequestState::Validating);
+    run.verify();
+}
+
+/// How a read fails in a test: its system proof does not permit, its order passes its
+/// watchdog, or the provider answers with a passing failure.
+#[derive(Clone, Copy, Debug)]
+enum ReadFailureWay {
+    Proof,
+    Watchdog,
+    Answer,
+}
+
+/// D.7.4 second bullet and R5-65: a failed read whose commit finds the effect's account not
+/// connected is not counted. On a disconnected account the change goes on to
+/// `needs_owner_resolution` with the cause `account_disconnected`, by one move from
+/// `reconciling`; on an account in another state it waits in `reconciling` with no due time and
+/// no cause. Either way no failed read is kept in memory. The account is changed by a hand
+/// commit of the broker that is no owner command, so the request is still reading when its read
+/// fails.
+#[test]
+fn a_failed_read_on_an_account_that_is_not_connected_is_not_counted() {
+    use fabric_storage::ResolutionCause;
+    for state in ["disconnected", "reauthentication_required"] {
+        for way in [
+            ReadFailureWay::Proof,
+            ReadFailureWay::Watchdog,
+            ReadFailureWay::Answer,
+        ] {
+            let mut run = Run::new();
+            run.setup();
+            let request_id = lost_answer(&mut run);
+            run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+            let out = run.tick();
+            let system = system_jobs(&out).remove(0);
+            let order = match way {
+                ReadFailureWay::Proof => None,
+                ReadFailureWay::Watchdog | ReadFailureWay::Answer => {
+                    let out = run.prove_system(system_permit(&system));
+                    Some(reconciles(&out).remove(0))
+                }
+            };
+            let mut changed = account(ACCOUNT, state, &[(CALENDAR, true)]);
+            changed.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+            commit_as(&mut run, "broker.seed", Actor::broker(), None, |tx| {
+                let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+                tx.apply(Mutation::AccountPut { account: changed })
+            });
+            assert_eq!(run.state(&request_id), RequestState::Reconciling);
+
+            let head = run.ledger_head();
+            let out = match (way, order) {
+                (ReadFailureWay::Proof, _) => run.prove_system(SystemProofDone {
+                    proof_id: None,
+                    outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+                    action_digest: None,
+                    ..system_permit(&system)
+                }),
+                (ReadFailureWay::Watchdog, Some(order)) => {
+                    run.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+                    run.tick()
+                }
+                (ReadFailureWay::Answer, Some(order)) => {
+                    let done = crate::ports::ReconcileDone {
+                        order_id: order.order_id,
+                        read_back: crate::ports::ReadBack::Failed(ReadFailure::Transient {
+                            retry_after_ms: None,
+                        }),
+                        finished_at_ms: run.now,
+                        account_signal: None,
+                    };
+                    run.step(|core| core.reconciled(done, None).unwrap())
+                }
+                _ => unreachable!("an order was sent"),
+            };
+            assert!(out.jobs.is_empty(), "{state} {way:?}");
+            assert_eq!(run.ledger_head(), head + 1, "{state} {way:?}");
+            let cause = run
+                .core()
+                .read(|r| r.resolution_cause(&request_id))
+                .unwrap();
+            if state == "disconnected" {
+                assert_eq!(
+                    run.state(&request_id),
+                    RequestState::NeedsOwnerResolution,
+                    "{way:?}"
+                );
+                assert_eq!(cause, Some(ResolutionCause::AccountDisconnected), "{way:?}");
+            } else {
+                assert_eq!(run.state(&request_id), RequestState::Reconciling, "{way:?}");
+                assert_eq!(cause, None, "{way:?}");
+            }
+            assert_eq!(due_of(&mut run, &request_id), None, "{state} {way:?}");
+            assert!(
+                !run.core().failed_reads.contains_key(&request_id),
+                "{state} {way:?}"
+            );
+            run.verify();
+        }
+    }
+}
+
+/// R5-85: a read-back that succeeds is recorded and judged whatever the account's state at its
+/// commit. After the same hand commit as above, a create found as approved is recorded as a
+/// reconcile row and settles `reconciled`, on a disconnected account and on one in another
+/// state.
+#[test]
+fn a_read_back_on_an_account_that_is_not_connected_is_recorded_and_judged() {
+    use fabric_storage::ObservationPurpose;
+    for state in ["disconnected", "reauthentication_required"] {
+        let mut run = Run::new();
+        run.setup();
+        let request_id = lost_answer(&mut run);
+        run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+        let out = run.tick();
+        let system = system_jobs(&out).remove(0);
+        let out = run.prove_system(system_permit(&system));
+        let order = reconciles(&out).remove(0);
+        let mut changed = account(ACCOUNT, state, &[(CALENDAR, true)]);
+        changed.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+        commit_as(&mut run, "broker.seed", Actor::broker(), None, |tx| {
+            let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+            tx.apply(Mutation::AccountPut { account: changed })
+        });
+        assert_eq!(run.state(&request_id), RequestState::Reconciling);
+
+        let head = run.ledger_head();
+        let done = crate::ports::ReconcileDone {
+            order_id: order.order_id,
+            read_back: crate::ports::ReadBack::Found {
+                revision: "1".to_owned(),
+                matches_approved: true,
+                evidence: br#"{"a":1}"#.to_vec(),
+            },
+            finished_at_ms: run.now,
+            account_signal: None,
+        };
+        let out = run.step(|core| core.reconciled(done, None).unwrap());
+        assert!(out.jobs.is_empty(), "{state}");
+        assert_eq!(run.ledger_head(), head + 1, "{state}");
+        assert_eq!(run.state(&request_id), RequestState::Reconciled, "{state}");
+        let observations = run.core().read(|r| r.observations_of(&request_id)).unwrap();
+        assert_eq!(observations.len(), 1, "{state}");
+        assert_eq!(observations[0].purpose, ObservationPurpose::Reconcile);
+        assert_eq!(observations[0].matches_approved, Some(true));
+        run.verify();
+    }
+}
+
+/// D.9.4's store: request A queued under an authorization issued in this run, and request B's
+/// classification proof in flight. B's proof starts while A's fresh proof is in flight, then
+/// A's permit is handled with no pump, so nothing hands A off. Returns A, B and A's grant.
+fn queued_beside_a_proof(run: &mut Run) -> (Id, Id, Id) {
+    run.setup();
+    let a = run.pending();
+    let (grant, fresh) = run.approve(&a, DurationKind::UntilRevoked);
+    let (b, out) = run.propose();
+    let _ = job(&out, &b, ProofPurpose::Classification);
+    assert_eq!(run.state(&a), RequestState::ProvingFreshPermit);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+    let _ = core.take_outbox();
+    assert_eq!(run.state(&a), RequestState::Queued);
+    assert_eq!(run.state(&b), RequestState::ProvingClassification);
+    (a, b, grant)
+}
+
+/// The params of a narrowing owner command that changes something in the fixture's store, or
+/// `None` for a command this build answers `unknown_method`.
+fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Value> {
+    Some(match method {
+        OwnerMethod::PauseAgent => {
+            let revision = run
+                .core()
+                .read(|r| r.agent(&id(AGENT)))
+                .unwrap()
+                .expect("the agent")
+                .revision;
+            json!({"target": {"kind": "agent", "agent_id": AGENT, "expected_revision": revision},
+                   "paused": true})
+        }
+        OwnerMethod::RevokeGrant => json!({"grant_id": grant, "expected_revision": 1}),
+        OwnerMethod::SaveProfile => {
+            json!({"expected_revision": 0,
+                   "change": {"kind": "activate", "profile_id": "flexible"}})
+        }
+        OwnerMethod::SaveGroup => json!({"expected_revision": 0,
+            "change": {"kind": "save", "recipient_set_id": null,
+                       "definition": {"name": "Team", "members": [], "domains": []}}}),
+        OwnerMethod::SavePreferences => json!({"expected_revision": 0,
+            "settings": {"zone": null, "workday": null, "protected_times": [],
+                         "uninterrupted": null, "buffer": null,
+                         "warning_calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}]}}),
+        OwnerMethod::DisconnectGoogle => json!({"account_id": ACCOUNT, "expected_revision": 1,
+                                                "revoke_provider_token": false}),
+        // Names Agent Drafts and ends no grant: the command's own raise.
+        OwnerMethod::SelectCalendars => json!({"account_id": ACCOUNT, "expected_revision": 1,
+                                               "selected": [CALENDAR], "agent_drafts": CALENDAR}),
+        // Both answer `unknown_method`: this build runs neither `remove_agent` nor
+        // `connect_google`.
+        OwnerMethod::RemoveAgent | OwnerMethod::ConnectGoogle => return None,
+        OwnerMethod::Hello
+        | OwnerMethod::GetSnapshot
+        | OwnerMethod::DecideRequest
+        | OwnerMethod::GetRequestDetails
+        | OwnerMethod::GetProof
+        | OwnerMethod::Subscribe
+        | OwnerMethod::RefreshCalendars
+        | OwnerMethod::ResolveOutcome
+        | OwnerMethod::AddAgent
+        | OwnerMethod::ApproveAgent
+        | OwnerMethod::GetAgentConfiguration
+        | OwnerMethod::ListEndedRequests => panic!("{method:?} does not narrow"),
+    })
+}
+
+/// D.9.4 and P10: every owner method is in exactly one of the two lists, and every narrowing
+/// command this build runs changes the fence of a proof in flight and voids a queued
+/// authorization `fence_changed` at its handoff. Each command goes through the owner's own path
+/// with no pump around it. This build makes none of the narrowing commits that are not owner
+/// commands (the design's `NARROWING_COMMITS`).
+#[test]
+fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
+    use super::epochs::{NARROWING_COMMANDS, NOT_NARROWING, fence_holds, fence_now};
+
+    assert_eq!(NARROWING_COMMANDS.len(), 9);
+    assert_eq!(NOT_NARROWING.len(), 12);
+    assert_eq!(OwnerMethod::ALL.len(), 21);
+    for method in OwnerMethod::ALL {
+        let lists = usize::from(NARROWING_COMMANDS.contains(&method))
+            + usize::from(NOT_NARROWING.contains(&method));
+        assert_eq!(lists, 1, "{method:?} is in {lists} lists");
+    }
+
+    let mut ran = Vec::new();
+    for (n, method) in NARROWING_COMMANDS.iter().copied().enumerate() {
+        let mut run = Run::new();
+        let (a, b, grant) = queued_beside_a_proof(&mut run);
+        let Some(params) = narrowing_params(&mut run, method, &grant) else {
+            continue;
+        };
+        let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1",
+            "id": format!("command-{n}"), "method": method.as_str(), "params": params}))
+        .unwrap();
+        let Ok(Frame::OwnerRequest(request)) =
+            fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+        else {
+            panic!("not an owner request");
+        };
+        let before = run.core().read(|r| r.counters()).unwrap();
+        let (_, answer) = crate::owner::dedup::command(run.core(), &request).unwrap();
+        let answer = answer.to_value();
+        assert!(answer.get("result").is_some(), "{method:?}: {answer}");
+
+        let core = run.core();
+        let counters = core.read(|r| r.counters()).unwrap();
+        assert_ne!(counters, before, "{method:?} raised no epoch");
+        let proved = core
+            .in_flight
+            .values()
+            .find(|f| f.request_id == b)
+            .expect("B's proof is in flight")
+            .fence
+            .clone();
+        let observed = core
+            .read(|r| super::epochs::observed_revision(r, &b))
+            .unwrap();
+        assert!(
+            !fence_holds(&proved, &fence_now(counters, observed)),
+            "{method:?} left B's fence holding"
+        );
+        let now = run.now;
+        assert_eq!(
+            handoff_at(&mut run, &a, now),
+            Some(VoidReason::FenceChanged),
+            "{method:?}"
+        );
+        let out = run.tick();
+        assert!(orders(&out).is_empty(), "{method:?} handed A off");
+        let authorization = run
+            .core()
+            .read(|r| r.latest_authorization_of(&a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            authorization.state,
+            AuthorizationState::Voided,
+            "{method:?}"
+        );
+        assert_eq!(
+            stored_void_reason(&run, &authorization.authorization.authorization_id),
+            VoidReason::FenceChanged,
+            "{method:?}"
+        );
+        run.verify();
+        ran.push(method);
+    }
+    assert_eq!(
+        ran,
+        [
+            OwnerMethod::PauseAgent,
+            OwnerMethod::RevokeGrant,
+            OwnerMethod::SaveProfile,
+            OwnerMethod::SaveGroup,
+            OwnerMethod::SavePreferences,
+            OwnerMethod::DisconnectGoogle,
+            OwnerMethod::SelectCalendars,
+        ]
+    );
 }

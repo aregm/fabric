@@ -215,7 +215,8 @@ enum Step {
 /// How a step's request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
-    /// In this state: terminal, `applied`, or `outcome_unknown`.
+    /// In this state: terminal, `needs_owner_resolution`, or `outcome_unknown` in a run that
+    /// does not read it back.
     In(RequestState),
     /// The proposal or a poll was refused, so the agent does not know.
     Refused,
@@ -229,6 +230,9 @@ struct Practice {
     calendar: PracticeCalendar,
     /// The last prover health; proposals wait for `Ready`.
     health: ProverHealth,
+    /// True when the run's rule checker is Isabelle: a change whose outcome is unknown is read
+    /// back, so `outcome_unknown` does not end the wait.
+    reads_back: bool,
     /// The step proposed next; `None` once no step is left.
     next: Option<Step>,
     /// The step whose proposal or request is open.
@@ -244,9 +248,9 @@ struct Practice {
 }
 
 impl Practice {
-    /// A's practice event and A's start, when A was applied and its event is still there.
+    /// A's practice event and A's start, when A was reconciled and its event is still there.
     fn a_event(&self) -> Option<(PracticeEvent, u64)> {
-        if self.a_ended != Some(Ended::In(RequestState::Applied)) {
+        if self.a_ended != Some(Ended::In(RequestState::Reconciled)) {
             return None;
         }
         let event = self
@@ -315,14 +319,16 @@ impl SyntheticAgent {
     }
 
     /// The practice script (A to D, in the module documentation) on `calendar`; at most four
-    /// proposals.
+    /// proposals. `isabelle` is true when the run's rule checker is Isabelle, which reads back a
+    /// change whose outcome is unknown.
     #[must_use]
-    pub fn practice(calendar: PracticeCalendar) -> SyntheticAgent {
+    pub fn practice(calendar: PracticeCalendar, isabelle: bool) -> SyntheticAgent {
         SyntheticAgent {
             limit: PRACTICE_PROPOSALS,
             practice: Some(Practice {
                 calendar,
                 health: ProverHealth::Starting,
+                reads_back: isabelle,
                 next: Some(Step::A),
                 current: None,
                 a_start_ms: None,
@@ -460,7 +466,7 @@ impl SyntheticAgent {
     }
 
     /// The proposal of the practice script's next step. C and D need A
-    /// applied and its event there; without them they are skipped and B still runs.
+    /// reconciled and its event there; without them they are skipped and B still runs.
     fn practice_step(
         &mut self,
         call_id: &Id,
@@ -564,14 +570,9 @@ impl SyntheticAgent {
             | AgentResponse::Prove { id, .. }
             | AgentResponse::Cancel { id, .. } => (Some(id), None),
         };
-        let practice = self.practice.is_some();
-        // In a practice run `applied` and `outcome_unknown` end the wait too: they stay open
-        // until reconciliation exists (CD-W05).
+        let reads_back = self.practice.as_ref().map(|p| p.reads_back);
         let open = |status: &fabric_desktop_contracts::agent::RequestStatus| {
-            let state = status.status.state();
-            !(state.is_terminal()
-                || practice
-                    && matches!(state, RequestState::Applied | RequestState::OutcomeUnknown))
+            waits_on(status.status.state(), reads_back)
         };
         match (&self.waiting, status) {
             (Waiting::Proposal(sent), Some(status)) if Some(sent) == call_id => {
@@ -612,6 +613,22 @@ impl SyntheticAgent {
         self.next_poll_ms = None;
         self.next_proposal_ms = self.more_to_propose().then_some(self.now_ms + PACE_MS);
     }
+}
+
+/// True while the agent waits on a request in `state`. A terminal state ends the wait. In a
+/// practice run (`reads_back` is `Some`), so do `needs_owner_resolution`, which only the owner
+/// moves on, and `outcome_unknown` when the run does not read it back (`Some(false)`): no poll
+/// would see the request move on from them.
+fn waits_on(state: RequestState, reads_back: Option<bool>) -> bool {
+    let ended = state.is_terminal()
+        || match reads_back {
+            Some(reads_back) => {
+                state == RequestState::NeedsOwnerResolution
+                    || !reads_back && state == RequestState::OutcomeUnknown
+            }
+            None => false,
+        };
+    !ended
 }
 
 /// Appends `next` to `out`.
@@ -805,7 +822,7 @@ mod tests {
     }
 
     fn practice_agent(calendar: &PracticeCalendar) -> SyntheticAgent {
-        let mut agent = started(SyntheticAgent::practice(calendar.clone()));
+        let mut agent = started(SyntheticAgent::practice(calendar.clone(), true));
         agent.set_prover_health(ProverHealth::Ready);
         agent
     }
@@ -915,7 +932,7 @@ mod tests {
         let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
         let mut agent = practice_agent(&calendar);
 
-        // A: the create of today's proposal, asked, approved and applied.
+        // A: the create of today's proposal, asked, approved, applied and reconciled.
         let a = proposed(&mut agent);
         assert_eq!(
             Frame::AgentRequest(a.clone()).to_value()["params"],
@@ -923,7 +940,7 @@ mod tests {
         );
         answer(&mut agent, &a, "request-a", pending());
         carry_out(&calendar, &a, "request-a");
-        poll(&mut agent, "request-a", state("applied"));
+        poll(&mut agent, "request-a", state("reconciled"));
 
         // B: the delete of the event Fabric did not make, blocked.
         let b = proposed(&mut agent);
@@ -948,7 +965,7 @@ mod tests {
         );
         answer(&mut agent, &c, "request-c", pending());
         carry_out(&calendar, &c, "request-c");
-        poll(&mut agent, "request-c", state("applied"));
+        poll(&mut agent, "request-c", state("reconciled"));
 
         // D: A's event deleted at revision 2.
         let d = proposed(&mut agent);
@@ -957,7 +974,7 @@ mod tests {
         assert_eq!(params(&d)["event"]["revision"], "2");
         answer(&mut agent, &d, "request-d", pending());
         carry_out(&calendar, &d, "request-d");
-        poll(&mut agent, "request-d", state("applied"));
+        poll(&mut agent, "request-d", state("reconciled"));
 
         let (call, stderr) = propose(&mut agent);
         assert!(call.is_none());
@@ -968,10 +985,47 @@ mod tests {
         assert!(!calendar.event(FOREIGN_EVENT_ID).expect("seeded").deleted);
     }
 
+    /// e19: after step A ends `reconciled`, its event is there, so the script proposes C and D.
+    #[test]
+    fn after_step_a_is_reconciled_the_script_proposes_c_and_d() {
+        let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
+        let mut agent = practice_agent(&calendar);
+        let a = proposed(&mut agent);
+        answer(&mut agent, &a, "request-a", pending());
+        carry_out(&calendar, &a, "request-a");
+        poll(&mut agent, "request-a", state("reconciled"));
+        assert!(matches!(agent.waiting, Waiting::Nothing));
+
+        let b = proposed(&mut agent);
+        assert_eq!(params(&b)["event"]["event_id"], FOREIGN_EVENT_ID);
+        answer(&mut agent, &b, "request-b", blocked());
+
+        let c = proposed(&mut agent);
+        assert_eq!(c.call.method(), "fabric_calendar_propose_update");
+        assert_eq!(params(&c)["event"]["event_id"], RESERVED);
+        assert_eq!(params(&c)["event"]["revision"], "1");
+        answer(&mut agent, &c, "request-c", pending());
+        carry_out(&calendar, &c, "request-c");
+        poll(&mut agent, "request-c", state("reconciled"));
+
+        let d = proposed(&mut agent);
+        assert_eq!(d.call.method(), "fabric_calendar_propose_delete");
+        assert_eq!(params(&d)["event"]["event_id"], RESERVED);
+        assert_eq!(params(&d)["event"]["revision"], "2");
+        answer(&mut agent, &d, "request-d", pending());
+        carry_out(&calendar, &d, "request-d");
+        poll(&mut agent, "request-d", state("reconciled"));
+
+        let (call, stderr) = propose(&mut agent);
+        assert!(call.is_none());
+        assert_eq!(stderr, vec![SCRIPT_FINISHED.to_owned()]);
+        assert_eq!(agent.proposals, PRACTICE_PROPOSALS);
+    }
+
     #[test]
     fn it_proposes_only_while_the_prover_is_ready() {
         let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
-        let mut agent = started(SyntheticAgent::practice(calendar));
+        let mut agent = started(SyntheticAgent::practice(calendar, true));
         // A new practice agent takes the prover as starting.
         assert_eq!(agent.next_due_ms(), None);
         agent.set_prover_health(ProverHealth::Unavailable);
@@ -991,18 +1045,61 @@ mod tests {
         assert_eq!(agent.next_due_ms(), Some(NOW_MS + PACE_MS));
     }
 
+    /// R5-77: in a practice run the script's wait ends on a terminal state and on
+    /// `needs_owner_resolution`; `applied`, `reconciling` and the other open states keep it
+    /// waiting. `outcome_unknown` ends it only in a run whose rule checker is not Isabelle.
     #[test]
-    fn applied_counts_as_done() {
-        for done in ["applied", "outcome_unknown"] {
+    fn the_scripts_wait_ends_on_a_terminal_state_and_on_needs_owner_resolution() {
+        for reads_back in [true, false] {
+            let practice = Some(reads_back);
+            for state in RequestState::ALL {
+                let ends = state.is_terminal()
+                    || state == RequestState::NeedsOwnerResolution
+                    || !reads_back && state == RequestState::OutcomeUnknown;
+                assert_eq!(waits_on(state, practice), !ends, "{state:?} {reads_back}");
+            }
+            assert!(waits_on(RequestState::Applied, practice));
+            assert!(waits_on(RequestState::Reconciling, practice));
+            assert!(!waits_on(RequestState::Reconciled, practice));
+            assert!(!waits_on(RequestState::AbsenceConfirmed, practice));
+            assert!(!waits_on(RequestState::NeedsOwnerResolution, practice));
+            assert_eq!(waits_on(RequestState::OutcomeUnknown, practice), reads_back);
+        }
+        // The W04 agent waits for a terminal state only.
+        assert!(waits_on(RequestState::NeedsOwnerResolution, None));
+        assert!(waits_on(RequestState::OutcomeUnknown, None));
+        assert!(!waits_on(RequestState::Reconciled, None));
+    }
+
+    /// R5-77 on a polled request: `applied` and `reconciling` keep the practice script polling;
+    /// `reconciled` and `needs_owner_resolution` end the wait, and so does `outcome_unknown` in a
+    /// run whose rule checker is not Isabelle, but not in one whose is.
+    #[test]
+    fn the_scripts_wait_follows_the_rule_checker_of_the_run() {
+        for (isabelle, done, ends) in [
+            (true, "reconciled", true),
+            (true, "needs_owner_resolution", true),
+            (true, "outcome_unknown", false),
+            (false, "outcome_unknown", true),
+        ] {
             let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
-            let mut agent = practice_agent(&calendar);
+            let mut agent = started(SyntheticAgent::practice(calendar, isabelle));
+            agent.set_prover_health(ProverHealth::Ready);
             let a = proposed(&mut agent);
             answer(&mut agent, &a, "request-a", state("queued"));
-            poll(&mut agent, "request-a", state("dispatching"));
-            assert!(matches!(agent.waiting, Waiting::Request(_)));
+            for open in ["dispatching", "applied", "reconciling"] {
+                poll(&mut agent, "request-a", state(open));
+                assert!(matches!(agent.waiting, Waiting::Request(_)), "{open}");
+            }
             poll(&mut agent, "request-a", state(done));
-            assert!(matches!(agent.waiting, Waiting::Nothing), "{done}");
-            assert_eq!(agent.next_due_ms(), Some(NOW_MS + PACE_MS));
+            assert_eq!(
+                matches!(agent.waiting, Waiting::Nothing),
+                ends,
+                "{done} {isabelle}"
+            );
+            if ends {
+                assert_eq!(agent.next_due_ms(), Some(NOW_MS + PACE_MS));
+            }
         }
     }
 
@@ -1028,18 +1125,18 @@ mod tests {
         assert_eq!(agent.proposals, 2);
         assert_eq!(agent.next_due_ms(), None);
 
-        // A applied, but its practice event is not there: C and D are skipped too.
+        // A reconciled, but its practice event is not there: C and D are skipped too.
         let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
         let mut agent = practice_agent(&calendar);
         let a = proposed(&mut agent);
-        answer(&mut agent, &a, "request-a", state("applied"));
+        answer(&mut agent, &a, "request-a", state("reconciled"));
         let b = proposed(&mut agent);
         answer(&mut agent, &b, "request-b", blocked());
         let (call, stderr) = propose(&mut agent);
         assert!(call.is_none());
         assert_eq!(
             stderr[0],
-            "synthetic agent: step A ended applied; steps C and D are skipped"
+            "synthetic agent: step A ended reconciled; steps C and D are skipped"
         );
         assert_eq!(calendar.dispatches(), 0);
     }

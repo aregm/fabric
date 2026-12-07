@@ -2,6 +2,7 @@
 //! work, quit; the unavailable mode while the store cannot be opened, its reopen, and the halt
 //! after a failed write.
 
+use fabric_desktop_contracts::agent::EventView;
 #[cfg(debug_assertions)]
 use fabric_desktop_contracts::owner::{Account, Destination};
 #[cfg(debug_assertions)]
@@ -39,6 +40,13 @@ pub const MAX_DETAIL_VIEWS_BYTES: usize = 458_752;
 /// ago may still be missing from the provider's answers: an observe that finds it absent is
 /// tried again as for a transient failure before the request ends.
 pub const FRESH_CREATE_ABSENT_MS: i64 = 300_000;
+/// How long after a change's outcome became unknown its first reconcile read waits: the commit
+/// that leaves the outcome unknown, and recovery, make the request due this long after their
+/// time.
+pub const RECONCILE_FIRST_READ_DELAY_MS: i64 = 10_000;
+/// The least time between the first reconcile read-back that does not find the change as
+/// approved and the read that may conclude the change is absent.
+pub const RECONCILE_SECOND_READ_MS: i64 = 60_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
@@ -150,8 +158,9 @@ pub enum Input {
     ProofDone(ProofDone),
     /// A prover worker's result for a system job.
     SystemProofDone(SystemProofDone),
-    /// A provider worker's result.
-    Attempt(AttemptDone),
+    /// A provider worker's result, with the provider's view of the event it returned when the
+    /// answer is `Applied` with a returned event that is not confirmed.
+    Attempt(AttemptDone, Option<EventView>),
     /// The prover's status changed: its health, or only the problem while unavailable.
     ProverHealth(ProverStatus),
     /// Due work only.
@@ -160,8 +169,9 @@ pub enum Input {
     Observed(ObserveDone),
     /// A provider worker's answer to a read order; the core ignores it.
     ReadDone(ReadDone),
-    /// A provider worker's answer to a reconcile order; the core ignores it.
-    Reconciled(ReconcileDone),
+    /// A provider worker's answer to a reconcile order, with the provider's view of the event
+    /// it found for a create whose content differs from the approval.
+    Reconciled(ReconcileDone, Option<EventView>),
     /// A provider worker's answer to a list order; the core ignores it.
     Listed(ListDone),
 }
@@ -242,6 +252,8 @@ pub struct Broker {
     owner: OwnerChannel,
     opener: Opener,
     settings: Settings,
+    /// The attachments the next `Core::open` starts from; while the store is unavailable, the
+    /// prover's health is the latest status told (R5-93).
     attachments: Attachments,
     /// The fault of a failed write: the run is over (D7); every later call answers it again.
     halted: Option<StoreFault>,
@@ -293,12 +305,13 @@ fn step_ready(
         Input::OwnerOversized => out.owner.push(owner.oversized()),
         Input::Agent(input) => core.agent(input)?,
         Input::ProofDone(done) => core.proof_done(done)?,
-        Input::Attempt(done) => core.attempt_done(done)?,
+        Input::Attempt(done, view) => core.attempt_done(done, view)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
-        // No code makes a read, reconcile or list order: an answer changes nothing.
-        Input::ReadDone(_) | Input::Reconciled(_) | Input::Listed(_) | Input::Tick => {}
+        Input::Reconciled(done, view) => core.reconciled(done, view)?,
+        // The core does not read the answers of read and list orders: they change nothing.
+        Input::ReadDone(_) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -449,13 +462,20 @@ impl Broker {
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
             | Input::SystemProofDone(_)
-            | Input::Attempt(_)
+            | Input::Attempt(..)
             | Input::Observed(_)
             | Input::ReadDone(_)
-            | Input::Reconciled(_)
+            | Input::Reconciled(..)
             | Input::Listed(_)
-            | Input::ProverHealth(_)
             | Input::Tick => {}
+            // Kept for the next `Core::open` (R5-93): the reopened core starts from the latest
+            // status, so the reconcile gate and R5-67 never read a stale one. The core must not
+            // depend on the shell starting the Isabelle worker only once the store is open.
+            Input::ProverHealth(status) => {
+                if let Some(prover) = self.attachments.prover.as_mut() {
+                    prover.health = status;
+                }
+            }
         }
         Ok(())
     }

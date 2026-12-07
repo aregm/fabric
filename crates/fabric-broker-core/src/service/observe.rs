@@ -183,6 +183,26 @@ fn fresh_create(
     }))
 }
 
+/// The digest of evidence `content` in canonical form: `sha256:` and its SHA-256 in hex.
+pub(crate) fn evidence_digest(content: &str) -> Result<Digest, StoreFault> {
+    Digest::new(format!(
+        "sha256:{}",
+        fabric_desktop_contracts::digest::sha256_hex(content)
+    ))
+    .map_err(|_| invariant("a SHA-256 is a digest"))
+}
+
+/// Puts `content`, whose digest is `digest`, as a new evidence row; returns its new id.
+pub(crate) fn put_new_evidence(
+    tx: &mut WriteTx<'_>,
+    digest: &Digest,
+    content: &str,
+) -> Result<Id, StoreFault> {
+    let evidence_id = crate::ids::new_id("evidence");
+    tx.put_evidence(&evidence_id, digest, content.as_bytes())?;
+    Ok(evidence_id)
+}
+
 /// The evidence id an observation of `named` found at `revision` names when its content has
 /// `digest`: that of the latest found observation of the same event at the same revision whose
 /// evidence has the same digest; `None` when there is none, and a new row is put (D.6.2,
@@ -412,19 +432,11 @@ fn settle(
             if view_bytes > MAX_BEFORE_VIEW_BYTES || content.len() > MAX_EVIDENCE_BYTES {
                 return too_large(tx, cx, column, request_id);
             }
-            let digest = Digest::new(format!(
-                "sha256:{}",
-                fabric_desktop_contracts::digest::sha256_hex(&content)
-            ))
-            .map_err(|_| invariant("a SHA-256 is a digest"))?;
+            let digest = evidence_digest(&content)?;
             let reused = evidence_to_reuse(&tx.read(), named, &observed.revision, &digest)?;
             let evidence_id = match reused {
                 Some(evidence_id) => evidence_id,
-                None => {
-                    let evidence_id = crate::ids::new_id("evidence");
-                    tx.put_evidence(&evidence_id, &digest, content.as_bytes())?;
-                    evidence_id
-                }
+                None => put_new_evidence(tx, &digest, &content)?,
             };
             let named_revision = at_named_revision(named, &observed);
             record_observation(

@@ -362,7 +362,7 @@ impl Live {
             prover: ProverChoice::Isabelle(Box::new(options)),
             work_dir: config.data_dir.join("prover"),
             practice: Some(calendar.clone()),
-            agent: Some(SyntheticAgent::practice(calendar)),
+            agent: Some(SyntheticAgent::practice(calendar, true)),
         };
         Live::begin(dir, &config, plan)
     }
@@ -804,7 +804,8 @@ fn assert_blocked_by_a_fresh_proof(live: &mut Live, request: &Request, rule: &st
     reports
 }
 
-/// States in which nothing more happens to a request without the owner or a provider.
+/// States in which nothing more happens to a request without the owner or a provider. A change
+/// whose outcome is unknown is read back, so `outcome_unknown` and `reconciling` are not settled.
 fn settled(state: RequestState) -> bool {
     !matches!(
         state,
@@ -817,6 +818,8 @@ fn settled(state: RequestState) -> bool {
             | RequestState::Queued
             | RequestState::Dispatching
             | RequestState::RetryWait
+            | RequestState::OutcomeUnknown
+            | RequestState::Reconciling
     )
 }
 
@@ -856,7 +859,7 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
     assert_eq!(report["purpose"], "classification");
     assert_eq!(report["failing_rule"], "authority");
     live.approve(&a, json!({"kind": "one_request"}));
-    live.request_in(&a_id, RequestState::Applied, STEP);
+    live.request_in(&a_id, RequestState::Reconciled, STEP);
     let details = live.details(&a_id);
     let authorization = details["authorization"].clone();
     assert_eq!(authorization["request_id"], json!(a_id), "{details}");
@@ -888,7 +891,11 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
         ("1", true, false)
     );
     assert_refreshes(&mut live, &a_id, 0);
-    // `provider_event` stays null: the core fills it only with reconciliation (CD-W05).
+    assert_eq!(
+        details["provider_event"],
+        json!({"event_id": event.event_id, "revision": "1"}),
+        "{details}"
+    );
 
     // B: the delete of the event Fabric did not make is blocked, with its rule and proof.
     let b = live.request_where("a blocked request", &[&a_id], STEP, |r| {
@@ -915,7 +922,7 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
     let c_id = c.request_id.as_str().to_owned();
     assert_eq!(c.tool.as_str(), "fabric_calendar_propose_update");
     live.approve(&c, json!({"kind": "one_request"}));
-    live.request_in(&c_id, RequestState::Applied, STEP);
+    live.request_in(&c_id, RequestState::Reconciled, STEP);
     let event = live.calendar.event(&event.event_id).expect("A's event");
     assert_eq!((event.revision.as_str(), event.deleted), ("2", false));
     assert_refreshes(&mut live, &c_id, 2);
@@ -926,7 +933,7 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
     let d_id = d.request_id.as_str().to_owned();
     assert_eq!(d.tool.as_str(), "fabric_calendar_propose_delete");
     live.approve(&d, json!({"kind": "one_request"}));
-    live.request_in(&d_id, RequestState::Applied, STEP);
+    live.request_in(&d_id, RequestState::Reconciled, STEP);
     let event = live.calendar.event(&event.event_id).expect("A's event");
     assert!(event.deleted);
     assert_eq!(live.calendar.dispatches(), 3);
@@ -1028,10 +1035,10 @@ fn revoke_during_a_live_proof_dispatches_nothing() {
     println!("LIVE revoked request ended {:?}", ended.status.state());
     assert_blocked_by_a_fresh_proof(&mut live, &ended, REVOKED_RULE);
     live.run_for(Duration::from_secs(2));
-    assert_ne!(
+    assert!(!matches!(
         live.last_of(&a_id).unwrap().status.state(),
-        RequestState::Applied
-    );
+        RequestState::Applied | RequestState::Reconciled
+    ));
     assert_eq!(live.calendar.dispatches(), 0);
     assert!(live.calendar.event_of_request(&a.request_id).is_none());
     assert!(live.details(&a_id)["authorization"].is_null());
@@ -1062,10 +1069,10 @@ fn pause_during_a_live_proof_dispatches_nothing() {
     println!("LIVE paused request ended {:?}", ended.status.state());
     assert_blocked_by_a_fresh_proof(&mut live, &ended, PAUSED_RULE);
     live.run_for(Duration::from_secs(2));
-    assert_ne!(
+    assert!(!matches!(
         live.last_of(&a_id).unwrap().status.state(),
-        RequestState::Applied
-    );
+        RequestState::Applied | RequestState::Reconciled
+    ));
     assert_eq!(live.calendar.dispatches(), 0);
     assert!(live.calendar.event_of_request(&a.request_id).is_none());
     assert!(live.details(&a_id)["authorization"].is_null());
@@ -1999,8 +2006,9 @@ fn quit_during_a_check_kills_its_server() {
     assert!(!live.work_dir().exists(), "the work directory is left");
 }
 
-/// PW L5 (PLAN 11): a dispatch whose answer is lost changes the practice calendar once and ends
-/// `outcome_unknown`; it is never sent again.
+/// PW L5 (PLAN 11, D.7.2): a dispatch whose answer is lost changes the practice calendar once and
+/// leaves its outcome unknown; the change is read back under one reconcile system proof that
+/// Isabelle permits, found as approved and `reconciled`. It is never sent again.
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn a_lost_answer_is_outcome_unknown_and_never_sent_again() {
@@ -2016,11 +2024,11 @@ fn a_lost_answer_is_outcome_unknown_and_never_sent_again() {
     let a = live.pending(&[]);
     let a_id = a.request_id.as_str().to_owned();
     live.approve(&a, json!({"kind": "one_request"}));
-    live.request_in(&a_id, RequestState::OutcomeUnknown, STEP);
+    live.request_in(&a_id, RequestState::Reconciled, STEP);
     live.settle_all();
     assert_eq!(
         live.last_of(&a_id).map(|r| r.status.state()),
-        Some(RequestState::OutcomeUnknown)
+        Some(RequestState::Reconciled)
     );
     assert_eq!(live.calendar.dispatches(), 1);
     let event = live
@@ -2032,6 +2040,25 @@ fn a_lost_answer_is_outcome_unknown_and_never_sent_again() {
     let attempts = details["attempts"].as_array().expect("attempts");
     assert_eq!(attempts.len(), 1, "{details}");
     assert_eq!(attempts[0]["outcome"], "outcome_unknown", "{details}");
+    let proofs = system_proofs_of(&mut live, &a_id);
+    for proof in &proofs {
+        println!(
+            "LIVE {a_id}: system proof {} {} {} by {}",
+            proof["proof_id"], proof["action"]["kind"], proof["outcome"], proof["prover_kind"]
+        );
+    }
+    assert_eq!(proofs.len(), 1, "{proofs:?}");
+    let proof = &proofs[0];
+    assert_eq!(proof["action"]["kind"], "reconcile", "{proof}");
+    assert_eq!(proof["action"]["account_id"], ACCOUNT_ID, "{proof}");
+    assert_eq!(proof["action"]["calendar_id"], CALENDAR_ID, "{proof}");
+    assert_eq!(
+        proof["action"]["event_id"],
+        event.event_id.as_str(),
+        "{proof}"
+    );
+    assert_eq!(proof["outcome"], "permit", "{proof}");
+    assert_eq!(proof["prover_kind"], "isabelle", "{proof}");
     live.stop_within_bound();
     assert!(!live.work_dir().exists());
 }
@@ -2053,7 +2080,7 @@ fn a_transient_failure_is_proved_again_before_the_retry() {
     let a = live.pending(&[]);
     let a_id = a.request_id.as_str().to_owned();
     live.approve(&a, json!({"kind": "one_request"}));
-    live.request_in(&a_id, RequestState::Applied, STEP);
+    live.request_in(&a_id, RequestState::Reconciled, STEP);
     assert_eq!(live.calendar.dispatches(), 2);
     let details = live.details(&a_id);
     let attempts = details["attempts"].as_array().expect("attempts").clone();
@@ -2089,7 +2116,7 @@ fn checks_are_timed() {
         let request = live.pending(&except);
         let id = request.request_id.as_str().to_owned();
         live.approve(&request, json!({"kind": "one_request"}));
-        live.request_in(&id, RequestState::Applied, STEP);
+        live.request_in(&id, RequestState::Reconciled, STEP);
         approved.push(id);
     }
     live.settle_all();
@@ -2629,7 +2656,7 @@ fn a_request_is_proved_through_the_installed_layout() {
 
     // Approved, it is applied on Isabelle's fresh permit.
     live.approve(&a, json!({"kind": "one_request"}));
-    live.request_in(&a_id, RequestState::Applied, STEP);
+    live.request_in(&a_id, RequestState::Reconciled, STEP);
     let details = live.details(&a_id);
     let permit = details["authorization"]["proof_id"]
         .as_str()

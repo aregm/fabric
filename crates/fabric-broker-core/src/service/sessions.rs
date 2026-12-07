@@ -6,7 +6,7 @@ use fabric_desktop_contracts::scalar::{Id, PositiveCount};
 use fabric_storage::{Mutation, ReadTx, SessionEndReason, SessionRow, StoreFault, WriteTx};
 
 use crate::service::reducer::{Event, next};
-use crate::service::requests::move_request;
+use crate::service::requests::{calendars_of, move_request};
 use crate::service::{
     Activity, Cx, LiveSession, SessionChange, grants, invariant, plain, timestamp,
 };
@@ -178,6 +178,38 @@ pub(crate) fn stale_pending_of_account(
         .filter(|r| {
             r.row.request.status.state() == RequestState::PendingApproval
                 && r.row.request.account_id.as_ref() == Some(account_id)
+        })
+        .map(|r| r.row.request.request_id)
+        .collect();
+    let mut sequences = Vec::with_capacity(pending.len());
+    let stale = next(RequestState::PendingApproval, Event::AccountGone)
+        .ok_or(invariant("a pending request goes stale"))?;
+    for request_id in pending {
+        sequences.push(move_request(tx, cx, &request_id, plain(stale)?, None)?);
+    }
+    Ok(sequences)
+}
+
+/// Makes stale every pending request that names one of `calendar_ids` of the account. Each
+/// request moves once, however many of them it names.
+pub(crate) fn stale_pending_of_calendars(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    account_id: &Id,
+    calendar_ids: &[Id],
+) -> Result<Vec<PositiveCount>, StoreFault> {
+    if calendar_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pending: Vec<Id> = tx
+        .read()
+        .open_requests()?
+        .into_iter()
+        .filter(|r| {
+            r.row.request.status.state() == RequestState::PendingApproval
+                && calendars_of(&r.row.action).is_some_and(|(account, calendars)| {
+                    &account == account_id && calendars.iter().any(|c| calendar_ids.contains(c))
+                })
         })
         .map(|r| r.row.request.request_id)
         .collect();

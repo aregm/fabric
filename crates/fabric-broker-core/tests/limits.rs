@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::ports::AttemptReport;
+use fabric_broker_core::ports::{AttemptReport, DispatchOrder};
 use fabric_desktop_contracts::MAX_FRAME_BYTES;
 use fabric_desktop_contracts::owner::{ProfileRows, ProofPurpose};
 use serde_json::{Value, json};
@@ -24,15 +24,21 @@ fn assert_busy(reply: &Value, limit: &str, maximum: u64) -> Value {
     refusal["detail"].clone()
 }
 
-/// A request that stays open: allowed on `grant`, permitted, handed off and left with an
-/// unknown outcome.
+/// A fitting `Applied` of the create `order` that is not confirmed and returned nothing: the
+/// request waits for the owner, open, with no due time (B.14, R5-53).
+fn applied_differs(order: &DispatchOrder) -> AttemptReport {
+    applied_report(Some((&order_event_id(order), "1")), false, None)
+}
+
+/// A request that stays open: allowed on `grant`, permitted, handed off and left waiting for the
+/// owner's resolution.
 fn open_request(h: &mut Harness, connection: u64, call_id: &str, grant: &str) -> String {
     let (request_id, output) = h.propose(connection, call_id);
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let output = h.prove(&job, Outcome::Permit, &[grant]);
     let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
     let order = h.dispatch(&fresh, &[grant]);
-    let _ = h.attempt(&order, AttemptReport::NoAnswer);
+    let _ = h.attempt(&order, applied_differs(&order));
     request_id
 }
 
@@ -41,8 +47,8 @@ fn open_request(h: &mut Harness, connection: u64, call_id: &str, grant: &str) ->
 fn fill_agent(h: &mut Harness, connection: u64) {
     let (first, grant, fresh) = h.approved(connection, "call-0", "until_revoked");
     let order = h.dispatch(&fresh, &[&grant]);
-    let _ = h.attempt(&order, AttemptReport::NoAnswer);
-    assert_eq!(h.state(&first), "outcome_unknown");
+    let _ = h.attempt(&order, applied_differs(&order));
+    assert_eq!(h.state(&first), "needs_owner_resolution");
     for n in 1..25 {
         if n % 14 == 0 {
             h.advance(NEXT_MINUTE);

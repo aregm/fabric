@@ -369,10 +369,21 @@ Reducer events added by phase 2 (core only, not stored):
 | `ReadRetry` | `dispatching` | `retry_wait` | B.3.4 |
 | `AgentRemoved` | `received`, `validating`, `proving_classification`, `allowed`, `approved`, `proving_fresh_permit`, `queued`, `retry_wait`, `pending_approval` | `cancelled` | C.3.3; also from `retry_wait` in the commit that moves a removed agent's request `dispatching -> retry_wait` (X22) |
 | `ObservedStale`, `ObservedInvalid` | `validating`, `proving_fresh_permit` (and `pending_approval` for CO12, deferred) | `terminal_failure`, `stale` | D.6.3 |
-| `ReconcileDue`, `ReconcileVerdict(Verdict)` | `outcome_unknown`, `reconciling` | `reconciling`, `applied`, `absence_confirmed`, `needs_owner_resolution` | D.7 |
+| `ReconcileDue` | `outcome_unknown` | `reconciling` | D.7.2; also on the way to the owner in D.7.1 and D.8.3 step 1 (ruling R5-51) |
+| `ReconcileVerdict(ReadVerdict)` | `reconciling` | `applied` (`Applied`), `absence_confirmed` (`Absent`), `needs_owner_resolution` (`NeedsOwner`: a read-back that waits for the owner, `reads_failed`, `account_disconnected`) | D.7.3, D.7.4, D.8.3 step 1 (ruling R5-51) |
+| `Settle` | `applied` | `reconciled` | B.14 (V7: a confirmed, fitting `Applied`, in the attempt's commit) and D.7.3 (a read-back's verdict "applied") (ruling R5-51) |
 | `AppliedDiffers` | `dispatching` | `needs_owner_resolution` | B.14 (V23); the edge is P2-33's |
-| `AccountGone` (reused for a calendar) | `pending_approval` | `stale` | D.9.2 |
+| `AccountGone` (reused for a calendar) | `pending_approval` | `stale` | D.8.3 and D.9.3 (`select_calendars`), as built (ruling R5-51); D.9.2 |
 | `Resolved(Resolution)` | `needs_owner_resolution` | `resolved_as_applied`, `resolved_as_absent` | D.7.5 |
+
+As built in the second half of step P5a (ruling R5-51), CORE `service/reducer.rs` has, of this table, `Settle`,
+`AppliedDiffers`, `ReconcileDue`, `ReconcileVerdict(ReadVerdict)` with the values `Applied`, `Absent` and
+`NeedsOwner`, `Resolved(Resolution)`, `ObservedStale`, `ObservedInvalid` and `AccountGone`. `AccountGone` means
+that the account or the calendar of a pending request no longer serves it. `Release`, `CallGone`, `ReadStored`,
+`ReadRetry` and `AgentRemoved` are not built; they come with the steps that build releases, reads, held answers
+and `remove_agent`. The reducer drives 33 of the 43 transitions: only the cancellations and
+`proving_fresh_permit -> completed` are left undriven. Recovery moves requests by plain states through
+`move_request` and uses no event.
 
 #### 0.4.6 `HandshakeFailure` (core, audit detail text)
 
@@ -659,6 +670,10 @@ pub(crate) fn order_overdue(order_deadline_ms: u64, now_ms: u64) -> bool;
 pub type ConfigurationTexts = Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>; // one text (P2-35)
 ```
 
+As built (rulings R5-72, R5-92): `NARROWING_COMMANDS` and `NOT_NARROWING` are in CORE `service/epochs.rs`, beside
+the epoch rule, under `cfg(all(test, debug_assertions))`, so only debug test builds compile them; each entry carries
+one line of reason. `NARROWING_COMMITS` is not built: the commits it lists are step P7b's (D.9.4).
+
 #### 0.5.4 Jobs and inputs (CORE `broker.rs`; the order types in `ports.rs`)
 
 As built in step P4: `Job`, `Input` and `Output` live in CORE `broker.rs`; `Job` and `Input` derive nothing, and
@@ -682,6 +697,10 @@ pub enum Input { /* as today, plus */ SystemProofDone(SystemProofDone), Observed
     Reconciled(ReconcileDone), Listed(ListDone), Connected(ConnectOutcome),
     Superseded { flow: FlowName, ended: bool }, Unlinked(Id, Option<RevokeOutcome>) }
 ```
+
+As built in the second half of step P5a (ruling R5-55): `Input::Attempt` and `Input::Reconciled` each carry an
+`Option<EventView>` beside the answer, the provider's view of the event it returned (D.2), and the core reads
+`Reconciled` (D.7.2).
 
 The order and answer types are D.2's. `Connect` and `Forget` run on the sign-in worker, `Supersede` and `Unlink` on the
 unlink worker (D.1); no supersede runs on the main loop (DD18; I.9 row 13). `Input::Superseded` writes no commit; its
@@ -711,8 +730,8 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `MAX_KEY_CHANGES` | 20, counted as `enrollments.revision - 2` while pending | CORE `service/handshake.rs` | C.6.4 row j; open OPC10 |
 | `NONCE_BYTES` | 32 | CORE | DRAFT README section 8 (256 bits) |
 | `HELD_RESULT_LIFETIME_MS` | 86_400_000 | CORE | W05 OQ5; owner OD3. The core sets `purge_due_at_ms` from it and a core test pins it; no store guard compares with it (A.2 R8) |
-| `RECONCILE_FIRST_READ_DELAY_MS` | 10_000 | CORE | P10 / W05 section 7 |
-| `RECONCILE_SECOND_READ_MS` | 60_000 | CORE | P10 |
+| `RECONCILE_FIRST_READ_DELAY_MS` | 10_000; the due time of every way into `outcome_unknown` after its commit, and of recovery (D.7.1, D.7.4) | CORE `broker.rs` | P10 / W05 section 7; rulings R5-59, R5-60 |
+| `RECONCILE_SECOND_READ_MS` | 60_000; the least time between the first "not yet" reconcile row and the read that concludes absence (D.7.3) | CORE `broker.rs` | P10; ruling R5-66 |
 | `ORDER_WATCHDOG_MARGIN_MS` | 5_000 | CORE `broker.rs` | V20; matches `PROOF_WATCHDOG_MS - PROVIDER_CALL_MS` (CORE `broker.rs:20, 24`) |
 | `PROVIDER_CALL_MS` | 30_000 | CORE `broker.rs:24` | unchanged; every order's deadline, and the bound of an unlink's one revocation attempt (W05 3.9), which has no watchdog: `revocation: pending` is its durable marker (D.8.3, D.8.4) |
 | `PROOF_WATCHDOG_MS` | 35_000 | CORE `broker.rs:20` | unchanged; also system proofs |
@@ -726,11 +745,11 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `ZONE_SLACK_MS` | 50_400_000 (14 h, the widest UTC offset); an all-day span is widened by it each way for the overlap check of a read only, never stored or released | CORE | the lead's ruling of 2026-11-18 (DD17; B.3.4 step 2.1); exact bounds wait for a zone database, CD-W09's (I.5 D-18) |
 | `AGENT_WRITE_TIMEOUT_MS` | 5_000, the write timeout of a connection's writer thread | BR `listener.rs` | C.9.6 |
 | `ACCEPT_RETRY_MS` | 100, the accept thread's sleep after an accept error | BR `listener.rs` | C.9.2 |
-| `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14) | ST `lib.rs`; the core re-exports it in a later step (rulings S-2) | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
+| `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14). As built, the evidence of a V23 attempt or of a read-back falls back from the three-member form with `after` to the two-member form when the first passes it; past it in the two-member form a V23 attempt keeps no evidence and a read-back is a failed read (ruling R5-57) | ST `lib.rs`; the core re-exports it in a later step (rulings S-2) | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
 | `MAX_BEFORE_VIEW_BYTES` | 393_216 (384 KiB), the before-view in canonical form, and on its own the after-view of V23 (P2-32). Each view alone is bounded by it, and the two together by `MAX_DETAIL_VIEWS_BYTES`. Two views at this bound would take 786_432 bytes; the design first counted 262_144 for the rest of one `get_request_details` answer, but the frame test of D.6.2 found that rest to be 608_522 bytes at schema maxima with the lists at 50, so two such views do not fit `MAX_FRAME_BYTES`. The owner's limit stays; the lists and the pair of views are bounded instead (ruling R5-34) | CORE `broker.rs` | the lead's rulings of 2026-11-18 (the second lowered it from 524_288); owner OD26 |
 | `MAX_DETAIL_VIEWS_BYTES` | 458_752 (448 KiB), the before-view and the after-view of one request's details together, in canonical form. When the two pass it, `private.after` is null and the before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 224 KiB can show both views. Added in the first half of step P5a; the second half applies it where it fills `private.after` | CORE `broker.rs` | rulings R5-34 and R5-48 (R5-34 first gave 524_288) |
 | `MAX_DETAIL_SYSTEM_PROOFS` | 20; `get_request_details` sends the newest 20 system proofs of a request (`system_proofs_of`). The schema allows 200; the broker sends fewer so that the largest answer fits one frame. The frame test of D.6.2 holds 20 at their largest (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_system_proofs` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
-| `MAX_DETAIL_RELEASES` | 20; `get_request_details` sends the newest 20 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 20 at their largest, each with 50 grant ids (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_releases` (P2-43). The constant comes with the releases, in the second half of step P5a | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
+| `MAX_DETAIL_RELEASES` | 20; `get_request_details` sends the newest 20 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 20 at their largest, each with 50 grant ids (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_releases` (P2-43). The constant comes with the releases, in step P5b: the second half of step P5a builds neither, and `releases` stays empty with `more_releases` false (ruling R5-49) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
 | `ACCOUNT_RESERVE_BYTES` | 98_304 (96 KiB) per account in `owner_state_bytes`; a list whose account record would pass it fails as a whole | CORE `owner/views.rs` | D.11 (DD11); owner OD4 |
 | `OWNER_STATE_BUDGET_BYTES` | 737_280 (720 KiB), now also counting every account at `ACCOUNT_RESERVE_BYTES` and the agents' records (removed agents stay in the snapshot); `add_agent` past it is refused `invalid_params` at `/params/registered_name`, `connect_google` at `/params/account_id` | CORE `owner/views.rs:33` | P10; C.3.1, D.11 |
 | `CARD_REOBSERVE_MS` | 600_000 (deferred) | CORE | W05 CO12 |
@@ -2527,6 +2546,9 @@ As built in the first half of step P5a:
 - The dispatch watchdog is today's `NoAnswer`: the attempt finished `outcome_unknown`, the request to
   `outcome_unknown` with no due time, in a commit `request.attempt`. A `dispatching` request that is due with no
   order in the map is handled the same way (ruling R5-20).
+  In the second half of step P5a the request is due at the commit's time plus `RECONCILE_FIRST_READ_DELAY_MS`
+  (10 000), and on a `disconnected` account it goes on to `needs_owner_resolution` with `account_disconnected`
+  (D.7.1; ruling R5-59, which replaces ruling R5-20).
 - `next_due_raw_ms` does not change: every order of this half has a request whose due time wakes the loop (ruling
   R5-21).
 - Quit clears every in-memory map of jobs, orders and tries (ruling R5-46).
@@ -2552,6 +2574,8 @@ still moves the worker's bound (I.7 X-4; the lead ruled for the monotonic stamp 
 
 ### B.14 Keeping the applied event
 
+Rulings R5-49 to R5-94 are the lead's of 2026-12-07 for the second half of step P5a; section I.17 records them.
+
 `finish_attempt` (CORE `pipeline.rs:917-989`), arm `Applied { event, confirmed, notification, returned }`:
 
 | Case | Fits when | Commit `request.attempt` |
@@ -2561,8 +2585,37 @@ still moves the worker's bound (I.7 X-4; the lead ruled for the monotonic stamp 
 | delete | `confirmed` and `event` is `None`. `confirmed` comes from the adapter's one GET in the delete's own dispatch order: true only when it finds the event gone (D.2) | same, with `event: None` |
 | create, update, invitation, response, not confirmed (V23) | `event` fits as in the rows above; `confirmed` is false | `AttemptFinished(applied)`, `EffectEventRecorded { effect_id, event: Some(e), notification, evidence_id, at_ms }` while the request is in `dispatching`, with `put_evidence` of the returned event when it fits, one audit row `provider_differs` with the request id and the labels of the members that differed (no content), then `RequestMoved` `dispatching -> needs_owner_resolution` (`AppliedDiffers`, P2-33) with no read, then `ResolutionCauseRecorded` with `attempt_differs` (D.7.6) |
 | create, update, invitation, response, not confirmed, no event (V23; I.9 row 10) | `event` is `None`, `confirmed` is false and `returned.differs` holds `event` (W05 6.12's invariant) | as the row above, with `EffectEventRecorded { effect_id, event: None, notification, evidence_id, at_ms }`: no id and no revision are recorded; `put_evidence` of the returned body when it fits; the audit row `provider_differs` carries the label `event` |
+| create, update, invitation, response, not confirmed, nothing returned (ruling R5-53) | `event` is the target's event, as in the first rows; `confirmed` is false; `returned` is `None` | as the V23 row, with no evidence and no view: `EffectEventRecorded { effect_id, event: Some(e), notification, evidence_id: None, at_ms }`; the audit row `provider_differs` carries an empty list of labels |
 | delete, not confirmed | `event` is `None`; `confirmed` is false | as `NoAnswer` (BD16): `AttemptFinished(outcome_unknown)`, `dispatching -> outcome_unknown`; no audit row |
 | anything else (`event` missing on a non-delete with `confirmed` true or without the label `event`, an event on a delete, another id) | | as `NoAnswer` (BD16): `AttemptFinished(outcome_unknown)`, `dispatching -> outcome_unknown`; one audit row `provider_mismatch` with the request id and no content |
+
+As built in the second half of step P5a, the target of the fit is the store's own value, `OpenEffect.event_id` of
+the request's effect, read inside the attempt's commit: the reserved id of a create, the named event of every other
+tool; it is never derived a second way (ruling R5-52). The fit is a pure function, `fit` in CORE `pipeline.rs`, over
+the tool, that target and the `Applied` answer. A confirmed `Applied` ignores a stray `returned` (ruling R5-53). A
+mismatch and the unconfirmed delete are due for their first read at the commit's time plus
+`RECONCILE_FIRST_READ_DELAY_MS` (D.7.1; ruling R5-59).
+
+In an attempt's commit the mutations come in this order: `AttemptFinished`; `put_evidence` when a row is kept;
+`EffectEventRecorded` while the request is still in `dispatching`; the audit row; `RequestMoved`, once or more;
+`ResolutionCauseRecorded` after the move into `needs_owner_resolution`. An audit row carries the request id in the
+row's own column, and its actor is the broker. Its detail is `{}` for `provider_mismatch` and
+`{"differs": [labels]}` for `provider_differs`, with the labels of `returned` (ruling R5-54).
+
+The after-view (rulings R5-55, R5-56, R5-81). The shell calls `Provider::view` (D.2) on the provider's worker right
+after a dispatch answer `Applied` that is not confirmed and has `returned: Some`, and hands the view to the core
+beside the answer (`Input::Attempt`). The core overwrites the view's calendar with the effect's, and its
+`fabric_created` with its own value: true when the tool is create and the view's event id is the effect's reserved
+id, DD12's value otherwise (ruling R5-58). It keeps the view only when the view's event id is the fit target and,
+when the answer names an event, the view's revision is that event's; for an answer that names no event only the id
+is compared. A view that fails is dropped, and the answer is handled as if no view had come. A view never refuses
+an answer: the change has happened.
+
+The evidence of V23 has three tiers, each measured in canonical form before `put_evidence` (ruling R5-57). (1)
+`{"after": view, "before": null, "raw": text}` when a view was kept, the view is at most `MAX_BEFORE_VIEW_BYTES`
+and the whole is at most `MAX_EVIDENCE_BYTES`. (2) Otherwise `{"before": null, "raw": text}` when that fits. (3)
+Otherwise no evidence row; the event, the audit row and the move are still written. A returned `raw` that is not
+UTF-8 keeps no row and no view. The evidence of a V23 attempt is always a new row.
 
 `EffectRow` and `AttemptFinished` keep their shapes (they are inside version 1 ledger payloads, J-store effect event
 defect). The columns `event_id_after`, `revision_after`, `notification` are read by `effect_event` (A.4 and
@@ -2585,19 +2638,20 @@ repeat a change that notifies guests. The request moves by the direct edge `disp
 `applied_differs` (P2-31); the commit writes no observation, no order and no due time. The owner sees what
 Google holds as `private.after` (P2-32) and can resolve the request only as applied (P2-34; D.7.5 check 3; E.3
 OD25). The event as Google returned it is the attempt's evidence: in the same commit `put_evidence` writes
-`{"before": null, "raw": text}`, as for a reconcile row (D.6.2), and `EffectEventRecorded` names it by
+`{"before": null, "raw": text}`, as for a reconcile row (D.6.2), or first the three-member form above (ruling
+R5-57), and `EffectEventRecorded` names it by
 `evidence_id` (A.4.3, A.4.4). The whole is at most `MAX_EVIDENCE_BYTES` (1 048 576), measured in canonical form
 before `put_evidence` is called. Past it, the id and revision are still recorded, the request still goes to
 `needs_owner_resolution`, no evidence row is written and `private.after` is null; it is never refused, because the
-change has already happened. `get_request_details` builds `private.after` by the same view function as `private.before`,
-for a request whose reason is `applied_differs` only, from whichever evidence shows what Google holds: this attempt's
+change has already happened. `get_request_details` builds `private.after` from the member `after` of the evidence
+that shows what Google holds, for a request whose reason is `applied_differs` only: this attempt's
 evidence, or, for a create found under its reserved id with other content (D.7.3), the evidence of the latest reconcile
 read-back; for every other reason it is null (P2-32; ruled 2026-11-18 by the lead). When the answer names no event
 (Google's 2xx answer fits by the id in the body of the answer, the target's event id or for a create the reserved id,
 not by the address of the request, but no revision can be
 held, W05 6.12), no id and no revision are recorded and the audit row carries the label `event`; the core cannot check
 the id then and relies on the adapter, which answers `Applied` only for a body that is an object with the right id (I.9
-row 10). A kept evidence row whose view, built by the before-view's own function, passes `MAX_BEFORE_VIEW_BYTES` (393
+row 10). A kept evidence row whose member `after` passes `MAX_BEFORE_VIEW_BYTES` (393
 216) gives `private.after` null at read time; the row is still kept. `private.after` is null too when it and the
 before-view together pass `MAX_DETAIL_VIEWS_BYTES` (458 752); the before-view stays (ruling R5-48). P2-31 to P2-34 are
 asked into pull request 36 (step P2), and V23 is built in step P5a on the port of step P4 and the store of step P3. It
@@ -2606,12 +2660,16 @@ Ruled 2026-11-18 by the lead.
 
 A store written by main holds changes in `applied`: on main `applied` ends a change and is not terminal ("`applied`
 stays open until CD-W05", PW 4.1 at `calendar-desktop-prover-wiring-design.md:594`), and recovery does nothing for
-it. No code of phase 2 moves a request out of `applied` but the attempt's own commit (V7). So recovery
+it. No code of phase 2 moves a request out of `applied` but the commit that moved it there, the attempt's (V7) or a
+read-back's (D.7.3). So recovery
 (`broker.started`) moves every request it finds in `applied` to `reconciled` (the edge exists, CC `lifecycle.rs:145`),
 with no `EffectEventRecorded`: such a change has no recorded event and its outcome is never released (BD11, B.5.3).
 Otherwise they would stay open for good and count against the limits of 100 open requests and 25 per agent (CC
 `common.rs:275-276`). Test:
 `a_store_written_by_main_has_no_request_in_applied_after_its_first_start` (A.8.2).
+The move is terminal, so a live one-request grant of such a request, which a store written by main may hold, ends
+`consumed` inside `broker.started` (D18; ruling R5-60). Test, on a hand-built store:
+`a_live_one_request_grant_of_an_applied_request_ends_consumed_at_start`.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -3974,6 +4032,7 @@ pub trait Provider: Send {
     fn read(&mut self, order: &ReadOrder, until: Instant) -> ReadDone;
     fn reconcile(&mut self, order: &ReconcileOrder, until: Instant) -> ReconcileDone;
     fn list(&mut self, order: &ListOrder, until: Instant) -> ListDone;
+    fn view(&mut self, target: &CalendarTarget, raw: &[u8]) -> Option<EventView> { None } // default (R5-55)
 }
 
 // Sign-in, on its own worker (PO7).
@@ -4006,6 +4065,17 @@ pub trait AccountLink: Send {
 
 pub fn system_action_digest(action: &SystemAction) -> Digest; // (corrected) pub, so a worker can check DD2
 ```
+
+As built in the second half of step P5a (ruling R5-55, which amends ruling R5-4 in this one place): the trait
+`Provider` has one more method, `view`, whose default body gives `None`: the owner's view of an event the provider
+returned, built from `raw`, the event as received from the calendar `target`. The shell calls it on the provider's
+worker, right after the answer, in two cases only: a dispatch answer `Applied` with `confirmed` false and
+`returned: Some`, on its `raw` (ruling R5-81); and a reconcile answer `Found` with `matches_approved` false for an
+order whose action is a create, on its `evidence`. `Input::Attempt` and `Input::Reconciled` (0.5.4) each carry an
+`Option<EventView>` beside the answer; the core checks a view before it keeps it (B.14, D.7.2). `AttemptDone`,
+`ReconcileDone`, `ReturnedEvent` and `ReadBack` do not change. The practice provider implements `view` from its own
+canonical raw text. The Google adapter inherits the default, so it gives no view until it overrides the method, and
+the owner then sees no `private.after`.
 
 What each answer means, and what a failure is:
 
@@ -4261,6 +4331,15 @@ the event, read only for a full answer; it is null when the request has no such 
 bound, or a view that does not decode (rulings R5-31, R5-44). It is sent whatever the request's end, so a request
 that ended with no change shows the event at the revision the broker saw; the page's label is the screens
 session's (ruling R5-47).
+As built in the second half of step P5a, three forms of evidence are stored, each measured in canonical form
+before `put_evidence` (rulings R5-57, R5-73). An observe row's (`provider.observation`) is
+`{"before": EventView, "raw": text}`. A reconcile row's (`request.reconcile`) is `{"before": null, "raw": text}`,
+and `{"after": EventView, "before": null, "raw": text}` only for a create found under its reserved id with other
+content whose after-view was kept (D.7.2). A V23 attempt's (`request.attempt`, named by `EffectEventRecorded`) is
+the three-member form when its after-view was kept and fits, the two-member form otherwise (B.14). The owner's
+after-view, `private.after`, is read from the member `after` of that evidence (D.7.6); `private.before` stays the
+member `before` of the latest observe row's evidence. A V23 attempt's evidence is always a new row; a reconcile
+row's is reused only as D.7.3 says, and never from an observe row (ruling R5-82).
 
 Core tests of the bounds (ruled 2026-11-18 by the lead):
 `an_observe_answer_one_byte_past_either_bound_stores_nothing_and_fails` (in `validating`: `terminal_failure`
@@ -4355,6 +4434,8 @@ checks, so the move is true to what happened.
 
 ### D.7 Reconciliation out of `outcome_unknown` (PO4, CO8)
 
+Rulings R5-49 to R5-94 are the lead's of 2026-12-07 for the second half of step P5a; section I.17 records them.
+
 #### D.7.1 Entering it
 
 | Attempt answer (`request.attempt`) | Commit |
@@ -4372,6 +4453,13 @@ If the account is `disconnected` when the answer or the dispatch watchdog arrive
 stored cause `account_disconnected` (D.8.3, D.7.6). The watchdog is handled as `NoAnswer` (D.5) and dispatch orders
 survive a disconnect, so the rule covers it as it covers an answer (ruled 2026-11-18 by the lead). A V23 answer on a
 disconnected account stores `attempt_differs`, because the change was made.
+As built (ruling R5-59, which replaces ruling R5-20's "no due time"): every way into `outcome_unknown` from an
+attempt, `NoAnswer`, the dispatch watchdog (a due `dispatching` request with no order in the map included), an
+`Applied` that does not fit and the unconfirmed delete, is due at the commit's time plus
+`RECONCILE_FIRST_READ_DELAY_MS` (10 000, CORE `broker.rs`). When the effect's account is `disconnected` at that
+commit, the same commit goes on `outcome_unknown -> reconciling -> needs_owner_resolution` (`ReconcileDue`, then
+`ReconcileVerdict(NeedsOwner)`), stores the cause `account_disconnected` and sets no due time. A V23 answer on a
+disconnected account keeps the cause `attempt_differs`.
 
 Core tests (ruled 2026-11-18 by the lead): `a_confirmed_delete_is_applied_and_reconciled_in_its_attempts_commit`;
 `an_unconfirmed_delete_goes_to_reconciliation_with_no_audit_row`; and
@@ -4399,10 +4487,12 @@ and `an_applied_non_delete_with_no_event_without_the_label_event_is_a_provider_m
    2026-11-18 by the lead). Test:
    `a_lost_answer_of_a_disconnected_account_ends_needs_owner_resolution_account_disconnected`. Otherwise, if its
    account is not `connected`, or the prover is not `Ready`, or `can_carry_out` is false for the account:
-   `due_at_ms: None`. Recovery of a run that can carry it out makes it due (D.7.4). Nothing is read and no budget
+   `due_at_ms: None` (as built: see below). Recovery of a run that can carry it out makes it due (D.7.4).
+   Nothing is read and no budget
    is used. The commit that makes the account `connected` again (D.8.2) sets every `outcome_unknown` and
    `reconciling` request of the account due at its time + 10 000; the prover's change to `Ready` makes them due at
-   once. THEORY blocks `System_reconcile` on an account that is not connected (`Account_connected`, 569 and 591).
+   once (as built: see below). THEORY blocks `System_reconcile` on an account that is not connected
+   (`Account_connected`, 569 and 591).
 2. Otherwise, in one commit `request.advance`: from `outcome_unknown` the move `ReconcileDue` to `reconciling`
    (`lifecycle.rs:146`); in `reconciling` no move. Then the system proof on `Reconcile { calendar, event_id }`, where
    `event_id` is `OpenEffect.event_id` (the reserved id of a create, the target of every other tool;
@@ -4415,6 +4505,35 @@ and `an_applied_non_delete_with_no_event_without_the_label_event_is_a_provider_m
    `revision`, `matches_approved`, and the evidence for `found` (`put_evidence`); then the verdict of D.7.3.
    A `Found` read-back whose evidence passes `MAX_EVIDENCE_BYTES` writes no row and is a failed read (D.7.4); it
    is never `NotFound` and never a store fault. Byte-equal evidence is named again as in D.6.2.
+
+As built (rulings R5-61, R5-62, R5-67, R5-87, R5-93):
+
+- The gate, in this order: the effect's account (`disconnected` takes step 1's move, in a commit
+  `request.advance`; any other state but `connected`, or no account row, gives `due_at_ms: None`); `can_carry_out`
+  for the request's action, else `due_at_ms: None`; a prover attached whose kind is Isabelle and whose status is
+  `Ready`, else `due_at_ms: None`. Nothing else is checked: not the pause, the profile, the calendar's access or its
+  selection. The theory asks of `System_reconcile` only a connected account, a profile mode that does not block and
+  the pending effect, and a proof that does not permit is a failed read (D.7.4). Whenever the gate gives no due
+  time, the request's failed-read memory and its re-proof count are dropped.
+- One read is three commits. `request.advance`: from `outcome_unknown` the move `ReconcileDue`, then the system proof
+  on `Reconcile { calendar, event_id }` with `OpenEffect.event_id`; the job expects `reconciling`, and the request
+  is due at the proof's deadline plus 1. `system.proof`: an accepted Isabelle permit records the proof and sends the
+  order (`approved_revision` the action's revision, `None` for a create; the proof the system proof), numbered from
+  `next_order_id` and kept in `orders` with kind `Reconcile`, expected state `reconciling` and its proof id; the
+  request is due at the order's deadline plus `ORDER_WATCHDOG_MARGIN_MS`. `request.reconcile`: the answer is
+  matched by order id and kind, then by the expected state; an unmatched answer is ignored and stores nothing. The
+  step's arms for `outcome_unknown` and `reconciling` start nothing while a system proof or an order of the request
+  is in flight. No path of a reconcile calls `undecide`.
+- A permit whose fence changed sends the read through the gate again in the same `system.proof` commit. The
+  re-proof count is per read: each new read from the step starts it at zero, and a changed fence inside one read
+  keeps it. A fence that changed more than `MAX_REPROOFS` (3) times in one read is a failed read.
+- When the prover's status becomes `Ready`, the commit `set_prover_health` already makes (`request.advance`) also
+  makes every request in `outcome_unknown` or `reconciling` whose due time is `None` due at once. A request that
+  waits for a time is left alone, and no ledger row is added when none was parked.
+- While the store is unavailable the broker keeps the latest prover status it is told and opens the core with it,
+  so the gate and the rule above never start from a stale status (ruling R5-93).
+- Step 1's rule for the commit that makes the account `connected` again (D.8.2) is not built: `connect_google` is
+  step P7b's (ruling R5-49).
 
 #### D.7.3 What a read-back leads to
 
@@ -4442,6 +4561,22 @@ restart. The edges used are `reconciling -> applied | absence_confirmed | needs_
 (W05 section 7 "Notification"; PLAN 11). "Not yet" twice means two successful reads: the second commit also checks
 that its `observed_at_ms` is at least 60 000 after the first `not yet` row's; if not, it waits again. Times are the
 core clock, which never goes back (W04 D34).
+
+As built (rulings R5-66, R5-82, R5-85, R5-88, R5-89), CORE `service/reconcile.rs` `verdict()` is this table, row by
+row; GC's `reconcile::decide` is the same table. `NotFound` is stored as the outcome `absent`. `n` is read from
+`observations_of`: every reconcile row of a request still in `reconciling` is a "not yet" row, and the first is the
+earliest by observed time, for the 60 s rule and for recovery alike. A second "not yet" that comes less than
+`RECONCILE_SECOND_READ_MS` (60 000) after the first row is recorded, does not conclude, and is due at the first
+row's `observed_at_ms` plus 60 000. Each commit first keeps the evidence of a found event and records the
+reconcile row. Then, for "applied": `EffectEventRecorded` with no evidence id, then `ReconcileVerdict(Applied)` and
+`Settle`; for "absent": `ReconcileVerdict(Absent)`; for a verdict that waits for the owner:
+`ReconcileVerdict(NeedsOwner)`, then `ResolutionCauseRecorded`; for "not yet": the new due time. The notification
+recorded with "applied" is `not_requested` for a create, and for any other tool `not_requested` when its
+`send_updates` is `none` (or it has none), `unknown` otherwise. The evidence of a reconcile row is reused only when
+the latest found observation of the event, of any purpose, is a reconcile row at the same revision with the same
+digest; an observe row's evidence is never reused, so an observe row between two equal reconcile rows costs one
+more evidence row of the same content. A read-back that succeeds is recorded and judged whatever the account's
+state at its commit; only a failed read looks at the account (D.7.4).
 
 A request in `needs_owner_resolution` is open in schema version 3 and leaves only by `resolve_outcome` (DRAFT
 README section 9). Each move to `needs_owner_resolution` stores its cause in the same commit, and the reason the
@@ -4498,6 +4633,30 @@ asked. He was told it on 2026-11-30, in the question of OD6 (PLAN 15.5).
   lost answer only causes another read. A request in `needs_owner_resolution` gets no due time, as today; a V23
   request never passes through `outcome_unknown` or `reconciling` (B.14), so recovery never makes it due.
 
+As built (rulings R5-60, R5-63, R5-64, R5-65):
+
+- A failed read is: a reconcile's system proof that is not an accepted Isabelle permit (no report, a report bound
+  to another digest, undecided, `Block`, `NeedApproval`, another prover kind, or past its watchdog), in a commit
+  `system.proof`; a fence that changed more than `MAX_REPROOFS` times in this read; an order past its watchdog, in a
+  commit `request.reconcile`; `Failed(Transient)` and `Failed(Rejected)`; a `Found` whose two-member evidence passes
+  `MAX_EVIDENCE_BYTES`, whose bytes are not UTF-8, or whose revision is not a valid provider reference. A failed
+  read stores no observation row.
+- The budget is in memory, per request: the count of failed reads and the time of the first. The next read is due
+  at `retry_due(policy, failed + 1, first_failed_at, hint, now)`, where `failed` counts the failed reads before this
+  one and the hint comes from `Failed(Transient)` only. When that gives `None`, the request moves to
+  `needs_owner_resolution` with `reads_failed` in the commit that handled the failure. The memory of a request, and
+  its re-proof count for `reconcile`, are dropped when a reconcile row is recorded, when the request leaves
+  `reconciling`, when the gate gives no due time, at a disconnect (D.8.3 step 3) and at quit. "The count restarts at
+  each start" means this memory.
+- When the commit that would count a failed read finds the effect's account not connected, the read is not
+  counted: a `disconnected` account takes D.7.2 step 1's move with `account_disconnected`, any other state gives no
+  due time, and the memory is dropped. `AuthLost` is not read in this step (ruling R5-2).
+- Recovery: `dispatching` moves to `outcome_unknown`, its open attempt finished `outcome_unknown`, due at now plus
+  10 000; `outcome_unknown` is due at now plus 10 000; `reconciling` at the later of now plus 10 000 and the first
+  "not yet" row's `observed_at_ms` plus 60 000 when it has one. `applied` is settled to `reconciled` with no event
+  recorded; the move is terminal, so a live one-request grant of such a request ends `consumed` inside
+  `broker.started` (B.14). Recovery moves requests through `move_request` and uses no reducer event.
+
 #### D.7.5 `resolve_outcome`
 
 The owner's statement about a request in `needs_owner_resolution` (DRAFT README section 7). Operation type
@@ -4520,6 +4679,14 @@ Check 3 is P2-34's rule. The merged contract of step P2 states it, and the core 
 builds V23; the answer `invalid_params` at `/params/resolution` is the design's ask in P2-34, the form of the other
 refusals of a parameter (P2-28). Core test: `resolve_outcome_refuses_absent_for_a_request_that_applied_and_differs`.
 Ruled 2026-11-18 by the lead.
+
+As built (ruling R5-68), CORE `owner/commands.rs` `resolve_outcome` checks in this order: no such request,
+`not_found`; a state other than `needs_owner_resolution` or another revision, `stale_request`; `absent` for a
+request whose `resolution_reason_of(stored cause)` is `applied_differs`, `invalid_params` with the pointer
+`/params/resolution`. A request in that state with no stored cause is an invariant fault. Then one move by
+`Resolved(resolution)` through `move_request`: the grant notices come before the request notice, whose sequence is
+the result's `commit_sequence`. The command is deduplicated like the other owner commands, and its ledger row's
+correlation is the request id.
 
 #### D.7.6 Why a request waits for the owner
 
@@ -4544,7 +4711,7 @@ column per request is exact. Ruled 2026-11-18 by the lead (I.10).
 | `found_changed` | D.7.3: an update, invitation or response read back `Found` at another revision, not matching | `request.reconcile` | this commit's reconcile row | `event_changed` |
 | `found_gone` | D.7.3: an update, invitation or response read back `Cancelled` or `NotFound` | `request.reconcile` | this commit's reconcile row | `event_gone` |
 | `reads_failed` | D.7.4: `retry_due` gives `None`; an oversized read-back is such a failed read (D.7.2 step 4) | the commit of the last failed read: `request.reconcile` (also when the reconcile order's watchdog ends it, D.5) or `system.proof` | the failed-read count and `first_failed_at`, which are in memory only; this is why the cause is stored | `reads_failed` |
-| `account_disconnected` | D.8.3 step 1; D.7.1 (an answer or the dispatch watchdog on a `disconnected` account); D.7.2 step 1 (a due request of a `disconnected` account, after a restart included) | `owner.disconnect_google`; `request.attempt` (an answer, or the dispatch watchdog, D.5); `request.advance` | the command, or the account row read in that commit | `account_disconnected` |
+| `account_disconnected` | D.8.3 step 1; D.7.1 (an answer or the dispatch watchdog on a `disconnected` account); D.7.2 step 1 (a due request of a `disconnected` account, after a restart included); D.7.4 (a failed read, or a permit whose fence changed, on a `disconnected` account; rulings R5-61, R5-65) | `owner.disconnect_google`; `request.attempt` (an answer, or the dispatch watchdog, D.5); `request.advance`; `system.proof` or `request.reconcile` (a failed read or a changed fence) | the command, or the account row read in that commit | `account_disconnected` |
 
 One way in gives one value. A delete reaches the state only by `reads_failed` or `account_disconnected`: its D.7.3
 rows end `applied` or `absence_confirmed`, and V23 never takes a delete. A confirmed `Applied` never reaches it. The
@@ -4556,6 +4723,18 @@ not kept, or its view passes `MAX_BEFORE_VIEW_BYTES`, the reason stays `applied_
 `private.after` is set only for `applied_differs`: from the V23 attempt's evidence for `attempt_differs`, and from
 the evidence of the latest reconcile read-back for `created_found_differs`; for every other reason it is null (B.14,
 P2-32; ruled 2026-11-18 by the lead).
+As built (rulings R5-73, R5-84), CORE `owner/views.rs` `resolution_reason_of` maps the causes as the table's last
+column says: `attempt_differs` and `created_found_differs` to `applied_differs`; `created_found_cancelled` and
+`found_gone` to `event_gone`; `found_changed` to `event_changed`; `reads_failed` and `account_disconnected` to
+the values of the same names. `owner_resolution_reason` is shown in `needs_owner_resolution`, `resolved_as_applied`
+and `resolved_as_absent` only, in redacted answers too. `private.after` is shown only in full answers in those
+three states, when the stored cause is `attempt_differs` (the member `after` of the attempt's evidence) or
+`created_found_differs` (the member `after` of the latest reconcile row's evidence), and the view decodes, is within
+`MAX_BEFORE_VIEW_BYTES` and, with the before-view, within `MAX_DETAIL_VIEWS_BYTES`; it is null otherwise.
+`provider_event` is the event `EffectEventRecorded` stored, in any state; it is null when there is no effect or
+nothing recorded, for a delete, for V23 with no event, for a create found with other content and for a request
+recovered from `applied`. `notification` is the stored value through a total map to the contract's, in any state,
+and null when nothing was recorded.
 
 What the owner is told for each value (the meaning; the words are the screens session's, SR-13, SR-18):
 `applied_differs`, the calendar made this change, but the copy it returned differed from what he approved;
@@ -4665,7 +4844,7 @@ account. Steps 4 and 5 are built in step P7b. Added, in the same commit `owner.d
 2. Held results of the account purged, `HeldResultPurged { cause: account_disconnected }` (section B).
 3. In-flight observe, reconcile and list orders of the account are dropped from `orders`, and every system proof in
    flight that serves a request this commit moved; their answers and results are then ignored (B.11.3, D.5; an
-   `AuthLost` among them changes nothing on a disconnected account).
+   `AuthLost` among them changes nothing on a disconnected account) (as built: see below).
 4. `provider_accounts.revocation`: `pending` when `revoke_provider_token`, else `not_requested`; and
    `connect_generation` + 1, so the outcome of a sign-in of this account already under way is ignored and followed
    by `Forget` (D.8.2). A disconnect never supersedes the sign-in of another account.
@@ -4683,6 +4862,20 @@ account. Steps 4 and 5 are built in step P7b. Added, in the same commit `owner.d
    with the provider account change. `Unlinked(account_id, None)` (no revocation asked) writes no commit. Either way the
    account leaves `unlink_in_flight` in memory, and a `Connect` held back for it is sent then if its generation is still
    current, else dropped (D.8.1; I.5 D-23). Ruled 2026-11-18 by the lead (DD18, I.5 D-17).
+
+As built (ruling R5-69), CORE `owner/commands.rs` `disconnect_google` writes in this order: the ends of the
+account's live grants (`account_disconnected`, each with its raise of `revocation_epoch`), the moves of its pending
+approvals to `stale`, step 1, the one raise of `revocation_epoch` when no grant ended, then `AccountPut`, whose
+notice is the last and is the result's `commit_sequence`. Step 1 (CORE `service/reconcile.rs`
+`owner_takes_reads_of_account`) moves the request of every open effect of the account: from `outcome_unknown` by
+`ReconcileDue` and `ReconcileVerdict(NeedsOwner)`, from `reconciling` by `ReconcileVerdict(NeedsOwner)`, each move
+followed by `ResolutionCauseRecorded` with `account_disconnected`. A request in any other state is not moved. Step 3:
+the commit's `AfterCommit` lists the moved requests, and after the commit the core drops every order and every
+system job in flight that serves one of them, with their observe tries, re-proof counts and failed reads; a late
+answer then matches nothing and is ignored. Only moved requests are listed, so step 3 drops no order by its account
+alone: an observe order of a request the disconnect did not move stays, and its answer or its watchdog runs as
+usual. Tests: `a_disconnect_moves_its_unknown_outcomes_to_the_owner_and_drops_their_reconcile_orders` (CORE
+`tests/reconcile.rs`) and `a_disconnect_ends_the_work_in_memory_of_the_changes_it_moves` (CORE `service/tests.rs`).
 
 A request in `dispatching` at the disconnect runs on (DRAFT README section 7, `remove_agent`: no false rollback). Its
 answer is applied by D.7.1, including the rule for a disconnected account. The unlink may remove the token before the
@@ -4838,9 +5031,23 @@ its access is not `owner` or `writer` (so `writer_without_private_access` is ref
 - For each calendar whose `agent_drafts` changed (named or no longer named): its `pending_approval` requests go
   `stale`. Its grants stay: a grant for a session or until revoked serves an `ask` row only where the matrix says so
   (DRAFT README section 10), and the next proof sees the new Agent Drafts.
-- If anything changed: `revocation_epoch` + 1 once (P10 "naming Agent Drafts raises the revocation epoch").
+- If anything changed: `revocation_epoch` + 1 once (P10 "naming Agent Drafts raises the revocation epoch") (as built:
+  see below).
 
 It applies to the practice account as to a Google account.
+
+As built (rulings R5-70, R5-86), CORE `owner/calendars.rs` `select_calendars` checks in this order: no such
+account, `not_found`; another `expected_revision`, `conflict`; a selected id or the Agent Drafts id that is not a
+calendar of the record, `not_found`; an Agent Drafts calendar that is not among the selected or whose access is not
+`owner` or `writer`, `invalid_params` at `/params/agent_drafts`. The command is allowed in any account state. Its
+mutations come in this order: the ends of the live grants that name a calendar no longer selected
+(`authority_reduced`, each with its raise of `revocation_epoch`); the moves to `stale` of every pending approval that
+names a calendar no longer selected or one whose Agent Drafts flag changed, each request once; the one raise of
+`revocation_epoch`, only when something changed and no grant ended, because a grant's end raises the epoch itself;
+`AccountPut`, with the account's revision plus one, whose notice is the last; then `CommandAnswered`. "Something
+changed" means a calendar whose selected flag or Agent Drafts flag differs, a newly ticked calendar included. An
+unchanged selection writes `AccountPut` and `CommandAnswered` only. Core test:
+`select_calendars_ends_grants_stales_cards_and_raises_the_epoch_once` (CORE `tests/calendars.rs`).
 
 #### D.9.4 The one rule and its test
 
@@ -4865,6 +5072,21 @@ asserts that the fence of each changed and the authorization is voided at its ha
 The test is built in step P5a with the partition of `OwnerMethod::ALL` and the entries built so far (DD10,
 `select_calendars` and `disconnect_google` among them); step P6 adds `remove_agent`, step P7b `connect_google` and
 `NARROWING_COMMITS` (E.2.1).
+
+As built (rulings R5-71, R5-72, R5-92): the two owner lists are in CORE `service/epochs.rs` under
+`cfg(all(test, debug_assertions))` (0.5.3), `NARROWING_COMMANDS` with 9 entries and `NOT_NARROWING` with 12. The
+test is in CORE `service/tests.rs`. It asserts that every value of `OwnerMethod::ALL` (21) is in exactly one of the
+two lists. Then it runs each narrowing entry this build answers as a real command through the owner's path
+(`owner::dedup::command`), each from a fixture of its own: request A approved, request B's classification proof
+started while A's fresh proof is in flight, then A's permit handled with no pump, so that A's authorization is
+queued and B's proof is in flight. It asserts that the counters changed, that B's fence no longer holds, and that
+A's authorization is voided `fence_changed` at the handoff. It runs `pause_agent`, `revoke_grant`, `save_profile`,
+`save_group`, `save_preferences`, `disconnect_google` and `select_calendars` (named with Agent Drafts and ending no
+grant, so the raise is the command's own). It skips `remove_agent` and `connect_google` with a comment: this build
+answers them `unknown_method`, until steps P6 and P7b. `NARROWING_COMMITS` and the `AuthLost` case wait for step
+P7b, which builds those commits. DD10 (CORE `owner/preferences.rs`): `save_preferences` raises `revocation_epoch`
+once when the set of warning calendars changes; it compares the stored and the new list by length and membership,
+so a reordered list is no change.
 
 #### D.9.5 `refresh_calendars`
 
@@ -5226,13 +5448,32 @@ approved (V13, P5); C.2.1 says how a store written before migration 2 gets it on
 
 From step P5a a confirmed change ends `applied -> reconciled` in the attempt's commit (V7), so the script never sees
 `applied`. `Practice::a_event` (BR `synthetic.rs:232-242`) therefore accepts `reconciled` as well as `applied` for
-step A; otherwise the script skips C and D. The script's unit tests (BR `synthetic.rs:871-913`, `:948-995`) and the
+step A (as built: `reconciled` only, see below); otherwise the script skips C and D.
+The script's unit tests (BR `synthetic.rs:871-913`, `:948-995`) and the
 live test `the_practice_script_is_asked_approved_permitted_applied_and_blocked`
 (`apps/fabric-broker/tests/live.rs:713-800`, which waits for `RequestState::Applied` at `:735`, `:791` and `:800`)
 change in the same pull request.
 
+As built (rulings R5-77, R5-90): step A is done only when its request is `reconciled`; `a_event` no longer accepts
+`applied`. The script's wait (`waits_on`, BR `synthetic.rs`) ends on a terminal state and on
+`needs_owner_resolution`, which only the owner moves on; `applied` and `reconciling` keep it waiting.
+`outcome_unknown` ends it only in a run whose rule checker is not Isabelle, where nothing reads it back. The script
+learns which from one value that `Plan::of` passes to `SyntheticAgent::practice`: true when the plan's prover is
+`ProverChoice::Isabelle`. The live tests wait for `reconciled` where they waited for `applied`; their settle check
+counts `outcome_unknown` and `reconciling` as unsettled; the lost-answer test waits for `reconciled` and asserts one
+reconcile system proof, permitted by Isabelle, and no second dispatch.
+
 The practice calendar's events (the seeded foreign event `practice-foreign-1`, BR `practice.rs:32-34`) stay in
 memory as today (PW X3, 4.2).
+
+As built (ruling R5-76): a restart starts a new practice calendar, which holds only the reseeded foreign event at
+its first revision, so a change in doubt at a restart is read back from it by the table of D.7.3 as designed. A
+create of the earlier run is not found: "not yet" at the first read, `absence_confirmed` at the second. An update of
+an event Fabric created waits for the owner as `event_gone`; a delete of such an event ends `reconciled`. An update
+of the reseeded foreign event approved at its first revision ends `absence_confirmed`, and one approved at a later
+revision waits for the owner as `event_changed`; a delete of it at its first revision ends `absence_confirmed`. The
+core test `after_a_restart_a_lost_practice_change_is_read_back_as_the_table_says` plays `NotFound` after a restart
+for a create, an update and a delete.
 
 #### E.1.4 The practice provider on the extended port
 
@@ -5330,6 +5571,23 @@ create, `matches_approved` is true when the event's title, start and end equal t
 when each of title, start and end that the update sets equals the event's, and a member it leaves out is not
 compared; for any other action it is false. Description and location are not compared. It does not compare the
 action's event id or calendar with the order's, and it ignores `approved_revision`.
+
+As built in the second half of step P5a (rulings R5-75, R5-91), which amends the paragraph above:
+`matches_approved` compares description and location too, for a create and for an update, with an absent text
+equal to an empty one; an update still compares only the members it sets. After C1 to C3 the order's event is
+checked against its action: for a tool other than create, the event the action names (the event of an update, an
+invitation or a delete; the event or the occurrence's instance of a response) must be the order's `event_id`; for a
+create, an event stored under the order's `event_id` must be the one the order's request created. A mismatch answers
+`Failed(ReadFailure::Rejected { code: ProviderRejected })`. A create's order for an id no event has answers
+`NotFound`. The action's calendar is still not compared with the order's, and `approved_revision` is still ignored.
+
+View (`view(&CalendarTarget, &[u8]) -> Option<EventView>`, ruling R5-55): the practice provider overrides the
+default. It reads `raw` as a practice event only when `raw` is exactly that event's canonical JSON, and builds the
+view with the code of its before-view: the event id and revision, the target's calendar, the title, start and end,
+`fabric_created` false (the core sets its own value, ruling R5-58) and every other member null. Any other text has
+no view. The shell asks for it on the provider's worker right after the answer, in two cases only: an `Applied`
+that is not confirmed and returned an event (row 8a), and a `Found` with `matches_approved` false for a create's
+reconcile order. Unit test: `the_practice_view_of_a_returned_event_holds_its_title_and_times`.
 
 List (`list(&ListOrder) -> ListDone`), after C1 and C2, for `synthetic-account` only: `Listed` with one entry
 (`provider_calendar_id: "synthetic-calendar"`, name `PRACTICE_CALENDAR_NAME`, `access_role: "owner"`, `is_primary:
@@ -5484,6 +5742,8 @@ The rows of PW practice rule P4 and PW 4.3 are applied in step P4, because they 
 `Practice`, in step P4 (ruling R4-31); its rows change in step P6, as the row above says. The rows for the hook (PW
 X6, PW decision P2, PW 4.2, PW 4.4 and PW practice rule P3) were applied in the first half of step P5a (ruling
 R5-1); the row "PW 5, last sentence" waits for the second half, which builds V7.
+The row "PW 5, last sentence" was applied in the second half of step P5a, and items 2 and 3 of the row "PW 9.4
+items 1 to 3" are answered by it; item 1 stays with step P6.
 
 The source comments that repeat the old wording change with them: BR `lib.rs:13-17`, `practice.rs:1-14`,
 `config.rs:82-84`, `shell.rs:104-114`. `apps/fabric-desktop/README.md` "The practice run" (118-160) and the harness
@@ -5550,6 +5810,10 @@ Unit tests in BR, CI (no Isabelle) unless marked. Each names what it catches.
 | e20 | `debug_paths` for each key source: with the test key it names the socket and `bridge-keys`, both under the data directory; on macOS, with the Keychain key source, it names the socket alone. A listener bound in a temporary directory with that second answer (no store opened, no Keychain touched) leaves `run/` and the socket and no `bridge-keys` | a key file beside a Keychain store; a debug Keychain broker whose text sends the bridge to the installed path (ED13) | P6 |
 | e21 | host (`host.rs` unit tests): a debug host with `FABRIC_DESKTOP_DATA_DIR` alone, or with it and `FABRIC_BROKER_KEY_SOURCE=keychain`, sends `keychain-debug`; with nothing set it sends `keychain`; `keychain-debug` in the host's own environment is refused; a `FABRIC_DESKTOP_DATA_DIR` that is the application's data directory or inside it is refused, also when it differs only in letter case, when it reaches that directory through a link, and when it has a `..` component; a release host ignores all of these and sends `keychain` | a scratch run that reads or makes the product's item; the application's data directory used as a scratch directory (ED14) | P6 |
 | e22 | on macOS: `keychain-debug` is accepted in a debug build and, in a test of the release profile, refused with exit 78; the synthetic agent is refused with it; `practice()` is false and `debug_paths` names the socket alone for it. One broker function, `store_key_names(KeySource)`, gives the service and account that the opener passes to `KeychainKey::with_names`: `ai.paracels.fabric.calendar.store` for `keychain` and `ai.paracels.fabric.calendar.store.debug` for `keychain-debug`, each with the account `database-key-v1`. A source scan of BR `src/`, of the kind W04 s16 makes, finds no call of `KeychainKey::product()` and one call of `KeychainKey::with_names`, the opener's. The function that names the token service gives `ai.paracels.fabric.calendar.google` and `ai.paracels.fabric.calendar.google.debug` for the same two values (step P7b). No test opens the Keychain | a rule that names the Keychain key source and forgets the debug value; an opener that still asks for the product's key (ED14) | P6, P7b |
+| e23 | `the_practice_view_of_a_returned_event_holds_its_title_and_times`: the fault `applied_differs` answers a create with a byte-pinned `Applied`, and the provider's view of the event it returned holds its ids, its title, start and end on the target's calendar, `fabric_created` false and every other member null; a text that is not exactly a practice event's canonical JSON has no view (rulings R5-55, R5-79) | a view built from text that is not the provider's own canonical form; a view that differs from the before-view | P5 |
+| e24 | core, CORE `tests/calendars.rs`: `select_calendars_ends_grants_stales_cards_and_raises_the_epoch_once`: taking a calendar out ends the live grant that names it `authority_reduced`, makes the approval waiting on it stale and leaves one on another calendar waiting; the grant's end raises the revocation epoch and the command adds no raise of its own; the account's revision rises by one and its notice is the last and the result's `commit_sequence` (D.9.3, ruling R5-79) | a second raise beside a grant's end; a card on another calendar made stale | P5 |
+| e25 | core, CORE `tests/reconcile.rs`: `a_disconnect_moves_its_unknown_outcomes_to_the_owner_and_drops_their_reconcile_orders`: a disconnect moves the account's changes in `outcome_unknown` and `reconciling` to `needs_owner_resolution` with the cause `account_disconnected`, after the ended grants and before the account, whose notice is the last; the late answers of the dropped reconcile order and system proof store nothing; the observe order of a request it did not move still runs (D.8.3, ruling R5-79) | a change in doubt left waiting for an account that may never come back; an unmoved request's observe dropped | P5 |
+| e26 | core, CORE `tests/reconcile.rs`: `after_a_restart_a_lost_practice_change_is_read_back_as_the_table_says`: a create, an update and a delete whose answers were lost before a restart each read back `NotFound` after it: the create is "not yet" and `absence_confirmed` at its second read, the update waits for the owner with `found_gone`, the delete ends `reconciled` (rulings R5-76, R5-79) | a change in doubt at a restart left open or judged otherwise than the table | P5 |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -5567,7 +5831,7 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 | P2 | Contract schema version 3: PR 36 finished from P1's shapes (section G, P2-1 to P2-43; P2-31 to P2-34 in it, because the owner channel is strict and a member added after version 3 costs a schema version, and the page's resolve screen is needed before step P6; V23; P2-24 asked; P2-35, the agent's client, which step P3 needs; each new value the page words with its sentence, the standing rule of section G) and rebased on P0. TH1 and TH2 with a real Isabelle run may follow as a second pull request; it is needed before P7b (TH1 merged with pull request 50) | `contracts/desktop/v1/**`, `crates/fabric-desktop-contracts/**`, `isabelle/**` and the policy crate's mirror for TH1; PR 36's hunks in CORE and ST (`git diff --stat origin/main...origin/claude/contract-v3-owner-commands`: `broker.rs`, `owner/{dedup,frames,mod,profiles,tests}.rs`, `service/{agent,facts,grants,pipeline,reducer,requests,sessions,tests}.rs`, ST `apply.rs`, `store.rs`); `Cargo.lock` (PR 36 adds `ed25519-dalek` to the contracts crate) | P0 merged; P1 merged; the lead has re-read DRAFT's diff since `29cdfdf` (I.7 X-3); OD1, OD2 and OD24 answered (2026-11-18, PLAN 15.3) | contract session |
 | P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 (c40 in the W04 design, which has its own s18; rulings D-4) in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
 | P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs`; where the new shapes force it (ruling R4-3), CORE `tests/common/mod.rs`, `tests/*.rs`, `service/tests.rs`, `owner/tests.rs`, `service/durations.rs` (comments), BR `synthetic.rs`, `tests/support/mod.rs`, `tests/live.rs`; the one doc comment on `ObservedEvent` in ST `rows.rs` (ruling R4-47); W04 9.3, 10.3 and 10.4 and PW 3.3, 4.3 and practice rule P4 (rulings R4-30 to R4-32) | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
-| P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8). P5a itself is built as two pull requests (ruling R5-1). P5a-1 holds the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the removal of the shell's observation hook; `system_proofs` and `private.before` in `get_request_details` with the frame test; and the hook's amendments in PW (new CORE `service/observe.rs`, `service/system.rs` and `tests/observe.rs`). P5a-2 holds B.14 (V7, V9, V23, the unconfirmed delete), the recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3 and the D.9.4 test. B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's (ruling R5-2) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
+| P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8). P5a itself is built as two pull requests (ruling R5-1). P5a-1 holds the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the removal of the shell's observation hook; `system_proofs` and `private.before` in `get_request_details` with the frame test; and the hook's amendments in PW (new CORE `service/observe.rs`, `service/system.rs` and `tests/observe.rs`). P5a-2 holds B.14 (V7, V9, V23, the unconfirmed delete), the recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3 and the D.9.4 test. As built (ruling R5-49), P5a-2 also holds the after-view (the default method `Provider::view`, ruling R5-55), `notification` and `provider_event` in `get_request_details`, and the practice provider's and the practice script's part (rulings R5-75 to R5-77); it builds no result, held answer, release (the `releases` member stays empty), purge, read, list order or account signal, and neither `remove_agent` nor `connect_google`. B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's (ruling R5-2) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
 | P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 lands here with ct17. Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead) | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id); root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` (the core's release tests, ct30); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
 | P7a | Migration 3 (ST1, ST2; V1): `provider_accounts`, `provider_calendars`, operation types 35 to 40 (40 is `owner.refresh_calendars`: P2-11 is in the draft at `97b315d`, so store version 3 has 40 types once pull request 36 merges with it; X3-6), invariants I22, I23, the v3 fixture and a v2 to v3 rehearsal | `crates/fabric-storage/**` only | P3 merged; runs beside P5 and P6 (they do not edit storage, E.2.3) | lead |
 | P7b | The Google core and binary (section D): CO1 to CO3, and steps 4 and 5 of D.8.3 (CO4: `provider_accounts.revocation`, `connect_generation`, `Unlink`, `provider.revoke`) with the unlinks at start of D.8.4 (DD18), CO7, CO10, CO11, `refresh_calendars` (D.9.5), `can_carry_out` for Google, the sign-in, unlink and provider workers, the Google variables and ED2, the token service of ED14, the relay's and the host's names, process tests against FAKE. CO12 (re-observe a waiting card) stays deferred (D.13) | CORE `service/*`, `owner/*`, `broker.rs`; BR `config.rs`, `shell.rs`, `main.rs`, new workers, `Cargo.toml`, tests; `apps/fabric-desktop/relay/src/config.rs`, `apps/fabric-desktop/src-tauri/src/host.rs`; `apps/fabric-desktop/README.md` ("The store" and "Identifiers": the token service of ED14); W04 D27; PW X2's Google clause | P6, P7a, the CD-W05 session's GC phase 2 merged; TH1 merged (P2-6); OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered (2026-11-30, PLAN 15.5) | lead, with the CD-W05 session |
@@ -5604,7 +5868,7 @@ the token service.
 | P2 | P2-1 to P2-43 (section G; P2-24 asked, P2-35 before step P3 merges), each new value the page words with its sentence (the standing rule of section G); rebase PR 36 on P0; P2-14 pins every v2 fixture; TH1/TH2 with a real Isabelle run | the sentences for the values the contract adds (section G) | review P2-6 to P2-13 | review P2-15 to P2-19 and P2-30; if PR 38 merged first, write the patch to `apps/fabric-mcp-bridge/src/mcp/render.rs` and its test r01 for the new states, carried in PR 36 (E.2.4) | OD1, OD2 and OD24 answered 2026-11-18 (two calls, no card for a release, a list approved for one request is cancelled); the merge is his approval of schema version 3 (NOV17-SCHEMA3) |
 | P3 | none | none | review the store shapes it asked (ST1 to ST5 in V1, V2) | review the enrollment tables | OD5, OD7 and OD20 (A.3) answered 2026-11-22 (the three amendments accepted, the broker's own reads proven, the W04 text of A.3 accepted; PLAN 15.4); the merge is his approval of the A.3 wording as it lands |
 | P4 | none | none | start GC phase 2 on the merged port: the port mapping, `unlink`, `AccountLink::supersede` with its registry, every label (W5-12), the returned body (W5-16), the Keychain store and the browser (GC phase 2a went ahead) | none | merge |
-| P5 | none | the `completed` text merged first (J-store results minor) | none | none | OD3, OD9 (hook), OD11, OD15 to OD18 and OD20 (W04 5.6 to 5.8) answered 2026-11-30 (PLAN 15.5); G2a with OD10 after it |
+| P5 | none | the `completed` text merged first (J-store results minor) | before step P7b, override `Provider::view` in the Google adapter, so that a V23 answer and a create read back with other content show an after-view (ruling R5-55); until then GC inherits the default, which gives none | none | OD3, OD9 (hook), OD11, OD15 to OD18 and OD20 (W04 5.6 to 5.8) answered 2026-11-30 (PLAN 15.5); G2a with OD10 after it |
 | P6 | P2-19 and P2-24 merged | S07, SR-17 and SR-18 merged before the owner's practice run; review the README sections the lead changes (SR-12) | none | bridge phase 2 merged, with W6-2; review the listener and the configuration text | OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered 2026-11-30 (PLAN 15.5); the practice run (E.1.8) after it |
 | P7a | none | none | review | none | merge |
 | P7b | TH1 merged | the Google screens before G2b | GC phase 2 merged; FAKE as a dev-dependency of `apps/fabric-broker`; the CO10 names; the service parameter of `KeychainTokenStore` (W5-20) | none | OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered 2026-11-30 (PLAN 15.5); OD22 (D-4), OD23, OD25 and OD26 answered 2026-11-30; the RUNBOOK before G2b; OD14 before the release client is created |
@@ -5636,20 +5900,22 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 
 | File | Steps, in order |
 |---|---|
-| CORE `ports.rs` | P0, P4 (D.2 types, `system_action_digest`, the re-exports of X21), P5 (`ProofAction::Disclose` in P5b, `Prover::prove_system` and the system proof types in P5a), P6 (`AgentInput`) |
+| CORE `ports.rs` | P0, P4 (D.2 types, `system_action_digest`, the re-exports of X21), P5 (`ProofAction::Disclose` in P5b, `Prover::prove_system` and the system proof types in P5a, the default method `Provider::view` in P5a-2), P6 (`AgentInput`) |
 | CORE `broker.rs` | P0, P2, P4, P5, P6, P7b |
 | CORE `service/pipeline.rs` | P0, P2, P4, P5, P6, P7b |
 | CORE `service/provider.rs` (new) | P4, P5, P7b |
 | CORE `service/agent.rs` | P2, P5, P6 |
 | CORE `service/facts.rs`, `service/grants.rs` | P2, P5, P6, P7b |
 | CORE `service/reducer.rs`, `service/requests.rs` | P0, P2, P5, P6, P7b |
-| CORE `service/sessions.rs` | P2, P6 |
+| CORE `service/sessions.rs` | P2, P5 (P5a-2: `stale_pending_of_calendars`, ruling R5-70), P6 |
 | CORE `service/epochs.rs`, `service/limits.rs` | P5 (`epochs.rs`), P6 (both) |
 | CORE `owner/agents.rs` (new) | P6 |
 | `crates/fabric-broker-core/Cargo.toml` | P6 |
 | `crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs` | P3 (A.8.4), and the steps that add tests |
 | CORE `service/core.rs`, `service/tests.rs` | P0, P2, P4, P5, P6 |
-| CORE `service/mod.rs` | P0, P4, P5 (the modules `observe` and `system`, P5a) |
+| CORE `service/mod.rs` | P0, P4, P5 (the modules `observe` and `system`, P5a; the module `reconcile` and `AfterCommit`'s list of ended requests, P5a-2) |
+| CORE `service/reconcile.rs` (new), `owner/calendars.rs` (new), `owner/preferences.rs` | P5 (P5a-2: reconciliation and D.8.3 step 1, `select_calendars`, DD10) |
+| `crates/fabric-broker-core/tests/{applied,calendars,reconcile,resolution}.rs` (new), `tests/{grants,limits}.rs` | P5 (P5a-2), and the steps that add tests |
 | CORE `service/recovery.rs` | P5 (P5a: quit clears the in-memory maps of jobs, orders and tries, ruling R5-46; the recovery of `applied`, B.14, in P5a-2) |
 | CORE `service/observe.rs`, `service/system.rs`, `crates/fabric-broker-core/tests/observe.rs` (new) | P5 (P5a, ruling R5-1) |
 | CORE `owner/tests.rs`, `crates/fabric-broker-core/tests/{common/mod,dispatch,durations}.rs`; `apps/fabric-broker/tests/support/mod.rs`, `tests/live.rs` | P4 (ruling R4-3), P5 (P5a, ruling R5-4), and the steps that add tests |
@@ -5660,7 +5926,7 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | BR `shell.rs` | P0, P4, P5, P6, P7b |
 | BR `prover/map.rs` | P0, P5 |
 | BR `prover/mod.rs` | P0, P5 |
-| BR `practice.rs` | P4, P5 (comments; in P5a `PracticeCalendar::observation` and its test go, ruling R5-29), P6 |
+| BR `practice.rs` | P4, P5 (comments; in P5a `PracticeCalendar::observation` and its test go, ruling R5-29; in P5a-2 `view` and the reconcile rules of ruling R5-75), P6 |
 | BR `config.rs`, `main.rs` | P6, P7b |
 | BR `synthetic.rs` | P0, P4 (a test's call of `dispatch` with `until`, ruling R4-3), P5, P6 |
 | `apps/fabric-broker/Cargo.toml` | P6, P7b |
@@ -5672,7 +5938,7 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | `docs/plans/calendar-desktop-prover-wiring-design.md` | P0, P4 (3.3's column, 4.3, practice rule P4 and the test rows whose answers change, rulings R4-30, R4-31), P5, P6, P7b |
 | `docs/adr/ADR-115-broker-ledger-envelope.md` | CD-W06 phase 1, P3 |
 | `apps/fabric-desktop/ui/**` | W08 duration branch, screens for version 3, screens for Google |
-| `apps/fabric-desktop/README.md`, `apps/fabric-desktop/harness/serve.ts` | P0 (the two sentences the duration rule makes untrue), P6 (E.1.9: the lead's sections and the harness lines; ED14: the store's table in "The store" and the table in "Identifiers"), P7b (ED14: the token service in those two tables), screens for version 3 ("The screens", "What a person has to check"); SR-12 |
+| `apps/fabric-desktop/README.md`, `apps/fabric-desktop/harness/serve.ts` | P0 (the two sentences the duration rule makes untrue), P5 (the README's sentences P5a-2 makes untrue, ruling R5-80), P6 (E.1.9: the lead's sections and the harness lines; ED14: the store's table in "The store" and the table in "Identifiers"), P7b (ED14: the token service in those two tables), screens for version 3 ("The screens", "What a person has to check"); SR-12 |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -6548,7 +6814,7 @@ target and its members, and the new inputs.
 | R4-12 | The order's id. `Core` gets `next_order_id: u64` (memory only, 0 at start). `dispatch()` builds the order with `order_id: 0` in the commit, and `after_commit` numbers it (`next_order_id += 1`, as a proof job gets its `job_id`) before it leaves. Ids start at 1 and have no gaps. The provider copies `order_id` into its answer | D.5, B.13 |
 | R4-13 | `resolve_target` in P4. The signature is 0.5.3's. It is called inside the `request.dispatch` commit (what it needs of the attachments is copied before the commit: the closure cannot borrow `self`). In a debug build, with `Some(ProviderKind::Practice)` attached and no provider account, the target is `{ calendar: the given ref, provider_calendar_id: the calendar id's text, time_zone: "Etc/UTC", is_primary: true }`. Every other case is an invariant fault (`a calendar an order names has a target`). The core checks no account id (ED7): the practice provider's row C3 is that guard. The Google row is step P7b's. `cargo check --release -p fabric-broker` shows no warning | D.3, E.0 ED7 |
 | R4-14 | The dispatch order is D.2's: `{ order_id, request_id, effect_id, attempt, proof: OrderProof::Agent(the consumed authorization), action, target, provider_event_id, deadline_ms }`. It has no `authorization`, `account_id` or `calendar_id` member | D.2, D.4 |
-| R4-15 | The new inputs. The core ignores `Observed`, `ReadDone`, `Reconciled` and `Listed`: no commit and no output of their own, in the normal mode and while the store is unavailable. Due work may still run, as for a `Tick` at the same time; a test compares with that | 0.5.4 |
+| R4-15 | The new inputs. The core ignores `Observed`, `ReadDone`, `Reconciled` and `Listed`: no commit and no output of their own, in the normal mode and while the store is unavailable. Due work may still run, as for a `Tick` at the same time; a test compares with that (amended in step P5a: the core reads `Observed` since its first half, D.6.3, and `Reconciled` since its second, D.7.2; ruling R5-55) | 0.5.4 |
 
 **The shell (R4-16 and R4-17, BR `shell.rs`).** How a provider job is routed and stamped, and how the bound is
 tested.
@@ -6569,7 +6835,7 @@ times and proof checks.
 | R4-21 | The canonical JSON of a practice event is the contract crate's `canonical` over the object `{"event_id", "revision" (a string), "title", "start": {"date_time", "zone"}, "end": {"date_time", "zone"}, "description": string or null, "location": string or null}` and nothing else. It is `ReturnedEvent.raw` of row 8a and the evidence of observe and reconcile. A unit test pins the bytes for the seeded foreign event | E.1.4 |
 | R4-22 | Description and location. The practice calendar stores a create's `description` and `location` and an update's changes to them. In a read answer a member the action does not name is null. A member it names has the form the Google adapter gives for an event of the same content (GC `translate.rs`, where an `EventView` is built: no attendees, default type, the owner as organizer). The stage's report names the adapter lines it followed. `matches_approved` compares title, start and end only (E.1.4) | E.1.4 |
 | R4-23 | A read's `fabric_created` and times. `EventView.fabric_created` in a read answer is true exactly when the pair (the target's calendar, the event id) is in `ReadOrder.fabric_created`; the provider's own flag is not used there. Times are returned as stored, with no zone conversion | E.1.4 |
-| R4-24 | What must agree. A read: the set of the calendars of the order's targets equals the set of the calendars the action names (its account with each of its calendar ids); otherwise the refusal of C2. Reconcile's `matches_approved`: for a create, the event's title, start and end equal the approved create's; for an update, each of title, start and end that the update sets equals the event's, and a member it leaves out is not compared; for any other action it is false. If the contract's shapes do not fit this, the stage's report says so | E.1.4 |
+| R4-24 | What must agree. A read: the set of the calendars of the order's targets equals the set of the calendars the action names (its account with each of its calendar ids); otherwise the refusal of C2. Reconcile's `matches_approved`: for a create, the event's title, start and end equal the approved create's; for an update, each of title, start and end that the update sets equals the event's, and a member it leaves out is not compared; for any other action it is false. If the contract's shapes do not fit this, the stage's report says so (amended by ruling R5-75) | E.1.4 |
 | R4-25 | `pub const PRACTICE_CALENDAR_NAME: &str = "Practice calendar (test build)";` is defined in `practice.rs` in P4. `list` for an account other than `synthetic-account` answers `Failed(ReadFailure::Rejected { code: FailureCode::ProviderRejected })` | E.1.4, E.0 ED3 |
 | R4-26 | Times in milliseconds. A private function of `practice.rs` turns a stored event time into milliseconds. When a time does not parse: an update whose resulting start or end does not parse gets row 7's `InvalidArguments` refusal; a read leaves the event out; a create is accepted as today. The contract crate does not change | E.1.4 |
 | R4-27 | `read` is built on an inner function that takes the flag as `&dyn Fn() -> bool`, so a test answers true, then false | E.1.4 |
@@ -6599,7 +6865,7 @@ silent, and how the review's points are closed.
 | R4-38 | Row 7 for an update, in this order: the event is there and not deleted; the revision is current; the resulting start is before the resulting end, compared in UTC milliseconds (an equal start and end is refused). A refused update changes nothing. A member an update leaves null stays as stored, also description and location: an update cannot clear them | E.1.4 |
 | R4-39 | A change that was kept but whose event reference cannot be built answers `NoAnswer`. It cannot be reached: every id is checked before it is stored | E.1.4 |
 | R4-40 | A read. An action that is neither `fabric_calendar_availability` nor `fabric_calendar_read` gets the refusal of C2. A window that does not parse, is empty, or starts before 1970 answers `Failed(ReadFailure::Rejected { code: FailureCode::InvalidArguments })`. Overlap is strict: an event that ends where the window starts, or starts where it ends, is left out. An event whose times do not parse, or whose start is not before its end, is left out. The organizer of every practice event is the practice account's address. A named description or location the event lacks is the empty string, and named attendees are an empty list, as the Google adapter gives them | E.1.4 |
-| R4-41 | Reconcile. It reads the event by the order's `event_id` and compares content only (R4-24). It does not compare the action's event id or calendar with the order's, and it ignores `approved_revision` | E.1.4 |
+| R4-41 | Reconcile. It reads the event by the order's `event_id` and compares content only (R4-24). It does not compare the action's event id or calendar with the order's, and it ignores `approved_revision` (amended by ruling R5-75) | E.1.4 |
 | R4-42 | The worker passes `until` to the provider's method, and that method's row C1 is the refusal to start. The shell does not test the bound a second time | B.13, E.1.4 |
 | R4-43 | `judge` returns the value of `can_carry_out` it computed together with its judgement, so `proof_done` reads the request once | CORE `service/pipeline.rs` |
 | R4-44 | With no provider attached each kind has its own fixed line on stderr: `fabric-broker: a dispatch came with no provider attached; it is not carried out`, and the same with `an observe order`, `a read order`, `a reconcile order`, `a list order` | BR `shell.rs` |
@@ -6624,7 +6890,7 @@ name.
 | R5-1 | Two pull requests. P5a-1 (this one): the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the shell's observation hook goes; `system_proofs` and `private.before` in `get_request_details` with the frame test; the hook's amendments in PW. P5a-2 (later): B.14 (V7, V9, V23, the unconfirmed delete), recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3, the D.9.4 test | E.2.1 P5 |
 | R5-2 | Not in P5a: B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's, and so are reads, read orders, `still_allowed` and held results. List orders, their watchdog and the account signals (`AuthLost`, `AccessChanged`) are step P7b's: `account_signal` stays ignored. Whether the quit path calls `Store::close` (ruling R-25) is P5b's | B.10, B.13, D.5, E.2.1 |
 | R5-3 | `crates/fabric-storage` does not change; a reader, a mutation or a column that seems missing stops the work and is reported, not added. No `Cargo.toml` and no `Cargo.lock` changes | E.2.4 |
-| R5-4 | Files: the files the P5 row names, and files the new flow forces (CORE `tests/**`, `service/tests.rs`, `owner/tests.rs`; BR `tests/support/mod.rs`, `tests/live.rs`, `synthetic.rs`). Nothing under `contracts/`, `crates/fabric-desktop-contracts`, `isabelle/`, `crates/fabric-policy`, `crates/fabric-broker-policy`, `crates/fabric-google-calendar`, `crates/fabric-google-fake`, `apps/fabric-mcp-bridge`, `apps/fabric-desktop`. In CORE `ports.rs` the provider's side (the five orders, their answers, `OrderProof`, `CalendarTarget`, the traits `Provider` and `AccountLink`, `system_action_digest`) stays exactly as it is; P5a adds only the prover's side | E.2.1, E.2.4 |
+| R5-4 | Files: the files the P5 row names, and files the new flow forces (CORE `tests/**`, `service/tests.rs`, `owner/tests.rs`; BR `tests/support/mod.rs`, `tests/live.rs`, `synthetic.rs`). Nothing under `contracts/`, `crates/fabric-desktop-contracts`, `isabelle/`, `crates/fabric-policy`, `crates/fabric-broker-policy`, `crates/fabric-google-calendar`, `crates/fabric-google-fake`, `apps/fabric-mcp-bridge`, `apps/fabric-desktop`. In CORE `ports.rs` the provider's side (the five orders, their answers, `OrderProof`, `CalendarTarget`, the traits `Provider` and `AccountLink`, `system_action_digest`) stays exactly as it is; P5a adds only the prover's side (amended by ruling R5-50: the trait Provider gains the default method view) | E.2.1, E.2.4 |
 | R5-5 | In P5a-1 a confirmed `Applied` still ends `applied`, an unknown outcome still ends `outcome_unknown` with no due time, and `finish_attempt`'s arms keep their behaviour. Nothing of P5a-2 is built early | B.14, D.7.1 |
 
 **The fence (R5-6 to R5-8, stage S1).**
@@ -6655,7 +6921,7 @@ name.
 | R5-17 | The map: `orders: BTreeMap<u64, OrderInFlight>` in memory, `OrderInFlight { kind, request_id, expects, account_id, deadline_ms }`. `kind` is `Dispatch` or `Observe` in P5a-1 (P5a-2 adds `Reconcile`). No `still_allowed`, no `Read`, no `List`. `after_commit` numbers a dispatch and an observe order from `next_order_id` and records it; the sending commit hands the expected state over with the job. Quit clears the map | B.13, D.5 |
 | R5-18 | The boundary: `order_overdue(deadline_ms, now_ms)` is `now_ms >= deadline_ms + ORDER_WATCHDOG_MARGIN_MS` (5 000). The sending commit sets the request's due time to `deadline_ms + ORDER_WATCHDOG_MARGIN_MS`. A test shows the order still waits one millisecond before that time and ends at it, and that one watchdog writes one ledger row | 0.5.3, B.13, D.5 |
 | R5-19 | An answer is matched by `order_id` and kind in `orders`; then its request must still be in `expects`. Otherwise the answer is ignored, nothing is stored, and the order leaves the map. A matched order leaves the map. `attempt_done` still reads the effect and the open attempt, and ignores an answer whose effect or attempt number disagree or that finds no open attempt | B.13, D.5, D.6.2 |
-| R5-20 | The dispatch watchdog in P5a-1 is today's `NoAnswer`: the attempt finished `outcome_unknown`, the request to `outcome_unknown`, no due time, in a commit `request.attempt`. A `dispatching` request that is due with no order in the map is handled the same way | B.13, D.5 |
+| R5-20 | The dispatch watchdog in P5a-1 is today's `NoAnswer`: the attempt finished `outcome_unknown`, the request to `outcome_unknown`, no due time, in a commit `request.attempt`. A `dispatching` request that is due with no order in the map is handled the same way (replaced by ruling R5-59) | B.13, D.5 |
 | R5-21 | `next_due_raw_ms` does not change: every order of P5a has a request whose due time wakes the loop | B.13, D.5 |
 
 **The observation before a proof (R5-22 to R5-30, stages S4a, S4b and S5).**
@@ -6712,3 +6978,105 @@ passed, 20 of 20: Isabelle permits `System_refresh` on the practice calendar.
 | R5-46 | How the review's points are closed: R5-35 and R5-36. Tests are added for the facts of a system job (B.11.2) for an agent with a session and a grant; one counter for the ids of dispatch and observe orders and one for agent and system jobs; the gate's check that the calendar is selected; a before-view that names another event; the whole list of operations after each system proof result; the two fresh-permit paths that had no test of their own. `tests/observe.rs` is compiled in debug builds only, like its siblings. Quit clears every in-memory map of jobs, orders and tries, and an observe's tries are dropped when its need ends. Comments that became untrue are corrected | B.13, D.5, D.6.3 |
 | R5-47 | For the page, not changed here. The broker sends as `private.before` the event as it last saw it for the request, whatever the request's end. A request that ended with no change (a revision conflict, a stale request, a blocked one) therefore shows the event at the revision the broker saw. The label must depend on the request's end; the screens session is asked for it | D.6.2 |
 | R5-48 | The two views together. Under the reading of R5-35 the frame test failed once more: a provider's id or revision may hold characters that canonical JSON writes in two bytes, so 1024 characters can take 2048 bytes, and with them the largest answer was 1 064 664 bytes, 16 088 past the frame. `MAX_DETAIL_VIEWS_BYTES` is therefore 458 752 (448 KiB), not the 524 288 of R5-34; nothing else changes. An event of up to 224 KiB can show both views. The largest answer is then 999 128 bytes, which leaves 49 448 spare. This replaces the number in R5-34 (b); `MAX_BEFORE_VIEW_BYTES` stays 393 216 | 0.6, A.7, B.14, D.6.2 |
+
+### I.17 The lead's rulings for the second half of step P5a (2026-12-07)
+
+These are the rulings the lead made on 2026-12-07 for the build of the second half of step P5a (B.14, the
+after-view, reconciliation, the stored causes and what the owner reads, `resolve_outcome`, `select_calendars`, DD10,
+steps 1 and 3 of D.8.3 and the test of D.9.4), on points where the design was silent, said two things, or named
+something that does not exist. R5-81 to R5-92 were made after the build, on the builders' open points, and R5-93
+and R5-94 after the review. Where a ruling and the design differ, the ruling wins, and the design was corrected in
+the same pull request to say what was built. The design cites them as "ruling R5-n". The rulings of the first half
+(I.16), of step P4 (I.15) and of step P3 (I.14) still hold, except where a ruling below says it amends one. Line
+numbers the design cites for code are old: code is found by name.
+
+**Scope (R5-49 and R5-50).** What the second pull request builds, and the files it may touch.
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-49 | What this pull request builds: B.14 (all seven rows, its audit rows, its recovery paragraph); D.7.1's due times and its continuation on a disconnected account; reconciliation (D.7.2 to D.7.4); the stored causes and `resolution_reason_of` (D.7.6); `owner_resolution_reason`, `notification`, `provider_event` and `private.after` in `get_request_details`; `resolve_outcome` (D.7.5); `select_calendars` (D.9.3); DD10; steps 1 and 3 of D.8.3; the test of D.9.4. Not built (R5-2 holds): results, held answers, releases (`MAX_DETAIL_RELEASES` and the `releases` member are step P5b's; the member stays empty), purges, reads and read orders, `prover_unavailable`, list orders, account signals (`account_signal` stays ignored), `remove_agent`, `connect_google` | E.2.1 P5 |
+| R5-50 | Files. `crates/fabric-storage` does not change; no `Cargo.toml` and no `Cargo.lock` changes. Nothing changes under `contracts/`, `crates/fabric-desktop-contracts`, `isabelle/`, `crates/fabric-policy`, `crates/fabric-broker-policy`, `crates/fabric-google-calendar`, `crates/fabric-google-fake`, `apps/fabric-mcp-bridge`, `apps/fabric-desktop/ui`, `apps/fabric-desktop/test`, `apps/fabric-desktop/harness`. This amends R5-4 in one place: in CORE `ports.rs` the trait `Provider` gains one method with a default body (R5-55); every other line of the provider's side stays as it is. A store reader, mutation or column that is missing stops the work and is reported | D.2, E.2.4 |
+
+**The reducer (R5-51).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-51 | Events. `Settle`: `applied` to `reconciled` (V7, a reconcile verdict "applied"). `AppliedDiffers`: `dispatching` to `needs_owner_resolution`. `ReconcileDue`: `outcome_unknown` to `reconciling`. `ReconcileVerdict(verdict)`: `reconciling` to `applied`, `absence_confirmed` or `needs_owner_resolution`. `Resolved(resolution)`: `needs_owner_resolution` to `resolved_as_applied` or `resolved_as_absent`. `Event::ALL`, `DRIVEN` and the left-over test are brought in line: afterwards only the cancellations and `proving_fresh_permit` to `completed` are left undriven. A disconnect's moves use `ReconcileDue`, then `ReconcileVerdict(needs owner)`. `AccountGone` also moves a pending approval to `stale` for `select_calendars`; its doc says "the account or the calendar of a pending request no longer serves it". Recovery moves requests as it does today (plain states through `move_request`) and needs no event | 0.4.5 |
+
+**What an attempt's answer leads to (R5-52 to R5-60; B.14, D.7.1).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-52 | The fit target. The target event id of the fit check is the store's own value: `OpenEffect.event_id` of the request's effect, read in the attempt's commit, never derived a second way. The fit function is pure, over the tool, that target and the `Applied` answer, and returns one of: confirmed and fits; V23 (with the event or with none); the unconfirmed delete; a mismatch. Every row of B.14's table has a unit test, including a response to one occurrence and a create answered with another id | B.14 |
+| R5-53 | Rows the table leaves out. A fitting `Applied` with an event, not confirmed, and `returned: None` is V23 with no evidence, no view, and an audit row whose labels are empty. A confirmed `Applied` ignores a stray `returned` | B.14 |
+| R5-54 | The order of mutations and the audit rows. In an attempt's commit: `AttemptFinished`; `put_evidence` (when a row is kept); `EffectEventRecorded` (while the request is still `dispatching`); the audit row; `RequestMoved`, once or more; `ResolutionCauseRecorded` after the move into `needs_owner_resolution`. An audit row carries the request id in the row's own column; its detail is `{}` for `provider_mismatch` and `{"differs": [labels]}` for `provider_differs`; the actor is the broker. The two kinds are constants | B.14 |
+| R5-55 | The after-view (amends R5-4). The trait `Provider` gains one method with a default body, `fn view(&mut self, target: &CalendarTarget, raw: &[u8]) -> Option<EventView> { None }`: the owner's view of an event the provider returned. The shell calls it on the provider's own worker, right after the answer, in two cases only: a dispatch answer `Applied` with `returned: Some`, and a reconcile answer `Found` with `matches_approved` false for an order whose action is a create. `Input::Attempt` and `Input::Reconciled` each gain a second member, `Option<EventView>` (the shell's `Event` carries it too, boxed where the lint asks); the core's and the shell's tests that build or match them change with them. `AttemptDone`, `ReconcileDone`, `ReturnedEvent` and `ReadBack` do not change: GC builds them by name. The practice provider implements `view` from its own canonical raw text with the code of its before-view. GC inherits the default | D.2, B.14, E.1.4 |
+| R5-56 | What the core checks on an after-view. It first overwrites the view's calendar with the order's target and its `fabric_created` (R5-58). It keeps the view only when the view's event id equals the fit target and, when the answer names a revision (the `Applied` event's, or the read-back's), the view's revision equals it; for a V23 answer that names no event only the id is compared. A view that fails is dropped, and the answer is handled as if no view had come. A view never refuses an answer: the change has happened | B.14, D.7.3 |
+| R5-57 | The evidence of V23 and of a read-back: three tiers, each measured in canonical form before `put_evidence`. (1) `{"after": view, "before": null, "raw": text}` when a view was kept, the view is at most `MAX_BEFORE_VIEW_BYTES` and the whole is at most `MAX_EVIDENCE_BYTES`. (2) Otherwise `{"before": null, "raw": text}`, the design's form, when that fits. (3) Otherwise no row for V23 (the event, the audit row and the move are still written), and a failed read for a read-back (D.7.2 step 4). The member `after` exists only in tier 1, so every reconcile row but that of a create found with other content keeps the design's two-member form. A `raw` that is not UTF-8: V23 keeps no row and no view; a read-back is a failed read. A `Found` whose revision is not a valid provider reference is a failed read, never `NotFound` | 0.6, B.14, D.7.2 |
+| R5-58 | `fabric_created` of an after-view: true when the request's tool is create and the view's event id is the effect's reserved id; DD12's value otherwise | B.14 |
+| R5-59 | Due times after an attempt. `NoAnswer`, the dispatch watchdog, a mismatch and the unconfirmed delete move the request to `outcome_unknown`, due at the commit's time plus `RECONCILE_FIRST_READ_DELAY_MS` (10 000). This replaces R5-20's "no due time". When the effect's account is disconnected at that commit, the same commit continues from `outcome_unknown` through `reconciling` to `needs_owner_resolution` with the cause `account_disconnected`, and no due time. V23 on a disconnected account keeps the cause `attempt_differs` | D.7.1, D.7.6 |
+| R5-60 | Recovery. At start: `dispatching` to `outcome_unknown`, due at now plus 10 000; `applied` to `reconciled` with no event recorded; `outcome_unknown` due at now plus 10 000; `reconciling` due at the later of now plus 10 000 and the first "not yet" reconcile row's `observed_at_ms` plus 60 000 when it has one. A store written by main may hold a live one-request grant whose request is `applied`; the move ends it `consumed` (D18) inside `broker.started`. A test on a hand-built store shows that, beside the design's named test on both frozen stores | B.14, D.7.4 |
+
+**Reconciliation (R5-61 to R5-67; D.7.2 to D.7.4).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-61 | The gate of a reconcile, in this order. (1) The account of the effect: `disconnected` moves the request to `needs_owner_resolution` with `account_disconnected` (through `reconciling` when it is in `outcome_unknown`), in a commit `request.advance`; any other state but `connected`, or no account row, gives due `None`. (2) `can_carry_out` for the request's action, else due `None`. (3) A prover is attached, its kind is Isabelle and its status is `Ready`, else due `None`. No check of the pause, the profile, the calendar's access or its selection: the theory asks none of them of `System_reconcile`. Whenever the gate gives due `None`, the request's failed-read memory and its re-proof count are dropped | D.7.2 |
+| R5-62 | One read. `request.advance`: `ReconcileDue` when the request is in `outcome_unknown`, then the system proof starts on `Reconcile { calendar, event }` with the event `OpenEffect.event_id`; the job's expected state is `reconciling` (the state after the move), and the request is due at the proof's deadline plus 1. `system.proof`: an accepted permit records the proof and sends the reconcile order (the approved revision is the action's revision, `None` for a create; the proof is the system proof); the order is numbered from `next_order_id` and recorded in `orders` with kind `Reconcile`, expected state `reconciling` and its proof id; the request is due at the order's deadline plus `ORDER_WATCHDOG_MARGIN_MS`. `request.reconcile`: the answer is matched by order id and kind, then by the expected state; an unmatched answer is ignored and stores nothing. The step's arms for `outcome_unknown` and `reconciling` look at the system jobs and orders in flight first and start nothing while one is in flight. `start_system_proof`, `system_proof_done` and `step_waiting` branch on the action's kind: no path of a reconcile calls `undecide` | D.7.2, B.13, D.5 |
+| R5-63 | What counts as a failed read: a system proof of a reconcile that is not an accepted Isabelle permit (no report, undecided, block, need approval, another kind, the watchdog); a fence that changed more than `MAX_REPROOFS` times for this read; an order past its watchdog (a commit `request.reconcile`); `Failed(Transient)` and `Failed(Rejected)`; a `Found` past `MAX_EVIDENCE_BYTES` in its two-member form, with bytes that are not UTF-8, or with an invalid revision. A failed read stores no observation row | D.7.4 |
+| R5-64 | The budget. In memory, per request: the count of failed reads and the time of the first. `failed` counts the failed reads before this one, and the next read is due at `retry_due(policy, failed + 1, first_failed_at, hint, now)`; the hint comes from `Failed(Transient)` only. When that gives `None` the request moves to `needs_owner_resolution` with `reads_failed`, in the commit that handled the failure. The memory of a request, and its re-proof count for `reconcile`, are dropped when a reconcile row is recorded, when the request leaves `reconciling`, when the gate gives due `None`, at a disconnect (R5-69) and at quit. D.7.4's "the count restarts at each start" means this memory | D.7.4 |
+| R5-65 | A failed read on an account that is not connected. When the commit that would count a failed read finds the effect's account not connected, the read is not counted: a disconnected account takes R5-61 (1)'s move with `account_disconnected`; any other state gives due `None` (D.7.4, second bullet) | D.7.4, D.7.6 |
+| R5-66 | The verdict table: D.7.3 row by row; `NotFound` is stored as the outcome absent. The count of earlier reads is the request's reconcile rows (`observations_of`). A second "not yet" that comes less than `RECONCILE_SECOND_READ_MS` (60 000) after the first "not yet" row is due at that row's `observed_at_ms` plus 60 000. For a verdict "applied": the observation; `EffectEventRecorded` (no evidence id); then the two moves (`ReconcileVerdict(applied)`, `Settle`). For a verdict that waits for the owner: the observation; the move; the cause. The evidence of a reconcile row is reused only from the latest found reconcile row of the same event and revision with the same digest; a row written by an observe is never reused (a test shows it) | D.7.3 |
+| R5-67 | When the rule checker becomes ready. In the commit `set_prover_health` already makes, when the status becomes `Ready`: every request in `outcome_unknown` or `reconciling` whose due time is `None` is made due at once. A request that waits for a time is left alone. No ledger row is added when nothing was parked | D.7.2 |
+
+**The owner's side (R5-68 to R5-72).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-68 | `resolve_outcome`. Checks in order: no such request, `not_found`; the revision differs or the state is not `needs_owner_resolution`, `stale_request`; the resolution is absent and `resolution_reason_of(stored cause)` is `applied_differs`, `invalid_params` at `/params/resolution`. A request in that state with no stored cause is an invariant fault. Then one move by `Resolved`; the grant notices come before the request notice, which is the result's `commit_sequence`. The command is deduplicated like the others, and its ledger row's correlation is the request id | D.7.5 |
+| R5-69 | A disconnect (D.8.3 steps 1 and 3). Step 1's moves and causes come after the moves to `stale` and before `AccountPut`, so the account notice stays last. Step 3: `AfterCommit` gains the list of requests whose in-memory work ends; `after_commit` drops every order and system job that serves one of them, with its tries, re-proof counts and failed-read memory. Only moved requests are listed: an observe order of a request the disconnect did not move stays, and its answer or watchdog runs as usual | D.8.3 |
+| R5-70 | `select_calendars`. Checks in order: no such account, `not_found`; the revision differs, `conflict`; a selected id or the Agent Drafts id is not a calendar of the record, `not_found`; Agent Drafts is not among the selected or its access is not `owner` or `writer`, `invalid_params` at `/params/agent_drafts`. Allowed in any account state. A calendar no longer selected ends the live grants that name it (`authority_reduced`). Every pending approval that names a calendar no longer selected, or one whose Agent Drafts flag changed, goes `stale`, each request once. The revocation epoch rises once when something changed and no grant ended (a grant's end raises it itself). The record's revision rises by one; the account notice is last | D.9.3 |
+| R5-71 | DD10. `save_preferences` raises the revocation epoch once when the set of warning calendars changes; a reordered list is no change | D.9.4 |
+| R5-72 | The test of D.9.4. `NARROWING_COMMANDS` (9) and `NOT_NARROWING` (12) are constants compiled for debug test builds only, beside the epoch rule. The test asserts that every `OwnerMethod::ALL` value is in exactly one list, then runs each built narrowing entry as a real command through the owner's path, from a fixture of its own: request A approved, request B's proof started while A's fresh proof is in flight, then A's permit handled with no pump, so that an authorization is queued and a proof is in flight. It asserts that B's fence no longer holds and that A's authorization is voided `fence_changed` at the handoff. It skips `remove_agent` and `connect_google` with a comment (they answer `unknown_method`); the commits that are not owner commands wait for step P7b | 0.5.3, D.9.4 |
+
+**What the owner reads (R5-73 and R5-74).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-73 | The detail members. `owner_resolution_reason`: `resolution_reason_of(stored cause)`, only in `needs_owner_resolution`, `resolved_as_applied` and `resolved_as_absent`. `provider_event`: the event `EffectEventRecorded` stored, null otherwise (no effect, nothing recorded, a delete, V23 with no event, a create found with other content, a request recovered from `applied`). `notification`: the stored value through a total map to the contract's. `private.after`: only for the reason `applied_differs`, the member `after` of the attempt's evidence (cause `attempt_differs`) or of the latest reconcile row's evidence (cause `created_found_differs`); null when there is none, when it does not decode, when it passes `MAX_BEFORE_VIEW_BYTES`, or when it and the before-view together pass `MAX_DETAIL_VIEWS_BYTES` | B.14, D.7.6 |
+| R5-74 | The frame test. It answers its request with a V23 answer and a small real view, asserts that `private.after`, `provider_event`, `notification` and `owner_resolution_reason` are filled on the real path, then holds every member at its strict maximum as before. The expected size stays 999 128 bytes. If it does not, the work stops and the number is reported; no bound is changed | D.6.2 |
+
+**The practice run and the tests (R5-75 to R5-80).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-75 | The practice provider (amends R4-24 and R4-41). `matches_approved` compares description and location too, for a create and for an update, with an absent text equal to an empty one. A reconcile order is checked after the target: for a tool other than create the action's event id must equal the order's event id; for a create the stored event's request id must equal the order's request id. A mismatch is `Failed(Rejected { provider_rejected })` | E.1.4 |
+| R5-76 | After a restart. The practice calendar is in memory, so a change in doubt at a restart is read back from a new calendar, by the table as designed: a create of the earlier run ends `absence_confirmed` after two reads; an update of an event Fabric created waits for the owner as event gone; a delete of such an event ends `reconciled`; an update of the reseeded foreign event approved at its first revision ends `absence_confirmed`, and one approved at a later revision waits for the owner as event changed; a delete of it at its first revision ends `absence_confirmed`. One core test plays `NotFound` after a restart for the create, the update and the delete | E.1.3, D.7.3 |
+| R5-77 | The practice script and the live tests. `a_event` accepts `reconciled`. The script's wait ends on a terminal state and on `needs_owner_resolution`; `outcome_unknown` ends it only in a run whose rule checker is not Isabelle (nothing reads it back there), which the script learns from one value passed where it is built. The live tests wait for `reconciled` where they waited for `applied`; their settle check treats `outcome_unknown` and `reconciling` as unsettled; the lost-answer test waits for `reconciled` and asserts one reconcile system proof permitted by Isabelle and no second dispatch. No agent runs a test with `--ignored`; the lead runs the live tests | E.1.3 |
+| R5-78 | Tests that leave a request in `outcome_unknown`. The limits test fills with a fitting, unconfirmed `Applied` with `returned: None` (R5-53), which rests in `needs_owner_resolution`: open, with no due time. Every existing test that answered a create with `Applied { event: None, confirmed: true }` and expected `applied` answers with the order's reserved id at a revision and expects `reconciled` | B.14 |
+| R5-79 | Tests the design asks for without a name: `select_calendars_ends_grants_stales_cards_and_raises_the_epoch_once`; `a_disconnect_moves_its_unknown_outcomes_to_the_owner_and_drops_their_reconcile_orders`; `after_step_a_is_reconciled_the_script_proposes_c_and_d`; `the_practice_view_of_a_returned_event_holds_its_title_and_times`; `after_a_restart_a_lost_practice_change_is_read_back_as_the_table_says`. D.7.1's V23 test is a core test with the practice fault's exact answer built by hand; a practice unit test pins the fault's answer and its view. The table of D.7.3 is tested row by row with literal expectations; a comment names GC's `reconcile::decide` as the same table. No test calls GC | D.7.1, D.7.3, E.1.12 |
+| R5-80 | The documents are a stage of their own after the review: the design's amendments for these rulings, the README sentences this pull request makes untrue (whoever's part they are in), W04 and the prover wiring design. No builder edits `docs/` or a README | E.1.9 |
+
+**After the build (R5-81 to R5-92).** Made on 2026-12-07 on the builders' open points.
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-81 | A reading of R5-55: the shell asks a provider for a view of a dispatch answer only when the answer is `Applied` with `confirmed` false and `returned: Some`. A confirmed `Applied` with a stray returned event gets no view call (R5-53). Accepted as built | B.14, D.2 |
+| R5-82 | Amends R5-66. The evidence of a reconcile row is reused only when the latest found observation of the event, of any purpose, is a reconcile row at the same revision with the same digest. An observe row between two equal reconcile rows therefore costs one more evidence row of the same content; no row ever names evidence of other content, and an observe's evidence is never reused. No store reader is added in this step | D.7.3 |
+| R5-83 | Amends R5-74. The frame test feeds its two real proofs fixed proof ids of the form the harness gives the first proofs of a run, so that its measure does not depend on which other tests ran. The measure stays 999 128 bytes and no bound changed. Accepted as built; the stop R5-74 asked for is waived because no bound moved | D.6.2 |
+| R5-84 | States R5-73 fully. `owner_resolution_reason` is shown in `needs_owner_resolution`, `resolved_as_applied` and `resolved_as_absent`, in redacted answers too. `private.after` is shown in full answers in those three states when the stored cause is `attempt_differs` or `created_found_differs` and the stored view decodes and is within its bounds | D.7.6 |
+| R5-85 | A read-back that succeeds is recorded and judged whatever the account's state at its commit; R5-65 is about failed reads only. After a disconnect the order is dropped, so this can matter only for a state no command of this step can produce | D.7.3, D.7.4 |
+| R5-86 | States R5-70 fully. In `select_calendars` "something changed" means any calendar whose selected flag or Agent Drafts flag differs, a newly ticked calendar included. The mutation order is: grant ends (each with its counter), stale moves, the one epoch raise (only when something changed and no grant ended), `AccountPut`, `CommandAnswered`. An unchanged selection writes `AccountPut` and `CommandAnswered` only | D.9.3 |
+| R5-87 | States R5-62 fully. The re-proof count of a read-back is per read: each new read from the step starts it at zero; a changed fence inside one read keeps it | D.7.2 |
+| R5-88 | States R5-60 and R5-66 fully. Every reconcile row of a request still in `reconciling` is a "not yet" row; the first of them is the earliest by observed time, for recovery and for the 60 s rule alike | D.7.3, D.7.4 |
+| R5-89 | The notification recorded with a read-back's "applied" verdict: `not_requested` for a create, and for any other tool `not_requested` when its `send_updates` is `none`, `unknown` otherwise | D.7.3 |
+| R5-90 | States R5-77 fully. The practice script's step A is done only when its request is `reconciled`. The value that says whether the run's rule checker is Isabelle is passed where the plan is built (`Plan::of`) | E.1.3 |
+| R5-91 | For a create's reconcile order the practice provider answers `NotFound` when it holds no event with the order's id | E.1.4 |
+| R5-92 | The two D.9.4 lists live in CORE `service/epochs.rs` under `cfg(all(test, debug_assertions))`; DD10 compares the two sets by length and membership | 0.5.3, D.9.4 |
+
+**After the review (R5-93 and R5-94).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R5-93 | While the store is unavailable the broker keeps the latest prover status it is told (`Input::ProverHealth`) and opens the core with it, so that the reconcile gate (R5-61) and R5-67 never start from a stale status. With the shell as built this changes nothing: the Isabelle worker starts only once the store is open. The core no longer depends on that order. Three of four verifiers held the review's finding refuted by that order; the lead takes the two-line change as a guard | D.7.2 |
+| R5-94 | The review's nine test gaps are closed with tests: the tier fall of R5-57 on the size of the whole; a V23 answer whose raw is not UTF-8 beside a view; a reconcile proof bound to another digest; a reconcile answer that names an order of another kind; the gate's prover-kind condition; `private.after` after a resolution; a newly ticked calendar alone; R5-85; R5-82's extra evidence row. The proposed test of R5-68's invariant fault is not written: the store refuses the state it would need | B.14, D.7.2, D.7.3, D.9.3 |

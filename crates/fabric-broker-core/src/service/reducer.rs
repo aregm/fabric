@@ -5,6 +5,7 @@
 //! a move the lifecycle refuses; `move_request` and the store's guard check the same rule again.
 
 use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::owner::Resolution;
 
 /// What happened to a request, as the W04 table of 5.7 drives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +40,16 @@ pub(crate) enum Event {
     },
     /// The card's 24 hours passed.
     CardExpired,
-    /// The account of a pending request was disconnected.
+    /// The account or the calendar of a pending request no longer serves it.
     AccountGone,
     /// The handoff committed.
     Dispatch,
     /// The provider applied the change.
     Applied,
+    /// An applied change is settled: the provider confirmed it as approved (V7).
+    Settle,
+    /// The provider applied the change and its answer differs from the approval (V23).
+    AppliedDiffers,
     /// A transient failure within the retry budget.
     Retry,
     /// A refusal, or a transient failure past the budget.
@@ -56,12 +61,30 @@ pub(crate) enum Event {
     ObservedInvalid,
     /// The observation before a fresh permit shows the event changed or is gone (D.6.3).
     ObservedStale,
+    /// A change whose outcome is unknown is read back (D.7.2).
+    ReconcileDue,
+    /// What the reconcile reads of a change concluded (D.7.3, D.7.4, D.8.3).
+    ReconcileVerdict(ReadVerdict),
+    /// The owner stated the outcome of a change that waited for the owner (D.7.5).
+    Resolved(Resolution),
+}
+
+/// What the reconcile reads of a change concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadVerdict {
+    /// The change was read back as approved.
+    Applied,
+    /// The change was read back as not made.
+    Absent,
+    /// The owner must say what happened: a read-back that differs from the approval, the reads
+    /// failed, or the account was disconnected.
+    NeedsOwner,
 }
 
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 21] = [
+    pub(crate) const ALL: [Event; 29] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -78,11 +101,19 @@ impl Event {
         Event::AccountGone,
         Event::Dispatch,
         Event::Applied,
+        Event::Settle,
+        Event::AppliedDiffers,
         Event::Retry,
         Event::Fail,
         Event::Unknown,
         Event::ObservedInvalid,
         Event::ObservedStale,
+        Event::ReconcileDue,
+        Event::ReconcileVerdict(ReadVerdict::Applied),
+        Event::ReconcileVerdict(ReadVerdict::Absent),
+        Event::ReconcileVerdict(ReadVerdict::NeedsOwner),
+        Event::Resolved(Resolution::Applied),
+        Event::Resolved(Resolution::Absent),
     ];
 }
 
@@ -118,9 +149,19 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         (S::ProvingFreshPermit, Event::Exhausted | Event::ObservedStale) => S::Stale,
         (S::Queued, Event::Dispatch) => S::Dispatching,
         (S::Dispatching, Event::Applied) => S::Applied,
+        (S::Applied, Event::Settle) => S::Reconciled,
+        (S::Dispatching, Event::AppliedDiffers) => S::NeedsOwnerResolution,
         (S::Dispatching, Event::Retry) => S::RetryWait,
         (S::Dispatching, Event::Fail) => S::TerminalFailure,
         (S::Dispatching, Event::Unknown) => S::OutcomeUnknown,
+        (S::OutcomeUnknown, Event::ReconcileDue) => S::Reconciling,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::Applied)) => S::Applied,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::Absent)) => S::AbsenceConfirmed,
+        (S::Reconciling, Event::ReconcileVerdict(ReadVerdict::NeedsOwner)) => {
+            S::NeedsOwnerResolution
+        }
+        (S::NeedsOwnerResolution, Event::Resolved(Resolution::Applied)) => S::ResolvedAsApplied,
+        (S::NeedsOwnerResolution, Event::Resolved(Resolution::Absent)) => S::ResolvedAsAbsent,
         _ => return None,
     };
     debug_assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -134,8 +175,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the W04 table of 5.7 drives: 25 of the contract's 39.
-    const DRIVEN: [(RequestState, RequestState); 25] = [
+    /// The transitions the reducer drives: 33 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 33] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -157,10 +198,18 @@ mod tests {
         (S::Queued, S::Dispatching),
         (S::Queued, S::ProvingFreshPermit),
         (S::Dispatching, S::Applied),
+        (S::Applied, S::Reconciled),
+        (S::Dispatching, S::NeedsOwnerResolution),
         (S::Dispatching, S::RetryWait),
         (S::Dispatching, S::TerminalFailure),
         (S::Dispatching, S::OutcomeUnknown),
         (S::RetryWait, S::ProvingFreshPermit),
+        (S::OutcomeUnknown, S::Reconciling),
+        (S::Reconciling, S::Applied),
+        (S::Reconciling, S::AbsenceConfirmed),
+        (S::Reconciling, S::NeedsOwnerResolution),
+        (S::NeedsOwnerResolution, S::ResolvedAsApplied),
+        (S::NeedsOwnerResolution, S::ResolvedAsAbsent),
     ];
 
     fn produced() -> BTreeSet<(RequestState, RequestState)> {
@@ -225,18 +274,9 @@ mod tests {
             .into_iter()
             .filter(|pair| !driven.contains(pair))
             .collect();
-        // Cancellation (no message in v1), reconciliation (CD-W05), the owner's resolution of an
-        // unknown outcome (resolve_outcome, not implemented in this build), and the end of a
-        // request the broker completes itself (completed, not implemented in this build), and
-        // the hand-off of an applied change that differs from the approval (not implemented in
-        // this build).
-        assert!(left.contains(&(S::Dispatching, S::NeedsOwnerResolution)));
+        // Cancellation (no message in v1) and the end of a request the broker completes itself.
+        assert_eq!(left.len(), 10, "{left:?}");
         assert!(left.iter().all(|(from, to)| *to == S::Cancelled
-            || *from == S::Reconciling
-            || *to == S::Reconciling
-            || *to == S::Reconciled
-            || *from == S::NeedsOwnerResolution
-            || *to == S::Completed
-            || (*from, *to) == (S::Dispatching, S::NeedsOwnerResolution)));
+            || (*from == S::ProvingFreshPermit && *to == S::Completed)));
     }
 }

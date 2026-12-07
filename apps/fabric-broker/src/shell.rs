@@ -34,11 +34,13 @@ use fabric_broker_core::ProviderKind;
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::Prover;
 use fabric_broker_core::ports::{
-    AttemptDone, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone,
-    ProofJob, ProverStatus, Provider, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder,
-    SystemProofDone, SystemProofJob,
+    AttemptDone, AttemptReport, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder,
+    ProofDone, ProofJob, ProverStatus, Provider, ReadBack, ReadDone, ReadOrder, ReconcileDone,
+    ReconcileOrder, SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
+use fabric_desktop_contracts::agent::EventView;
+use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::owner::{ProofPurpose, ProverHealth, ProverProblem};
 use fabric_desktop_contracts::scalar::Id;
 // A release build off macOS has no key source, so `opener` uses none of these.
@@ -84,14 +86,16 @@ pub enum Event {
     SystemProof(Box<SystemProofDone>),
     /// The prover's status changed.
     Health(ProverStatus),
-    /// The provider's result for one attempt.
-    Attempt(Box<AttemptDone>),
+    /// The provider's result for one attempt, with its view of the event it returned when it
+    /// built one.
+    Attempt(Box<AttemptDone>, Option<Box<EventView>>),
     /// The provider's answer to one observe order.
     Observed(Box<ObserveDone>),
     /// The provider's answer to one read order.
     Read(Box<ReadDone>),
-    /// The provider's answer to one reconcile order.
-    Reconciled(Box<ReconcileDone>),
+    /// The provider's answer to one reconcile order, with its view of the event it found when
+    /// it built one.
+    Reconciled(Box<ReconcileDone>, Option<Box<EventView>>),
     /// The provider's answer to one list order.
     Listed(Box<ListDone>),
 }
@@ -157,8 +161,9 @@ impl Plan {
             let practice = config
                 .practice()
                 .then(|| PracticeCalendar::new(now_ms, Faults::default()));
+            let isabelle = matches!(prover, ProverChoice::Isabelle(_));
             let agent = config.synthetic_agent.then(|| match &practice {
-                Some(calendar) => SyntheticAgent::practice(calendar.clone()),
+                Some(calendar) => SyntheticAgent::practice(calendar.clone(), isabelle),
                 None => SyntheticAgent::new(),
             });
             Plan {
@@ -267,10 +272,10 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Proof(done) => Some(Input::ProofDone(*done)),
         Event::SystemProof(done) => Some(Input::SystemProofDone(*done)),
         Event::Health(status) => Some(Input::ProverHealth(status)),
-        Event::Attempt(done) => Some(Input::Attempt(*done)),
+        Event::Attempt(done, view) => Some(Input::Attempt(*done, view.map(|v| *v))),
         Event::Observed(done) => Some(Input::Observed(*done)),
         Event::Read(done) => Some(Input::ReadDone(*done)),
-        Event::Reconciled(done) => Some(Input::Reconciled(*done)),
+        Event::Reconciled(done, view) => Some(Input::Reconciled(*done, view.map(|v| *v))),
         Event::Listed(done) => Some(Input::Listed(*done)),
         Event::End | Event::Failed(_) => None,
     }
@@ -842,18 +847,43 @@ fn spawn_provider(
 }
 
 /// The provider worker's work for one job: the answer of the provider's method for the kind of
-/// `order` under `until`, as the main loop's event.
+/// `order` under `until`, as the main loop's event. Right after the answer, the provider builds
+/// its view of the event in two cases only: an `Applied` that is not confirmed and returned an
+/// event, and a `Found` that does not match the approval of a create (R5-55). A confirmed
+/// `Applied` ignores a stray returned event, so it asks for no view (R5-53).
 #[cfg_attr(
     not(debug_assertions),
     allow(dead_code, reason = "only practice runs have a provider")
 )]
 fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant) -> Event {
     match order {
-        ProviderOrder::Dispatch(order) => Event::Attempt(Box::new(provider.dispatch(order, until))),
+        ProviderOrder::Dispatch(order) => {
+            let done = provider.dispatch(order, until);
+            let view = match &done.report {
+                AttemptReport::Applied {
+                    confirmed: false,
+                    returned: Some(returned),
+                    ..
+                } => provider.view(&order.target, &returned.raw).map(Box::new),
+                _ => None,
+            };
+            Event::Attempt(Box::new(done), view)
+        }
         ProviderOrder::Observe(order) => Event::Observed(Box::new(provider.observe(order, until))),
         ProviderOrder::Read(order) => Event::Read(Box::new(provider.read(order, until))),
         ProviderOrder::Reconcile(order) => {
-            Event::Reconciled(Box::new(provider.reconcile(order, until)))
+            let done = provider.reconcile(order, until);
+            let view = match &done.read_back {
+                ReadBack::Found {
+                    matches_approved: false,
+                    evidence,
+                    ..
+                } if order.action.tool() == ToolName::ProposeCreate => {
+                    provider.view(&order.target, evidence).map(Box::new)
+                }
+                _ => None,
+            };
+            Event::Reconciled(Box::new(done), view)
         }
         ProviderOrder::List(order) => Event::Listed(Box::new(provider.list(order, until))),
     }
@@ -2055,7 +2085,7 @@ mod tests {
 
         let calendar = PracticeCalendar::new(now_ms(), Faults::default());
         let mut provider = calendar.provider();
-        let Event::Attempt(late) = carry_out(&mut provider, &job.order, Instant::now()) else {
+        let Event::Attempt(late, _) = carry_out(&mut provider, &job.order, Instant::now()) else {
             panic!("an attempt's answer");
         };
         assert_eq!(
@@ -2068,7 +2098,7 @@ mod tests {
         assert!(!foreign.deleted);
         assert_eq!(foreign.revision, "1");
 
-        let Event::Attempt(done) = carry_out(&mut provider, &job.order, job.until) else {
+        let Event::Attempt(done, _) = carry_out(&mut provider, &job.order, job.until) else {
             panic!("an attempt's answer");
         };
         assert!(
@@ -2112,7 +2142,7 @@ mod tests {
             until: Instant::now(),
         })
         .expect("the worker runs");
-        let Ok(Event::Attempt(late)) = events.recv_timeout(wait) else {
+        let Ok(Event::Attempt(late, _)) = events.recv_timeout(wait) else {
             panic!("an attempt's answer");
         };
         assert_eq!(
@@ -2128,7 +2158,7 @@ mod tests {
             until: Instant::now() + Duration::from_secs(60),
         })
         .expect("the worker runs");
-        let Ok(Event::Attempt(done)) = events.recv_timeout(wait) else {
+        let Ok(Event::Attempt(done, _)) = events.recv_timeout(wait) else {
             panic!("an attempt's answer");
         };
         assert!(
@@ -2137,6 +2167,225 @@ mod tests {
             done.report
         );
         assert!(calendar.event(FOREIGN_EVENT_ID).expect("there").deleted);
+    }
+
+    /// A provider that gives one fixed answer to a dispatch and one to a reconcile, and counts
+    /// the views asked of it.
+    #[cfg(debug_assertions)]
+    struct Scripted {
+        /// The answer to every dispatch.
+        report: fabric_broker_core::ports::AttemptReport,
+        /// The answer to every reconcile.
+        read_back: ReadBack,
+        /// The view it gives.
+        view: EventView,
+        /// The raw texts it was asked to view.
+        viewed: Vec<Vec<u8>>,
+    }
+
+    #[cfg(debug_assertions)]
+    impl Provider for Scripted {
+        fn dispatch(&mut self, order: &DispatchOrder, _: Instant) -> AttemptDone {
+            AttemptDone {
+                order_id: order.order_id,
+                request_id: order.request_id.clone(),
+                effect_id: order.effect_id.clone(),
+                attempt: order.attempt,
+                report: self.report.clone(),
+                finished_at_ms: 0,
+                account_signal: None,
+            }
+        }
+        fn observe(&mut self, _: &ObserveOrder, _: Instant) -> ObserveDone {
+            panic!("no observe is played here")
+        }
+        fn read(&mut self, _: &ReadOrder, _: Instant) -> ReadDone {
+            panic!("no read is played here")
+        }
+        fn reconcile(&mut self, order: &ReconcileOrder, _: Instant) -> ReconcileDone {
+            ReconcileDone {
+                order_id: order.order_id,
+                read_back: self.read_back.clone(),
+                finished_at_ms: 0,
+                account_signal: None,
+            }
+        }
+        fn list(&mut self, _: &ListOrder, _: Instant) -> ListDone {
+            panic!("no list is played here")
+        }
+        fn view(
+            &mut self,
+            _: &fabric_broker_core::ports::CalendarTarget,
+            raw: &[u8],
+        ) -> Option<EventView> {
+            self.viewed.push(raw.to_vec());
+            Some(self.view.clone())
+        }
+    }
+
+    /// R5-55: the provider worker asks the provider for its view of a returned event in two
+    /// cases only, right after the answer, and hands the view on with it: an `Applied` that is
+    /// not confirmed and returned an event, and a `Found` that does not match the approval of a
+    /// create. A confirmed `Applied`, even with a stray returned event, an `Applied` that
+    /// returned nothing, a matching `Found`, a differing `Found` of another tool and a
+    /// `NotFound` ask for none.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_provider_is_asked_for_a_view_of_a_differing_applied_and_a_differing_create_only() {
+        use crate::practice::testing::{id, order, target};
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+        use fabric_broker_core::ports::{
+            Notification, OrderProof, ReturnedEvent, SystemAction, system_action_digest,
+        };
+        use fabric_desktop_contracts::common::EventRef;
+        use fabric_desktop_contracts::scalar::ProviderRef;
+
+        let reference = |text: &str| ProviderRef::new(text).expect("a valid reference");
+        let action = |tool: &str, arguments: serde_json::Value| {
+            serde_json::from_value::<fabric_desktop_contracts::agent::Action>(
+                serde_json::json!({"tool": tool, "arguments": arguments}),
+            )
+            .expect("a valid test action")
+        };
+        let time = |text: &str| serde_json::json!({"date_time": text, "zone": "Etc/UTC"});
+        let create = action(
+            "fabric_calendar_propose_create",
+            serde_json::json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {"title": "Block", "start": time("2026-11-27T16:00:00+00:00"),
+                          "end": time("2026-11-27T17:00:00+00:00"),
+                          "description": null, "location": null},
+                "task": "test"
+            }),
+        );
+        let update = action(
+            "fabric_calendar_propose_update",
+            serde_json::json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {"event_id": "evt-1", "revision": "1"},
+                "changes": {"title": "Block", "start": null, "end": null,
+                            "description": null, "location": null},
+                "send_updates": "none",
+                "task": "test"
+            }),
+        );
+        let reconcile = |action: &fabric_desktop_contracts::agent::Action, event: &str| {
+            let system = SystemAction::Reconcile {
+                calendar: target().calendar,
+                event_id: reference(event),
+            };
+            ProviderOrder::Reconcile(ReconcileOrder {
+                order_id: 2,
+                request_id: id("request-c"),
+                effect_id: id("effect-c"),
+                target: target(),
+                event_id: reference(event),
+                action: action.clone(),
+                approved_revision: None,
+                proof: OrderProof::System {
+                    proof_id: id("proof-1"),
+                    action_digest: system_action_digest(&system),
+                },
+                deadline_ms: u64::MAX,
+            })
+        };
+        let view = EventView {
+            event_id: reference("evt-1"),
+            revision: reference("2"),
+            calendar_id: id(CALENDAR_ID),
+            fabric_created: false,
+            occurrence: None,
+            time: None,
+            title: None,
+            location: None,
+            description: None,
+            attendees: None,
+            organizer: None,
+            own_response: None,
+        };
+        let applied = |confirmed: bool, returned: Option<&[u8]>| AttemptReport::Applied {
+            event: Some(EventRef {
+                event_id: reference("evt-1"),
+                revision: reference("2"),
+            }),
+            confirmed,
+            notification: Notification::NotRequested,
+            returned: returned.map(|raw| ReturnedEvent {
+                raw: raw.to_vec(),
+                differs: vec!["title"],
+            }),
+        };
+        let found = |matches_approved: bool| ReadBack::Found {
+            revision: "2".to_owned(),
+            matches_approved,
+            evidence: b"found".to_vec(),
+        };
+        let dispatch = ProviderOrder::Dispatch(order("request-a", "effect-a", update.clone()));
+        let cases = [
+            (
+                applied(false, Some(b"returned")),
+                &dispatch,
+                Some(b"returned".to_vec()),
+            ),
+            (applied(true, None), &dispatch, None),
+            (applied(true, Some(b"stray")), &dispatch, None),
+            (applied(false, None), &dispatch, None),
+        ];
+        for (index, (report, order, asked)) in cases.into_iter().enumerate() {
+            let mut provider = Scripted {
+                report,
+                read_back: ReadBack::NotFound,
+                view: view.clone(),
+                viewed: Vec::new(),
+            };
+            let Event::Attempt(_, given) = carry_out(&mut provider, order, Instant::now()) else {
+                panic!("an attempt's answer");
+            };
+            assert_eq!(
+                provider.viewed,
+                asked.iter().cloned().collect::<Vec<_>>(),
+                "case {index}"
+            );
+            assert_eq!(
+                given.map(|v| *v),
+                asked.map(|_| view.clone()),
+                "case {index}"
+            );
+        }
+        let of_create = reconcile(&create, "0123456789abcdefghijklmnop");
+        let of_update = reconcile(&update, "evt-1");
+        let cases = [
+            (found(false), &of_create, true),
+            (found(true), &of_create, false),
+            (found(false), &of_update, false),
+            (found(true), &of_update, false),
+            (ReadBack::NotFound, &of_create, false),
+        ];
+        for (index, (read_back, order, asked)) in cases.into_iter().enumerate() {
+            let mut provider = Scripted {
+                report: applied(true, None),
+                read_back,
+                view: view.clone(),
+                viewed: Vec::new(),
+            };
+            let Event::Reconciled(_, given) = carry_out(&mut provider, order, Instant::now())
+            else {
+                panic!("a reconcile answer");
+            };
+            let expected: Vec<Vec<u8>> = if asked {
+                vec![b"found".to_vec()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(provider.viewed, expected, "case {index}");
+            assert_eq!(
+                given.map(|v| *v),
+                asked.then(|| view.clone()),
+                "case {index}"
+            );
+        }
     }
 
     /// One order of each of the provider's five kinds, built by hand for the practice calendar,
@@ -2253,10 +2502,10 @@ mod tests {
     #[cfg(debug_assertions)]
     fn kind_of_input(input: &Input) -> (&'static str, u64) {
         match input {
-            Input::Attempt(done) => ("dispatch", done.order_id),
+            Input::Attempt(done, _) => ("dispatch", done.order_id),
             Input::Observed(done) => ("observe", done.order_id),
             Input::ReadDone(done) => ("read", done.order_id),
-            Input::Reconciled(done) => ("reconcile", done.order_id),
+            Input::Reconciled(done, _) => ("reconcile", done.order_id),
             Input::Listed(done) => ("list", done.order_id),
             _ => panic!("a provider's answer"),
         }
@@ -2272,7 +2521,7 @@ mod tests {
             retry_after_ms: None,
         };
         match input {
-            Input::Attempt(done) => {
+            Input::Attempt(done, _) => {
                 done.report
                     == AttemptReport::Transient {
                         retry_after_ms: None,
@@ -2280,7 +2529,7 @@ mod tests {
             }
             Input::Observed(done) => done.answer == ObserveAnswer::Failed(transient),
             Input::ReadDone(done) => done.answer == ReadAnswer::Failed(transient),
-            Input::Reconciled(done) => done.read_back == ReadBack::Failed(transient),
+            Input::Reconciled(done, _) => done.read_back == ReadBack::Failed(transient),
             Input::Listed(done) => done.answer == ListAnswer::Failed(transient),
             _ => false,
         }
@@ -2293,10 +2542,10 @@ mod tests {
             AttemptReport, ListAnswer, ObserveAnswer, ReadAnswer, ReadBack,
         };
         match input {
-            Input::Attempt(done) => matches!(done.report, AttemptReport::Applied { .. }),
+            Input::Attempt(done, _) => matches!(done.report, AttemptReport::Applied { .. }),
             Input::Observed(done) => matches!(done.answer, ObserveAnswer::Found { .. }),
             Input::ReadDone(done) => matches!(done.answer, ReadAnswer::Done { .. }),
-            Input::Reconciled(done) => matches!(done.read_back, ReadBack::Found { .. }),
+            Input::Reconciled(done, _) => matches!(done.read_back, ReadBack::Found { .. }),
             Input::Listed(done) => matches!(done.answer, ListAnswer::Listed(_)),
             _ => false,
         }

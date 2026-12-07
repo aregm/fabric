@@ -829,6 +829,13 @@ the frames, prints one stderr line, exits 75. The next start runs every check (3
 - `revocation_epoch` +1 for each grant a transaction ends (any reason, including session ends and consumption), and
   once in every transaction that activates a profile, saves a version of the active custom profile, saves or deletes
   a recipient set or disconnects an account when it ends no grant, or changes an account's state or calendars.
+
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The
+  revocation epoch also rises once in a `select_calendars` commit that changes the selected flag or the Agent Drafts
+  flag of a calendar and ends no grant (a grant's end raises it itself), and once in a `save_preferences` commit that
+  changes the set of warning calendars; a reordered list is no change (phase 2 design D.9.3, D.9.4 and DD10, rulings
+  R5-70, R5-71 and R5-86). The raises for a sign-in outcome and a calendar list come with step P7b.
+
 - `Fence { pause_epoch, revocation_epoch, event_revision }` is read with the facts of each proof (one read
   transaction) and stored with the proof and the authorization. A proof result is accepted only when the current
   fence equals it (PLAN 8 step 5); otherwise it is recorded, discarded and the proof re-run (5.7, D16).
@@ -933,6 +940,33 @@ Handling a result, in order:
 | outcome_unknown -> reconciling -> ...; applied -> reconciled | CD-W05; in W04 these stay open and visible |
 | any -> cancelled | not driven (no cancel message in v1) |
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The core now
+drives the moves of reconciliation (phase 2 design B.14 and D.7, rulings R5-51, R5-59 and R5-61 to R5-66). `Applied`
+with `confirmed: true` moves `dispatching -> applied -> reconciled` in one commit and records the event; a delete is
+confirmed by one read of the event inside its own order. A fitting `Applied` of a create, update, invitation or response
+that is not confirmed records the event (none when Google's answer gives no revision that can be held) and waits for the
+owner in `needs_owner_resolution`; it is never sent again or read back. `NoAnswer`, an `Applied` that does not fit, an
+unconfirmed delete and the order watchdog move it to `outcome_unknown`, due in 10 s for reconciliation (D.7). The move
+`applied -> reconciled` is terminal, so a one-request grant ends `consumed` in the attempt's commit. The fitting,
+unconfirmed answer moves `dispatching -> needs_owner_resolution` with the stored cause `attempt_differs` and a
+`provider_differs` audit row; an `Applied` that does not fit writes a `provider_mismatch` audit row. When the effect's
+account is disconnected at the commit of an answer or a watchdog that leaves the outcome unknown, that commit goes on
+through `reconciling` to `needs_owner_resolution` with the cause `account_disconnected`, and no due time. A due request
+in `outcome_unknown` or `reconciling` meets the read's gate in a commit `request.advance`: when the account is
+connected, the run can carry out the action and an Isabelle prover is attached and `Ready`, a request in
+`outcome_unknown` first moves `outcome_unknown -> reconciling`, and a system proof starts on
+`Reconcile { calendar, event }`; a disconnected account moves the request to `needs_owner_resolution` with
+`account_disconnected`; any other failed condition leaves it with no due time, and the commit in which the prover's
+status becomes `Ready` makes it due at once. An accepted system proof sends the reconcile order in its `system.proof`
+commit. The read-back is judged in a commit `request.reconcile` by the table of that design's D.7.3:
+`reconciling -> applied -> reconciled` with the event recorded, `reconciling -> absence_confirmed`, or
+`reconciling -> needs_owner_resolution` with its stored cause. A failed read stores nothing of the read; when the budget
+of D.7.4 is spent the request moves `reconciling -> needs_owner_resolution` with `reads_failed`. `resolve_outcome` moves
+`needs_owner_resolution -> resolved_as_applied` or `resolved_as_absent`, and `disconnect_google` sends the account's
+requests in `outcome_unknown` or `reconciling` to the owner (6.1). `select_calendars` also moves
+`pending_approval -> stale` for a request whose calendar is no longer selected or whose Agent Drafts flag changed
+(6.1, ruling R5-70).
+
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). A request
 whose action names an event (an update, an invitation, a response or a delete) observes the event before its
 classification and before every fresh permit, the re-proof after a discarded fresh permit included (phase 2 design
@@ -969,6 +1003,16 @@ request with no order in flight ends the same way (ruling R5-20). The observe wa
 failure of the observe. Quit clears the map; after a restart no order is in flight, and recovery handles
 `dispatching` as 5.8 says.
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Every way into
+`outcome_unknown` now makes the request due for its first reconcile read `RECONCILE_FIRST_READ_DELAY_MS` (10 000 ms)
+after its commit: `NoAnswer`, the dispatch watchdog, a due `dispatching` request with no order in flight, an `Applied`
+that does not fit, an unconfirmed delete and recovery (5.8) (phase 2 design D.7.1, ruling R5-59, which replaces ruling
+R5-20's "no due time"). When the effect's account is disconnected at the commit of an answer or a watchdog, that commit
+goes on through `reconciling` to `needs_owner_resolution` with the cause `account_disconnected`, and no due time.
+Reconcile orders are numbered by the same counter and kept in flight in the same map, with the system proof that sent
+them, expecting `reconciling`; the sending commit makes the request due at the order's watchdog, and a reconcile order
+past its watchdog is a failed read, in a commit `request.reconcile` (rulings R5-62 and R5-63).
+
 Undecided and its cause. Only `pipeline::undecide(tx, cx, request_id, cause)` moves a request to `undecided`, and it
 stores the cause on that move (`RequestMoved.undecided_cause`, 4), in the commit that sends the request notice:
 `advance` refuses `Event::Undecide`, and `move_request_with` refuses a move to `undecided` without a cause and a
@@ -1004,6 +1048,10 @@ serve those rows later.
 The reducer drives 25 of the contract's 39 transitions; the rest belong to later packages. An attempt result for
 another attempt than the open one is ignored.
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The reducer now
+drives 33 of the contract's 43 transitions (CORE `service/reducer.rs`, ruling R5-51). The 10 it leaves are the nine
+moves to `cancelled` and `proving_fresh_permit -> completed`.
+
 Audit before effect: no `Job::Dispatch` leaves unless the commit holding `AuthorizationConsumed` + `DispatchIntent`
 returned; no command answer before its commit; no full-detail read answer before its audit row (PLAN 11 para 5;
 PLAN 14 "block release if local audit can fail open").
@@ -1020,6 +1068,16 @@ until-revoked grants, ended grants, epochs, consumed authorizations, approvals, 
 counters, commands (RM 242). A restart with nothing open sends no notice. Then the first pump. Only then does a
 reopen leave the unavailable mode and answer the frame that triggered it (c27). The in-memory activity, jobs,
 connections and ring start empty.
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Recovery now
+gives a change in doubt a due time and settles an applied request (phase 2 design D.7.4, rulings R5-60 and R5-88).
+`dispatching -> outcome_unknown` is due at the recovery time plus `RECONCILE_FIRST_READ_DELAY_MS` (10 000 ms), and so is
+a request in `outcome_unknown`. A request in `reconciling` is due at the later of that time and the earliest reconcile
+row's `observed_at_ms` plus `RECONCILE_SECOND_READ_MS` (60 000 ms), or at that time when it has no reconcile row. A
+request found in `applied` (a store written before this change) moves `applied -> reconciled` with no event recorded;
+the move is terminal, so its live one-request grants end `consumed`, and each end raises the revocation epoch. A request
+in `needs_owner_resolution` gets no due time. The failed-read memory of D.7.4 starts empty, and quit clears it. The
+account rules of that design's D.8.4 are step P7b's.
 
 Quit (end of stdin): one transaction `broker.quit`: end live sessions and session grants (`app_quit`), write the open
 `busy` windows' audit rows, `RunEnded{clean: true}`. No new job after quit begins; `dispatching` effects are left for
@@ -1083,6 +1141,31 @@ synthetic"`. Its reports are stored but `get_proof` answers `not_found` for them
 | `subscribe` | 5.4 |
 | `disconnect_google` | `not_found`/`conflict`; its live grants end `account_disconnected` (grant notices); its `pending_approval` requests -> `stale` (request notices); account -> `disconnected`, revision + 1, account notice last (`commit_sequence`); `revocation_epoch` + 1; `ended_grant_ids`. An already disconnected account still succeeds (revision + 1). `revoke_provider_token: true` revokes nothing (no token exists before CD-W05) |
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+`select_calendars` and `resolve_outcome` are now answered, each a command handled as in 5.3, with the operation type
+`owner.select_calendars` or `owner.resolve_outcome`. `select_calendars` checks in this order (phase 2 design D.9.3,
+rulings R5-70 and R5-86): no such account, `not_found`; the revision differs, `conflict`; a selected id or the Agent
+Drafts id names no calendar of the account, `not_found`; the Agent Drafts calendar is not selected or its access is not
+`owner` or `writer`, `invalid_params` at `/params/agent_drafts`. It is allowed in any account state. A calendar no
+longer selected ends the live grants that name it `authority_reduced`; every `pending_approval` request that names a
+calendar no longer selected, or one whose Agent Drafts flag changed, goes `stale` once; the revocation epoch rises once
+when a flag changed and no grant ended; the account's revision rises by one and its notice is the last
+(`commit_sequence`). `resolve_outcome` checks in this order (that design's D.7.5, ruling R5-68): no such request,
+`not_found`; the revision differs or the state is not `needs_owner_resolution`, `stale_request`; the resolution is
+`absent` and the stored cause reads `applied_differs`, `invalid_params` at `/params/resolution`. Then one move by
+`Resolved` to `resolved_as_applied` or `resolved_as_absent`; the terminal move ends the request's one-request grants
+`consumed`, their notices before the request notice, which is the result's `commit_sequence`. Its ledger row's
+correlation is the request id, and nothing is sent to the provider. `save_preferences` raises the revocation epoch once
+when the set of warning calendars changes (5.6; DD10, ruling R5-71). `disconnect_google` now also moves every request of
+the account in `outcome_unknown` or `reconciling` to `needs_owner_resolution` with the cause `account_disconnected`
+(through `reconciling` from `outcome_unknown`), after the moves to `stale` and before the account is written, so the
+account notice stays the last (D.8.3 step 1, ruling R5-69). After its commit the work in memory of each moved request
+ends: every order and system job in flight that serves it is dropped with its observe tries, re-proof counts and
+failed-read memory, so a late answer matches nothing (D.8.3 step 3). A request in `dispatching` runs on, and an observe
+order of a request the disconnect did not move stays. No request rests in `applied` after a commit; a one-request grant
+of a request in `outcome_unknown`, `reconciling` or `needs_owner_resolution` is among the live grants of `get_snapshot`
+(D18).
+
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
 `get_request_details` now fills `system_proofs` with the newest 20 system proofs that serve the request
 (`MAX_DETAIL_SYSTEM_PROOFS`); it reads one more and sets `more_system_proofs` when older ones exist. A `full` answer
@@ -1090,6 +1173,18 @@ fills `private.before` with the member `before` of the evidence of the request's
 event (phase 2 design B.11.4 and D.6.2, rulings R5-31, R5-34 and R5-44). It is null when the request has no such
 observation, no evidence, a view past `MAX_BEFORE_VIEW_BYTES` or a view that does not decode. It shows the event as
 the broker last saw it for the request, whatever the request's end (ruling R5-47). `private.after` stays null.
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
+`get_request_details` now fills `provider_event`, `notification` and `owner_resolution_reason`, and `private.after` in a
+full answer (phase 2 design D.7.6, rulings R5-73 and R5-84). `provider_event` is the event the request's change recorded
+and `notification` the recorded notification of its attendees, mapped to the contract's value; both are null when
+nothing was recorded, and `provider_event` is null for a delete and for an answer that named no event.
+`owner_resolution_reason` is the stored cause read by `resolution_reason_of`, only in `needs_owner_resolution`,
+`resolved_as_applied` and `resolved_as_absent`, in full and redacted answers alike. In a full answer in those states,
+`private.after` is the member `after` of the evidence the attempt recorded (cause `attempt_differs`) or of the evidence
+of the request's latest reconcile row (cause `created_found_differs`). It is null for every other cause, when there is
+no such view, when it does not decode or passes `MAX_BEFORE_VIEW_BYTES`, and when it and the before-view together pass
+`MAX_DETAIL_VIEWS_BYTES` (the before-view then stays). `releases` stays empty.
 
 The budget of D38 is 720 KiB of canonical JSON over the recipient sets, the custom profiles and the live grants;
 one recipient set at the schema maximum (about 660 KB) fits. Accounts (CD-W05) and agents are not budgeted, and the
@@ -1717,6 +1812,10 @@ connection to the store, except the tests' second connection for fault injection
   digest, and nothing is recorded for it. The Isabelle adapter computes the digest itself and answers a job whose
   digest differs with no report. In this step the core starts system proofs on `Refresh` only.
 
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The core now
+  also starts system proofs on `Reconcile { calendar, event }`: each reconcile read runs under a system proof of its own
+  (phase 2 design D.7.2, ruling R5-62).
+
 - Provider: `Provider::dispatch(&DispatchOrder) -> AttemptDone` runs on a worker thread. A `DispatchOrder` carries the
   consumed `Authorization`, the action, account, calendar, attempt number, the provider event id reserved for a
   create, and the deadline (start + 30 s). `AttemptReport` is `Applied`, `Transient { retry_after_ms }`,
@@ -1729,6 +1828,14 @@ connection to the store, except the tests' second connection for fault injection
   Each method takes the shell's monotonic bound `until: Instant`. `AttemptReport::Applied` also carries
   `confirmed`, `notification` and `returned`. A second trait, `AccountLink`, is defined beside it for the sign-in
   and the unlink. The text above describes the port before that step.
+
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The trait
+  `Provider` also has a method with a default body,
+  `view(&mut self, target: &CalendarTarget, raw: &[u8]) -> Option<EventView>`: the owner's view of an event the provider
+  returned, `None` by default (phase 2 design D.2, ruling R5-55). The shell calls it on the provider's worker right
+  after the answer, for a dispatch answer `Applied` that is not confirmed and has a returned event, and for a reconcile
+  answer `Found` that does not match the approval of a create. The practice provider implements it; the Google adapter
+  keeps the default.
 
 - Agent adapter: `AgentInput::{Connect, Call, Disconnect}` on a `ConnectionId`; answers come back as `AgentReply`.
 
@@ -1789,6 +1896,14 @@ or `List` job and ignores `ReadDone`, `Reconciled` and `Listed`. The constants a
 `ORDER_WATCHDOG_MARGIN_MS` (5 000), `MAX_BEFORE_VIEW_BYTES` (393 216), `MAX_DETAIL_VIEWS_BYTES` (458 752) and
 `FRESH_CREATE_ABSENT_MS` (300 000) (rulings R5-18, R5-24, R5-48 and R5-27).
 
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). The core now
+makes `Job::Reconcile` and handles `Input::Reconciled` (phase 2 design D.7.2, ruling R5-62); it still makes no `Read` or
+`List` job and ignores `ReadDone` and `Listed`. `Input::Attempt` and `Input::Reconciled` each carry a second member,
+`Option<EventView>`: the provider's view of the event it returned (10.3, ruling R5-55). The constants also include
+`RECONCILE_FIRST_READ_DELAY_MS` (10 000) and `RECONCILE_SECOND_READ_MS` (60 000) (rulings R5-59 and R5-66).
+While the store is unavailable the broker keeps the latest prover status it is told (`Input::ProverHealth`) and opens
+the core with it, so a core that opens later never starts from a stale status (phase 2 design D.7.2, ruling R5-93).
+
 ### 10.5 Service and owner channel (crate-private)
 
 The service (`src/service/`) owns `Core` (store, settings, attachments, run id, clock, activity, in-flight jobs,
@@ -1800,6 +1915,12 @@ changes) are collected in `AfterCommit` and applied only after commit. The owner
 `OwnerChannel` (the subscription, the ring and its base, the build label): `begin_run` after every `Core::open`,
 `answer` for one line against a ready core, `answer_unavailable` in the unavailable mode, `publish` for the service's
 notices, `fit_frames` for the frame bound (D38).
+
+Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). `AfterCommit`
+also lists the requests whose work in memory ends with the commit (a disconnect's moves, phase 2 design D.8.3 step 3,
+ruling R5-69); after commit the core drops every order and system job in flight that serves one of them, with its
+observe tries, re-proof counts and failed-read memory. For `select_calendars` the helpers also include
+`grants::end_grants_naming_calendar` and `sessions::stale_pending_of_calendars`.
 
 ### 10.6 Composition and shell
 
@@ -1881,6 +2002,15 @@ and the SQLCipher BSD-3 and rusqlite MIT notices to ship in CD-W11.
 - R18 A re-ask (`proving_fresh_permit -> pending_approval`) may make a sixth open card for an agent (5.9).
 - R19 A one-request grant whose request is `applied` or `outcome_unknown` stays live through W04 (no reconciliation
   until CD-W05) and shows in the snapshot as live (D18; desktop README).
+
+  Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). An applied
+  request is now settled to `reconciled` in its attempt's commit, so a one-request grant of a confirmed change ends
+  `consumed` there. A request in `outcome_unknown` is read back until it is `reconciled` or `absence_confirmed` or waits
+  for the owner in `needs_owner_resolution`; its one-request grant stays live until the request is terminal, so also
+  while it waits for the owner (phase 2 design B.14 and D.7, ruling R5-60). At the first start on a store written before
+  this change, recovery settles every `applied` request with no event recorded and ends its live one-request grants
+  `consumed` (5.8).
+
 - R20 A status poll is activity, so a polling agent keeps its session (and session grants) alive indefinitely.
 - R21 A Permit with an empty `authorizing_grants` ends `undecided`; the grant-less release of a change's outcome and
   the broker's own reads (D33) need a separate path in a later package.

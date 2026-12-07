@@ -1,5 +1,8 @@
-//! The pause and revocation epochs (5.6).
+//! The pause and revocation epochs (5.6), and the lists of the one rule that raises them
+//! (D.9.4).
 
+#[cfg(all(test, debug_assertions))]
+use fabric_desktop_contracts::owner::OwnerMethod;
 use fabric_desktop_contracts::scalar::Id;
 use fabric_storage::{Counter, Counters, Fence, Mutation, ReadTx, StoreFault, WriteTx};
 
@@ -39,6 +42,59 @@ pub(crate) fn observed_revision(
 pub(crate) fn fence_holds(proved: &Fence, now: &Fence) -> bool {
     proved == now
 }
+
+/// The owner commands that narrow authority or change a fact a proof or a card reads, each of
+/// which raises an epoch of the fence in its commit (D.9.4, P10).
+#[cfg(all(test, debug_assertions))]
+pub(crate) const NARROWING_COMMANDS: &[OwnerMethod] = &[
+    // When it pauses: the pause epoch. A resume raises nothing.
+    OwnerMethod::PauseAgent,
+    // The grant's end.
+    OwnerMethod::RevokeGrant,
+    // An activation, or a new version of the active profile.
+    OwnerMethod::SaveProfile,
+    // Any change of a recipient set, deletion included.
+    OwnerMethod::SaveGroup,
+    // When the set of warning calendars changes (DD10).
+    OwnerMethod::SavePreferences,
+    // The account's grants end and its state changes.
+    OwnerMethod::DisconnectGoogle,
+    // The account's record changes (DD9).
+    OwnerMethod::ConnectGoogle,
+    // The selection or Agent Drafts changes (D.9.3).
+    OwnerMethod::SelectCalendars,
+    // The agent's grants end.
+    OwnerMethod::RemoveAgent,
+];
+
+/// Every other owner method, which raises no epoch (D.9.4).
+#[cfg(all(test, debug_assertions))]
+pub(crate) const NOT_NARROWING: &[OwnerMethod] = &[
+    // Writes nothing.
+    OwnerMethod::Hello,
+    // Writes nothing.
+    OwnerMethod::GetSnapshot,
+    // Writes nothing.
+    OwnerMethod::Subscribe,
+    // Writes nothing.
+    OwnerMethod::GetRequestDetails,
+    // Writes nothing.
+    OwnerMethod::GetProof,
+    // Writes nothing.
+    OwnerMethod::ListEndedRequests,
+    // Writes nothing.
+    OwnerMethod::GetAgentConfiguration,
+    // Adds a pending agent that holds nothing.
+    OwnerMethod::AddAgent,
+    // Only widens.
+    OwnerMethod::ApproveAgent,
+    // Only widens.
+    OwnerMethod::DecideRequest,
+    // Changes no fact a proof reads; its grant ends raise the epoch anyway (D.7.5).
+    OwnerMethod::ResolveOutcome,
+    // Changes no fact; the list it causes is the narrowing commit `provider.calendars`.
+    OwnerMethod::RefreshCalendars,
+];
 
 #[cfg(test)]
 mod tests {
