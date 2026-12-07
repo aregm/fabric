@@ -16,16 +16,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, ProofDone, ProofJob,
-    ProverCause, ProverIdentity, ProverKind, ProverStatus,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, OrderProof, ProofDone,
+    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus,
 };
 use fabric_broker_core::{
-    Attachments, Broker, Input, Job, Opener, Output, Seed, SeedAgent, Settings, format_timestamp,
+    Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
+    format_timestamp,
 };
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
-    Account, Destination, ProofPurpose, ProofReport, ProverProblem, Ruling,
+    Account, Authorization, Destination, ProofPurpose, ProofReport, ProverProblem, Ruling,
 };
 use fabric_desktop_contracts::scalar::{Explanation, Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
@@ -110,7 +111,7 @@ pub fn timestamp(unix_ms: u64) -> Value {
     serde_json::to_value(format_timestamp(unix_ms)).expect("a timestamp serializes")
 }
 
-/// An Isabelle prover and a provider are attached.
+/// An Isabelle prover and the practice provider are attached.
 #[must_use]
 pub fn isabelle() -> Attachments {
     Attachments {
@@ -118,11 +119,12 @@ pub fn isabelle() -> Attachments {
             kind: ProverKind::Isabelle,
             health: ProverStatus::Ready,
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
-/// An Isabelle prover that is still starting, as the release shell attaches it, and a provider.
+/// An Isabelle prover that is still starting, as the release shell attaches it, and the practice
+/// provider.
 #[must_use]
 pub fn isabelle_starting() -> Attachments {
     Attachments {
@@ -130,7 +132,7 @@ pub fn isabelle_starting() -> Attachments {
             kind: ProverKind::Isabelle,
             health: ProverStatus::Starting,
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
@@ -138,12 +140,12 @@ pub fn isabelle_starting() -> Attachments {
 #[must_use]
 pub fn isabelle_without_provider() -> Attachments {
     Attachments {
-        provider_present: false,
+        provider: None,
         ..isabelle()
     }
 }
 
-/// The synthetic classifier of the debug builds is attached, and a provider.
+/// The synthetic classifier of the debug builds is attached, and the practice provider.
 #[must_use]
 pub fn synthetic() -> Attachments {
     Attachments {
@@ -151,7 +153,7 @@ pub fn synthetic() -> Attachments {
             kind: ProverKind::Synthetic,
             health: ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
         }),
-        provider_present: true,
+        provider: Some(ProviderKind::Practice),
     }
 }
 
@@ -160,7 +162,7 @@ pub fn synthetic() -> Attachments {
 pub fn no_prover() -> Attachments {
     Attachments {
         prover: None,
-        provider_present: false,
+        provider: None,
     }
 }
 
@@ -403,9 +405,22 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
         .iter()
         .filter_map(|j| match j {
             Job::Prove(p) => Some(p.clone()),
-            Job::Dispatch(_) => None,
+            Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
         })
         .collect()
+}
+
+/// The agent's authorization a dispatch order carries.
+#[must_use]
+pub fn authorization_of(order: &DispatchOrder) -> &Authorization {
+    match &order.proof {
+        OrderProof::Agent(authorization) => authorization,
+        OrderProof::System { .. } => panic!("a dispatch order carries an agent's authorization"),
+    }
 }
 
 /// The dispatch orders in `output`.
@@ -416,7 +431,9 @@ pub fn dispatches(output: &Output) -> Vec<DispatchOrder> {
         .iter()
         .filter_map(|j| match j {
             Job::Dispatch(d) => Some(d.clone()),
-            Job::Prove(_) => None,
+            Job::Prove(_) | Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_) => {
+                None
+            }
         })
         .collect()
 }
@@ -1013,11 +1030,13 @@ impl Harness {
 
     pub fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Output {
         let done = AttemptDone {
+            order_id: order.order_id,
             request_id: order.request_id.clone(),
             effect_id: order.effect_id.clone(),
             attempt: order.attempt,
             report,
             finished_at_ms: self.now,
+            account_signal: None,
         };
         self.handle(Input::Attempt(done))
     }
@@ -1045,7 +1064,7 @@ impl Harness {
     }
 
     /// A pending create on the Agent Drafts calendar, whose card proposes `until_revoked` under
-    /// Careful in a run with an Isabelle prover and a provider.
+    /// Careful in a run with an Isabelle prover and the practice provider.
     pub fn pending_lasting(&mut self, connection: u64, call_id: &str) -> String {
         self.pending_on(connection, call_id, ACCOUNT, DRAFTS)
     }

@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::profiles::expansion;
 use crate::broker::{Attachments, Broker, Input, Job, Output, Seed, SeedAgent, Settings};
 use crate::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, ProofDone, ProofJob, ProverIdentity,
-    ProverStatus,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, Notification, ProofDone, ProofJob,
+    ProverIdentity, ProverStatus,
 };
 use crate::service::core::testing::{self, T0, TempDir};
 
@@ -51,7 +51,7 @@ fn synthetic() -> Attachments {
             kind: ProverKind::Synthetic,
             health: ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
         }),
-        provider_present: false,
+        provider: None,
     }
 }
 
@@ -128,7 +128,11 @@ fn jobs(output: &Output) -> Vec<ProofJob> {
         .iter()
         .filter_map(|j| match j {
             Job::Prove(p) => Some(p.clone()),
-            Job::Dispatch(_) => None,
+            Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Read(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
         })
         .collect()
 }
@@ -1074,16 +1078,25 @@ fn details_carry_a_reason_only_when_undecided() {
         .iter()
         .find_map(|j| match j {
             Job::Dispatch(order) => Some(order.clone()),
-            Job::Prove(_) => None,
+            Job::Prove(_) | Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_) => {
+                None
+            }
         })
         .expect("a dispatch order");
     let now = run.now;
     let _ = run.handle(Input::Attempt(AttemptDone {
+        order_id: order.order_id,
         request_id: order.request_id,
         effect_id: order.effect_id,
         attempt: order.attempt,
-        report: AttemptReport::Applied { event: None },
+        report: AttemptReport::Applied {
+            event: None,
+            confirmed: true,
+            notification: Notification::NotRequested,
+            returned: None,
+        },
         finished_at_ms: now,
+        account_signal: None,
     }));
     let (failed, _) = run.propose_on("call-5", "cal-unknown");
     let (undecided, output) = run.propose("call-6");

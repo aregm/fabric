@@ -470,8 +470,8 @@ impl SystemAction {
     }
 }
 
-/// The broker's observation of the event an action names, stored in `observations.facts`. The core keeps a
-/// struct of the same members until it re-exports this one.
+/// The broker's observation of the event an action names, stored in `observations.facts`. The core re-exports
+/// this type.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservedEvent {
     /// The event's calendar.

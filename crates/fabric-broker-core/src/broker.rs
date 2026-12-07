@@ -19,7 +19,9 @@ pub const BROKER_NAME: &str = "fabric-broker";
 pub const PROOF_WATCHDOG_MS: u64 = 35_000;
 /// Re-proofs per purpose over a request's life.
 pub const MAX_REPROOFS: u32 = 3;
-/// A provider call without an answer after this long has no answer.
+/// The bound of a provider call: an order's `deadline_ms` is the sending commit's time plus
+/// this, and the shell bounds a provider call by its stamp plus this. Nothing ends a request
+/// whose order gets no answer.
 pub const PROVIDER_CALL_MS: u64 = 30_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
@@ -76,8 +78,18 @@ impl Settings {
 pub struct Attachments {
     /// The prover, if one runs.
     pub prover: Option<ProverIdentity>,
-    /// True when a provider worker runs.
-    pub provider_present: bool,
+    /// The provider worker's kind, if one runs.
+    pub provider: Option<ProviderKind>,
+}
+
+/// The kind of provider a run attaches (ED8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    /// The practice provider of the debug builds: it serves the practice account only.
+    #[cfg(debug_assertions)]
+    Practice,
+    /// Google: it serves an account with a provider account.
+    Google,
 }
 
 /// Opens the store; called by `Core::open` at start and for every reopen attempt.
@@ -125,6 +137,14 @@ pub enum Input {
     ProverHealth(ProverStatus),
     /// Due work only.
     Tick,
+    /// A provider worker's answer to an observe order; the core ignores it.
+    Observed(ObserveDone),
+    /// A provider worker's answer to a read order; the core ignores it.
+    ReadDone(ReadDone),
+    /// A provider worker's answer to a reconcile order; the core ignores it.
+    Reconciled(ReconcileDone),
+    /// A provider worker's answer to a list order; the core ignores it.
+    Listed(ListDone),
 }
 
 /// Work for a worker thread.
@@ -134,6 +154,14 @@ pub enum Job {
     Prove(ProofJob),
     /// An attempt for the provider worker.
     Dispatch(DispatchOrder),
+    /// An observation of one event for the provider worker.
+    Observe(ObserveOrder),
+    /// A read of the calendars an action names for the provider worker.
+    Read(ReadOrder),
+    /// A read back of one changed event for the provider worker.
+    Reconcile(ReconcileOrder),
+    /// A list of one account's calendars for the provider worker.
+    List(ListOrder),
 }
 
 /// What one call to the broker produced.
@@ -246,7 +274,12 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done) => core.attempt_done(done)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
-        Input::Tick => {}
+        // No code makes an observe, read, reconcile or list order: an answer changes nothing.
+        Input::Observed(_)
+        | Input::ReadDone(_)
+        | Input::Reconciled(_)
+        | Input::Listed(_)
+        | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -397,6 +430,10 @@ impl Broker {
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
             | Input::Attempt(_)
+            | Input::Observed(_)
+            | Input::ReadDone(_)
+            | Input::Reconciled(_)
+            | Input::Listed(_)
             | Input::ProverHealth(_)
             | Input::Tick => {}
         }

@@ -4,7 +4,7 @@
 //! outside answer, in one commit; a proof result and an attempt result are each one commit.
 //! Nothing leaves for a worker before the commit that records it returned (7.1).
 
-use fabric_desktop_contracts::common::FailureCode;
+use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
 use fabric_desktop_contracts::owner::{
     ApprovalCard, Attempt, AttemptOutcome, Authorization, Duration, Failure, GrantTerm,
     LifecycleStatus, LifetimeSeconds, ProofOutcome, ProofPurpose, ProofReport, Ruling,
@@ -16,10 +16,11 @@ use fabric_storage::{
     ProverKind, ReadTx, Reproofs, RequestRecord, StoreFault, UndecidedCause, VoidReason, WriteTx,
 };
 
-use crate::broker::{Job, MAX_REPROOFS, PROVIDER_CALL_MS, RetryPolicy};
-use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, ProofDone, ProverCause};
+use crate::broker::{Attachments, Job, MAX_REPROOFS, PROVIDER_CALL_MS, RetryPolicy};
+use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause};
 use crate::service::core::{Core, InFlight};
 use crate::service::grants::grant_is_valid;
+use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
@@ -168,7 +169,8 @@ pub(crate) enum Accepted {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Context {
     pub(crate) kind: ProverKind,
-    pub(crate) provider_present: bool,
+    /// This run can carry out an order on the request's account (`provider::can_carry_out`).
+    pub(crate) can_carry_out: bool,
     pub(crate) agent_paused: bool,
     /// The request's tool changes a calendar.
     pub(crate) change: bool,
@@ -182,7 +184,8 @@ pub(crate) struct Context {
 /// Every `undecided` names its cause. For a kind that is not Isabelle it is `no_prover`, whatever
 /// the result states (D13). For an Isabelle fresh Permit the checks run in a fixed order: no
 /// authorizing grant, then a tool that changes no calendar, then a paused agent, then no
-/// provider: the report's own defect first, then the request, the agent and the build.
+/// provider that can carry out an order on the request's account: the report's own defect
+/// first, then the request, the agent and the run.
 #[must_use]
 pub(crate) fn accepted(
     purpose: ProofPurpose,
@@ -211,7 +214,7 @@ pub(crate) fn accepted(
                     undecided(UndecidedCause::ReadTool)
                 } else if context.agent_paused {
                     undecided(UndecidedCause::AgentPaused)
-                } else if !context.provider_present {
+                } else if !context.can_carry_out {
                     undecided(UndecidedCause::NoProvider)
                 } else if isabelle {
                     Accepted::Authorize
@@ -259,9 +262,29 @@ fn bound_to(report: &ProofReport, job: &InFlight) -> bool {
         && report.action_digest == job.action_digest
 }
 
+/// True when this run's provider can carry out an order on the account `action` names
+/// (`provider::can_carry_out`). False for an action that names no account and for an account the
+/// store does not hold.
+fn carries_out(
+    r: &ReadTx<'_>,
+    attachments: &Attachments,
+    action: &fabric_desktop_contracts::agent::Action,
+) -> Result<bool, StoreFault> {
+    let Some((account_id, _)) = calendars_of(action) else {
+        return Ok(false);
+    };
+    let Some(account) = r.account(&account_id)? else {
+        return Ok(false);
+    };
+    let provider_account = has_provider_account(r, &account_id)?;
+    Ok(can_carry_out(attachments, &account, provider_account))
+}
+
 /// Judges a result in one read (5.7): the report's binding to its job first, then the grant
 /// check, the report, the fence, the validity of a fresh Permit's grants, and the verdict. `None` when the request is no longer
-/// in the job's proving state, so the result is ignored.
+/// in the job's proving state, so the result is ignored. Beside the judgement, whether this run
+/// can carry out an order on the request's account (`carries_out`): the value `accepted` used,
+/// and false for a judgement that is not `Accept`, which opens no card.
 fn judge(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -269,8 +292,8 @@ fn judge(
     job: &InFlight,
     done: &ProofDone,
     kind: ProverKind,
-    provider_present: bool,
-) -> Result<Option<Judgement>, StoreFault> {
+    attachments: &Attachments,
+) -> Result<Option<(Judgement, bool)>, StoreFault> {
     let Some(record) = r.request(&job.request_id)? else {
         return Ok(None);
     };
@@ -282,42 +305,44 @@ fn judge(
         .as_ref()
         .is_some_and(|report| !bound_to(report, job))
     {
-        return Ok(Some(Judgement::Unbound));
+        return Ok(Some((Judgement::Unbound, false)));
     }
     if !grant_check(&done.authorizing_grants, &job.grant_ids) {
-        return Ok(Some(Judgement::OutsideFacts));
+        return Ok(Some((Judgement::OutsideFacts, false)));
     }
     let Some(report) = &done.report else {
-        return Ok(Some(Judgement::NoReport));
+        return Ok(Some((Judgement::NoReport, false)));
     };
     if !epochs::fence_holds(&job.fence, &epochs::fence(r.counters()?)) {
-        return Ok(Some(Judgement::Discard));
+        return Ok(Some((Judgement::Discard, false)));
     }
     if job.purpose == ProofPurpose::FreshPermit && report.outcome == ProofOutcome::Permit {
         for grant_id in &done.authorizing_grants {
             if !grant_valid_now(r, activity, now_ms, grant_id)? {
-                return Ok(Some(Judgement::Discard));
+                return Ok(Some((Judgement::Discard, false)));
             }
         }
     }
     let agent = r
         .agent(&record.row.request.agent_id)?
         .ok_or(invariant("the agent exists"))?;
+    let can_carry_out = carries_out(r, attachments, &record.row.action)?;
     let context = Context {
         kind,
-        provider_present,
+        can_carry_out,
         agent_paused: agent.paused,
         change: is_change(record.row.action.tool()),
         scoped: record.row.scope.is_some(),
     };
-    Ok(Some(Judgement::Accept(accepted(
+    let judgement = Judgement::Accept(accepted(
         job.purpose,
         report.outcome,
         done.ruling.clone(),
         &done.authorizing_grants,
         done.cause.map(stored_cause),
         context,
-    ))))
+    ));
+    Ok(Some((judgement, can_carry_out)))
 }
 
 /// The validity predicate (5.5) of one grant now, from the store and this run's activity.
@@ -642,13 +667,15 @@ impl Core {
     }
 
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
-    /// consumed and the dispatch intent written, and only after commit does `Job::Dispatch`
-    /// leave. A failed check voids the authorization and proves again (5.7).
+    /// consumed, the dispatch intent written and the order's target resolved (D.3), and only
+    /// after commit does `Job::Dispatch` leave, numbered then. A failed check voids the
+    /// authorization and proves again (5.7).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
         let run_id = self.run_id;
         let prover = self.prover_kind();
+        let attachments = self.attachments.clone();
         let check = self
             .store
             .read(|r| handoff(r, &self.activity, now, run_id, record))?;
@@ -683,14 +710,19 @@ impl Core {
                     .read()
                     .authorization(&authorization_id)?
                     .ok_or(invariant("a consumed authorization stays"))?;
+                let calendar = CalendarRef {
+                    account_id: effect.account_id,
+                    calendar_id: effect.calendar_id,
+                };
+                let target = resolve_target(&tx.read(), &calendar, &attachments)?;
                 cx.after.jobs.push(Job::Dispatch(DispatchOrder {
+                    order_id: 0,
                     request_id: request_id.clone(),
                     effect_id: effect.effect_id,
                     attempt: number,
-                    authorization: consumed.authorization,
+                    proof: OrderProof::Agent(consumed.authorization),
                     action: record.row.action.clone(),
-                    account_id: effect.account_id,
-                    calendar_id: effect.calendar_id,
+                    target,
                     provider_event_id: effect.provider_event_id,
                     deadline_ms: u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS,
                 }));
@@ -727,14 +759,14 @@ impl Core {
         };
         self.in_flight.remove(&done.job_id);
         let now = self.now;
-        let provider_present = self.attachments.provider_present;
+        let attachments = &self.attachments;
         let card_ms = i64::try_from(self.settings.limits.approval_expiry_seconds.get())
             .map_err(|_| invariant("the card lifetime fits"))?
             * 1_000;
-        let judgement = self
+        let judged = self
             .store
-            .read(|r| judge(r, &self.activity, now, &job, &done, kind, provider_present))?;
-        let Some(judgement) = judgement else {
+            .read(|r| judge(r, &self.activity, now, &job, &done, kind, attachments))?;
+        let Some((judgement, can_carry_out)) = judged else {
             return Ok(());
         };
         let operation_type = if judgement == Judgement::Accept(Accepted::Authorize) {
@@ -750,10 +782,10 @@ impl Core {
             causation,
         );
         // The two facts `accepted` checks before it authorizes: whether this run can carry out a
-        // change, which a card's proposed duration needs too (D40).
+        // change on the request's account, which a card's proposed duration needs too (D40).
         let card = CardTerms {
             lifetime_ms: card_ms,
-            can_change: kind == ProverKind::Isabelle && provider_present,
+            can_change: kind == ProverKind::Isabelle && can_carry_out,
         };
         self.commit(meta, |tx, cx| {
             settle(tx, cx, &job, done, kind, judgement, card)
@@ -761,7 +793,8 @@ impl Core {
     }
 
     /// A provider's result (5.7): one commit (`request.attempt`) that finishes the attempt and
-    /// moves the request. A result for another attempt than the open one is ignored.
+    /// moves the request. A result for another attempt than the open one is ignored. The match
+    /// is by request, effect and attempt; the order id and the account signal are not read.
     pub(crate) fn attempt_done(&mut self, done: AttemptDone) -> Result<(), StoreFault> {
         let policy = self.settings.retry;
         let open = self.store.read(|r| {
@@ -803,7 +836,8 @@ impl Core {
 struct CardTerms {
     /// The card's lifetime.
     lifetime_ms: i64,
-    /// This run can carry out a change: an Isabelle prover and a provider (D40).
+    /// This run can carry out a change: an Isabelle prover and a provider that can carry out an
+    /// order on the request's account (D40).
     can_change: bool,
 }
 
@@ -1017,7 +1051,8 @@ fn open_card(
     )
 }
 
-/// Finishes the open attempt and moves the request by the report (5.7).
+/// Finishes the open attempt and moves the request by the report (5.7). Every `Applied` moves
+/// the request to `applied`; `confirmed`, `notification` and `returned` are not read.
 fn finish_attempt(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -1109,7 +1144,7 @@ mod tests {
 
     const ISABELLE: Context = Context {
         kind: ProverKind::Isabelle,
-        provider_present: true,
+        can_carry_out: true,
         agent_paused: false,
         change: true,
         scoped: true,
@@ -1172,7 +1207,7 @@ mod tests {
         );
         // D17: no provider; D13: not Isabelle.
         let without_provider = Context {
-            provider_present: false,
+            can_carry_out: false,
             ..ISABELLE
         };
         assert_eq!(
@@ -1255,7 +1290,7 @@ mod tests {
             ..ISABELLE
         };
         let no_provider = Context {
-            provider_present: false,
+            can_carry_out: false,
             ..ISABELLE
         };
         let read = Context {
@@ -1358,7 +1393,7 @@ mod tests {
                     fresh,
                     &grants,
                     Context {
-                        provider_present: false,
+                        can_carry_out: false,
                         ..paused
                     },
                 ),

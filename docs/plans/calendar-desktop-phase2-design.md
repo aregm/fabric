@@ -651,7 +651,13 @@ pub(crate) fn order_overdue(order_deadline_ms: u64, now_ms: u64) -> bool;
 pub type ConfigurationTexts = Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>; // one text (P2-35)
 ```
 
-#### 0.5.4 Jobs and inputs (CORE `ports.rs`)
+#### 0.5.4 Jobs and inputs (CORE `broker.rs`; the order types in `ports.rs`)
+
+As built in step P4: `Job`, `Input` and `Output` live in CORE `broker.rs`; `Job` and `Input` derive nothing, and
+`Output` derives only `Default`, as before step P4 (ruling R4-2). Step P4 added `Job::Observe`, `Read`, `Reconcile` and
+`List` and `Input::Observed`, `ReadDone`, `Reconciled` and `Listed` (ruling R4-1); `ProveSystem` and `SystemProofDone`
+come with step P5a, and `Connect`, `Supersede`, `Unlink`, `Forget`, `Connected`, `Superseded` and `Unlinked` with step
+P7b.
 
 ```rust
 pub enum Job { Prove(ProofJob), ProveSystem(SystemProofJob), Dispatch(DispatchOrder), Observe(ObserveOrder),
@@ -2369,8 +2375,11 @@ never release an expired result.
 
 `SystemAction` (0.5.1): `Refresh { calendar }` (theory `System_refresh acct cal`), `Reconcile { calendar,
 event_id }` (`System_reconcile acct cal ev`), `ListCalendars { account_id }` (TH1, request P2-6; not issued before it
-merges). `system_action_digest(action)` is the contract's digest formula (README section 4) over the broker's own
-canonical JSON `{"system": kind, "account_id", "calendar_id" | null, "event_id" | null}` (W04 CCR-14), so the
+merges). `system_action_digest(action)` (CORE `ports.rs`) is the contract's text form of a digest, `"sha256:"` and
+the lowercase hex of SHA-256, over the broker's own first line `fabric-broker-system-action-v1\n` followed by the
+canonical JSON `{"system": kind, "account_id", "calendar_id" | null, "event_id" | null}` (W04 CCR-14), where kind
+is the stored text of the action's kind (`refresh`, `reconcile`, `list_calendars`). It is computed with the contract
+crate's `canonical` and `sha256_hex`, and a unit test pins the digest of one action of each kind (ruling R4-7). The
 prover's binding check compares it. This digest is the broker's own canonical form, not the contract's: DRAFT README
 section 15 lists "actions the broker starts itself ... and the formal context with its digest" as not covered. It is
 computed only by `system_action_digest`, which the provider workers and the prover adapter (BR `prover/map.rs`,
@@ -2448,6 +2457,11 @@ step 2.2. `next_due_raw_ms` adds the earliest `deadline_ms + margin`. An answer
 whose `order_id` is not in flight is ignored and not recorded; this replaces today's match by effect and attempt
 number for dispatches (CORE `pipeline.rs:696-720`). After a restart no order is in flight; recovery handles requests
 left in `dispatching` (B.3.3; W04 5.8).
+
+Step P4 builds `next_order_id` only. An order is built with `order_id` 0 in its commit and numbered in
+`after_commit` (ruling R4-12). Step P4 keeps the match of a dispatch answer by effect and attempt (ruling R4-4). The
+four other kinds pass `after_commit` unnumbered until a step sends one, which numbers it from `next_order_id`
+(ruling R4-45).
 
 The worker's bound is not `deadline_ms`. `deadline_ms` is on the core clock, which is the raw wall clock plus an
 offset that only grows: whenever the wall clock goes back, and at start when the last commit is ahead of it (CORE
@@ -2642,13 +2656,19 @@ which step P5b builds (E.2.1); Q18 lands in step P6. G2a is put to the owner wit
 | f01 | `an_observed_proof_holds_while_the_stored_revision_is_unchanged` | today's equality against `None` |
 | v01 | `an_update_whose_start_is_after_the_events_end_gets_the_same_first_answer_as_one_before_it`: an agent with no grant, one event at its revision, two updates that set only a start, one after the event's end and one before it: both open a card | a start-before-end check before classification, which tells the agent the event's times |
 | o01 | `every_order_kind_is_watched_and_a_late_answer_is_ignored` | an order left in flight |
-| o02 | `the_worker_does_not_start_an_order_past_its_deadline` | late action under old authority |
-| o03 | `an_order_held_past_its_monotonic_bound_is_not_started_whatever_the_clock_offset`: a core whose clock offset is 120 000 ms; an order held 31 s before the worker takes it is not started and answers `Transient` | a worker bound on the raw clock (X23) |
+| o02 | `past_until_is_transient_and_no_change_whatever_the_deadline` (BR `practice.rs`; as built in step P4, ruling R4-17): a passed bound answers `Transient` and changes nothing although `deadline_ms` is far ahead, and a bound in time carries the order out although `deadline_ms` is past | late action under old authority |
+| o03 | `a_dispatch_is_stamped_at_routing_and_a_passed_bound_starts_nothing`, `each_provider_order_is_stamped_at_routing_and_answers_as_its_input` and `the_provider_worker_passes_each_jobs_bound` (BR `shell.rs`; as built in step P4, ruling R4-17): the bound the worker gets is the monotonic stamp taken at routing plus `PROVIDER_CALL_MS`, and an order whose bound has passed when the worker takes it is not started and answers as row C1; no test sleeps | a worker bound on the raw clock (X23) |
 | p01 | `a_call_is_refused_prover_unavailable_while_not_ready_and_nothing_is_written` | P8 |
 | p02 | `a_synthetic_classifier_run_still_creates_requests_and_opens_cards` | `prover_ready()` read as status `Ready` only, which the synthetic classifier never reports |
 | s01 | `a_system_proof_is_recorded_whatever_its_outcome_and_only_a_permit_issues_its_order` | an order without a proof |
 | m01 | `a_disclose_job_maps_to_disclose_of_its_target_with_the_target_digest` (BR `prover/map.rs`) | `UNKNOWN_ACTION` still returned |
 | m02 | `a_system_job_maps_to_system_refresh_or_reconcile_with_the_system_action_digest` (BR `prover/map.rs`) | a system proof mapped to an agent action or bound to another digest |
+
+As built in step P4 (ruling R4-17): o02 is `past_until_is_transient_and_no_change_whatever_the_deadline` in BR
+`practice.rs`. o03 is three unit tests of BR `shell.rs`, with no clock offset:
+`a_dispatch_is_stamped_at_routing_and_a_passed_bound_starts_nothing` and
+`each_provider_order_is_stamped_at_routing_and_answers_as_its_input` pass `until` through the worker's function for one
+job (`carry_out`), and `the_provider_worker_passes_each_jobs_bound` runs the worker thread.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -3728,6 +3748,8 @@ that Google can be attached: accounts and calendars, the observation before a pr
 stay a true implementation of the port. Names and numbers are section 0's, cited by number;
 where this section adds or corrects one, D.16 lists it.
 
+"Ruling R4-n" cites a ruling the lead made on 2026-12-06 for the build of step P4; section I.15 records them.
+
 **Sources and how they are cited.** Code at main `2d41210`, paths from the repository root. `W05` is the CD-W05 design
 (`origin/claude/cd-w05-google-provider-27ca35`), `DRAFT` the contract draft of schema version 3 (`29cdfdf`),
 `REV-port` and `REV-core` the reviews in `w05/review.json` by item id, `W04` and `PW` the designs in `docs/plans/`.
@@ -3765,6 +3787,9 @@ states `resolved_as_applied`, `resolved_as_absent`.
 | DD17 | A read answer's span is typed: `ReadSpan::Timed` with start and end in milliseconds from Google's `dateTime`, or `ReadSpan::AllDay` with Google's two dates exactly. The adapter asks Google for `start(date,dateTime)` and `end(date,dateTime)` of every event whatever the grant, uses them only for the span, builds it from the occurrence's own start and end (never `originalStartTime`), and neither widens nor does zone arithmetic. The core alone widens an all-day span by `ZONE_SLACK_MS` (14 h) each way for its overlap check (B.3.4 step 2.1); that bound is never stored or released. Exact bounds wait for a zone database, CD-W09's (I.5 D-18) | W5-2. The span is needed most when `time` is not granted, which is when a title could leave without its time (r23). The workspace has no zone database, and the zone in which Google filters all-day events is unverified until LV17. If the adapter widened, the core's own check would mean nothing. Ruled 2026-11-18 by the lead (I.5 D-16) |
 | DD18 | The account link. No supersede runs on the broker's main loop. Each supersede is a job of the unlink worker (`Job::Supersede`, or the first step of `Job::Unlink`) and names the flow by the order's account and the core's generation; the link ends a running flow under the adapter's lock of the token write, and a queued `Connect` it names answers `Cancelled(Superseded)` without starting (D.2). A disconnect is one job there, `Unlink`: supersede that account's flow if one runs or is queued, drop the cached access token, one revocation attempt with the token still in the store when asked, then forget (D.8.3). The sign-in watchdog's clean-up is the same job with `revoke: false` (D.8.6). A new connect that replaces a flow sends a `Supersede` job for it and queues its `Connect` on the sign-in worker (D.8.1). At quit the shell sends the `Supersede` and waits for its acknowledgement at most `QUIT_SUPERSEDE_WAIT_MS`, then goes on; a token written after that is removed at the next start by the unlink that recovery runs for every account that is not connected (D.8.4). The shell never calls `Flow::supersede_latest()`. A disconnect raises `connect_generation`. At start every pending revocation is unlinked again, and every other Google account that is not connected is unlinked without revoking (D.8.4) | The revocation reads the token from the store and never deletes it, so a forget first would lose the revocation; behind a sign-in the token could stay 300 s in the store; a supersede without the lock lets a flow that passed its last check still write. A supersede waits while a flow writes the token store, and a Keychain write may wait for the person (W05 RK23), so on the main loop it would stop the broker. Ruled 2026-11-18 by the lead (I.5 D-17), the main loop part by the lead's third rulings of that day (I.9 row 13) |
 
+DD13 holds by what is attached: no code outside tests builds `ProviderKind::Google` before step P7b, so
+`can_carry_out` implements 0.5.3's table as written, `(Google, provider_account == true)` included (ruling R4-9).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ### D.1 The port today and what changes
@@ -3775,6 +3800,9 @@ names the broker's account and calendar only (`ports.rs:203-224`), copied from t
 (`service/pipeline.rs:943-946`). `ProofAction` has only `Agent` (`ports.rs:25-31`). No order but the dispatch exists.
 No watchdog ends a provider call: a request in `dispatching` gets `due_at_ms: None` (`service/pipeline.rs:567-577`).
 `Attachments.provider_present` is one flag for the whole run (`broker.rs:76-82`).
+
+Step P4 replaced this port with D.2's and `provider_present` with `Attachments.provider` (rulings R4-1, R4-8).
+This paragraph describes main before that step.
 
 After this section the port has five orders on the provider worker (dispatch, observe, read, reconcile, list) and a
 second trait, `AccountLink`, on two workers of its own (W05 PO7; DD18): the sign-in worker runs `connect` and the
@@ -3978,6 +4006,10 @@ so the handoff's fence check (`service/pipeline.rs:471`) voids the authorization
 target is resolved. A system proof's fence is checked in the same commit. An unresolvable pair after a fence that
 held is therefore a store fault (REV-port PO1 answer 3), never a fallback.
 
+As built in step P4, `resolve_target` has only the practice row (a debug build with `ProviderKind::Practice`
+attached) and the fault row, and only the dispatch's commit `request.dispatch` calls it. `has_provider_account`
+answers false until step P7a gives it the store's reader; the Google row is step P7b's (rulings R4-10, R4-13).
+
 ### D.4 Proofs on orders (PO8)
 
 - A dispatch and a read carry `OrderProof::Agent` with the authorization consumed in the same commit, as today
@@ -4001,6 +4033,11 @@ held is therefore a store fault (REV-port PO1 answer 3), never a fallback.
 - `order_id` comes from one counter of the run, separate from proof job ids. The core keeps `orders:
   BTreeMap<u64, OrderInFlight>` in memory (B.13: `kind`, `request_id`, `expects`, `account_id`, `deadline_ms`,
   `still_allowed`).
+- As built in step P4, which has no `orders` map and no watchdog (ruling R4-4): `dispatch()` builds the order with
+  `order_id` 0 in its commit, and `after_commit` numbers it from `next_order_id`, from 1 with no gaps (ruling R4-12).
+  `attempt_done` keeps the match of a dispatch answer by effect and attempt, and `order_id` is carried but not checked
+  (ruling R4-4). The four other kinds pass `after_commit` unnumbered: no code makes one, and the step that first sends
+  one numbers it from `next_order_id` (ruling R4-45).
 - `deadline_ms` is the sending commit's core time plus `PROVIDER_CALL_MS` (30 000, CORE `broker.rs:24`); the core's
   watchdog reads it. The adapter's own bound is `until`, the shell's monotonic stamp plus `PROVIDER_CALL_MS` (B.13,
   X23): it sends nothing past it (W05 5.2) and answers `Transient` when it passed before sending (W05 6.10).
@@ -4766,11 +4803,24 @@ and when it ships; these are the answers it must give under D.2's shapes.
 | reconcile | `Found { revision, matches_approved, evidence }` by its own `matches` of W05 6.12 for a live event, `Cancelled` for a deleted one (no revision, D.2), `NotFound` when no event has the id (E.1.4's form, which matches Google's cancelled events) |
 | list | its one calendar, never `TooMany`; never issued by the core for the practice account (D.9.1) |
 
-Tests that change with these rows: `past_the_deadline_is_no_answer_and_no_change` (`practice.rs:794-806`),
-`a_retry_of_an_applied_effect_is_applied_once` (`:650-664`), the last two asserts of
-`a_lost_answer_applies_and_answers_no_answer` (`:820-822`) and the missing-event assert at `:676-680` (REV-port
-"for_the_lead"), and the delete asserts at `:695-696` and `:890-891`, which expect an event for a delete. The
-shell's observation hook goes (D.6.2).
+Tests that change with these rows (ruling R4-18; the line numbers are those before step P4):
+`past_the_deadline_is_no_answer_and_no_change` (`practice.rs:794-806`), now
+`past_until_is_transient_and_no_change_whatever_the_deadline` (row C1: a passed `until` answers `Transient`, and an
+order with a passed `deadline_ms` and `until` in time is applied); `a_retry_of_an_applied_effect_is_applied_once`
+(`:650-664`), now `a_resend_of_an_applied_effect_is_refused_by_row_7` (row 7 refuses the resent create and update);
+the last two asserts of `a_lost_answer_applies_and_answers_no_answer` (`:820-822`; row 7 refuses the resend) and the
+missing-event assert of `update_needs_the_current_revision` at `:676-680` (REV-port "for_the_lead"); and the delete
+asserts of `delete_leaves_a_tombstone` at `:695-696` and of `the_observation_names_live_update_and_delete_targets_only`
+at `:890-891`, which expect an event for a delete. The list missed these, which change too: the two missing-event
+asserts of `delete_leaves_a_tombstone` (`revision_conflict`); the final delete of `transient_changes_nothing` (no
+event); `an_order_that_does_not_hold_together_is_rejected`, which gains an order with a system proof (C2) and so
+counts seven dispatches; the helpers, where `applied` gives `confirmed: true`, `notification: NotRequested` and
+`returned: None`, a new `deleted` gives a delete's answer, and `update` and `delete` call `update_with` and
+`delete_with`, which take `send_updates`; and the `Faults` literals of BR `tests/live.rs`, which add
+`..Faults::default()`. `a_poisoned_calendar_answers_nothing_and_observes_nothing` gains the check that a poisoned lock
+counts no call (rulings R4-20, R4-46). New tests pin the rest: `e12_the_dispatch_rows_answer_in_their_order` and the
+tests named `row_5a_`, `row_6a_`, `row_7_`, `row_8a_` (two) and `row_9_`, and the tests named `e11_` for observe,
+read, reconcile and list. The shell's observation hook goes in step P5, not in step P4 (D.6.2; ruling R4-4).
 
 `can_carry_out(attachments, account, provider_account)` (0.5.3, V17) replaces `Attachments.provider_present` in
 `accepted()` (CORE `service/pipeline.rs:159-167`): a fresh permit authorizes only when the run's provider can serve
@@ -4902,13 +4952,15 @@ PW). "PW practice rule P1" means the practice rule P1 of PW 4.1; "PW decision P2
 | ED9 | Labels: the `hello` build label ends ` practice` (` synthetic practice` with the script); `main.rs` writes one fixed stderr line; the practice calendar's name; the agent's `agent_prove` answer carries `practice: true` (P2-19, asked, no longer optional) and the bridge says so to the model; the page's practice line shows only in a practice run | P11 "labelled as practice for the owner and for the agent". Without P2-19 an agent sees practice only after its first list, and an `applied` change looks like a real effect (J-auth practice minor) |
 | ED10 | In a debug build with the test key the broker creates `<data_dir>/bridge-keys` (mode 0700, non-recursive, after the store is open and its lock held) and the configuration text of `get_agent_configuration` carries `--socket <data_dir>/run/agent.sock` and `--key-dir <data_dir>/bridge-keys` | The debug bridge requires an existing 0700 key directory (W06 5.4) and W06 section 6 leaves its place open. Inside the scratch data directory it goes away with the run and never touches the Keychain |
 | ED11 | A practice run is never evidence for gate G2b or G2c. A G2c report names the provider of each effect it cites; a practice effect is listed only under "wiring" | PLAN 15.2 NOV17-PRACTICE; PW practice rule P7 |
-| ED12 | The amendments of E.1.9 are applied to W04 and PW in the pull request that builds them (P5 for the hook and W04 D14, P6 for the rest), after the owner's answer (OD9, OD18), never before | The standing rule: spec changes are shown before they are applied. P0 edits both documents first |
+| ED12 | The amendments of E.1.9 are applied to W04 and PW in the pull request of the step that E.1.9's last column names (P4 for PW 4.3 and PW practice rule P4, ruling R4-30; P5 for the hook, W04 D14 and the other rows marked P5; P6 for the rest; P7b for the Google clause of PW X2), after the owner's answer (OD9, OD18), never before | The standing rule: spec changes are shown before they are applied. P0 edits both documents first |
 | ED13 | In a debug build with the Keychain key source the configuration text carries `--socket <data_dir>/run/agent.sock` and no `--key-dir`, whatever the data directory, and the broker makes no `bridge-keys`. The debug bridge takes `--socket` alone and then keeps the agent's key in its debug Keychain service (W06 5.4; W6-10). ED10 is unchanged for the test key, and a release build is unchanged (ruled 2026-11-30, I.13) | The G2b live run is a debug build with the Keychain key source in its own `FABRIC_DESKTOP_DATA_DIR` (OD23), where a bridge with no flag looks at the installed path and finds no broker. A key file there would put an agent's key beside a store that can hold a Google account; ED10 allows key files because the test key keeps them in a scratch run. The broker knows its build and its key source and has no `HOME`, so the rule names nothing else |
 | ED14 | A debug host that is given `FABRIC_DESKTOP_DATA_DIR` and no test key sends the broker `FABRIC_BROKER_KEY_SOURCE=keychain-debug`. The broker then keeps the store's key under service `ai.paracels.fabric.calendar.store.debug`, account `database-key-v1`, and Google's tokens under service `ai.paracels.fabric.calendar.google.debug`, account `refresh-token-v1.<account id>`. `keychain-debug` exists only in a debug build: a release broker refuses it, exit 78, and a release host never sends it; off macOS a broker refuses it as it refuses `keychain`. With nothing set a debug build keeps the application's data directory and the product's names, as before. `keychain` and `keychain-debug` are both the Keychain key source for every rule that names that key source, and the store records `key_kind` `keychain` for both. The debug host refuses a `FABRIC_DESKTOP_DATA_DIR` that is the application's data directory or lies inside it. Built in step P6 for the host and the store's key and in step P7b for the token service (ruled 2026-11-30, I.13 LK9 to LK12) | A Keychain item is found by service and account alone, and a store made in a new directory takes the key of an item that is already there (ST `store.rs:546-558`). So the G2b live run in its own directory would share the product's store key with an installed Fabric Calendar, or leave behind the item a later installation finds. The scratch directory is already the line between a developer's run and the product: the test key and the synthetic agent need one "so they never touch the real store" (`host.rs`). ED14 puts the Keychain on the same line. The broker has no `HOME` and cannot see that line, so the host, which draws it, tells the broker through the one variable that already carries the key source |
 
 ---------------------------------------------------------------------------------------------------------------------
 
 ### E.1 The practice mode for a real agent (P11)
+
+"Ruling R4-n" cites a ruling the lead made on 2026-12-06 for the build of step P4; section I.15 records them.
 
 #### E.1.1 The predicate
 
@@ -5030,9 +5082,11 @@ memory as today (PW X3, 4.2).
 
 #### E.1.4 The practice provider on the extended port
 
-`PracticeProvider` (BR `practice.rs:430`) implements `Provider` of D.2. Every method counts one call in
-the existing counter, takes the lock (a poisoned lock answers as the "lock" column says), and checks rows in order;
-the first failing row answers.
+`PracticeProvider` (BR `practice.rs:430`) implements `Provider` of D.2. Every method first takes the lock. A poisoned
+lock counts nothing and answers at once: a dispatch `NoAnswer`; an observe, read, reconcile or list
+`Failed(ReadFailure::Transient { retry_after_ms: None })` (ruling R4-19). Then the method counts its call:
+`dispatches()` counts the calls of `dispatch` only, and `calls()` counts every call of the five methods, dispatch
+included (ruling R4-20). Then it checks rows in order; the first failing row answers.
 
 Common rows, every order:
 
@@ -5041,6 +5095,15 @@ Common rows, every order:
 | C1 | `Instant::now() < until`, the shell's monotonic stamp plus `PROVIDER_CALL_MS` (B.13, X23) | dispatch: `Transient { retry_after_ms: None }` (ED6); observe, read, reconcile, list: `Failed(ReadFailure::Transient { retry_after_ms: None })`. Nothing changes |
 | C2 | the order's proof is of the right kind: `OrderProof::Agent(authorization)` for dispatch and read, with today's `holds_together` checks (authorization's `request_id` and `action_digest` are the order's, `consumed_at` set; BR `practice.rs:372`); `OrderProof::System { proof_id, action_digest }` for observe, reconcile and list, with `action_digest` equal to `system_action_digest` of the system action the order stands for (PO8) | `Rejected { ProviderRejected, "the order does not hold together" }` (dispatch); `Failed(ReadFailure::Rejected { code: ProviderRejected })` (others) |
 | C3 | every target is (`synthetic-account`, `synthetic-calendar`) with `provider_calendar_id` `synthetic-calendar` | as C2, with "the practice calendar has only the synthetic calendar" for a dispatch |
+
+As built for C2 (rulings R4-24, R4-28, R4-40): an observe's system action is `SystemAction::Refresh { calendar }` of
+its target's calendar, a reconcile's `Reconcile { calendar, event_id }` of its target and event, a list's
+`ListCalendars { account_id }`, and a proof of the other kind is refused. A dispatch's C2 also keeps today's checks
+that the action's account and calendar are the target's calendar and that a create carries a reserved id that is a
+provider reference. A read's C2 also refuses an action that is neither `fabric_calendar_availability` nor
+`fabric_calendar_read`, and requires that the calendars of the order's targets are the set of calendars the action
+names: its account with each of its calendar ids. The worker does not test `until` itself: it passes `until` to the
+method, whose row C1 is the refusal to start (ruling R4-42).
 
 Dispatch (`dispatch(&DispatchOrder) -> AttemptDone`), after C1 to C3; today's rows 4 to 9 (BR `practice.rs:264-300`;
 PW 4.3) with these changes:
@@ -5061,6 +5124,21 @@ The poisoned lock answers `NoAnswer` (a panic may have left a change half made).
 `revision_conflict`, as D.12 fixes it (REV-port for_the_lead). Faults stay in-process only (PW X4): `Plan::of` always
 passes `Faults::default()`.
 
+As built (rulings R4-37 to R4-39): a dispatch runs the lock, the counters, C1, C2, C3, 5, 5a, 6, 6a, 7, 8, 8a and 9
+in that order. A fault is spent only on its own row: an order that row 5 or 5a refuses spends none, and row 8a
+neither applies to a delete nor spends its fault on one. Row 7 checks an update in this order: the event is there
+and not deleted; the revision is current; the resulting start is before the resulting end, compared in UTC
+milliseconds, so an equal start and end is refused. A resulting start or end that does not parse gets the same
+`InvalidArguments` refusal; a create whose time does not parse is accepted as today (ruling R4-26). A refused update
+changes nothing. The practice calendar stores a create's `description` and `location` and an update's changes to
+them; a member an update leaves null stays as stored, so an update cannot clear a description or a location (rulings
+R4-22, R4-38). A change that was kept but whose event reference cannot be built answers `NoAnswer`; no order reaches
+it, because every id is checked before it is stored (ruling R4-39). The canonical JSON of a practice event, row 8a's
+`raw` and the evidence of observe and reconcile, is the contract crate's `canonical` over an object with exactly the
+members `event_id`, `revision` (a string), `title`, `start` and `end` (each with `date_time` and `zone`),
+`description` and `location` (each a string or null); a unit test pins its bytes for the seeded foreign event
+(ruling R4-21).
+
 Observe (`observe(&ObserveOrder) -> ObserveDone`), after C1 to C3: the named event exists and is not deleted:
 `Found { event: ObservedEvent, before: EventView, evidence }`, where `ObservedEvent` is what
 `PracticeCalendar::observation` builds today (BR `practice.rs:187`; PW 4.4: current revision, `fabric_created`,
@@ -5078,23 +5156,46 @@ span, always `ReadSpan::Timed` (the practice calendar holds timed events only; n
 `still_allowed` is read again after the result is built; false gives `Stopped`. The core checks
 authority again in the commit that stores the result (P10, V6).
 
+As built (rulings R4-22, R4-23, R4-26, R4-27, R4-40): a window that does not parse, is empty or starts before 1970
+answers `Failed(ReadFailure::Rejected { code: InvalidArguments })`. Overlap is strict: an event that ends where the
+window starts, or starts where it ends, is left out, and so is an event whose times do not parse or whose start is
+not before its end. A view has the form the Google adapter gives an event of the same content: a member the action
+does not name is null; a named description or location the event lacks is the empty string; named attendees are an
+empty list; the organizer is the practice account's address; `occurrence` and `own_response` are null. Its
+`fabric_created` is true exactly when the pair of the target's calendar and the event id is in
+`ReadOrder.fabric_created`; the provider's own flag is not used. Times are returned as stored, with no zone
+conversion. `read` is built on an inner function that takes the flag as `&dyn Fn() -> bool`, so a test answers true,
+then false.
+
 Reconcile (`reconcile(&ReconcileOrder) -> ReconcileDone`), after C1 to C3: event live: `Found { revision,
 matches_approved, evidence }`, where `matches_approved` compares title, start and end with the approved create or
 update; event deleted: `Cancelled` (no revision, D.2); no such event: `NotFound`.
+
+As built (rulings R4-24, R4-41): it reads the event by the order's `event_id` and compares content only. For a
+create, `matches_approved` is true when the event's title, start and end equal the approved create's; for an update,
+when each of title, start and end that the update sets equals the event's, and a member it leaves out is not
+compared; for any other action it is false. Description and location are not compared. It does not compare the
+action's event id or calendar with the order's, and it ignores `approved_revision`.
 
 List (`list(&ListOrder) -> ListDone`), after C1 and C2, for `synthetic-account` only: `Listed` with one entry
 (`provider_calendar_id: "synthetic-calendar"`, name `PRACTICE_CALENDAR_NAME`, `access_role: "owner"`, `is_primary:
 true`, `time_zone: "Etc/UTC"`). It is never issued on practice: the practice account gets its calendars from the seed,
 and no list order is sent before TH1 merges (OP6). It never answers `TooMany`.
 
+As built (ruling R4-25): the name is the public constant `PRACTICE_CALENDAR_NAME` of BR `practice.rs`,
+"Practice calendar (test build)", and a list for an account other than `synthetic-account` answers
+`Failed(ReadFailure::Rejected { code: ProviderRejected })`.
+
 What it never does: read or write a file, open a socket, act on another account, or carry out an order whose proof
 check fails. It is reached only through `Job::Dispatch`, `Job::Observe`, `Job::Read`, `Job::Reconcile` and
 `Job::List`, which the core makes only after a consumed authorization resting on an accepted Isabelle permit
 (dispatch, read) or an accepted Isabelle system proof (observe, reconcile, list; V8).
+In step P4 the core makes only `Job::Dispatch`; no code makes the other four (ruling R4-4).
 
-The hook goes (ED4): `Shell::prove` (BR `shell.rs:384-392`) hands the job to the prover unchanged, the shell's
-`practice` field and `PracticeCalendar::observation` lose their only caller outside the provider, and
-`facts.event` comes only from a stored observation (P10).
+The hook goes in step P5, not in step P4 (ED4; ruling R4-4): step P4 leaves it in the code, where `Shell::prove`
+still sets `facts.event` from `PracticeCalendar::observation`. In step P5 `Shell::prove` (BR `shell.rs:384-392`) hands
+the job to the prover unchanged, the shell's `practice` field and `PracticeCalendar::observation` lose their only
+caller outside the provider, and `facts.event` comes only from a stored observation (P10).
 
 #### E.1.5 What each tool does and returns on the practice calendar
 
@@ -5215,14 +5316,18 @@ those pull requests, and his merge of each approves it.
 | PW practice rule P1 | "compiled only with `debug_assertions`; a release build refuses what would start it (the test key, exit 78) and its `Config::practice()` is the constant false" | P6 |
 | PW practice rule P2 | "only with the test key, which the host passes only with a scratch data directory chosen by the person running it; never with the Keychain store, never with a Google provider. The synthetic agent is not needed" | P6 |
 | PW practice rule P3 | "it carries out only what the core orders: a dispatch or a read after a consumed authorization resting on a live Isabelle permit, an observe, a reconcile or a list after an accepted Isabelle system proof; without a prover nothing is ordered" | P5 |
-| PW practice rule P4 | "it answers each order as a provider would, under the outcome rule of phase 2 (`Transient` only when nothing happened); a create uses the reserved event id, and an order for an effect already applied is refused as Google would refuse it; it notifies and invites nobody and refuses a change that asks to; it changes only its own seeded calendar" | P5 |
+| PW practice rule P4 | "it answers each order as a provider would, under the outcome rule of phase 2 (`Transient` only when nothing happened); a create uses the reserved event id, and an order for an effect already applied is refused as Google would refuse it; it notifies and invites nobody and refuses a change that asks to; it changes only its own seeded calendar" | P4 |
 | PW practice rule P5 | "it is labelled where it shows: the build label says `practice` (`synthetic practice` with the script), the broker writes one fixed stderr line, the calendar is named 'Practice calendar (test build)', the agent's handshake answer says `practice: true` and the bridge tells the model, and the page's practice line shows only in a practice run; the contract has no marker for practice records (E3)" | P6 |
 | PW 4.2, first sentence | "In memory: `Arc<Mutex<State>>`, shared by the provider worker and, when it runs, the synthetic agent" | P5 |
-| PW 4.3 | the dispatch table of E.1.4 and the other four orders | P5 |
+| PW 4.3 | the dispatch table of E.1.4 and the other four orders | P4 |
 | PW 4.4 | "Removed in phase 2 (X6)" | P5 |
 | PW 5, last sentence | "Practice changes end `reconciled` once applied (phase 2, V7), so they no longer stay open" | P5 |
 | PW 9.3 O1, O2 | O1: answered (above). O2: "moot: the hook is removed in phase 2" | P6 |
 | PW 9.4 items 1 to 3 | item 1 answered by the screens request of E.1.6; item 2 by V7; item 3 by `EffectEventRecorded` and request details | P6 |
+
+The rows of PW practice rule P4 and PW 4.3 are applied in step P4, because they describe only what that step builds
+(ruling R4-30). PW 3.3's column `provider_present` was renamed `Attachments.provider`, with the cells `None` or
+`Practice`, in step P4 (ruling R4-31); its rows change in step P6, as the row above says.
 
 The source comments that repeat the old wording change with them: BR `lib.rs:13-17`, `practice.rs:1-14`,
 `config.rs:82-84`, `shell.rs:104-114`. `apps/fabric-desktop/README.md` "The practice run" (118-160) and the harness
@@ -5305,7 +5410,7 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 | P1 | This design document; documents only. No existing document is edited | the design document only | nothing; runs beside P0 | architect, writers A to E, editor |
 | P2 | Contract schema version 3: PR 36 finished from P1's shapes (section G, P2-1 to P2-43; P2-31 to P2-34 in it, because the owner channel is strict and a member added after version 3 costs a schema version, and the page's resolve screen is needed before step P6; V23; P2-24 asked; P2-35, the agent's client, which step P3 needs; each new value the page words with its sentence, the standing rule of section G) and rebased on P0. TH1 and TH2 with a real Isabelle run may follow as a second pull request; it is needed before P7b | `contracts/desktop/v1/**`, `crates/fabric-desktop-contracts/**`, `isabelle/**` and the policy crate's mirror for TH1; PR 36's hunks in CORE and ST (`git diff --stat origin/main...origin/claude/contract-v3-owner-commands`: `broker.rs`, `owner/{dedup,frames,mod,profiles,tests}.rs`, `service/{agent,facts,grants,pipeline,reducer,requests,sessions,tests}.rs`, ST `apply.rs`, `store.rs`); `Cargo.lock` (PR 36 adds `ed25519-dalek` to the contracts crate) | P0 merged; P1 merged; the lead has re-read DRAFT's diff since `29cdfdf` (I.7 X-3); OD1, OD2 and OD24 answered (2026-11-18, PLAN 15.3) | contract session |
 | P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 (c40 in the W04 design, which has its own s18; rulings D-4) in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
-| P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs` | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
+| P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs`; where the new shapes force it (ruling R4-3), CORE `tests/common/mod.rs`, `tests/*.rs`, `service/tests.rs`, `owner/tests.rs`, `service/durations.rs` (comments), BR `synthetic.rs`, `tests/support/mod.rs`, `tests/live.rs`; the one doc comment on `ObservedEvent` in ST `rows.rs` (ruling R4-47); W04 9.3, 10.3 and 10.4 and PW 3.3, 4.3 and practice rule P4 (rulings R4-30 to R4-32) | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
 | P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
 | P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 lands here with ct17. Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead) | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id); root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` (the core's release tests, ct30); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
 | P7a | Migration 3 (ST1, ST2; V1): `provider_accounts`, `provider_calendars`, operation types 35 to 40 (40 is `owner.refresh_calendars`: P2-11 is in the draft at `97b315d`, so store version 3 has 40 types once pull request 36 merges with it; X3-6), invariants I22, I23, the v3 fixture and a v2 to v3 rehearsal | `crates/fabric-storage/**` only | P3 merged; runs beside P5 and P6 (they do not edit storage, E.2.3) | lead |
@@ -5387,24 +5492,24 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | CORE `owner/agents.rs` (new) | P6 |
 | `crates/fabric-broker-core/Cargo.toml` | P6 |
 | `crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs` | P3 (A.8.4), and the steps that add tests |
-| CORE `service/core.rs`, `service/tests.rs` | P0, P2, P4 (`core.rs`), P5, P6 |
-| CORE `service/durations.rs` | P0 (the duration rule), P5 (the list cell, P5b) |
+| CORE `service/core.rs`, `service/tests.rs` | P0, P2, P4, P5, P6 |
+| CORE `service/durations.rs` | P0 (the duration rule), P4 (comments, ruling R4-11), P5 (the list cell, P5b) |
 | CORE `owner/{dedup,mod,frames,views,commands}.rs` | P0 (`views.rs`), P2, P3 (`views.rs`, `reason_of`), P5 (`resolve_outcome`, `select_calendars`; `views.rs`: `resolution_reason_of`, `private.after`; `notification` and `system_proofs` in P5a, `releases` in P5b, X3-9), P6, P7b |
 | ST `apply.rs`, `store.rs` | P0 (`apply.rs`), P2, P3, P7a |
-| ST `{mutation,read,rows,ledger,tx,migrate}.rs` | P0, P3, P7a |
+| ST `{mutation,read,rows,ledger,tx,migrate}.rs` | P0, P3, P4 (one doc comment in `rows.rs`, ruling R4-47), P7a |
 | BR `shell.rs` | P0, P4, P5, P6, P7b |
 | BR `prover/map.rs` | P0, P5 |
 | BR `prover/mod.rs` | P0, P5 |
 | BR `practice.rs` | P4, P5 (comments), P6 |
 | BR `config.rs`, `main.rs` | P6, P7b |
-| BR `synthetic.rs` | P0, P5, P6 |
+| BR `synthetic.rs` | P0, P4 (a test's call of `dispatch` with `until`, ruling R4-3), P5, P6 |
 | `apps/fabric-broker/Cargo.toml` | P6, P7b |
 | root `Cargo.toml`, `Cargo.lock` | CD-W05 phase 1, CD-W06 phase 1, P2 (`Cargo.lock`), bridge phase 2 and GC phase 2 (`Cargo.lock`), P6, P7b |
 | `crates/fabric-google-calendar/**`, `crates/fabric-google-fake/**`, the W05 design | CD-W05 phase 1 (merged), GC phase 2a, GC phase 2 (the two crates; the W05 design's PD12, section 4, CO10 and OQ4 for W5-20) |
 | `apps/fabric-mcp-bridge/src/mcp/render.rs` and its test r01 (the bridge's r01, not B.16's) | CD-W06 phase 1 (PR 38) and P2 (PR 36), in either order. The bridge's table of request states is one `match` with no default arm, so it does not compile against a contract crate with the new states `completed`, `resolved_as_applied` and `resolved_as_absent`. The one that merges second carries the lines: if PR 38 merges first, PR 36 carries a small patch to this file and r01, written by the CD-W06 session; if PR 36 merges first, the CD-W06 session adds the lines to PR 38. So the second merge does not break `main` (ruled 2026-11-18) |
 | `apps/fabric-desktop/relay/src/config.rs`, `src-tauri/src/host.rs` | the relay: P7b only (practice needs no change); `host.rs`: P6 (ED14), P7b |
-| `docs/plans/calendar-desktop-w04-design.md` | P0, P3 (D3, 3.5, 3.6, section 4, 9.2, R22), P5 (D14, D17, D18, D33, 5.6, 5.7, 5.8), P6 (D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6), P7b (D27, D38, R24) |
-| `docs/plans/calendar-desktop-prover-wiring-design.md` | P0, P5, P6, P7b |
+| `docs/plans/calendar-desktop-w04-design.md` | P0, P3 (D3, 3.5, 3.6, section 4, 9.2, R22), P4 (9.3, 10.3, 10.4: one amendment sentence each, ruling R4-32), P5 (D14, D17, D18, D33, 5.6, 5.7, 5.8), P6 (D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6), P7b (D27, D38, R24) |
+| `docs/plans/calendar-desktop-prover-wiring-design.md` | P0, P4 (3.3's column, 4.3, practice rule P4 and the test rows whose answers change, rulings R4-30, R4-31), P5, P6, P7b |
 | `docs/adr/ADR-115-broker-ledger-envelope.md` | CD-W06 phase 1, P3 |
 | `apps/fabric-desktop/ui/**` | W08 duration branch, screens for version 3, screens for Google |
 | `apps/fabric-desktop/README.md`, `apps/fabric-desktop/harness/serve.ts` | P0 (the two sentences the duration rule makes untrue), P6 (E.1.9: the lead's sections and the harness lines; ED14: the store's table in "The store" and the table in "Identifiers"), P7b (ED14: the token service in those two tables), screens for version 3 ("The screens", "What a person has to check"); SR-12 |
@@ -6244,3 +6349,101 @@ rulings on what the checks of stages 2 to 6 found (R-1 to R-15) and on what the 
 | R-24 | The store design is brought up to the code where the review found it stale: 3.4 step 10 (the invariants by version and the check name `user_version`), the status line, a line under the 3.5 heading that points to section A of the phase 2 design for version 2, and the list of 10.2 (`put_held_payload`, `put_evidence`, `Store::checkpoint`, `MAX_EVIDENCE_BYTES`, and a pointer to 0.5.2 for the new rows and readers) | W04 3.4, 3.5, 10.2 |
 | R-25 | The broker's quit path drops the store without calling `Store::close`, so the checkpoint that S-4 puts in `close` does not run there; SQLite's own close then checkpoints and removes the WAL. The step that first writes a purge (P5) decides whether the quit path calls `Store::close`. A.4.8 says so. No code change | A.4.8 |
 | R-26 | The test gaps the review named are closed: a put of exactly `MAX_EVIDENCE_BYTES`; a busy checkpoint that answers false and keeps the flag; a second put of one id; the order and limit of `releases_of_subject`; `unpurged_held_results_of_account`; the second fitness scan compares what each file writes (verb and table, outside its test module) with the exact list of A.4.4; the search for a purged payload's bytes runs where it can find them (off macOS on the file, on macOS through the keyed connection if the build offers `sqlite_dbpage`, else the gap is stated in the test); `remove_beside` has a unit test and the failed-backup test names its error | A.4.4, A.8.2 |
+
+### I.15 The lead's rulings for the build of step P4 (2026-12-06)
+
+These are the rulings the lead made on 2026-12-06 for the build of step P4 (the provider port and the practice
+provider), on points where the design was silent, said two things, or named something that does not exist. Where a
+ruling and the design differ, the ruling wins, and the design was corrected in the same pull request to say what was
+built (R4-34). The design cites them as "ruling R4-n". Line numbers the design cites for code are old: code is found
+by name.
+
+**Scope (R4-1 to R4-4).** What step P4 builds, the files it may touch, and what it leaves to step P5.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-1 | Job and Input variants. P4 adds to `Job`: `Observe(ObserveOrder)`, `Read(ReadOrder)`, `Reconcile(ReconcileOrder)`, `List(ListOrder)`. It adds to `Input`: `Observed(ObserveDone)`, `ReadDone(ReadDone)`, `Reconciled(ReconcileDone)`, `Listed(ListDone)`. Not in P4: `ProveSystem`, `SystemProofDone`, `SystemProofJob` (step P5a); `Connect`, `Supersede`, `Unlink`, `Forget`, `Connected`, `Superseded`, `Unlinked`, `FlowName`, `UnlinkOrder` (step P7b). Every type and both traits of D.2 land in CORE `ports.rs` in P4, with `AccountLink`, `ConnectOrder`, `ConnectOutcome`, `ConnectResult` and `RevokeOutcome`: the Google adapter implements them on the merged port | 0.5.4, D.2 |
+| R4-2 | `Job`, `Input` and `Output` stay in CORE `broker.rs`. They derive nothing, as today (as built, `Output` derives `Default`, as it did before; 0.5.4) | 0.5.4 |
+| R4-3 | Files. Beyond the files the P4 row lists, a file may change where the new shapes force it: CORE `tests/common/mod.rs`, `tests/*.rs`, `service/tests.rs`, `owner/tests.rs`, `service/durations.rs` (comments); BR `synthetic.rs`, `tests/support/mod.rs`, `tests/live.rs`. These are edits of shape only. An assertion changes only where E.1.4, D.12 or a ruling of step P4 changes the behaviour, and every changed assertion is listed in the stage's report (test, old, new, the rule). No file of another session changes: nothing under `contracts/`, `crates/fabric-desktop-contracts`, `isabelle/`, `crates/fabric-policy`, `crates/fabric-broker-policy`, `crates/fabric-google-calendar`, `crates/fabric-google-fake`, `apps/fabric-mcp-bridge`, `apps/fabric-desktop`. `crates/fabric-storage` does not change in P4 (R4-47 makes one exception). `Cargo.toml` files and `Cargo.lock` do not change: no new dependency (if one seems needed, stop and report) | E.2.1 P4, E.2.4 |
+| R4-4 | What P4 does not build (step P5). The in-memory `orders` map and the order watchdogs. The request's `due_at_ms` at dispatch stays `None`. `attempt_done` keeps today's match (state `dispatching`, effect id, `attempts_started`, an open attempt); `order_id` is carried and not checked. `account_signal` is ignored. Every `Applied` is handled as today's `Applied`: `confirmed`, `notification` and `returned` are not read (V9, BD16, B.14 and V23 are step P5's). The shell's observation hook in `Shell::prove` stays (ED4). No code in P4 makes an `Observe`, `Read`, `Reconcile` or `List` job. The core does not clear `still_allowed` | D.5, B.13, E.1.4, E.0 ED4 |
+
+**The port's types (R4-5 to R4-7, CORE `ports.rs`).** Derives, the store's types the core re-exports, and the
+digest of a system action.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-5 | Derives. Every new type derives `Clone, Debug, PartialEq, Eq`, except `ReadOrder`, which derives `Clone, Debug` only (it holds an `Arc<AtomicBool>`). These get a hand-written `Debug` that prints only kinds, booleans, counts and byte lengths, never content, an event id, a revision, an address, a subject, a calendar's name, Google's id of a calendar or a token reference: `CalendarTarget` (it prints `calendar`, `time_zone` and `is_primary`, not `provider_calendar_id`, which for a primary calendar is an address), `ReturnedEvent` (the length of `raw` and the labels of `differs`), `ObserveAnswer`, `ReadAnswer`, `ReadBack`, `ListedCalendarEntry`, `ConnectOrder`, `ConnectResult`. The orders keep a derived `Debug`, as `DispatchOrder` has today. A unit test shows that the `Debug` text of each hand-written one does not contain its content | D.2 |
+| R4-6 | `ObservedEvent`. The core's own struct is deleted. `ports.rs` re-exports the store's `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction` (and `SystemActionKind` where a caller needs it) from `fabric_storage` (X21; ruling G-8 of step P3). The members are the same, so no caller changes. In CORE the contract's types of the same names are named by their path | D.2, 0.5.2 |
+| R4-7 | `system_action_digest`. `pub fn system_action_digest(action: &SystemAction) -> Digest` in `ports.rs`. Its value is `"sha256:"` followed by the lowercase hex of SHA-256 over the UTF-8 bytes of the line `fabric-broker-system-action-v1\n` followed by the UTF-8 bytes of `canonical(value)`, with the contract crate's `canonical`. `value` is the JSON object with exactly four members: `"system"`, the stored text of the action's kind (`SystemActionKind::name()`: `refresh`, `reconcile`, `list_calendars`); `"account_id"`, the account's id; `"calendar_id"`, the calendar's id, or null for `ListCalendars`; `"event_id"`, the event's id for `Reconcile`, null otherwise. It is the broker's own domain line, like `result_digest`'s, not a domain of the contract; the text form is the contract's `Digest`. It is computed with the contract crate's public `sha256_hex` and `canonical`. A unit test pins the digest of one action of each of the three kinds as a literal string | B.11.1, 0.5.1 |
+
+**The core (R4-8 to R4-15).** Where the new functions live, the rule of `can_carry_out`, the order's id, its
+target and its members, and the new inputs.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-8 | Where things live. `ProviderKind` is in `broker.rs` beside `Attachments`: `#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ProviderKind { #[cfg(debug_assertions)] Practice, Google }`, and `Attachments { prover: Option<ProverIdentity>, provider: Option<ProviderKind> }`. `can_carry_out`, `has_provider_account` and `resolve_target` are in the new CORE `service/provider.rs`, its test module last in the file | 0.5.3, D.3 |
+| R4-9 | `can_carry_out` implements 0.5.3's table exactly: `(Practice, provider_account == false)` and `(Google, provider_account == true)` are true; everything else is false, `None` included. DD13 is kept by what is attached: no code outside tests builds `ProviderKind::Google` before step P7b. A unit test pins all six rows (`None`, `Practice` and `Google`, each with false and true), with a comment that cites DD13. The parameter `account` keeps 0.5.3's place in the signature and is named `_account` while no rule reads it | 0.5.3, D.0 DD13 |
+| R4-10 | `pub(crate) fn has_provider_account(r: &ReadTx<'_>, account_id: &Id) -> Result<bool, StoreFault>` returns `Ok(false)` in P4, with a comment that step P7a gives it the store's reader. Every caller of `can_carry_out`, and `resolve_target`, takes the value from it | 0.5.3, D.3 |
+| R4-11 | The card's `can_change` is `kind == Isabelle && can_carry_out(...)` for the request's account, the same value `accepted()` checks. `judge` keeps seven parameters: `provider_present: bool` becomes `attachments: &Attachments`. `Context`'s bool is the value of `can_carry_out` for the request's account. A request whose account is not found counts as false. The order of the undecided causes does not change (no grant, a read tool, a paused agent, no provider). Comments in `pipeline.rs` and `durations.rs` that say "a provider" are corrected to the new rule | D.12, CORE `service/pipeline.rs`, `service/durations.rs` |
+| R4-12 | The order's id. `Core` gets `next_order_id: u64` (memory only, 0 at start). `dispatch()` builds the order with `order_id: 0` in the commit, and `after_commit` numbers it (`next_order_id += 1`, as a proof job gets its `job_id`) before it leaves. Ids start at 1 and have no gaps. The provider copies `order_id` into its answer | D.5, B.13 |
+| R4-13 | `resolve_target` in P4. The signature is 0.5.3's. It is called inside the `request.dispatch` commit (what it needs of the attachments is copied before the commit: the closure cannot borrow `self`). In a debug build, with `Some(ProviderKind::Practice)` attached and no provider account, the target is `{ calendar: the given ref, provider_calendar_id: the calendar id's text, time_zone: "Etc/UTC", is_primary: true }`. Every other case is an invariant fault (`a calendar an order names has a target`). The core checks no account id (ED7): the practice provider's row C3 is that guard. The Google row is step P7b's. `cargo check --release -p fabric-broker` shows no warning | D.3, E.0 ED7 |
+| R4-14 | The dispatch order is D.2's: `{ order_id, request_id, effect_id, attempt, proof: OrderProof::Agent(the consumed authorization), action, target, provider_event_id, deadline_ms }`. It has no `authorization`, `account_id` or `calendar_id` member | D.2, D.4 |
+| R4-15 | The new inputs. The core ignores `Observed`, `ReadDone`, `Reconciled` and `Listed`: no commit and no output of their own, in the normal mode and while the store is unavailable. Due work may still run, as for a `Tick` at the same time; a test compares with that | 0.5.4 |
+
+**The shell (R4-16 and R4-17, BR `shell.rs`).** How a provider job is routed and stamped, and how the bound is
+tested.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-16 | Routing and the stamp. The stamp is `Instant::now()` taken in `route()` when a provider job leaves `Output.jobs`; `until = stamp + PROVIDER_CALL_MS`. The provider worker receives the job with its `until`, calls the matching method and sends the answer back; it becomes the matching `Input`. New `Event` variants of the shell are boxed. With no provider attached, each of the five kinds is dropped with one fixed line on stderr, as a dispatch is today. The comment there says what is true: nothing ends such a request before step P5's watchdog | B.13, BR `shell.rs` |
+| R4-17 | Tests of the bound. No test sleeps, and none subtracts from `Instant::now()`. A passed bound is `until = Instant::now()` (C1 tests `now < until`); a bound in time is `now + 60 s`. o02: the practice provider with a passed `until` answers per C1 and changes nothing, whatever `deadline_ms` says, and the reverse. o03: a shell unit test shows the stamp is taken at routing (the `until` the worker gets lies between `before + PROVIDER_CALL_MS` and `after + PROVIDER_CALL_MS`) and that an order whose `until` has passed when the worker takes it is not started, through a seam (the worker's function for one job takes `until`) | B.13, B.16.2, E.1.4 C1 |
+
+**The practice provider (R4-18 to R4-29, BR `practice.rs`).** Its answers, counters, canonical JSON, read views,
+times and proof checks.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-18 | E.1.4 and D.12 decide every answer. Every existing assertion they contradict changes, also the ones D.12's list misses (the missing-event asserts of `delete_leaves_a_tombstone`, the delete that names an event in `transient_changes_nothing`, the helpers). Each is listed in the stage's report | E.1.4, D.12 |
+| R4-19 | A poisoned lock. Dispatch answers `NoAnswer`, as today. Observe, read, reconcile and list answer `Failed(ReadFailure::Transient { retry_after_ms: None })` | E.1.4 |
+| R4-20 | The counters. `dispatches()` keeps counting calls of `dispatch` only. A new `calls()` counts every call of the five methods, dispatch included. As today, the lock comes first and a poisoned lock counts nothing | E.1.4 |
+| R4-21 | The canonical JSON of a practice event is the contract crate's `canonical` over the object `{"event_id", "revision" (a string), "title", "start": {"date_time", "zone"}, "end": {"date_time", "zone"}, "description": string or null, "location": string or null}` and nothing else. It is `ReturnedEvent.raw` of row 8a and the evidence of observe and reconcile. A unit test pins the bytes for the seeded foreign event | E.1.4 |
+| R4-22 | Description and location. The practice calendar stores a create's `description` and `location` and an update's changes to them. In a read answer a member the action does not name is null. A member it names has the form the Google adapter gives for an event of the same content (GC `translate.rs`, where an `EventView` is built: no attendees, default type, the owner as organizer). The stage's report names the adapter lines it followed. `matches_approved` compares title, start and end only (E.1.4) | E.1.4 |
+| R4-23 | A read's `fabric_created` and times. `EventView.fabric_created` in a read answer is true exactly when the pair (the target's calendar, the event id) is in `ReadOrder.fabric_created`; the provider's own flag is not used there. Times are returned as stored, with no zone conversion | E.1.4 |
+| R4-24 | What must agree. A read: the set of the calendars of the order's targets equals the set of the calendars the action names (its account with each of its calendar ids); otherwise the refusal of C2. Reconcile's `matches_approved`: for a create, the event's title, start and end equal the approved create's; for an update, each of title, start and end that the update sets equals the event's, and a member it leaves out is not compared; for any other action it is false. If the contract's shapes do not fit this, the stage's report says so | E.1.4 |
+| R4-25 | `pub const PRACTICE_CALENDAR_NAME: &str = "Practice calendar (test build)";` is defined in `practice.rs` in P4. `list` for an account other than `synthetic-account` answers `Failed(ReadFailure::Rejected { code: FailureCode::ProviderRejected })` | E.1.4, E.0 ED3 |
+| R4-26 | Times in milliseconds. A private function of `practice.rs` turns a stored event time into milliseconds. When a time does not parse: an update whose resulting start or end does not parse gets row 7's `InvalidArguments` refusal; a read leaves the event out; a create is accepted as today. The contract crate does not change | E.1.4 |
+| R4-27 | `read` is built on an inner function that takes the flag as `&dyn Fn() -> bool`, so a test answers true, then false | E.1.4 |
+| R4-28 | C2 for each order. Dispatch and read: `OrderProof::Agent(authorization)` with today's checks (`request_id`, `action_digest` equal to `order.action.digest()`, `consumed_at` set). Observe: `OrderProof::System` whose `action_digest` equals `system_action_digest(&SystemAction::Refresh { calendar: the target's calendar })`. Reconcile: `Reconcile { calendar, event_id }`. List: `ListCalendars { account_id }`. A proof of the other kind is the refusal of C2 | E.1.4, D.4 |
+| R4-29 | Row 4 and the `effects` map go. The faults `unknown_not_applied` and `applied_differs` join `Faults`. `Plan::of` still passes `Faults::default()` | E.1.4, D.12 |
+
+**Documents (R4-30 to R4-36).** The last stage; shown in the pull request and approved by the owner's merge.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-30 | PW 4.3 and PW's practice rule P4 take E.1.9's wording in the pull request of step P4, because they describe only what step P4 builds. The PW test rows whose answers change are corrected. E.1.9's step column for those two rows becomes P4, and ED12's sentence is aligned with that column | E.1.9, E.0 ED12, PW 4.3 |
+| R4-31 | PW 3.3's column `provider_present` becomes `Attachments.provider`, with the cells `None` or `Practice` | PW 3.3, E.1.9 |
+| R4-32 | W04 10.3, 10.4 and 9.3 each gain one amendment sentence that points to the design's D.2 and 0.5.4. E.2.4 lists W04 and PW for step P4. The module doc of `ports.rs` cites the design's D.2 | W04 9.3, 10.3, 10.4; E.2.4; CORE `ports.rs` |
+| R4-33 | Source comments on the provider deadline say what is true after P4 | CORE, BR |
+| R4-34 | The design is corrected where these rulings decide: B.11.1 (R4-7), E.1.4 (R4-19 to R4-27), D.12's list of tests (R4-18), the heading of 0.5.4 (R4-2), a note at DD13 (R4-9), the files of the P4 row and E.2.4's rows (R4-3), and a new section I.15 that holds these rulings | B.11.1, E.1.4, D.12, 0.5.4, D.0, E.2.1, E.2.4, I.15 |
+| R4-35 | Not decided here. The Google adapter's phase 2 depends on the core, which brings the store crate in with it. E.2.1 already names "the dependency on the core" for that work, so step P4 is unchanged. The point goes to the CD-W05 session with its brief, to state in the W05 design | E.2.1 |
+| R4-36 | Which part of step P5 builds B.14's fit check and the read orders is ruled with step P5 | B.14, E.2.1 P5 |
+
+**As built, and after the review of the whole change (R4-37 to R4-48).** The six stages are commits `92e21ef`,
+`1d254ae`, `6603437`, `25249ad`, `83095d7` and `ef65c72`. A review through nine lenses found 14 points, all minor;
+a verifier confirmed each. These rulings record what the builders decided where the design and R4-1 to R4-36 were
+silent, and how the review's points are closed.
+
+| # | Ruling | Where |
+|---|---|---|
+| R4-37 | The order of the dispatch rows: lock, counters, C1, C2, C3, 5, 5a, 6, 6a, 7, 8, 8a, 9. A fault is spent only on its own row: an order refused by row 5 or 5a spends none, and row 8a neither applies to a delete nor spends its fault on one | E.1.4 |
+| R4-38 | Row 7 for an update, in this order: the event is there and not deleted; the revision is current; the resulting start is before the resulting end, compared in UTC milliseconds (an equal start and end is refused). A refused update changes nothing. A member an update leaves null stays as stored, also description and location: an update cannot clear them | E.1.4 |
+| R4-39 | A change that was kept but whose event reference cannot be built answers `NoAnswer`. It cannot be reached: every id is checked before it is stored | E.1.4 |
+| R4-40 | A read. An action that is neither `fabric_calendar_availability` nor `fabric_calendar_read` gets the refusal of C2. A window that does not parse, is empty, or starts before 1970 answers `Failed(ReadFailure::Rejected { code: FailureCode::InvalidArguments })`. Overlap is strict: an event that ends where the window starts, or starts where it ends, is left out. An event whose times do not parse, or whose start is not before its end, is left out. The organizer of every practice event is the practice account's address. A named description or location the event lacks is the empty string, and named attendees are an empty list, as the Google adapter gives them | E.1.4 |
+| R4-41 | Reconcile. It reads the event by the order's `event_id` and compares content only (R4-24). It does not compare the action's event id or calendar with the order's, and it ignores `approved_revision` | E.1.4 |
+| R4-42 | The worker passes `until` to the provider's method, and that method's row C1 is the refusal to start. The shell does not test the bound a second time | B.13, E.1.4 |
+| R4-43 | `judge` returns the value of `can_carry_out` it computed together with its judgement, so `proof_done` reads the request once | CORE `service/pipeline.rs` |
+| R4-44 | With no provider attached each kind has its own fixed line on stderr: `fabric-broker: a dispatch came with no provider attached; it is not carried out`, and the same with `an observe order`, `a read order`, `a reconcile order`, `a list order` | BR `shell.rs` |
+| R4-45 | The four new order kinds pass through `after_commit` unnumbered: no code makes one. The step that first sends one numbers it from `next_order_id`, as a dispatch (D.5) | D.5, B.13 |
+| R4-46 | How the review's points are closed. The poisoned-lock tests read the counters past the poison. An event whose start is not before its end is left out of a read, and a window before 1970 is refused (R4-40). The time parser has a test of its own (offsets with minutes, both signs, a leap day, a day its month lacks, a time before 1970, a day change). The no-provider test compares with the five literal lines. Tests show: a read keeps an event's stored zone; `fabric_created` needs the calendar of the pair too; `matches_approved` ignores description and location; a create whose time does not parse is accepted; the practice calendar's name as a literal. Comments: the `AccountLink` doc comments keep D.2's citations; no comment says "yet" or names a step. The pull request's description lists the answers of the practice provider that change, since the commits have no body | E.1.4, BR `practice.rs`, `shell.rs` |
+| R4-47 | One doc comment of the store crate is corrected, against R4-3: the sentence on `ObservedEvent` in `crates/fabric-storage/src/rows.rs` that said the core keeps a struct of its own | ST `rows.rs` |
+| R4-48 | Noted, not changed. The text shown when the retry budget is spent names Google also on a practice run (`Google failed for a passing reason too often; the retry budget is spent.`). It is main's text; step P6 looks at the practice wording | step P6 |
