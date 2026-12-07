@@ -1,8 +1,8 @@
 //! Reconciliation (D.7): a change whose outcome is unknown is read back, each read under a
 //! system proof of its own. The due time of an unknown outcome (D.7.1), the gate of a read
 //! (R5-61), the read's system proof and its order (D.7.2), the read-back's answer and what it
-//! leads to (D.7.2 step 4, D.7.3), and the failed reads with their budget (D.7.4, R5-63 to
-//! R5-65).
+//! leads to (D.7.2 step 4, D.7.3), the failed reads with their budget (D.7.4, R5-63 to R5-65),
+//! and the changes in doubt a disconnect sends to the owner (D.8.3 step 1).
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::{Action, EventView};
@@ -87,6 +87,42 @@ fn to_owner(
         effect_id: effect_id.clone(),
         cause,
     })
+}
+
+/// Every change of `account_id` in doubt, in `outcome_unknown` or `reconciling`, waits for the
+/// owner with the cause `account_disconnected` (D.8.3 step 1): the account may never come back.
+/// A change in `dispatching` runs on. The work in memory of each moved change ends after the
+/// commit (D.8.3 step 3).
+pub(crate) fn owner_takes_reads_of_account(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    account_id: &Id,
+) -> Result<(), StoreFault> {
+    let in_doubt: Vec<(Id, Id)> = tx
+        .read()
+        .open_effects()?
+        .into_iter()
+        .filter(|open| &open.effect.account_id == account_id)
+        .map(|open| (open.effect.request_id, open.effect.effect_id))
+        .collect();
+    for (request_id, effect_id) in in_doubt {
+        let state = record_of(tx, &request_id)?.row.request.status.state();
+        if !matches!(
+            state,
+            RequestState::OutcomeUnknown | RequestState::Reconciling
+        ) {
+            continue;
+        }
+        to_owner(
+            tx,
+            cx,
+            &request_id,
+            &effect_id,
+            ResolutionCause::AccountDisconnected,
+        )?;
+        cx.after.end(request_id);
+    }
+    Ok(())
 }
 
 /// The open effect of the change of `request_id`, in doubt: the effect and the event it targets

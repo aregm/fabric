@@ -1,8 +1,9 @@
 //! Reconciliation (phase 2 design D.7.1 to D.7.4, D.5, D.6.2, B.11.3, B.13; rulings R5-56 to
 //! R5-67 and R5-76): when a change whose outcome is unknown is due for a read, the gate of a
 //! read, the commits of one read, the read-back's answer and what it leads to by the table of
-//! D.7.3, the failed reads and their budget, the re-proofs of one read, recovery's due times and
-//! a rule checker that becomes ready.
+//! D.7.3, the failed reads and their budget, the re-proofs of one read, recovery's due times, a
+//! rule checker that becomes ready, and a disconnected account (D.7.1, D.8.3 steps 1 and 3,
+//! R5-69).
 
 #![cfg(debug_assertions)]
 
@@ -552,22 +553,26 @@ fn a_lost_answer_is_due_for_its_first_read_ten_seconds_after_its_commit() {
     h.verify();
 }
 
-/// D.7.2 step 1 and R5-61 (1): a lost answer whose account was disconnected before its read is
-/// due moves `outcome_unknown -> reconciling -> needs_owner_resolution` in one
-/// `request.advance` commit, with the stored cause `account_disconnected`; nothing is read and
-/// no due time is left.
+/// D.7.2 step 1 and R5-61 (1): a change in `dispatching` at a disconnect runs on; when a restart
+/// lost its answer, recovery moves it to `outcome_unknown` with a due time, and when it is due
+/// it moves `outcome_unknown -> reconciling -> needs_owner_resolution` in one `request.advance`
+/// commit, with the stored cause `account_disconnected`; nothing is read and no due time is
+/// left.
 #[test]
 fn a_lost_answer_of_a_disconnected_account_ends_needs_owner_resolution_account_disconnected() {
     let mut h = Harness::new("reconcile-disconnected", isabelle());
     h.setup();
-    let (request_id, answered) = lost_create(&mut h, "call-1");
+    let (request_id, _) = dispatched_create(&mut h, "call-1");
     let _ = h.ok(
         "disconnect_google",
         json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
     );
+    assert_eq!(h.state(&request_id), "dispatching");
+    let started = now_ms(&h);
+    sends_nothing(&h.restart());
     assert_eq!(h.state(&request_id), "outcome_unknown");
     let head = h.ledger_head();
-    let output = tick_at(&mut h, answered + RECONCILE_FIRST_READ_DELAY_MS);
+    let output = tick_at(&mut h, started + RECONCILE_FIRST_READ_DELAY_MS);
     sends_nothing(&output);
     assert_eq!(
         rows_after(&h, head),
@@ -592,14 +597,12 @@ fn a_lost_answer_of_a_disconnected_account_ends_needs_owner_resolution_account_d
 
 /// R5-59: an answer that leaves the outcome unknown on an account disconnected while the
 /// change was in flight goes on to `needs_owner_resolution` in the attempt's own commit, with
-/// the cause `account_disconnected` and no due time; a fitting, unconfirmed answer (V23) there
-/// keeps the cause `attempt_differs`, because the change was made.
+/// the cause `account_disconnected` and no due time.
 #[test]
 fn an_unknown_outcome_on_a_disconnected_account_goes_to_the_owner_in_the_answers_commit() {
     let mut h = Harness::new("reconcile-disconnected-answer", isabelle());
     h.setup();
     let (lost, lost_order) = dispatched_create(&mut h, "call-1");
-    let (differs, differs_order) = dispatched_create(&mut h, "call-2");
     let _ = h.ok(
         "disconnect_google",
         json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
@@ -622,8 +625,67 @@ fn an_unknown_outcome_on_a_disconnected_account_goes_to_the_owner_in_the_answers
     assert_eq!(h.state(&lost), "needs_owner_resolution");
     assert_eq!(cause_of(&h, &lost).as_deref(), Some("account_disconnected"));
     assert_eq!(due_of(&h, &lost), None);
+    assert_eq!(observation_rows(&h, &lost), 0);
+    h.verify();
+}
 
+/// D.7.1 and R5-59: the dispatch watchdog of a change whose account was disconnected while it
+/// was in flight is handled as no answer: its commit goes on to `needs_owner_resolution` with
+/// the cause `account_disconnected` and no due time, and nothing is read.
+#[test]
+fn the_dispatch_watchdog_on_a_disconnected_account_goes_to_the_owner_in_its_commit() {
+    let mut h = Harness::new("reconcile-disconnected-watchdog", isabelle());
+    h.setup();
+    let (watched, order) = dispatched_create(&mut h, "call-1");
+    let _ = h.ok(
+        "disconnect_google",
+        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
+    );
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).expect("fits");
+    let head = h.ledger_head();
+    sends_nothing(&tick_at(&mut h, watchdog));
+    assert_eq!(
+        rows_after(&h, head),
+        [row(
+            "request.attempt",
+            &[
+                "attempt_finished",
+                "request_moved",
+                "request_moved",
+                "request_moved",
+                "resolution_cause_recorded"
+            ]
+        )]
+    );
+    assert_eq!(h.state(&watched), "needs_owner_resolution");
+    assert_eq!(
+        cause_of(&h, &watched).as_deref(),
+        Some("account_disconnected")
+    );
+    assert_eq!(due_of(&h, &watched), None);
+    assert_eq!(observation_rows(&h, &watched), 0);
+    // A late answer of the order is ignored.
+    let head = h.ledger_head();
+    sends_nothing(&h.attempt(&order, AttemptReport::NoAnswer));
+    assert_eq!(h.ledger_head(), head);
+    h.verify();
+}
+
+/// D.7.1, D.7.6 and R5-59: a fitting, unconfirmed answer (V23) on an account disconnected while
+/// the change was in flight keeps the cause `attempt_differs`, because the change was made: the
+/// attempt's commit records the event and moves the request by the one edge to
+/// `needs_owner_resolution`, with no due time and no read.
+#[test]
+fn a_v23_answer_on_a_disconnected_account_ends_attempt_differs() {
+    let mut h = Harness::new("reconcile-disconnected-v23", isabelle());
+    h.setup();
+    let (differs, differs_order) = dispatched_create(&mut h, "call-1");
+    let _ = h.ok(
+        "disconnect_google",
+        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
+    );
     let reserved = order_event_id(&differs_order);
+    let head = h.ledger_head();
     sends_nothing(&h.attempt(
         &differs_order,
         applied_report(
@@ -635,8 +697,22 @@ fn an_unknown_outcome_on_a_disconnected_account_goes_to_the_owner_in_the_answers
             }),
         ),
     ));
+    assert_eq!(
+        rows_after(&h, head),
+        [row(
+            "request.attempt",
+            &[
+                "attempt_finished",
+                "effect_event_recorded",
+                "request_moved",
+                "resolution_cause_recorded"
+            ]
+        )]
+    );
     assert_eq!(h.state(&differs), "needs_owner_resolution");
     assert_eq!(cause_of(&h, &differs).as_deref(), Some("attempt_differs"));
+    assert_eq!(due_of(&h, &differs), None);
+    assert_eq!(observation_rows(&h, &differs), 0);
     h.verify();
 }
 
@@ -1037,9 +1113,11 @@ fn the_reproofs_of_a_reconcile_are_counted_per_read() {
     h.verify();
 }
 
-/// R5-61 (1): a change in `reconciling` whose account was disconnected after a failed read goes
-/// to the owner when its next read is due, by one move in one `request.advance` commit, with
-/// the stored cause `account_disconnected`; nothing is read and no due time is left.
+/// R5-61 (1): a change in `reconciling` whose account a store holds as disconnected goes to the
+/// owner when its next read is due, by one move in one `request.advance` commit, with the
+/// stored cause `account_disconnected`; nothing is read and no due time is left. A disconnect
+/// itself moves such a change at once, so the store is changed by hand while the broker is
+/// stopped.
 #[test]
 fn a_read_due_from_reconciling_on_a_disconnected_account_goes_to_the_owner() {
     let mut h = Harness::new("reconcile-disconnected-later", isabelle());
@@ -1048,16 +1126,20 @@ fn a_read_due_from_reconciling_on_a_disconnected_account_goes_to_the_owner() {
     let output = tick_at(&mut h, answered + RECONCILE_FIRST_READ_DELAY_MS);
     let job = reconcile_job(&output, &request_id);
     sends_nothing(&h.prove_system(system_no_report(&job)));
-    let retry = now_ms(&h) + 2_000;
-    assert_eq!(due_of(&h, &request_id), Some(retry));
-    let _ = h.ok(
-        "disconnect_google",
-        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
-    );
     assert_eq!(h.state(&request_id), "reconciling");
+    h.kill();
+    change_account(&mut h, |account| {
+        account["state"] = json!("disconnected");
+    });
+    let started = now_ms(&h);
+    sends_nothing(&h.start());
+    assert_eq!(
+        due_of(&h, &request_id),
+        Some(started + RECONCILE_FIRST_READ_DELAY_MS)
+    );
 
     let head = h.ledger_head();
-    sends_nothing(&tick_at(&mut h, retry));
+    sends_nothing(&tick_at(&mut h, started + RECONCILE_FIRST_READ_DELAY_MS));
     assert_eq!(
         rows_after(&h, head),
         [row(
@@ -1072,65 +1154,6 @@ fn a_read_due_from_reconciling_on_a_disconnected_account_goes_to_the_owner() {
     );
     assert_eq!(due_of(&h, &request_id), None);
     assert_eq!(observation_rows(&h, &request_id), 0);
-    h.verify();
-}
-
-/// R5-65: a read that fails on an account disconnected while the read was in flight is not
-/// counted: the change goes to the owner with the stored cause `account_disconnected` in the
-/// commit that handled the failure, `system.proof` for a system proof with no report and
-/// `request.reconcile` for an order past its watchdog, by one move from `reconciling`.
-#[test]
-fn a_failed_read_on_a_disconnected_account_goes_to_the_owner() {
-    let mut h = Harness::new("reconcile-disconnected-failure", isabelle());
-    h.setup();
-    let (proving, answered) = lost_create(&mut h, "call-1");
-    let (ordered, _) = lost_create(&mut h, "call-2");
-    h.now = u64::try_from(answered + RECONCILE_FIRST_READ_DELAY_MS).expect("a time fits");
-    let output = h.tick();
-    let jobs = system_jobs(&output);
-    assert_eq!(jobs.len(), 2);
-    let job_of = |request_id: &str| {
-        jobs.iter()
-            .find(|j| j.serves.as_ref().map(|r| r.as_str()) == Some(request_id))
-            .cloned()
-            .expect("a job serves the request")
-    };
-    let output = h.prove_system(system_done(&job_of(&ordered), Outcome::Permit));
-    let order = reconcile_orders(&output).remove(0);
-    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).expect("fits");
-    let _ = h.ok(
-        "disconnect_google",
-        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
-    );
-
-    let head = h.ledger_head();
-    sends_nothing(&h.prove_system(system_no_report(&job_of(&proving))));
-    assert_eq!(
-        rows_after(&h, head),
-        [row(
-            "system.proof",
-            &["request_moved", "resolution_cause_recorded"]
-        )]
-    );
-
-    let head = h.ledger_head();
-    sends_nothing(&tick_at(&mut h, watchdog));
-    assert_eq!(
-        rows_after(&h, head),
-        [row(
-            "request.reconcile",
-            &["request_moved", "resolution_cause_recorded"]
-        )]
-    );
-    for request_id in [&proving, &ordered] {
-        assert_eq!(h.state(request_id), "needs_owner_resolution");
-        assert_eq!(
-            cause_of(&h, request_id).as_deref(),
-            Some("account_disconnected")
-        );
-        assert_eq!(due_of(&h, request_id), None);
-        assert_eq!(observation_rows(&h, request_id), 0);
-    }
     h.verify();
 }
 
@@ -1979,5 +2002,150 @@ fn recovery_waits_for_the_second_read_after_a_not_yet_row() {
     let written = answer(&mut h, &order, ReadBack::NotFound);
     assert_eq!(written, row("request.reconcile", &ABSENT_READ));
     assert_eq!(h.state(&request_id), "absence_confirmed");
+    h.verify();
+}
+
+/// D.8.3 steps 1 and 3, D.7.6, R5-69: `disconnect_google` sends every change of the account in
+/// doubt to the owner in its own commit, with the stored cause `account_disconnected`: one in
+/// `outcome_unknown` through `reconciling`, one in `reconciling` by one move. The moves come
+/// after the ended grants and before the account, whose notice is the last and is the result's
+/// `commit_sequence`. The reconcile order and the reconcile system proof of the moved changes
+/// are dropped, so their late answers store nothing; the observe order of a change the
+/// disconnect did not move still runs, and its answer is handled as usual. The harness cannot
+/// see the core's memory: the unit test
+/// `a_disconnect_ends_the_work_in_memory_of_the_changes_it_moves` in `service/tests.rs` shows
+/// the moved changes leave no order, job, try or failed read in it.
+#[test]
+fn a_disconnect_moves_its_unknown_outcomes_to_the_owner_and_drops_their_reconcile_orders() {
+    let mut h = Harness::new("reconcile-disconnect", isabelle());
+    h.setup();
+    let (proving, answered) = lost_create(&mut h, "call-1");
+    let (ordered, _) = lost_create(&mut h, "call-2");
+    h.now = u64::try_from(answered + RECONCILE_FIRST_READ_DELAY_MS).expect("a time fits");
+    let output = h.tick();
+    let jobs = system_jobs(&output);
+    assert_eq!(jobs.len(), 2);
+    let job_of = |request_id: &str| {
+        jobs.iter()
+            .find(|j| j.serves.as_ref().map(|r| r.as_str()) == Some(request_id))
+            .cloned()
+            .expect("a job serves the request")
+    };
+    let proving_job = job_of(&proving);
+    let output = h.prove_system(system_done(&job_of(&ordered), Outcome::Permit));
+    let order = reconcile_orders(&output).remove(0);
+    assert_eq!(h.state(&proving), "reconciling");
+    assert_eq!(h.state(&ordered), "reconciling");
+    h.advance(1_000);
+    let (unknown, _) = lost_create(&mut h, "call-3");
+    let (reply, output) = h.call(1, "call-4", UPDATE, params(UPDATE));
+    let observing = request_id_of(&reply);
+    let jobs = system_jobs(&output);
+    assert_eq!(jobs.len(), 1);
+    let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));
+    let observe = observe_orders(&permitted).remove(0);
+    assert_eq!(h.state(&observing), "validating");
+    let _ = h.subscribe();
+
+    let head = h.ledger_head();
+    let (response, output) = h.owner(
+        "disconnect_google",
+        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
+    );
+    let answer = result(&response);
+    sends_nothing(&output);
+    assert_eq!(
+        rows_after(&h, head),
+        [row(
+            "owner.disconnect_google",
+            &[
+                "grant_ended",
+                "counter_raised",
+                "grant_ended",
+                "counter_raised",
+                "grant_ended",
+                "counter_raised",
+                "request_moved",
+                "resolution_cause_recorded",
+                "request_moved",
+                "resolution_cause_recorded",
+                "request_moved",
+                "request_moved",
+                "resolution_cause_recorded",
+                "account_put",
+                "command_answered"
+            ]
+        )]
+    );
+    let sent = notices(&output);
+    let kinds: Vec<&str> = sent
+        .iter()
+        .map(|n| n["change"]["kind"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "grant", "grant", "grant", "request", "request", "request", "request", "account"
+        ]
+    );
+    let moves: Vec<(String, String)> = sent[3..7]
+        .iter()
+        .map(|n| {
+            let request = &n["change"]["request"];
+            (
+                request["request_id"].as_str().expect("an id").to_owned(),
+                request["status"]["state"]
+                    .as_str()
+                    .expect("a state")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let owner = "needs_owner_resolution".to_owned();
+    // The two changes in `reconciling` were handed off in the same millisecond: the store
+    // orders their effects by id.
+    let mut first_two = moves[..2].to_vec();
+    first_two.sort();
+    let mut expected = vec![
+        (proving.clone(), owner.clone()),
+        (ordered.clone(), owner.clone()),
+    ];
+    expected.sort();
+    assert_eq!(first_two, expected);
+    assert_eq!(
+        moves[2..],
+        [
+            (unknown.clone(), "reconciling".to_owned()),
+            (unknown.clone(), owner.clone())
+        ]
+    );
+    assert_eq!(answer["commit_sequence"], sent[7]["sequence"]);
+    assert_eq!(answer["account"]["state"], json!("disconnected"));
+    for request_id in [&proving, &ordered, &unknown] {
+        assert_eq!(h.state(request_id), "needs_owner_resolution");
+        assert_eq!(
+            cause_of(&h, request_id).as_deref(),
+            Some("account_disconnected")
+        );
+        assert_eq!(due_of(&h, request_id), None);
+        assert_eq!(observation_rows(&h, request_id), 0);
+    }
+    assert_eq!(h.state(&observing), "validating");
+
+    // The late answers of the dropped order and the dropped system proof store nothing.
+    let head = h.ledger_head();
+    sends_nothing(&h.answer_reconcile(&order, ReadBack::NotFound));
+    sends_nothing(&h.prove_system(system_done(&proving_job, Outcome::Permit)));
+    assert_eq!(h.ledger_head(), head);
+
+    // The observe order the disconnect did not drop is answered as usual.
+    let output = h.answer_observe(&observe, found(&observe, NAMED));
+    assert!(output.halt.is_none(), "halted: {:?}", output.halt);
+    let rows = rows_after(&h, head);
+    assert_eq!(
+        rows.first()
+            .map(|(operation_type, _)| operation_type.as_str()),
+        Some("provider.observation")
+    );
     h.verify();
 }

@@ -376,13 +376,18 @@ impl Core {
     }
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, then the jobs, each proof and system proof numbered and kept in
-    /// flight, and each dispatch, observe and reconcile numbered and kept in flight with the
-    /// state its commit handed over. The first observe of a need starts its tries.
+    /// without a session, then the work of the ended requests, then the jobs, each proof and
+    /// system proof numbered and kept in flight, and each dispatch, observe and reconcile
+    /// numbered and kept in flight with the state its commit handed over. The first observe of
+    /// a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
-        let AfterCommit { jobs, sessions } = after;
+        let AfterCommit {
+            jobs,
+            sessions,
+            ended,
+        } = after;
         for change in sessions {
             self.activity.apply(change);
         }
@@ -401,6 +406,9 @@ impl Core {
         for connection in stale {
             self.connections.remove(&connection);
             self.outbox.close.push(connection);
+        }
+        for request_id in &ended {
+            self.end_work_of(request_id);
         }
         for Handed { job, expects } in jobs {
             match job {
@@ -521,6 +529,18 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Drops the work in memory of `request_id` (D.8.3 step 3): every order and system job in
+    /// flight that serves it, its observe tries, its re-proof counts and its failed reads. A
+    /// late answer of a dropped order or job then matches nothing and is ignored.
+    fn end_work_of(&mut self, request_id: &Id) {
+        self.orders.retain(|_, o| &o.request_id != request_id);
+        self.system_in_flight
+            .retain(|_, j| j.serves.as_ref() != Some(request_id));
+        self.observe_tries.remove(request_id);
+        self.system_reproofs.retain(|(id, _), _| id != request_id);
+        self.failed_reads.remove(request_id);
     }
 
     /// Due work (5.7): idle sessions end, ended `busy` windows are written, then every due

@@ -76,6 +76,9 @@ pub(crate) struct Handed {
 pub(crate) struct AfterCommit {
     pub(crate) jobs: Vec<Handed>,
     pub(crate) sessions: Vec<SessionChange>,
+    /// The requests whose work in memory ends with this commit: their orders and system jobs in
+    /// flight are dropped, with their tries, re-proof counts and failed reads (D.8.3 step 3).
+    pub(crate) ended: Vec<Id>,
 }
 
 impl AfterCommit {
@@ -90,6 +93,11 @@ impl AfterCommit {
             job,
             expects: Some(expects),
         });
+    }
+
+    /// Ends the work in memory of `request_id` once the commit is made.
+    pub(crate) fn end(&mut self, request_id: Id) {
+        self.ended.push(request_id);
     }
 }
 

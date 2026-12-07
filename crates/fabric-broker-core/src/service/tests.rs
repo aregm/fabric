@@ -2472,3 +2472,190 @@ fn quit_forgets_the_failed_reads() {
     assert!(run.core().failed_reads.is_empty());
     run.verify();
 }
+
+/// D.8.3 step 3 and R5-69: `disconnect_google`, run through the owner's path, ends the work in
+/// memory of every change it moves: the reconcile order of one, the reconcile system proof and
+/// the failed reads of another, and nothing of the change it moves from `outcome_unknown`
+/// stays. The observe order of a change it does not move, and that change's observe tries,
+/// stay.
+#[test]
+fn a_disconnect_ends_the_work_in_memory_of_the_changes_it_moves() {
+    let mut run = Run::new();
+    run.setup();
+    let proving = lost_answer(&mut run);
+    let ordered = lost_answer(&mut run);
+    run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+    let out = run.tick();
+    let systems = system_jobs(&out);
+    assert_eq!(systems.len(), 2);
+    let job_of = |request_id: &Id| {
+        systems
+            .iter()
+            .find(|j| j.serves.as_ref() == Some(request_id))
+            .cloned()
+            .unwrap()
+    };
+    let out = run.prove_system(system_permit(&job_of(&ordered)));
+    assert_eq!(reconciles(&out).len(), 1);
+    let _ = run.prove_system(SystemProofDone {
+        proof_id: None,
+        outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+        action_digest: None,
+        ..system_permit(&job_of(&proving))
+    });
+    assert_eq!(run.core().failed_reads[&proving].failed, 1);
+    run.now += 2_000;
+    let out = run.tick();
+    assert_eq!(
+        system_jobs(&out).len(),
+        1,
+        "the next read of the failed one"
+    );
+    let unknown = lost_answer(&mut run);
+    let (observing, out) = propose_update(&mut run);
+    let permitted = run.prove_system(system_permit(&system_jobs(&out).remove(0)));
+    assert_eq!(observes(&permitted).len(), 1);
+    let serves = |core: &mut Core, request_id: &Id| {
+        core.orders.values().any(|o| &o.request_id == request_id)
+            || core
+                .system_in_flight
+                .values()
+                .any(|j| j.serves.as_ref() == Some(request_id))
+    };
+    assert!(serves(run.core(), &proving) && serves(run.core(), &ordered));
+
+    let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1", "id": "command-9",
+        "method": "disconnect_google",
+        "params": {"account_id": ACCOUNT, "expected_revision": 1,
+                   "revoke_provider_token": false}}))
+    .unwrap();
+    let Ok(Frame::OwnerRequest(request)) =
+        fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+    else {
+        panic!("not an owner request");
+    };
+    let _ = run.step(|core| {
+        let _ = crate::owner::dedup::command(core, &request).unwrap();
+    });
+
+    for request_id in [&proving, &ordered, &unknown] {
+        assert_eq!(
+            run.state(request_id),
+            RequestState::NeedsOwnerResolution,
+            "{request_id}"
+        );
+        let core = run.core();
+        assert!(!serves(core, request_id), "{request_id}");
+        assert!(!core.failed_reads.contains_key(request_id), "{request_id}");
+        assert!(!core.observe_tries.contains_key(request_id), "{request_id}");
+        assert!(
+            !core.system_reproofs.keys().any(|(id, _)| id == request_id),
+            "{request_id}"
+        );
+    }
+    let core = run.core();
+    assert_eq!(core.orders.len(), 1);
+    assert!(core.orders.values().all(|o| o.request_id == observing));
+    assert!(core.system_in_flight.is_empty());
+    assert!(core.observe_tries.contains_key(&observing));
+    assert_eq!(run.state(&observing), RequestState::Validating);
+    run.verify();
+}
+
+/// How a read fails in a test: its system proof does not permit, its order passes its
+/// watchdog, or the provider answers with a passing failure.
+#[derive(Clone, Copy, Debug)]
+enum ReadFailureWay {
+    Proof,
+    Watchdog,
+    Answer,
+}
+
+/// D.7.4 second bullet and R5-65: a failed read whose commit finds the effect's account not
+/// connected is not counted. On a disconnected account the change goes on to
+/// `needs_owner_resolution` with the cause `account_disconnected`, by one move from
+/// `reconciling`; on an account in another state it waits in `reconciling` with no due time and
+/// no cause. Either way no failed read is kept in memory. The account is changed by a hand
+/// commit of the broker that is no owner command, so the request is still reading when its read
+/// fails.
+#[test]
+fn a_failed_read_on_an_account_that_is_not_connected_is_not_counted() {
+    use fabric_storage::ResolutionCause;
+    for state in ["disconnected", "reauthentication_required"] {
+        for way in [
+            ReadFailureWay::Proof,
+            ReadFailureWay::Watchdog,
+            ReadFailureWay::Answer,
+        ] {
+            let mut run = Run::new();
+            run.setup();
+            let request_id = lost_answer(&mut run);
+            run.now += u64::try_from(RECONCILE_FIRST_READ_DELAY_MS).unwrap();
+            let out = run.tick();
+            let system = system_jobs(&out).remove(0);
+            let order = match way {
+                ReadFailureWay::Proof => None,
+                ReadFailureWay::Watchdog | ReadFailureWay::Answer => {
+                    let out = run.prove_system(system_permit(&system));
+                    Some(reconciles(&out).remove(0))
+                }
+            };
+            let mut changed = account(ACCOUNT, state, &[(CALENDAR, true)]);
+            changed.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+            commit_as(&mut run, "broker.seed", Actor::broker(), None, |tx| {
+                let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+                tx.apply(Mutation::AccountPut { account: changed })
+            });
+            assert_eq!(run.state(&request_id), RequestState::Reconciling);
+
+            let head = run.ledger_head();
+            let out = match (way, order) {
+                (ReadFailureWay::Proof, _) => run.prove_system(SystemProofDone {
+                    proof_id: None,
+                    outcome: fabric_desktop_contracts::owner::ProofOutcome::Undecided,
+                    action_digest: None,
+                    ..system_permit(&system)
+                }),
+                (ReadFailureWay::Watchdog, Some(order)) => {
+                    run.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+                    run.tick()
+                }
+                (ReadFailureWay::Answer, Some(order)) => {
+                    let done = crate::ports::ReconcileDone {
+                        order_id: order.order_id,
+                        read_back: crate::ports::ReadBack::Failed(ReadFailure::Transient {
+                            retry_after_ms: None,
+                        }),
+                        finished_at_ms: run.now,
+                        account_signal: None,
+                    };
+                    run.step(|core| core.reconciled(done, None).unwrap())
+                }
+                _ => unreachable!("an order was sent"),
+            };
+            assert!(out.jobs.is_empty(), "{state} {way:?}");
+            assert_eq!(run.ledger_head(), head + 1, "{state} {way:?}");
+            let cause = run
+                .core()
+                .read(|r| r.resolution_cause(&request_id))
+                .unwrap();
+            if state == "disconnected" {
+                assert_eq!(
+                    run.state(&request_id),
+                    RequestState::NeedsOwnerResolution,
+                    "{way:?}"
+                );
+                assert_eq!(cause, Some(ResolutionCause::AccountDisconnected), "{way:?}");
+            } else {
+                assert_eq!(run.state(&request_id), RequestState::Reconciling, "{way:?}");
+                assert_eq!(cause, None, "{way:?}");
+            }
+            assert_eq!(due_of(&mut run, &request_id), None, "{state} {way:?}");
+            assert!(
+                !run.core().failed_reads.contains_key(&request_id),
+                "{state} {way:?}"
+            );
+            run.verify();
+        }
+    }
+}

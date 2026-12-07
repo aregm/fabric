@@ -18,6 +18,7 @@ use super::frames::invalid_params;
 use super::views::{OWNER_STATE_BUDGET_BYTES, owner_state_bytes};
 use crate::service::durations;
 use crate::service::grants::{create_grant, end_grant, end_grants_of_account};
+use crate::service::reconcile::owner_takes_reads_of_account;
 use crate::service::relied::set_relied;
 use crate::service::requests::{decided, move_request, record_of};
 use crate::service::sessions::{agent_view, stale_pending_of_account};
@@ -253,9 +254,11 @@ pub(crate) fn revoke_grant(
     })
 }
 
-/// `disconnect_google` (6.1): the account's live grants end `account_disconnected`, its pending
-/// requests go stale, then the account is disconnected; the account notice is the last.
-/// `revoke_provider_token` revokes nothing: no token exists before CD-W05.
+/// `disconnect_google` (6.1, D.8.3 steps 1 and 3): the account's live grants end
+/// `account_disconnected`, its pending requests go stale, its changes in doubt wait for the
+/// owner with the cause `account_disconnected` and their work in memory ends after the commit,
+/// then the account is disconnected; the account notice is the last. `revoke_provider_token`
+/// revokes nothing: the broker holds no provider token.
 pub(crate) fn disconnect_google(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -269,6 +272,7 @@ pub(crate) fn disconnect_google(
     }
     let ended = end_grants_of_account(tx, cx, &p.account_id)?;
     let _ = stale_pending_of_account(tx, cx, &p.account_id)?;
+    owner_takes_reads_of_account(tx, cx, &p.account_id)?;
     if ended.is_empty() {
         // The account's state changes, so the revocation epoch rises even with no grant ended.
         epochs::raise(tx, Counter::RevocationEpoch)?;
