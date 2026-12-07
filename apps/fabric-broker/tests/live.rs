@@ -17,7 +17,7 @@
 //! frames as `Input::OwnerLine` and reads the frames the shell wrote. Other tests run the built
 //! broker. Every test is a top-level function of this file, so its name is its full test path.
 //!
-//! No test here gives the core a proof it did not get from Isabelle.
+//! Apart from p10, no test here gives the core a proof it did not get from Isabelle.
 //!
 //! Run them on an otherwise idle Mac: the in-process stop must be acknowledged within
 //! `QUIT_BOUND` (1.5 s); the worker gives Isabelle at most 1.2 s to stop and then kills its
@@ -29,7 +29,8 @@
 //! (`docs/plans/calendar-desktop-w04-design.md`).
 //!
 //! One test, p10, drives the authority core in process through `tests/support` and asks the
-//! gate itself, with no shell: the duration a card proposes against the rule theory.
+//! gate itself, with no shell: the duration a card proposes against the rule theory. Its driver
+//! plays the classification, the system proof and the observe answer by hand.
 
 #![cfg(all(unix, debug_assertions))]
 
@@ -734,6 +735,49 @@ fn denial(request: &Request) -> Option<(String, String)> {
     }
 }
 
+/// The system proofs in the details of request `request_id`, newest first.
+fn system_proofs_of(live: &mut Live, request_id: &str) -> Vec<Value> {
+    let details = live.details(request_id);
+    assert_eq!(details["more_system_proofs"], false, "{details}");
+    details["system_proofs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no system proofs: {details}"))
+        .clone()
+}
+
+/// Checks that the details of request `request_id` list `count` system proofs, each of kind
+/// `refresh` on the synthetic calendar, permitted by Isabelle, and prints them.
+fn assert_refreshes(live: &mut Live, request_id: &str, count: usize) {
+    let proofs = system_proofs_of(live, request_id);
+    for proof in &proofs {
+        println!(
+            "LIVE {request_id}: system proof {} {} {} by {}",
+            proof["proof_id"], proof["action"]["kind"], proof["outcome"], proof["prover_kind"]
+        );
+    }
+    assert_eq!(proofs.len(), count, "{request_id}: {proofs:?}");
+    for proof in &proofs {
+        assert_eq!(proof["action"]["kind"], "refresh", "{proof}");
+        assert_eq!(proof["action"]["account_id"], ACCOUNT_ID, "{proof}");
+        assert_eq!(proof["action"]["calendar_id"], CALENDAR_ID, "{proof}");
+        assert!(proof["action"]["event_id"].is_null(), "{proof}");
+        assert_eq!(proof["outcome"], "permit", "{proof}");
+        assert_eq!(proof["prover_kind"], "isabelle", "{proof}");
+    }
+}
+
+/// Checks that the full details of request `request_id` keep the before-image of event
+/// `event_id` at `revision`, the event its latest observation found.
+fn assert_before(live: &mut Live, request_id: &str, event_id: &str, revision: &str) {
+    let details = live.result(
+        "get_request_details",
+        json!({"request_id": request_id, "redaction": "full"}),
+    );
+    let before = &details["private"]["before"];
+    assert_eq!(before["event_id"], event_id, "{request_id}: {before}");
+    assert_eq!(before["revision"], revision, "{request_id}: {before}");
+}
+
 /// Checks that `request` ended blocked on `rule` by an Isabelle proof of its fresh permit, made
 /// after an earlier fresh proof (whose result the change made void), and prints its proof
 /// reports. Returns the reports.
@@ -780,9 +824,14 @@ fn settled(state: RequestState) -> bool {
 /// proved permitted and is applied on the practice calendar, with its proof reports and its
 /// authorization recorded; a delete of the event Fabric did not make is blocked by
 /// `fabric_created`, its proof kept; an update and a delete of the created event are approved
-/// and applied. No check file and no calendar data (titles, account, calendar, agent and event
-/// ids, see [`calendar_text`]) is left in the prover's directory, Isabelle's user home or
-/// Isabelle's temporary directory, and after quit the prover's directory is gone.
+/// and applied. The event a delete or an update names is observed under a system proof of kind
+/// `refresh` that Isabelle permits: one before the blocked delete's classification, and one
+/// before the classification and one before the fresh permit of the update and of the delete;
+/// the create names no event and has none. Each of the three keeps the before-image of the
+/// event it names, at the revision it observed. No check file and no calendar data (titles,
+/// account, calendar, agent and event ids, see [`calendar_text`]) is left in the prover's
+/// directory, Isabelle's user home or Isabelle's temporary directory, and after quit the
+/// prover's directory is gone.
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
@@ -838,6 +887,7 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
         (event.revision.as_str(), event.fabric_created, event.deleted),
         ("1", true, false)
     );
+    assert_refreshes(&mut live, &a_id, 0);
     // `provider_event` stays null: the core fills it only with reconciliation (CD-W05).
 
     // B: the delete of the event Fabric did not make is blocked, with its rule and proof.
@@ -857,6 +907,8 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
         .event(FOREIGN_EVENT_ID)
         .expect("the foreign event");
     assert_eq!((foreign.revision.as_str(), foreign.deleted), ("1", false));
+    assert_refreshes(&mut live, &b_id, 1);
+    assert_before(&mut live, &b_id, FOREIGN_EVENT_ID, "1");
 
     // C: the update of A's event asks, is approved and applied.
     let c = live.pending(&[&a_id, &b_id]);
@@ -866,6 +918,8 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
     live.request_in(&c_id, RequestState::Applied, STEP);
     let event = live.calendar.event(&event.event_id).expect("A's event");
     assert_eq!((event.revision.as_str(), event.deleted), ("2", false));
+    assert_refreshes(&mut live, &c_id, 2);
+    assert_before(&mut live, &c_id, event.event_id.as_str(), "1");
 
     // D: the delete of A's event asks, is approved and applied.
     let d = live.pending(&[&a_id, &b_id, &c_id]);
@@ -876,6 +930,8 @@ fn the_practice_script_is_asked_approved_permitted_applied_and_blocked() {
     let event = live.calendar.event(&event.event_id).expect("A's event");
     assert!(event.deleted);
     assert_eq!(live.calendar.dispatches(), 3);
+    assert_refreshes(&mut live, &d_id, 2);
+    assert_before(&mut live, &d_id, event.event_id.as_str(), "2");
 
     // While the prover runs: no check file is left, and no file holds calendar text.
     let left = files_under(&live.work_dir());
@@ -1623,7 +1679,9 @@ fn quit_stops_isabelle_within_the_relay_drain() {
 /// `out_of_time` (the check took its whole limit), nothing is dispatched, and the gate is kept
 /// (the prover stays ready). Isabelle ends the check at its first look, so
 /// the whole check takes under 500 ms (a full check takes about a second), not only its idle
-/// time.
+/// time. The delete that follows names an event, so its system proof comes first; Isabelle
+/// leaves it undecided too, the event is not observed, and the delete ends `undecided` with the
+/// reason `provider_unreachable` and no proof of its own.
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn a_check_over_budget_is_undecided() {
@@ -1666,12 +1724,29 @@ fn a_check_over_budget_is_undecided() {
     live.settle_all();
     assert_eq!(live.calendar.dispatches(), 0);
     for id in live.request_ids() {
+        let request = live.last_of(&id).expect("a request");
+        assert_eq!(request.status.state(), RequestState::Undecided, "{id}");
+        let details = live.details(&id);
+        if request.tool.as_str() == "fabric_calendar_propose_create" {
+            assert_eq!(details["undecided_reason"], "out_of_time", "{id}");
+            continue;
+        }
+        // The delete: its system proof is undecided, which no observe follows.
         assert_eq!(
-            live.last_of(&id).map(|r| r.status.state()),
-            Some(RequestState::Undecided),
+            request.tool.as_str(),
+            "fabric_calendar_propose_delete",
             "{id}"
         );
-        assert_eq!(live.details(&id)["undecided_reason"], "out_of_time", "{id}");
+        assert_eq!(
+            details["undecided_reason"], "provider_unreachable",
+            "{details}"
+        );
+        assert_eq!(details["proof_ids"], json!([]), "{details}");
+        let proofs = system_proofs_of(&mut live, &id);
+        assert_eq!(proofs.len(), 1, "{proofs:?}");
+        assert_eq!(proofs[0]["action"]["kind"], "refresh", "{proofs:?}");
+        assert_eq!(proofs[0]["outcome"], "undecided", "{proofs:?}");
+        assert_eq!(proofs[0]["prover_kind"], "isabelle", "{proofs:?}");
     }
     assert!(
         !live.provers(seen).contains(&ProverHealth::Unavailable),
@@ -2148,7 +2223,9 @@ fn arguments(cell: &Cell) -> Value {
     }
 }
 
-/// The event the broker would observe for the cell, as CD-W05 will put it in the facts.
+/// The event of the cell as the proof sees it: the event the driver's provider found, with the
+/// mark and the guests the cell gives it. The driver's store holds no create of it, so the core
+/// marks the event it observed as one Fabric did not create.
 fn observation(cell: &Cell) -> Option<ObservedEvent> {
     let (fabric_created, invitation, attendees) = match cell.observed {
         Observed::Nothing => return None,
@@ -2207,9 +2284,12 @@ fn gate_answer(gate: &mut BrokerGate, job: &ProofJob, grant_id: &str) -> (Option
 /// table agrees with the rule theory. For each cell a core in its own data directory proposes
 /// the cell's call under the cell's profile; the classification is scripted to ask, so the real
 /// `open_card` opens the card. The owner approves the proposed duration (`one_request` where the
-/// card proposes no more); the fresh-permit job the core hands out carries the real grant, with
-/// the observed event set where the cell names one. Isabelle then checks that job with the
-/// grant as its only grant, under `until_revoked`, under the live session and under one
+/// card proposes no more); the fresh-permit job the core hands out carries the real grant. Where
+/// the cell names an event, the driver plays its observation before the classification and again
+/// before the fresh permit, the request records both system proofs, and the job carries the
+/// event the core observed, at the revision the call names; the test then sets the cell's event
+/// in its place. A cell that names no event has no system proof. Isabelle then checks that job
+/// with the grant as its only grant, under `until_revoked`, under the live session and under one
 /// request. Where the card proposes `one_request` the one-request column checks the real grant,
 /// its term unchanged; only the `until_revoked` cells have their term swapped for one request.
 /// A cell that proposes `until_revoked` must be permitted on that grant, and every outcome must
@@ -2247,7 +2327,25 @@ fn the_proposed_duration_agrees_with_the_rule_theory() {
             "one_request"
         };
         let (grant_id, mut job) = core.approve(&request_id, duration);
-        job.facts.event = observation(cell);
+        let expected = observation(cell);
+        let details = core.details(&request_id);
+        let system_proofs = details["system_proofs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{}: no system proofs: {details}", cell.name))
+            .len();
+        let observes = if expected.is_some() { 2 } else { 0 };
+        assert_eq!(system_proofs, observes, "{}: {details}", cell.name);
+        match (&job.facts.event, &expected) {
+            (None, None) => {}
+            (Some(observed), Some(cell_event)) => {
+                assert_eq!(observed.event_id, EVENT_ID, "{}", cell.name);
+                assert_eq!(observed.revision, EVENT_REVISION, "{}", cell.name);
+                assert_eq!(observed.calendar, cell_event.calendar, "{}", cell.name);
+                assert!(!observed.fabric_created, "{}", cell.name);
+            }
+            (observed, _) => panic!("{}: the job's event is {observed:?}", cell.name),
+        }
+        job.facts.event = expected;
         let session = job
             .facts
             .session
