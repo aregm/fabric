@@ -4,8 +4,9 @@
 //! transaction (idempotency `startup`/run id): a new run; every live session ends with its
 //! session grants (`broker_restart`); every issued authorization is voided; `queued` goes back
 //! to a fresh proof; `dispatching` becomes `outcome_unknown` with its open attempt finished so;
-//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); every other
-//! request the pipeline drives is due now. Quit is the matching transaction at the end of input.
+//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); a list or a
+//! release that no call can wait for any more is cancelled (BD4); every other request the
+//! pipeline drives is due now. Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
@@ -16,6 +17,7 @@ use fabric_storage::{
 
 use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS};
 use crate::service::core::Core;
+use crate::service::held::needs_its_call;
 use crate::service::requests::move_request;
 use crate::service::sessions::end_session;
 use crate::service::{Cx, plain};
@@ -104,6 +106,18 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
             // recorded (B.14). The move is terminal, so its one-request grants end consumed.
             RequestState::Applied => {
                 move_request(tx, cx, &request_id, plain(RequestState::Reconciled)?, None)?;
+            }
+            // A held answer does not outlive its run, so no call waits for a list or a release
+            // any more: a plain move cancels it. One in `pending_approval` keeps its card.
+            RequestState::Received
+            | RequestState::Validating
+            | RequestState::ProvingClassification
+            | RequestState::ProvingFreshPermit
+            | RequestState::Allowed
+            | RequestState::Approved
+                if needs_its_call(record.row.request.tool) =>
+            {
+                move_request(tx, cx, &request_id, plain(RequestState::Cancelled)?, None)?;
             }
             RequestState::Received
             | RequestState::Validating

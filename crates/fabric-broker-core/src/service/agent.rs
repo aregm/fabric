@@ -1,16 +1,19 @@
-//! The agent inputs: connects, calls (proposals and `fabric_request_status`) and disconnects.
+//! The agent inputs: connects, calls (proposals, `fabric_request_status` and `agent_cancel`)
+//! and disconnects.
 //!
 //! The adapter authenticates an agent and hands its frames over as [`AgentInput`]s (CD-W06).
-//! A connect of an enrolled agent opens a session (5.5); a call on a connection whose session
-//! is the agent's live one is activity (D35); a proposal inserts a request in the only
+//! A connect of an enrolled agent opens a session (5.5); a tool call on a connection whose
+//! session is the agent's live one is activity (D35); a proposal inserts a request in the only
 //! transaction with `agent_call` idempotency, after the limits (5.9), and its answer is held
 //! until the request settles or the hold passes (B.8); a repeated call returns its request at
-//! once and writes nothing (D25).
+//! once and writes nothing (D25). A cancel drops the held answer of one call of its connection,
+//! which is then never answered, and is not activity (B.8.4).
 
 use fabric_desktop_contracts::Frame;
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::{
-    Action, AgentCall, AgentDenial, AgentLifecycleStatus, AgentRequest, AgentResponse,
+    Action, AgentCall, AgentCancelResult, AgentDenial, AgentLifecycleStatus, AgentRequest,
+    AgentResponse,
 };
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::error::{AgentError, AgentFault, InvalidParams};
@@ -159,26 +162,22 @@ impl Core {
         })
     }
 
-    /// One call. A connection with no live session of its agent is `not_permitted` (audited);
-    /// every other call is activity, then a status read or a proposal.
+    /// One call. A connection with no live session of its agent is `not_permitted` (audited).
+    /// On a bound connection a cancel is answered at once and is not activity; every other
+    /// call is activity, then a status read or a proposal.
     fn call(&mut self, connection: ConnectionId, request: AgentRequest) -> Result<(), StoreFault> {
-        let Some(tool) = request.call.tool() else {
-            // the handshake is not implemented in this build (contract schema version 3), and
-            // the cancel message is not implemented in this build (contract schema version 3)
-            let message = if matches!(request.call, AgentCall::Cancel(_)) {
-                "This broker does not take the cancel message."
-            } else {
-                "This broker does not take the agent handshake."
-            };
+        let method = request.call.method();
+        if matches!(request.call, AgentCall::Hello(_) | AgentCall::Prove(_)) {
+            // the handshake is not implemented in this build (contract schema version 3)
             self.outbox.agent.push(error_reply(
                 connection,
                 request.id,
-                request.call.method(),
+                method,
                 AgentFault::NotPermitted,
-                message,
+                "This broker does not take the agent handshake.",
             ));
             return Ok(());
-        };
+        }
         let bound = self.connections.get(&connection).cloned().filter(|c| {
             self.activity
                 .sessions
@@ -189,7 +188,7 @@ impl Core {
             self.outbox.agent.push(error_reply(
                 connection,
                 request.id.clone(),
-                tool.as_str(),
+                method,
                 AgentFault::NotPermitted,
                 "This connection has no live session of an enrolled agent.",
             ));
@@ -200,9 +199,26 @@ impl Core {
                 detail: serde_json::json!({
                     "connection": connection.0,
                     "call_id": request.id,
-                    "tool": tool,
+                    "tool": method,
                 }),
             }]);
+        };
+        let tool = match &request.call {
+            AgentCall::Cancel(params) => {
+                // A list or a release whose entry this drops is cancelled at the end of the step.
+                let held = self.held.cancel(connection, &params.call_id).is_some();
+                self.outbox.agent.push(AgentReply {
+                    connection,
+                    frame: Frame::AgentResponse(AgentResponse::Cancel {
+                        id: request.id,
+                        result: AgentCancelResult { held },
+                    }),
+                });
+                return Ok(());
+            }
+            call => call
+                .tool()
+                .ok_or(invariant("every other call names a tool"))?,
         };
         self.activity.record_call(&bound.agent_id, self.now);
         match request.call {
@@ -224,7 +240,7 @@ impl Core {
                 Ok(())
             }
             AgentCall::Action(action) => self.propose(connection, &bound, request.id, action),
-            // Refused above, before the session check.
+            // Answered above.
             AgentCall::Hello(_) | AgentCall::Prove(_) | AgentCall::Cancel(_) => Ok(()),
         }
     }

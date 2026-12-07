@@ -67,6 +67,9 @@ pub(crate) enum Event {
     ReconcileVerdict(ReadVerdict),
     /// The owner stated the outcome of a change that waited for the owner (D.7.5).
     Resolved(Resolution),
+    /// No call waits any more for a list or a release: its held answer left before the request
+    /// settled, or was dropped (BD4).
+    CallGone,
 }
 
 /// What the reconcile reads of a change concluded.
@@ -84,7 +87,7 @@ pub(crate) enum ReadVerdict {
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 29] = [
+    pub(crate) const ALL: [Event; 30] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -114,6 +117,7 @@ impl Event {
         Event::ReconcileVerdict(ReadVerdict::NeedsOwner),
         Event::Resolved(Resolution::Applied),
         Event::Resolved(Resolution::Absent),
+        Event::CallGone,
     ];
 }
 
@@ -162,6 +166,15 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         }
         (S::NeedsOwnerResolution, Event::Resolved(Resolution::Applied)) => S::ResolvedAsApplied,
         (S::NeedsOwnerResolution, Event::Resolved(Resolution::Absent)) => S::ResolvedAsAbsent,
+        (
+            S::Received
+            | S::Validating
+            | S::ProvingClassification
+            | S::Allowed
+            | S::Approved
+            | S::ProvingFreshPermit,
+            Event::CallGone,
+        ) => S::Cancelled,
         _ => return None,
     };
     debug_assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -175,8 +188,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 33 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 33] = [
+    /// The transitions the reducer drives: 39 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 39] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -210,6 +223,12 @@ mod tests {
         (S::Reconciling, S::NeedsOwnerResolution),
         (S::NeedsOwnerResolution, S::ResolvedAsApplied),
         (S::NeedsOwnerResolution, S::ResolvedAsAbsent),
+        (S::Received, S::Cancelled),
+        (S::Validating, S::Cancelled),
+        (S::ProvingClassification, S::Cancelled),
+        (S::Allowed, S::Cancelled),
+        (S::Approved, S::Cancelled),
+        (S::ProvingFreshPermit, S::Cancelled),
     ];
 
     fn produced() -> BTreeSet<(RequestState, RequestState)> {
@@ -274,9 +293,16 @@ mod tests {
             .into_iter()
             .filter(|pair| !driven.contains(pair))
             .collect();
-        // Cancellation (no message in v1) and the end of a request the broker completes itself.
-        assert_eq!(left.len(), 10, "{left:?}");
-        assert!(left.iter().all(|(from, to)| *to == S::Cancelled
-            || (*from == S::ProvingFreshPermit && *to == S::Completed)));
+        // The cancellations of a request that waits for the owner, for its handoff or for a
+        // retry, and the end of a request the broker completes itself.
+        let expected: BTreeSet<_> = [
+            (S::PendingApproval, S::Cancelled),
+            (S::Queued, S::Cancelled),
+            (S::RetryWait, S::Cancelled),
+            (S::ProvingFreshPermit, S::Completed),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(left.into_iter().collect::<BTreeSet<_>>(), expected);
     }
 }

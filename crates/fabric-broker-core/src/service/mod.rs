@@ -77,8 +77,9 @@ pub(crate) struct Handed {
 pub(crate) struct AfterCommit {
     pub(crate) jobs: Vec<Handed>,
     pub(crate) sessions: Vec<SessionChange>,
-    /// The requests whose work in memory ends with this commit: their orders and system jobs in
-    /// flight are dropped, with their tries, re-proof counts and failed reads (D.8.3 step 3).
+    /// The requests whose work in memory ends with this commit: their proof jobs, orders and
+    /// system jobs in flight are dropped, with their tries, re-proof counts and failed reads
+    /// (D.8.3 step 3, R5-102).
     pub(crate) ended: Vec<Id>,
 }
 

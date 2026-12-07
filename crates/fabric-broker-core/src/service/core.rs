@@ -538,10 +538,12 @@ impl Core {
         }
     }
 
-    /// Drops the work in memory of `request_id` (D.8.3 step 3): every order and system job in
-    /// flight that serves it, its observe tries, its re-proof counts and its failed reads. A
-    /// late answer of a dropped order or job then matches nothing and is ignored.
+    /// Drops the work in memory of `request_id` (D.8.3 step 3, R5-102): its proof job, every
+    /// order and system job in flight that serves it, its observe tries, its re-proof counts
+    /// and its failed reads. A late answer of a dropped order or job then matches nothing and
+    /// is ignored.
     fn end_work_of(&mut self, request_id: &Id) {
+        self.in_flight.retain(|_, j| &j.request_id != request_id);
         self.orders.retain(|_, o| &o.request_id != request_id);
         self.system_in_flight
             .retain(|_, j| j.serves.as_ref() != Some(request_id));

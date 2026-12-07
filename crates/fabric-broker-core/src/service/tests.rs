@@ -25,8 +25,8 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
-    RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
+    AGENT_ANSWER_HOLD_MS, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS,
+    PROVIDER_CALL_MS, RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
@@ -879,18 +879,13 @@ fn a_call_on_a_connection_without_a_session_is_not_permitted() {
 }
 
 #[test]
-fn the_handshake_and_the_cancel_message_are_refused_even_on_a_connection_with_a_session() {
+fn the_handshake_is_refused_even_on_a_connection_with_a_session() {
     let mut run = Run::new();
     run.setup();
     let hello = json!({"schema_version": 3, "enrollment_id": AGENT,
                        "public_key": format!("ed25519:{}", "0".repeat(64))});
     let prove = json!({"signature": "0".repeat(128)});
-    let cancel = json!({"call_id": "call-1"});
-    for (method, params) in [
-        ("agent_hello", hello),
-        ("agent_prove", prove),
-        ("agent_cancel", cancel),
-    ] {
+    for (method, params) in [("agent_hello", hello), ("agent_prove", prove)] {
         let out = run.call(1, "hello-1", method, params);
         assert_eq!(out.agent.len(), 1, "{method}");
         let reply = out.agent[0].frame.to_value();
@@ -2977,4 +2972,127 @@ fn a_held_entry_whose_session_differs_or_is_not_live_is_dropped_with_no_reply() 
     assert!(run.core().take_held_for_quit().unwrap().is_empty());
     assert!(run.core().held.is_empty());
     let _ = run.core().activity.sessions.insert(id(AGENT), live);
+}
+
+/// A `fabric_calendar_list` call on connection 1; returns the request id and the outbox.
+fn list(run: &mut Run, call_id: &str) -> (Id, Outbox) {
+    let out = run.call(1, call_id, "fabric_calendar_list", json!({}));
+    (request_of(&out, call_id), out)
+}
+
+/// The hold in the raw clock's unit.
+const HOLD: u64 = AGENT_ANSWER_HOLD_MS.unsigned_abs();
+
+/// R5-102, BD4: the commit that cancels a list whose hold passed ends its work in memory: its
+/// classification job in flight is dropped, so a prover that never answers leaves nothing
+/// behind, and the job's late result matches nothing and changes nothing.
+#[test]
+fn a_cancelled_list_leaves_no_proof_job_in_flight() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    let job = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(run.core().in_flight[&job.job_id].request_id, request_id);
+
+    run.now += HOLD;
+    let out = run.tick();
+    assert_eq!(out.agent.len(), 1);
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    assert!(
+        run.core()
+            .in_flight
+            .values()
+            .all(|j| j.request_id != request_id)
+    );
+    assert!(run.core().held.is_empty());
+
+    let head = run.ledger_head();
+    let out = run.prove(done(&job, "permit", &[]));
+    assert!(out.agent.is_empty() && out.jobs.is_empty() && out.notices.is_empty());
+    assert_eq!(run.ledger_head(), head);
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    run.verify();
+}
+
+/// R5-98, BD4: a held list whose entry the end of a step finds invalid (its connection is bound
+/// to another session; memory is changed by hand, as in the test of B.8.1 above) is dropped
+/// with no reply, and its request is cancelled in that step.
+#[test]
+fn a_list_whose_held_entry_is_found_invalid_is_cancelled() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    run.core()
+        .connections
+        .get_mut(&ConnectionId(1))
+        .unwrap()
+        .session_id = id("session-other");
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    assert_eq!(run.ledger_head(), head + 1);
+    run.verify();
+}
+
+/// BD4, R5-100: a held list that settles in `pending_approval` is answered with that state in
+/// the step its card opens, and is not cancelled; when its hold passes nothing leaves and
+/// nothing is written. The card is written here as the classification of a list writes it
+/// once a list's scope names no calendar (CD21): `CardOpened`, then the move by `Ask`.
+#[test]
+fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    let head = run.ledger_head();
+    let out = run.step(|core| {
+        let meta = core.meta("request.proof", Actor::broker(), Some(&request_id), None);
+        core.commit(meta, |tx, cx| {
+            let expires_ms = cx.now_ms + 86_400_000;
+            let expires_at = timestamp(expires_ms);
+            tx.apply(Mutation::CardOpened {
+                request_id: request_id.clone(),
+                card: record(&json!({
+                    "scope": {"calendars": [], "window": null, "fields": null,
+                              "recipients": null, "send_updates": null},
+                    "proposed_duration": {"kind": "one_request"},
+                    "insufficiency": {"rule": "test_rule", "explanation": "Because.",
+                                      "proof_id": "proof-card"},
+                    "expires_at": expires_at
+                })),
+                opened_at_ms: cx.now_ms,
+            })?;
+            advance(
+                tx,
+                cx,
+                &request_id,
+                Event::Ask,
+                Some(LifecycleStatus::PendingApproval {
+                    approval_expires_at: expires_at,
+                }),
+                Some(expires_ms),
+            )
+        })
+        .unwrap();
+    });
+    assert_eq!(out.agent.len(), 1);
+    let reply = out.agent[0].frame.to_value();
+    assert_eq!(reply["id"], "call-1");
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        "pending_approval"
+    );
+    assert_eq!(run.ledger_head(), head + 1);
+
+    run.now += HOLD;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert_eq!(run.ledger_head(), head);
+    assert_eq!(run.state(&request_id), RequestState::PendingApproval);
+    run.verify();
 }

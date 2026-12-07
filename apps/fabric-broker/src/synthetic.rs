@@ -563,9 +563,9 @@ impl SyntheticAgent {
         let (call_id, status) = match response {
             AgentResponse::Result { id, result, .. } => (Some(id), Some(&result.request)),
             AgentResponse::Error { id, .. } => (id.as_ref(), None),
-            // the handshake and the cancel message are not implemented in this build (contract
-            // schema version 3); the synthetic agent sends none, so an answer to one is taken as
-            // a refusal
+            // the handshake is not implemented in this build (contract schema version 3); the
+            // synthetic agent sends neither a handshake nor a cancel, so an answer to one is
+            // taken as a refusal
             AgentResponse::Hello { id, .. }
             | AgentResponse::Prove { id, .. }
             | AgentResponse::Cancel { id, .. } => (Some(id), None),

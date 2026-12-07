@@ -5,7 +5,10 @@
 //! and that session is the agent's live one. A step ends with [`Core::wake_held`]: every valid
 //! entry whose request settled or whose deadline passed is answered, and every invalid entry is
 //! dropped with no reply. Every path that removes a connection drops its entries first, with no
-//! reply. Nothing here is stored: a restart forgets every entry with its connection.
+//! reply. No call waits any more for a list or a release whose answer left before its request
+//! settled, or whose entry left with no answer: the same end of the step cancels it (BD4).
+//! Nothing here is stored: a restart forgets every entry with its connection, and recovery
+//! cancels every open list and release.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,13 +18,15 @@ use fabric_desktop_contracts::agent::{AgentResponse, RequestStatus, ToolOutcome,
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::owner::Request;
 use fabric_desktop_contracts::scalar::Id;
-use fabric_storage::StoreFault;
+use fabric_storage::{Actor, StoreFault};
 
 use crate::ports::{AgentReply, ConnectionId};
 use crate::service::Activity;
 use crate::service::agent::agent_status;
 use crate::service::core::{Connection, Core};
 use crate::service::invariant;
+use crate::service::pipeline::advance;
+use crate::service::reducer::{Event, next};
 
 /// The most answers held on one connection; past it a call is answered at once.
 pub(crate) const MAX_HELD_PER_CONNECTION: usize = 16;
@@ -59,17 +64,28 @@ impl HeldAnswer {
     }
 }
 
+/// True for a tool whose request only a waiting call can use: a list, or a release of a result
+/// (`fabric_request_result`). Such a request is cancelled once no call waits for it (BD4).
+#[must_use]
+pub(crate) fn needs_its_call(tool: ToolName) -> bool {
+    matches!(tool, ToolName::CalendarList | ToolName::RequestResult)
+}
+
 /// The held answers of this run, in memory only.
 #[derive(Default)]
 pub(crate) struct Held {
     /// By `seq`.
     answers: BTreeMap<u64, HeldAnswer>,
     next_seq: u64,
+    /// The requests of lists and releases whose entry left with no answer, or that were never
+    /// held, in that order: the end of the step cancels each (BD4).
+    gone: Vec<Id>,
 }
 
 impl Held {
     /// Holds `answer` and numbers it. False, holding nothing, when its connection already holds
-    /// [`MAX_HELD_PER_CONNECTION`] answers.
+    /// [`MAX_HELD_PER_CONNECTION`] answers; the caller then answers at once, and a list or a
+    /// release is kept for the end of the step to cancel.
     pub(crate) fn hold(&mut self, mut answer: HeldAnswer) -> bool {
         let on_connection = self
             .answers
@@ -77,6 +93,7 @@ impl Held {
             .filter(|a| a.connection == answer.connection)
             .count();
         if on_connection >= MAX_HELD_PER_CONNECTION {
+            self.left_unanswered(&answer);
             return false;
         }
         self.next_seq += 1;
@@ -85,13 +102,45 @@ impl Held {
         true
     }
 
-    /// Drops every entry of `connection` with no reply and returns them.
+    /// Drops every entry of `connection` with no reply and returns them. A list or a release
+    /// among them is kept for the end of the step to cancel.
     pub(crate) fn forget_connection(&mut self, connection: ConnectionId) -> Vec<HeldAnswer> {
-        let (gone, kept) = std::mem::take(&mut self.answers)
+        let (dropped, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.answers)
             .into_iter()
             .partition(|(_, a)| a.connection == connection);
         self.answers = kept;
-        gone.into_values().collect()
+        let dropped: Vec<HeldAnswer> = dropped.into_values().collect();
+        for answer in &dropped {
+            self.left_unanswered(answer);
+        }
+        dropped
+    }
+
+    /// Drops the entry of `connection` for the call `call_id` with no reply and returns it;
+    /// `None` when no such entry is held. A list or a release is kept for the end of the step
+    /// to cancel.
+    pub(crate) fn cancel(&mut self, connection: ConnectionId, call_id: &Id) -> Option<HeldAnswer> {
+        let seq = self
+            .answers
+            .values()
+            .find(|a| a.connection == connection && &a.call_id == call_id)
+            .map(|a| a.seq)?;
+        let answer = self.answers.remove(&seq)?;
+        self.left_unanswered(&answer);
+        Some(answer)
+    }
+
+    /// Keeps the request of `answer` for the end of the step to cancel when it is a list or a
+    /// release.
+    fn left_unanswered(&mut self, answer: &HeldAnswer) {
+        if needs_its_call(answer.tool) {
+            self.gone.push(answer.request_id.clone());
+        }
+    }
+
+    /// Takes the requests kept for the end of the step to cancel, in the order they left.
+    fn take_gone(&mut self) -> Vec<Id> {
+        std::mem::take(&mut self.gone)
     }
 
     /// The earliest deadline of an entry, on the core clock.
@@ -104,9 +153,10 @@ impl Held {
         std::mem::take(&mut self.answers).into_values().collect()
     }
 
-    /// True when no answer is held.
+    /// True when no answer is held and no request waits for the end of the step to be
+    /// cancelled.
     pub(crate) fn is_empty(&self) -> bool {
-        self.answers.is_empty()
+        self.answers.is_empty() && self.gone.is_empty()
     }
 }
 
@@ -167,10 +217,14 @@ impl Core {
         })
     }
 
-    /// The end of a step (B.8.3): reads every held request in one store read; in `seq` order,
-    /// each valid entry whose request settled or whose deadline passed is answered with its
-    /// status and removed, and each invalid entry is removed with no reply. Runs after every
-    /// lifecycle move of the step.
+    /// The end of a step (B.8.3, BD4): reads every held request in one store read; in `seq`
+    /// order, each valid entry whose request settled or whose deadline passed is answered with
+    /// its status and removed, and each invalid entry is removed with no reply. Then each list
+    /// or release answered before its request settled, and each one whose entry left with no
+    /// answer in this step, is cancelled, one commit each. The answers carry the state from
+    /// before the cancels and reach the outbox, in `seq` order, only once every cancel has
+    /// committed: a cancel that faults sends none of them. Runs after every lifecycle move of
+    /// the step.
     pub(crate) fn wake_held(&mut self) -> Result<(), StoreFault> {
         if self.held.is_empty() {
             return Ok(());
@@ -178,15 +232,22 @@ impl Core {
         let entries = self.held.take_all();
         let requests = self.held_requests(&entries)?;
         let now = self.now;
+        let mut unsettled = Vec::new();
+        let mut answers = Vec::new();
         for entry in entries {
             if !entry.valid(&self.connections, &self.activity) {
+                self.held.left_unanswered(&entry);
                 continue;
             }
             let request = requests
                 .get(&entry.request_id)
                 .ok_or(invariant("a held answer's request was read"))?;
-            if settled(request.status.state()) || now >= entry.deadline_ms {
-                self.outbox.agent.push(answer_reply(
+            let is_settled = settled(request.status.state());
+            if is_settled || now >= entry.deadline_ms {
+                if !is_settled && needs_its_call(entry.tool) {
+                    unsettled.push(entry.request_id.clone());
+                }
+                answers.push(answer_reply(
                     entry.connection,
                     entry.call_id,
                     entry.tool,
@@ -197,7 +258,36 @@ impl Core {
                 self.held.answers.insert(entry.seq, entry);
             }
         }
+        unsettled.extend(self.held.take_gone());
+        for request_id in unsettled {
+            self.cancel_call_gone(&request_id)?;
+        }
+        self.outbox.agent.extend(answers);
         Ok(())
+    }
+
+    /// Cancels the list or release `request_id`, for which no call waits any more (BD4): one
+    /// `request.advance` commit that moves it by `CallGone` and ends its work in memory, its
+    /// proof job in flight included. A request that `CallGone` does not move (it is terminal,
+    /// or waits for the owner's card) is left alone and nothing is written.
+    fn cancel_call_gone(&mut self, request_id: &Id) -> Result<(), StoreFault> {
+        let state = self
+            .store
+            .read(|r| r.request(request_id))?
+            .ok_or(invariant("a cancelled call's request exists"))?
+            .row
+            .request
+            .status
+            .state();
+        if next(state, Event::CallGone).is_none() {
+            return Ok(());
+        }
+        let meta = self.meta("request.advance", Actor::broker(), Some(request_id), None);
+        self.commit(meta, |tx, cx| {
+            advance(tx, cx, request_id, Event::CallGone, None, None)?;
+            cx.after.end(request_id.clone());
+            Ok(())
+        })
     }
 
     /// Takes every held answer still valid, with its request as it is now (quit, B.8.4). The
