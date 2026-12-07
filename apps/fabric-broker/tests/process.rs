@@ -1941,9 +1941,9 @@ impl Broker {
 
 /// PW p41: an Isabelle that cannot start leaves the prover unavailable, with the problem
 /// `failed_will_retry`: the synthetic agent of the practice run proposes nothing, no request is
-/// made, stderr names no path, and after quit the prover's work directory is gone. (A request
-/// made while the prover is down ends `undecided`: the shell's unit test PW sh06, since the
-/// practice script never proposes then.)
+/// made, stderr names no path, and after quit the prover's work directory is gone. (A call
+/// made while the prover is down is refused `prover_unavailable` and records nothing: the
+/// shell's unit test PW sh06, since the practice script never proposes then.)
 #[cfg(unix)]
 #[test]
 fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_nothing() {

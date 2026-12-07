@@ -248,7 +248,9 @@ impl Core {
     /// A proposal (5.7 `(new) -> received`, 5.9, D25). The answer to an inserted request is
     /// held until the request settles or `AGENT_ANSWER_HOLD_MS` passes; when the connection
     /// holds the most answers it may, it is answered at once with its status (B.8.2). A repeated
-    /// call id and every refusal are answered at once.
+    /// call id and every refusal are answered at once. While the prover is not ready a call
+    /// that would create a request is refused `prover_unavailable` and nothing is recorded
+    /// (B.10).
     fn propose(
         &mut self,
         connection: ConnectionId,
@@ -276,6 +278,16 @@ impl Core {
                 )
             };
             self.outbox.agent.push(reply);
+            return Ok(());
+        }
+        if !self.prover_ready() {
+            self.outbox.agent.push(error_reply(
+                connection,
+                call_id,
+                tool.as_str(),
+                AgentFault::ProverUnavailable,
+                "The rule checker is not ready. Nothing was recorded. Try again later.",
+            ));
             return Ok(());
         }
         let limits = self.settings.limits;

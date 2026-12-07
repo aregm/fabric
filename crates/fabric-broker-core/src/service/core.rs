@@ -346,6 +346,16 @@ impl Core {
         self.attachments.prover.as_ref().map(|p| p.kind)
     }
 
+    /// Whether a call may create a request (B.10): a prover is attached and its status is
+    /// `Ready`. In a debug build the synthetic classifier counts as ready: it answers every job
+    /// at once and reports its status as unavailable.
+    pub(crate) fn prover_ready(&self) -> bool {
+        self.attachments.prover.as_ref().is_some_and(|p| {
+            self.prover_health == ProverStatus::Ready
+                || (cfg!(debug_assertions) && p.kind == ProverKind::Synthetic)
+        })
+    }
+
     /// The envelope of one of the service's own writes at the step's `now`.
     pub(in crate::service) fn meta(
         &self,
@@ -821,5 +831,73 @@ mod tests {
                 (ProverHealth::Starting, None),
             ]
         );
+    }
+
+    /// B.10, R5-109: `prover_ready()` holds exactly when a prover is attached and its status is
+    /// `Ready`, or its kind is the synthetic classifier and the build is a debug build; a status
+    /// change after the start counts.
+    #[test]
+    fn the_prover_is_ready_when_its_status_is_ready_or_it_is_the_synthetic_classifier() {
+        let debug = cfg!(debug_assertions);
+        let table = [
+            (ProverKind::Isabelle, ProverStatus::Starting, false),
+            (ProverKind::Isabelle, ProverStatus::Ready, true),
+            (ProverKind::Isabelle, ProverStatus::Unavailable(None), false),
+            (
+                ProverKind::Isabelle,
+                ProverStatus::Unavailable(Some(ProverProblem::Failed)),
+                false,
+            ),
+            (
+                ProverKind::Isabelle,
+                ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
+                false,
+            ),
+            (ProverKind::Synthetic, ProverStatus::Starting, debug),
+            (ProverKind::Synthetic, ProverStatus::Ready, true),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(None),
+                debug,
+            ),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(Some(ProverProblem::Failed)),
+                debug,
+            ),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
+                debug,
+            ),
+        ];
+        for kind in ProverKind::ALL {
+            assert!(table.iter().any(|(k, ..)| *k == kind), "{kind:?}");
+        }
+        for (kind, status, expected) in table {
+            let dir = TempDir::new();
+            let attachments = Attachments {
+                prover: Some(ProverIdentity {
+                    kind,
+                    health: status,
+                }),
+                provider: testing::isabelle().provider,
+            };
+            let core = testing::open(&dir, attachments, T0);
+            assert_eq!(core.prover_ready(), expected, "{kind:?} {status:?}");
+        }
+        let dir = TempDir::new();
+        let none = Attachments {
+            prover: None,
+            provider: None,
+        };
+        assert!(!testing::open(&dir, none, T0).prover_ready());
+
+        let dir = TempDir::new();
+        let mut core = testing::open(&dir, testing::isabelle(), T0);
+        core.set_prover_health(ProverStatus::Starting).unwrap();
+        assert!(!core.prover_ready());
+        core.set_prover_health(ProverStatus::Ready).unwrap();
+        assert!(core.prover_ready());
     }
 }

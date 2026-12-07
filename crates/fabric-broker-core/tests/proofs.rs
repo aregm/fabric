@@ -8,8 +8,8 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::PROOF_WATCHDOG_MS;
-use fabric_broker_core::ports::{AttemptReport, ProverCause};
+use fabric_broker_core::ports::{AttemptReport, ProverCause, ProverStatus};
+use fabric_broker_core::{Input, PROOF_WATCHDOG_MS};
 use fabric_desktop_contracts::owner::ProofPurpose;
 use fabric_desktop_contracts::scalar::Digest;
 use fabric_storage::ProverKind;
@@ -67,26 +67,29 @@ fn forged_move(request_id: &str, cause: Option<&str>) -> String {
     json!({"mutations": [moved]}).to_string()
 }
 
-/// c18. Design D14 and 5.7: with no prover attached every request ends `undecided` at once,
-/// with no proof job and no report.
+/// c18. Design D14 and 5.7, B.10, R5-110: a request left open by an earlier run ends
+/// `undecided` at a start with no prover attached, at once, with no proof job and no report.
+/// A call of that run that would create a request is refused (p01 covers the refusal).
 #[test]
-fn no_prover_ends_every_request_undecided_with_no_report() {
-    let mut h = Harness::new("c18a", no_prover());
+fn a_request_left_open_by_an_earlier_run_ends_undecided_at_a_start_with_no_prover() {
+    let mut h = Harness::new("c18a", isabelle());
     h.setup();
     let mut requests = Vec::new();
     for call in ["call-1", "call-2"] {
         let (request_id, output) = h.propose(1, call);
-        assert!(proof_jobs(&output).is_empty(), "a job without a prover");
-        let details = h.details(&request_id);
-        assert_eq!(details["request"]["status"]["state"], json!("undecided"));
-        assert_eq!(details["proof_ids"], json!([]));
-        assert_undecided(
-            &mut h,
-            &request_id,
-            "no_prover",
-            json!("prover_unavailable"),
-        );
+        let _ = job_for(&output, &request_id, ProofPurpose::Classification);
         requests.push(request_id);
+    }
+    h.kill();
+    h.attachments = no_prover();
+    h.advance(1_000);
+    let output = h.start();
+    assert!(output.halt.is_none());
+    assert!(proof_jobs(&output).is_empty(), "a job without a prover");
+    for request_id in &requests {
+        let details = h.details(request_id);
+        assert_eq!(details["proof_ids"], json!([]));
+        assert_undecided(&mut h, request_id, "no_prover", json!("prover_unavailable"));
     }
     // A run with no prover says so: unavailable, not configured.
     assert_eq!(
@@ -740,19 +743,24 @@ fn an_undecided_verdict_reads_its_stated_cause() {
 
 /// c36. 5.7: a stored cause survives a restart, and a job proved again after it ends
 /// with the cause the starting prover states; the restarted run reads starting with no problem.
+/// Both requests are made while the prover is ready (B.10); its status turns `Starting` after
+/// the first call, and the second run starts with it starting.
 #[test]
 fn a_restart_keeps_the_cause_and_restates_starting() {
-    let mut h = Harness::new("c14", isabelle_starting());
+    let mut h = Harness::new("c14", isabelle());
     h.setup();
     let (ended, output) = h.propose(1, "call-a");
     let job = job_for(&output, &ended, ProofPurpose::Classification);
+    let _ = h.handle(Input::ProverHealth(ProverStatus::Starting));
     h.now = job.deadline_ms + 1;
     let _ = h.tick();
     assert_undecided(&mut h, &ended, "deadline_passed", json!("out_of_time"));
 
+    let _ = h.handle(Input::ProverHealth(ProverStatus::Ready));
     let (proving, output) = h.propose(1, "call-b");
     let _ = job_for(&output, &proving, ProofPurpose::Classification);
     h.kill();
+    h.attachments = isabelle_starting();
     h.advance(1_000);
     let output = h.start();
     assert!(output.halt.is_none());

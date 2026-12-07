@@ -689,25 +689,38 @@ fn a_response_to_an_occurrence_is_found_only_at_its_original_start() {
 
 /// R5-13 (5), D.6.1: while the Isabelle prover starts or is unavailable, no system proof starts;
 /// the update is handled as a system proof that does not permit, with the cause an agent proof
-/// gets for that status, through `proving_classification`.
+/// gets for that status, through `proving_classification`. A new update is refused at entry
+/// while the prover is not ready (B.10), so each update is made while it is ready and the next
+/// run starts with it starting, then unavailable.
 #[test]
 fn an_update_while_isabelle_is_not_ready_ends_undecided_with_its_cause() {
-    let mut h = Harness::new("obs-not-ready", isabelle_starting());
+    let mut h = Harness::new("obs-not-ready", isabelle());
     h.setup();
-    let (request_id, output) = update(&mut h);
-    assert!(observes_nothing(&output) && proof_jobs(&output).is_empty());
-    assert_eq!(h.state(&request_id), "undecided");
-    assert_eq!(
-        h.stored_cause(&request_id).as_deref(),
-        Some("prover_starting")
-    );
-    let _ = h.handle(Input::ProverHealth(ProverStatus::Unavailable(None)));
-    let (request_id, output) = update(&mut h);
-    assert!(observes_nothing(&output));
-    assert_eq!(
-        h.stored_cause(&request_id).as_deref(),
-        Some("prover_not_running")
-    );
+    for (attachments, cause) in [
+        (isabelle_starting(), "prover_starting"),
+        (isabelle_unavailable(), "prover_not_running"),
+    ] {
+        let (request_id, output) = update(&mut h);
+        let _ = system_job(&output);
+        h.kill();
+        h.attachments = attachments;
+        h.advance(1_000);
+        let output = h.start();
+        assert!(observes_nothing(&output) && proof_jobs(&output).is_empty());
+        assert_eq!(h.state(&request_id), "undecided");
+        assert_eq!(h.stored_cause(&request_id).as_deref(), Some(cause));
+
+        let _ = h.connect(1, AGENT);
+        let output = h.send_call(1, "call-not-ready", UPDATE, params(UPDATE, EVENT, NAMED));
+        let refusal = error(&reply_to(&output, 1, "call-not-ready").expect("an answer"));
+        assert_eq!(refusal["code"], json!("prover_unavailable"));
+        assert!(observes_nothing(&output) && proof_jobs(&output).is_empty());
+
+        h.kill();
+        h.attachments = isabelle();
+        let _ = h.start();
+        let _ = h.connect(1, AGENT);
+    }
     h.verify();
 }
 

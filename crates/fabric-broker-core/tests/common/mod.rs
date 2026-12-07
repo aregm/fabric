@@ -147,6 +147,18 @@ pub fn isabelle_starting() -> Attachments {
     }
 }
 
+/// An Isabelle prover that is unavailable with no known problem, and the practice provider.
+#[must_use]
+pub fn isabelle_unavailable() -> Attachments {
+    Attachments {
+        prover: Some(ProverIdentity {
+            kind: ProverKind::Isabelle,
+            health: ProverStatus::Unavailable(None),
+        }),
+        provider: Some(ProviderKind::Practice),
+    }
+}
+
 /// An Isabelle prover is attached; no provider is.
 #[must_use]
 pub fn isabelle_without_provider() -> Attachments {

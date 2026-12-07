@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use common::*;
 use fabric_broker_core::Output;
+use fabric_desktop_contracts::owner::ProofPurpose;
 use serde_json::{Value, json};
 
 const AGENTS: usize = 10;
@@ -33,7 +34,7 @@ fn record(output: &Output, sequences: &mut Vec<u64>) {
 /// with its `agent.call` row, and the chain and the replay verify.
 #[test]
 fn one_writer_under_load_every_record_verifies() {
-    let mut h = Harness::new("c24", no_prover());
+    let mut h = Harness::new("c24", synthetic());
     let agents: Vec<String> = (0..AGENTS).map(|n| format!("agent-{n}")).collect();
     let names: Vec<&str> = agents.iter().map(String::as_str).collect();
     let _ = h.seed(&names, vec![account(ACCOUNT, &[CALENDAR])]);
@@ -57,6 +58,10 @@ fn one_writer_under_load_every_record_verifies() {
             CREATE,
             create_params(ACCOUNT, CALENDAR, &format!("event {n}")),
         );
+        record(&output, &mut sequences);
+        // The classifier leaves it undecided, so no agent reaches the open-request limit.
+        let job = job_for(&output, &request_id, ProofPurpose::Classification);
+        let output = h.prove_with(undecided_done(&job, None));
         record(&output, &mut sequences);
         requests.push(request_id);
 
