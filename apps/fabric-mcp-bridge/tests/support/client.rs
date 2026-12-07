@@ -169,8 +169,26 @@ impl Bridge {
     }
 
     pub fn spawn(program: &Path, args: &[OsString]) -> Bridge {
-        let mut child = Command::new(program)
-            .args(args)
+        Bridge::spawn_command(Command::new(program).args(args), program)
+    }
+
+    /// Starts the bridge with `--socket` alone and `HOME` set to `home` (design 14.5 p19).
+    /// Without `--key-dir` a bridge on macOS uses the Keychain once something listens at its
+    /// socket, so this exists only where there is no Keychain (design 14.1 B14).
+    #[cfg(not(target_os = "macos"))]
+    pub fn start_socket_only(socket: &Path, home: &Path, enrollment: &str) -> Bridge {
+        let program = Path::new(bridge_exe());
+        Bridge::spawn_command(
+            Command::new(program)
+                .args(["--enrollment", enrollment, "--socket"])
+                .arg(socket)
+                .env("HOME", home),
+            program,
+        )
+    }
+
+    fn spawn_command(command: &mut Command, program: &Path) -> Bridge {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -369,6 +387,24 @@ impl Bridge {
     pub fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(PoisonError::into_inner))
             .into_owned()
+    }
+
+    /// Waits until stderr holds the line `fabric-mcp-bridge: <line>` (design 2.4), or panics
+    /// after `within`.
+    pub fn wait_stderr_line(&self, line: &str, within: Duration) {
+        let deadline = Instant::now() + within;
+        let wanted = format!("fabric-mcp-bridge: {line}");
+        loop {
+            let text = self.stderr_text();
+            if text.lines().any(|l| l == wanted) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stderr did not hold {wanted:?} within {within:?}:\n{text}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits for the process to exit.

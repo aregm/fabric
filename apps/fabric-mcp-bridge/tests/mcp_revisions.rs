@@ -73,14 +73,17 @@ fn p01_modern_discover_list_and_call() {
     assert!(!view.is_error, "{view:?}");
     assert_eq!(view.outcome("fabric_calendar_list"), &outcome);
 
-    // The stand-in saw the right hello and the call.
+    // The stand-in saw the right hello and the call. Design 14.2: connection 0 ended before
+    // its first frame; connection 1 is the handshake connection.
+    broker.wait_ended_before_first_frame(0);
     let connections = broker.connections();
-    assert_eq!(connections.len(), 1);
-    let hello = connections[0].hello.as_ref().expect("hello");
+    assert_eq!(connections.len(), 2);
+    let hello = connections[1].hello.as_ref().expect("hello");
     assert_eq!(hello["enrollment_id"], json!(AGENT));
-    assert_eq!(connections[0].signature_ok, Some(true));
+    assert_eq!(connections[1].signature_ok, Some(true));
     let received = broker.received();
     assert_eq!(received.len(), 1);
+    assert_eq!(received[0].connection, 1);
     assert_eq!(received[0].tool, "fabric_calendar_list");
     assert_eq!(received[0].raw["params"], json!({}));
     assert!(received[0].id.starts_with("call-"), "{}", received[0].id);
