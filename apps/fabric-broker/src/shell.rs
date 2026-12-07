@@ -417,11 +417,11 @@ impl<W: Write> Shell<W> {
             let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
             match &self.provider {
                 // The worker lives as long as the shell; a send fails only after it
-                // panicked. Nothing then ends the order before step P5's watchdog.
+                // panicked. Nothing then ends the order's request.
                 Some(provider) => {
                     let _ = provider.send(ProviderJob { order, until });
                 }
-                // Nothing ends such an order before step P5's watchdog.
+                // Nothing ends the request of an order dropped here.
                 None => {
                     let line = order.unattached();
                     eprintln!("{line}");
@@ -2116,21 +2116,17 @@ mod tests {
         assert!(events.try_recv().is_err(), "a dropped order was answered");
         assert!(shell.pending_results.is_empty());
 
-        let lines: Vec<&'static str> = five_jobs()
-            .into_iter()
-            .map(|job| match ProviderOrder::of(job) {
-                Ok(order) => order.unattached(),
-                Err(_) => panic!("a provider order"),
-            })
-            .collect();
-        let distinct: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
-        assert_eq!(distinct.len(), 5, "{lines:?}");
-        assert!(
-            lines.iter().all(|line| line.starts_with("fabric-broker: ")
-                && line.ends_with("came with no provider attached; it is not carried out")),
-            "{lines:?}"
+        // R4-44's lines, in the order `five_jobs` gives the kinds.
+        assert_eq!(
+            shell.dropped,
+            [
+                "fabric-broker: an observe order came with no provider attached; it is not carried out",
+                "fabric-broker: a read order came with no provider attached; it is not carried out",
+                "fabric-broker: a reconcile order came with no provider attached; it is not carried out",
+                "fabric-broker: a list order came with no provider attached; it is not carried out",
+                "fabric-broker: a dispatch came with no provider attached; it is not carried out",
+            ]
         );
-        assert_eq!(shell.dropped, lines);
         assert!(shell.stop(&events));
     }
 }

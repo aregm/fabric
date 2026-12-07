@@ -214,7 +214,7 @@ fn a_backward_clock_step_neither_halts_nor_lowers_time() {
     h.verify();
 }
 
-/// One answer of each of the four provider orders no code makes yet, in order: observe, read,
+/// One answer of each of the four provider orders no code makes, in order: observe, read,
 /// reconcile, list. `None` is a `Tick`.
 fn provider_answer(which: Option<usize>, now: u64) -> Input {
     match which {

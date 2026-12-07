@@ -1,4 +1,6 @@
-//! What the prover, the provider and the agent adapter exchange with the core (design 10.3).
+//! What the prover, the provider and the agent adapter exchange with the core. The W04
+//! design's 10.3 designs the prover's side and the agent adapter; the phase 2 design's D.2
+//! designs the provider port and the account link.
 //!
 //! The W03 wiring implements [`Prover`], CD-W05 implements [`Provider`], and the process shell
 //! runs both on worker threads.
@@ -836,11 +838,12 @@ pub trait AccountLink: Send {
     fn connect(&mut self, order: &ConnectOrder) -> ConnectOutcome;
     /// Unlink handle only. Marks every Connect of `account_id` at `generation` or older as superseded, and ends
     /// the one running now when it is among them, under the adapter's lock of the token write: it may wait while
-    /// that flow writes the token store. true: that flow ends Cancelled(Superseded) and never writes the store or
-    /// the cache. false: no such flow was running, or it had already ended, written or not.
+    /// that flow writes the token store (W05 RK23). true: that flow ends Cancelled(Superseded) and never writes
+    /// the store or the cache. false: no such flow was running, or it had already ended, written or not.
     fn supersede(&mut self, account_id: &Id, generation: u64) -> bool;
-    /// One job, in this order on one thread: drop the cached access token; when `revoke`, the one revocation
-    /// attempt with the token still in the store (30 s at most); then forget. None when `revoke` is false.
+    /// One job, in this order on one thread (DD18): drop the cached access token; when `revoke`, the one
+    /// revocation attempt with the token still in the store (30 s at most, W05 3.9); then forget. None when
+    /// `revoke` is false.
     fn unlink(&mut self, account_id: &Id, revoke: bool) -> Option<RevokeOutcome>;
     /// Forgets the account's stored token and cached access token.
     fn forget(&mut self, account_id: &Id);

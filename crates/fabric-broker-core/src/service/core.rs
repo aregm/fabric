@@ -344,7 +344,7 @@ impl Core {
                     order.order_id = self.next_order_id;
                     self.outbox.jobs.push(Job::Dispatch(order));
                 }
-                // No code makes these orders; they leave as they are.
+                // No code makes these four kinds of order; one leaves as it is, unnumbered.
                 job @ (Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_)) => {
                     self.outbox.jobs.push(job);
                 }

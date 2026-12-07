@@ -177,17 +177,20 @@ impl Stored {
         }
     }
 
-    /// The start and the end in UTC milliseconds; `None` when either does not parse.
+    /// The start and the end in UTC milliseconds; `None` when either does not parse or the
+    /// start is not before the end, so a read leaves the event out (R4-40).
     fn span_ms(&self) -> Option<(i64, i64)> {
-        Some((time_ms(&self.start)?, time_ms(&self.end)?))
+        let (start, end) = (time_ms(&self.start)?, time_ms(&self.end)?);
+        (start < end).then_some((start, end))
     }
 
-    /// True when the event is live, its times parse and it overlaps `[start_ms, end_ms)`.
-    fn overlaps(&self, start_ms: i64, end_ms: i64) -> bool {
-        !self.deleted
-            && self
-                .span_ms()
-                .is_some_and(|(s, e)| s < end_ms && e > start_ms)
+    /// The event's span when the event is live, its times parse with the start before the
+    /// end, and it overlaps `[start_ms, end_ms)`; `None` otherwise.
+    fn span_in(&self, start_ms: i64, end_ms: i64) -> Option<(i64, i64)> {
+        if self.deleted {
+            return None;
+        }
+        self.span_ms().filter(|&(s, e)| s < end_ms && e > start_ms)
     }
 
     /// The event before a change: its ids, its own `fabric_created`, its title, start and end,
@@ -692,24 +695,26 @@ fn targets_agree(order: &ReadOrder) -> bool {
         })
 }
 
-/// The window in UTC milliseconds; `None` when a bound does not parse or the window is
-/// empty.
+/// The window in UTC milliseconds; `None` when a bound does not parse, the window is empty
+/// or it starts before 1970.
 fn window_ms(window: &Window) -> Option<(i64, i64)> {
     let start = window.start.unix_millis()?;
     let end = window.end.unix_millis()?;
-    (start < end).then_some((start, end))
+    (0 <= start && start < end).then_some((start, end))
 }
 
-/// The refusal of a read whose window does not parse.
+/// The refusal of a read whose window does not parse, is empty or starts before 1970.
 fn invalid_window() -> ReadFailure {
     ReadFailure::Rejected {
         code: FailureCode::InvalidArguments,
     }
 }
 
-/// The time at `ms` as a timestamp; `None` before 1970.
-fn timestamp(ms: i64) -> Option<Timestamp> {
-    u64::try_from(ms).ok().map(format_timestamp)
+/// The time at `ms` as a timestamp. A cut bound always formats: it is an event's start or
+/// end that lies after the window's start, and `window_ms` refuses a window that starts
+/// before 1970, so `ms` is never negative.
+fn timestamp(ms: i64) -> Timestamp {
+    format_timestamp(ms.unsigned_abs())
 }
 
 /// One page of availability: one busy interval per live event that overlaps the window, cut
@@ -721,22 +726,20 @@ fn availability(
     let (start_ms, end_ms) = window_ms(&a.window).ok_or_else(invalid_window)?;
     let mut busy = Vec::new();
     for calendar_id in a.calendar_ids.iter() {
-        for stored in state.events.iter().filter(|e| e.overlaps(start_ms, end_ms)) {
-            let Some((s, e)) = stored.span_ms() else {
-                continue;
-            };
+        for (s, e) in state
+            .events
+            .iter()
+            .filter_map(|e| e.span_in(start_ms, end_ms))
+        {
             let start = if s > start_ms {
                 timestamp(s)
             } else {
-                Some(a.window.start.clone())
+                a.window.start.clone()
             };
             let end = if e < end_ms {
                 timestamp(e)
             } else {
-                Some(a.window.end.clone())
-            };
-            let (Some(start), Some(end)) = (start, end) else {
-                continue;
+                a.window.end.clone()
             };
             busy.push(BusyInterval {
                 calendar_id: calendar_id.clone(),
@@ -768,10 +771,11 @@ fn events(
             account_id: a.account_id.clone(),
             calendar_id: calendar_id.clone(),
         };
-        for stored in state.events.iter().filter(|e| e.overlaps(start_ms, end_ms)) {
-            let Some((s, e)) = stored.span_ms() else {
-                continue;
-            };
+        for (stored, (s, e)) in state
+            .events
+            .iter()
+            .filter_map(|e| Some((e, e.span_in(start_ms, end_ms)?)))
+        {
             let created = fabric_created
                 .iter()
                 .any(|(c, event_id)| *c == calendar && *event_id == stored.event_id);
@@ -1269,6 +1273,16 @@ mod tests {
         calendar
     }
 
+    /// The counters `(dispatches, calls)` as they are, read past a poisoned lock, where the
+    /// accessors answer 0 whatever the counters hold.
+    fn raw_counters(calendar: &PracticeCalendar) -> (u32, u32) {
+        let state = calendar
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.dispatches, state.calls)
+    }
+
     #[test]
     fn the_seed_holds_one_foreign_event_a_week_ahead_at_nine_utc() {
         let calendar = calendar();
@@ -1620,6 +1634,7 @@ mod tests {
     #[test]
     fn a_poisoned_calendar_answers_nothing_and_observes_nothing() {
         let calendar = with_created();
+        assert_eq!(raw_counters(&calendar), (1, 1));
         let held = calendar.clone();
         let _ = std::thread::spawn(move || {
             let _guard = held.state.lock();
@@ -1635,8 +1650,8 @@ mod tests {
         );
         assert_eq!(calendar.observation(&update(RESERVED, "1")), None);
         assert_eq!(calendar.event(RESERVED), None);
-        assert_eq!(calendar.dispatches(), 0);
-        assert_eq!(calendar.calls(), 0);
+        // The poisoned call counted nothing.
+        assert_eq!(raw_counters(&calendar), (1, 1));
     }
 
     /// The answer of row 8a: the change kept, not confirmed, the event returned as different.
@@ -2392,13 +2407,15 @@ mod tests {
         assert_eq!(calendar.calls(), 11);
         assert_eq!(calendar.dispatches(), 0);
 
-        // A window with a day its month lacks, or an empty window, is refused as invalid.
+        // A window with a day its month lacks, an empty window, or one that starts before 1970
+        // is refused as invalid.
         let invalid = ReadAnswer::Failed(ReadFailure::Rejected {
             code: FailureCode::InvalidArguments,
         });
         for (start, end) in [
             ("2026-02-30T00:00:00.000Z", "2026-03-02T00:00:00.000Z"),
             ("2026-11-27T09:00:00.000Z", "2026-11-27T09:00:00.000Z"),
+            ("1969-12-31T23:00:00.000Z", "1970-01-01T01:00:00.000Z"),
         ] {
             for action in [
                 availability(start, end),
@@ -2670,6 +2687,22 @@ mod tests {
             );
         }
 
+        // Description and location are not compared (E.1.4, R4-24): a create with the stored
+        // title, start and end but another description and location matches.
+        let mut described = create();
+        if let Action::ProposeCreate(a) = &mut described {
+            a.event.description =
+                Some(EventDescription::new("Another description").expect("a valid description"));
+            a.event.location = Some(EventLocation::new("Another place").expect("a valid place"));
+        }
+        assert!(matches!(
+            reconcile(&calendar, &reconcile_order(RESERVED, described)),
+            ReadBack::Found {
+                matches_approved: true,
+                ..
+            }
+        ));
+
         // An update that sets the title only: the times it leaves out are not compared.
         let retitle = update_of(RESERVED, "1", json!({"title": "Moved"}));
         let sent = order("request-u", "effect-u", retitle.clone());
@@ -2696,6 +2729,13 @@ mod tests {
             RESERVED,
             "1",
             json!({"start": time("2026-11-27T15:00:00+00:00")})
+        )));
+        // An update that sets only the description compares nothing: title, start and end are
+        // left out, and a description is never compared, so it matches.
+        assert!(matched(update_of(
+            RESERVED,
+            "1",
+            json!({"description": "Not what is stored"})
         )));
         // The create no longer matches: its title changed.
         assert!(!matched(create()));
@@ -2728,7 +2768,7 @@ mod tests {
             done.answer,
             ListAnswer::Listed(vec![ListedCalendarEntry {
                 provider_calendar_id: CALENDAR_ID.to_owned(),
-                name: Label::new(PRACTICE_CALENDAR_NAME).expect("a valid label"),
+                name: Label::new("Practice calendar (test build)").expect("a valid label"),
                 access_role: "owner".to_owned(),
                 is_primary: true,
                 time_zone: IanaZone::new("Etc/UTC").expect("a valid zone"),
@@ -2769,6 +2809,7 @@ mod tests {
     #[test]
     fn e11_a_poisoned_lock_fails_every_read_kind_as_transient() {
         let calendar = with_created();
+        assert_eq!(raw_counters(&calendar), (1, 1));
         let held = calendar.clone();
         let _ = std::thread::spawn(move || {
             let _guard = held.state.lock();
@@ -2792,7 +2833,201 @@ mod tests {
             list(&calendar, &list_order(ACCOUNT_ID)),
             ListAnswer::Failed(transient())
         );
-        assert_eq!(calendar.calls(), 0);
+        // The poisoned calls counted nothing.
+        assert_eq!(raw_counters(&calendar), (1, 1));
+    }
+
+    /// A copy of the seeded foreign event under `event_id`, from `start` to `end`.
+    fn stored_at(calendar: &PracticeCalendar, event_id: &str, start: EventTime, end: EventTime) {
+        let mut state = calendar.lock().expect("not poisoned");
+        let mut stored = state.find(FOREIGN_EVENT_ID).expect("seeded").clone();
+        stored.event_id = event_id.to_owned();
+        stored.start = start;
+        stored.end = end;
+        state.events.push(stored);
+    }
+
+    /// The ids of the views of an events result.
+    fn ids_of(result: ToolResult) -> Vec<ProviderRef> {
+        views_of(result).into_iter().map(|v| v.event_id).collect()
+    }
+
+    /// R4-40: an event whose start is not before its end (after it, or equal) is left out of
+    /// availability and of events, also inside the window.
+    #[test]
+    fn e11_read_leaves_out_an_event_whose_start_is_not_before_its_end() {
+        let calendar = calendar();
+        stored_at(
+            &calendar,
+            "backwards",
+            event_time("2026-11-27T12:00:00+00:00"),
+            event_time("2026-11-27T11:00:00+00:00"),
+        );
+        stored_at(
+            &calendar,
+            "instant",
+            event_time("2026-11-27T13:00:00+00:00"),
+            event_time("2026-11-27T13:00:00+00:00"),
+        );
+        let day = ("2026-11-27T00:00:00.000Z", "2026-11-28T00:00:00.000Z");
+        let (result, _) = done(read(&calendar, &read_order(availability(day.0, day.1))));
+        assert_eq!(
+            busy_of(result),
+            vec![BusyInterval {
+                calendar_id: id(CALENDAR_ID),
+                start: stamp("2026-11-27T09:00:00.000Z"),
+                end: stamp("2026-11-27T10:00:00.000Z"),
+            }]
+        );
+        let (result, spans) = done(read(
+            &calendar,
+            &read_order(read_of(json!(["title"]), day.0, day.1)),
+        ));
+        assert_eq!(ids_of(result), vec![reference(FOREIGN_EVENT_ID)]);
+        assert_eq!(spans.len(), 1);
+    }
+
+    /// R4-40: a window that starts before 1970 is refused for availability and for events, and
+    /// nothing is read, also an event inside it.
+    #[test]
+    fn e11_a_window_before_1970_is_refused_and_nothing_is_read() {
+        let calendar = calendar();
+        stored_at(
+            &calendar,
+            "early",
+            event_time("1969-12-31T23:30:00+00:00"),
+            event_time("1970-01-01T00:30:00+00:00"),
+        );
+        let invalid = ReadAnswer::Failed(ReadFailure::Rejected {
+            code: FailureCode::InvalidArguments,
+        });
+        let (start, end) = ("1969-12-31T23:00:00.000Z", "1970-01-01T01:00:00.000Z");
+        for action in [
+            availability(start, end),
+            read_of(json!(["title", "time"]), start, end),
+        ] {
+            assert_eq!(read(&calendar, &read_order(action)), invalid);
+        }
+        // The same event is read in a window that starts at 1970.
+        let (result, _) = done(read(
+            &calendar,
+            &read_order(read_of(
+                json!(["title"]),
+                "1970-01-01T00:00:00.000Z",
+                "1970-01-01T01:00:00.000Z",
+            )),
+        ));
+        assert_eq!(ids_of(result), vec![reference("early")]);
+    }
+
+    /// R4-23: a read returns an event's times as stored, zone included, with no conversion;
+    /// `fabric_created` needs the pair's calendar as well as its event id.
+    #[test]
+    fn e11_read_keeps_the_stored_zone_and_matches_fabric_created_by_calendar() {
+        let calendar = with_created();
+        let new_york = |text: &str| EventTime {
+            date_time: OffsetDateTime::new(text).expect("a valid time"),
+            zone: IanaZone::new("America/New_York").expect("a valid zone"),
+        };
+        // 16:30Z to 17:30Z.
+        stored_at(
+            &calendar,
+            "in-new-york",
+            new_york("2026-11-27T11:30:00-05:00"),
+            new_york("2026-11-27T12:30:00-05:00"),
+        );
+        let day = ("2026-11-27T00:00:00.000Z", "2026-11-28T00:00:00.000Z");
+        let (result, _) = done(read(
+            &calendar,
+            &read_order(read_of(json!(["time"]), day.0, day.1)),
+        ));
+        let view = views_of(result)
+            .into_iter()
+            .find(|v| v.event_id == reference("in-new-york"))
+            .expect("the event in New York");
+        assert_eq!(
+            view.time,
+            Some(EventSpan::Timed {
+                start: new_york("2026-11-27T11:30:00-05:00"),
+                end: new_york("2026-11-27T12:30:00-05:00"),
+            })
+        );
+
+        // The created event's id under another calendar does not make it Fabric's.
+        let mut order = read_order(read_of(json!(["title"]), day.0, day.1));
+        order.fabric_created = vec![(
+            CalendarRef {
+                account_id: id(ACCOUNT_ID),
+                calendar_id: id("other"),
+            },
+            RESERVED.to_owned(),
+        )];
+        let (result, _) = done(read(&calendar, &order));
+        let created = views_of(result)
+            .into_iter()
+            .find(|v| v.event_id == reference(RESERVED))
+            .expect("the created event");
+        assert!(!created.fabric_created);
+    }
+
+    /// R4-26: a create is accepted as received; a start on a day its month lacks is applied
+    /// and kept as text, and so is an end before the start.
+    #[test]
+    fn a_create_whose_times_do_not_hold_is_applied_as_received() {
+        for (start, end) in [
+            ("2026-02-30T10:00:00+00:00", "2026-03-01T11:00:00+00:00"),
+            ("2026-11-27T17:00:00+00:00", "2026-11-27T16:00:00+00:00"),
+        ] {
+            let calendar = calendar();
+            let mut action = create();
+            if let Action::ProposeCreate(a) = &mut action {
+                a.event.start = event_time(start);
+                a.event.end = event_time(end);
+            }
+            assert_eq!(
+                dispatch(&calendar, &order("request-a", "effect-a", action)),
+                applied(RESERVED, "1"),
+                "{start} to {end}"
+            );
+            let state = calendar.lock().expect("not poisoned");
+            let stored = state.find(RESERVED).expect("created");
+            assert_eq!(stored.start.date_time.as_str(), start);
+            assert_eq!(stored.end.date_time.as_str(), end);
+        }
+    }
+
+    /// The private time parser: offsets with minutes of both signs, a day change, a leap day,
+    /// a day its month lacks, a time before 1970. Expected values are plain arithmetic.
+    #[test]
+    fn time_ms_parses_offsets_leap_days_and_times_before_1970() {
+        const HOUR: i64 = 3_600_000;
+        const MINUTE: i64 = 60_000;
+        const DAY: i64 = 24 * HOUR;
+        // Days from 1970-01-01: 56 years of 365 days and 14 leap days (1972 to 2024) to
+        // 2026-01-01, then 304 days of January to October and 26 more.
+        let nov_27_2026 = (56 * 365 + 14 + 304 + 26) * DAY;
+        assert_eq!(nov_27_2026, 20_784 * DAY);
+        // 2025-12-31 is the day before 2026-01-01, 56 * 365 + 14 days after 1970-01-01.
+        let dec_31_2025 = (56 * 365 + 14 - 1) * DAY;
+        // 2028-01-01 is 58 * 365 + 14 days after 1970-01-01 (the leap days of 1972 to 2024);
+        // February 29 is 31 + 28 days later.
+        let feb_29_2028 = (58 * 365 + 14 + 31 + 28) * DAY;
+        let at = |text: &str| time_ms(&event_time(text));
+        assert_eq!(
+            at("2026-11-27T10:00:00+05:30"),
+            Some(nov_27_2026 + 4 * HOUR + 30 * MINUTE)
+        );
+        assert_eq!(
+            at("2026-11-27T10:00:00-09:30"),
+            Some(nov_27_2026 + 19 * HOUR + 30 * MINUTE)
+        );
+        assert_eq!(
+            at("2026-01-01T00:30:00+01:00"),
+            Some(dec_31_2025 + 23 * HOUR + 30 * MINUTE)
+        );
+        assert_eq!(at("2028-02-29T00:00:00+00:00"), Some(feb_29_2028));
+        assert_eq!(at("2026-02-29T00:00:00+00:00"), None);
+        assert_eq!(at("1969-12-31T23:00:00+00:00"), Some(-3_600_000));
     }
 
     /// e11, R4-20: `calls()` counts one call of each method, a refused one and one past its

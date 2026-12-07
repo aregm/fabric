@@ -32,8 +32,8 @@ pub(crate) fn can_carry_out(
     }
 }
 
-/// True when the account has a provider account. The store holds none yet, so it is false for
-/// every account; step P7a gives it the store's reader.
+/// True when the account has a provider account. No rule reads the store's provider accounts
+/// here, so it is false for every account.
 pub(crate) fn has_provider_account(_r: &ReadTx<'_>, _account_id: &Id) -> Result<bool, StoreFault> {
     Ok(false)
 }
@@ -85,8 +85,8 @@ mod tests {
     }
 
     /// 0.5.3: the six rows of the table. DD13 holds by what is attached: no code outside tests
-    /// attaches Google before step P7b, so no run reaches the Google rows yet. A release build has
-    /// no practice provider (ED8), so it checks the four other rows.
+    /// attaches Google, so no run reaches the Google rows. A release build has no practice
+    /// provider (ED8), so it checks the four other rows.
     #[test]
     fn can_carry_out_is_the_table_of_0_5_3() {
         let rows = [

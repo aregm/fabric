@@ -303,8 +303,9 @@ fn a_run_that_cannot_carry_out_a_change_proposes_one_request() {
 }
 
 /// c37 and 0.5.3: a run with Google attached cannot carry out a change on an account with no
-/// provider account (DD13). Its card proposes one_request, an Agent Drafts create under
-/// Flexible included, and a fresh Permit ends undecided with the cause no_provider.
+/// provider account (0.5.3's row Google, provider_account false; ruling R4-9). Its card
+/// proposes one_request, an Agent Drafts create under Flexible included, and a fresh Permit
+/// ends undecided with the cause no_provider.
 #[test]
 fn a_google_run_cannot_carry_out_a_change_on_an_account_without_a_provider_account() {
     let google = Attachments {
