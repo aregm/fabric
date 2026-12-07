@@ -58,9 +58,12 @@ pub fn installed_socket_path(home: Option<&OsStr>) -> Result<PathBuf, SocketErro
 mod tests {
     use super::*;
 
-    // s01: the path from HOME; no HOME is a refusal.
+    // s01: the path from HOME; no HOME is a refusal. A home such as `/Users/someone` is an
+    // absolute path only on a Unix system, so that check runs there; this module is compiled
+    // on every system since phase 2, and the refusals hold on each.
     #[test]
     fn s01_installed_path() {
+        #[cfg(unix)]
         assert_eq!(
             installed_socket_path(Some(OsStr::new("/Users/someone"))),
             Ok(PathBuf::from(
