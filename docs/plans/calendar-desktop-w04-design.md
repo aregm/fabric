@@ -1422,6 +1422,13 @@ Each name states what the test proves.
 The tests start the broker with `Attachments { prover: Some(ProverIdentity { kind: Isabelle, .. }), provider_present:
 true }` where needed and feed `ProofDone` / `AttemptDone`. The shared harness is `tests/common/mod.rs`.
 
+Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request). The member
+`provider_present` is now `provider: Option<ProviderKind>`: where the tests attached a provider they attach
+`Some(ProviderKind::Practice)`, and where they attached none, `None` (`tests/common/mod.rs`).
+One new test in `tests/durations.rs`,
+`a_google_run_cannot_carry_out_a_change_on_an_account_without_a_provider_account`, attaches
+`Some(ProviderKind::Google)` to show that such a run cannot carry out a change on an account without a provider account.
+
 | Id | File | Test | Proves |
 |---|---|---|---|
 | c01 | `grants.rs` | `restart_ends_session_grants_with_broker_restart` | 5.5, 5.8; an until-revoked grant is untouched |
@@ -1645,6 +1652,15 @@ connection to the store, except the tests' second connection for fault injection
   consumed `Authorization`, the action, account, calendar, attempt number, the provider event id reserved for a
   create, and the deadline (start + 30 s). `AttemptReport` is `Applied`, `Transient { retry_after_ms }`,
   `Rejected { code, explanation }` or `NoAnswer`. CD-W05 implements and extends it (reconcile, token revocation).
+
+  Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request).
+  Since step P4 of phase 2 the provider port is section D.2 of `docs/plans/calendar-desktop-phase2-design.md`: five
+  orders (dispatch, observe, read, reconcile, list), each with an order id, a proof (`OrderProof`) and a deadline
+  and, but for the list, a calendar target (`CalendarTarget`; a read order holds one for each calendar it reads).
+  Each method takes the shell's monotonic bound `until: Instant`. `AttemptReport::Applied` also carries
+  `confirmed`, `notification` and `returned`. A second trait, `AccountLink`, is defined beside it for the sign-in
+  and the unlink. The text above describes the port before that step.
+
 - Agent adapter: `AgentInput::{Connect, Call, Disconnect}` on a `ConnectionId`; answers come back as `AgentReply`.
 
 `TrustedFacts` holds broker records only, read in one transaction plus the core's activity (THEORY section 1; L6);
@@ -1684,6 +1700,12 @@ provider is attached. The constants are `BROKER_NAME`, `PROOF_WATCHDOG_MS` (35 0
 `PROVIDER_CALL_MS` (30 000), `REOPEN_INTERVAL_MS` (5 000), `SESSION_IDLE_MS` (1 800 000), `BUSY_AUDIT_WINDOW_MS`
 (60 000). `ids::new_id(prefix)` is prefix + `-` + 32 hex; `ids::provider_event_id()` is 26 base32hex digits from 128
 bits.
+
+Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request). Since step
+P4 of phase 2, `Job` also has `Observe`, `Read`, `Reconcile` and `List`, and `Input` also has `Observed`,
+`ReadDone`, `Reconciled` and `Listed` (`docs/plans/calendar-desktop-phase2-design.md` 0.5.4, its ruling R4-1). The
+core makes no such job and ignores such an input, until the step that first sends one. `Attachments` now holds
+`provider: Option<ProviderKind>` in place of `provider_present` (that design's 0.5.3).
 
 ### 10.5 Service and owner channel (crate-private)
 

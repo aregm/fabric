@@ -587,12 +587,12 @@ support folder, finds no Isabelle there, and the run stays synthetic (10.5).
 
 ### 3.3 Attachments and health (`Plan::of`, 8)
 
-| Configuration | `Attachments.prover` | `provider_present` | Requests |
+| Configuration | `Attachments.prover` | `Attachments.provider` | Requests |
 |---|---|---|---|
-| no Isabelle, no synthetic agent | `None`: the core's status is `unavailable` with `not_configured` | false | `undecided` at once, no report (W4D D14), reason `prover_unavailable` |
-| no Isabelle, synthetic agent (debug) | `SyntheticClassifier` (O5), status `unavailable` with `not_configured` | false | card, then `undecided` (W04), reason `prover_unavailable` |
-| Isabelle, no synthetic agent | `{Isabelle, Starting}` | false | proved; a fresh Permit ends `undecided` (no provider) |
-| Isabelle and the synthetic agent (debug): practice | `{Isabelle, Starting}` | true | the whole path |
+| no Isabelle, no synthetic agent | `None`: the core's status is `unavailable` with `not_configured` | `None` | `undecided` at once, no report (W4D D14), reason `prover_unavailable` |
+| no Isabelle, synthetic agent (debug) | `SyntheticClassifier` (O5), status `unavailable` with `not_configured` | `None` | card, then `undecided` (W04), reason `prover_unavailable` |
+| Isabelle, no synthetic agent | `{Isabelle, Starting}` | `None` | proved; a fresh Permit ends `undecided` (no provider) |
+| Isabelle and the synthetic agent (debug): practice | `{Isabelle, Starting}` | `Practice` | the whole path |
 
 Since 2026-11-22 (10.3), "Isabelle" in this table also means an installed Isabelle that the broker found, and "no
 Isabelle" also an installed layout whose Isabelle is missing, another version or unreadable: that run shows
@@ -637,9 +637,10 @@ The practice rules it keeps:
   the Keychain store;
 - practice rule P3: it carries out only what the core dispatches, which needs a consumed authorization resting on a
   live Isabelle permit; without a prover nothing is dispatched;
-- practice rule P4: it answers `Provider::dispatch` as a provider would: applied, transient, rejected or no answer; a
-  create uses the reserved event id, and a retry of an applied effect is the same effect; it changes only its own
-  seeded calendar;
+- practice rule P4: it answers each order as a provider would, under the outcome rule of phase 2 (`Transient` only
+  when nothing happened); a create uses the reserved event id, and an order for an effect already applied is refused
+  as Google would refuse it; it notifies and invites nobody and refuses a change that asks to; it changes only its own
+  seeded calendar (amended 2026-12-06 in step P4 of phase 2; phase 2 design E.1.4);
 - practice rule P5: it is labelled where it shows: the synthetic agent's and account's names say "test build", the
   build label says `synthetic practice`, and the practice line on the page says what a practice run does; the contract
   has no marker that tells practice records from Google outcomes (E3);
@@ -657,26 +658,74 @@ values as received, never parsed), `fabric_created`, the creating request's id, 
 `EventRef`; a dispatch counter. A poisoned mutex: `dispatch` answers `NoAnswer`, `observation` returns `None`. No title
 reaches stderr or the `Debug` form.
 
+Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request). The state per
+applied effect is gone with row 4 of 4.3 (phase 2 design, ruling R4-29). An event also keeps the description and
+location a create gave it and an update set (ruling R4-22), and its times are parsed to compare them (ruling R4-26).
+Beside the dispatch counter, a call counter counts every call of the five orders, dispatch included (ruling R4-20).
+With a poisoned mutex the observe, read, reconcile and list orders answer
+`Failed(ReadFailure::Transient { retry_after_ms: None })` and count nothing (rulings R4-19, R4-20).
+
 A broker restart starts a fresh practice calendar, while the store keeps its `applied` requests (they never reconcile,
 K6). The README tells the person to use a new scratch directory per practice run; on a reused one, earlier requests
 show done for events the practice calendar no longer holds.
 
 ### 4.3 `Provider::dispatch`, on the provider worker (`shell.rs`)
 
-First failing row decides; `finished_at_ms` is the wall clock; every call increments the dispatch counter.
+Amendment (2026-12-06, step P4; approved by the owner with the merge of that step's pull request). Since step P4 of
+phase 2 the practice provider answers the five orders of the provider port (dispatch, observe, read, reconcile, list),
+each bounded by the shell's monotonic stamp, as the phase 2 design's E.1.4 and its rulings R4-18 to R4-29 and R4-37
+to R4-41 say. The table below is the dispatch table as built (`PracticeCalendar::carry_out` in `practice.rs`). Row 4
+is gone: an order for an effect applied before has no row of its own; it meets row 7 and is refused, as at Google
+(ruling R4-29). The old row 1 is now row C1, and the old rows 2 and 3 are rows C2 and C3.
+
+First failing row decides; `finished_at_ms` is the wall clock; every call that takes the lock increments the dispatch
+counter and the call counter. The bound is `until`, the stamp `route` takes when the order leaves `Output.jobs` plus
+`PROVIDER_CALL_MS`; `deadline_ms` is not read. A fault is spent only on its own row (ruling R4-37).
 
 | # | Check | Answer |
 |---|---|---|
-| 1 | `now_ms() >= order.deadline_ms` | `NoAnswer`, no change |
-| 2 | the order holds together: the authorization's `request_id` and `action_digest` are the order's, `consumed_at` is set, the order's account and calendar are the action's, and a create carries a reserved id that is a valid provider reference | `Rejected { ProviderRejected, "the order does not hold together" }` |
-| 3 | the account and calendar are the synthetic pair | `Rejected { ProviderRejected, "the practice calendar has only the synthetic calendar" }` |
-| 4 | the `effect_id` was applied before | `Applied { event: Some(the same EventRef) }`, no change (a retry, PLAN 11) |
-| 5 | the tool is create, update or delete | `Rejected { ProviderRejected, "the practice calendar carries out create, update and delete only" }` |
+| lock | the calendar's lock is not poisoned | else `NoAnswer`, and nothing is counted (a panic may have left a change half made) |
+| C1 | `Instant::now() < until` | else `Transient { retry_after_ms: None }`, no change |
+| C2 | the order holds together: its proof is `OrderProof::Agent(authorization)`, whose `request_id` and `action_digest` are the order's and whose `consumed_at` is set; the target's account and calendar are the action's; a create carries a reserved id that is a valid provider reference | else `Rejected { ProviderRejected, "the order does not hold together" }` |
+| C3 | the target is (`synthetic-account`, `synthetic-calendar`), with `provider_calendar_id` `synthetic-calendar` | else `Rejected { ProviderRejected, "the practice calendar has only the synthetic calendar" }` |
+| 5 | the tool is create, update or delete | else `Rejected { ProviderRejected, "the practice calendar carries out create, update and delete only" }` |
+| 5a | an update or a delete has `send_updates: none` | else `Rejected { ProviderRejected, "the practice calendar notifies nobody; propose with send_updates none" }` |
 | 6 | fault `transient > 0` (decremented) | `Transient { retry_after_ms: None }`, no change |
-| 7 | create: no event has the reserved id | else `Rejected { ProviderRejected, "an event with this id exists" }`; add it at revision 1, `fabric_created: true`, with its request id |
-| 7 | update or delete: the event exists and is not deleted, and the action's revision is the current one | else `Rejected { InvalidArguments, "no such event" }` or `Rejected { RevisionConflict, "the event changed" }`; an update sets the given title, start and end and adds one to the revision; a delete marks it deleted and adds one to the revision |
+| 6a | fault `unknown_not_applied > 0` (decremented) | `NoAnswer`, no change |
+| 7 | create: no event has the reserved id, a deleted one included | else `Rejected { ProviderRejected, "an event with this id exists" }`; add it at revision 1, `fabric_created: true`, with its request id, title, start, end, description and location |
+| 7 | update or delete, in this order: the event exists and is not deleted; the action's revision is the current one; for an update, the resulting start is before the resulting end in UTC milliseconds (a start or an end the update leaves out is the event's own; a time that does not parse fails) | else `Rejected { RevisionConflict, "no such event" }`, `Rejected { RevisionConflict, "the event changed" }` or `Rejected { InvalidArguments, "the new start is not before the end" }`, and nothing changes; an update sets each of title, start, end, description and location that it names (one it leaves out stays as stored) and adds one to the revision; a delete marks it deleted and adds one to the revision |
 | 8 | fault `lose_answers > 0` (decremented) | the change is kept, `NoAnswer` |
-| 9 | | `Applied { event: Some(EventRef { event_id, revision }) }`; the effect is recorded |
+| 8a | a create or an update, and fault `applied_differs > 0` (decremented) | the change is kept, `Applied { event: Some(EventRef { event_id, revision }), confirmed: false, notification: NotRequested, returned: Some(ReturnedEvent { raw, differs: ["practice_fault"] }) }`, with `raw` the canonical JSON of the practice event |
+| 9 | | create and update: `Applied { event: Some(EventRef { event_id, revision }), confirmed: true, notification: NotRequested, returned: None }`; delete: `Applied { event: None, confirmed: true, notification: NotRequested, returned: None }` |
+
+A create or an update whose change was kept but whose `EventRef` cannot be built answers `NoAnswer` before row 8. It
+cannot be reached: every id is checked before it is stored (ruling R4-39).
+
+The other four orders take the lock and count one call, then check rows C1 to C3 (list: C1 and C2). A poisoned lock or
+a passed `until` answers `Failed(ReadFailure::Transient { retry_after_ms: None })` and changes nothing; a failed C2
+or C3 answers `Failed(ReadFailure::Rejected { code: ProviderRejected })`.
+
+Observe: C2 needs a system proof of `SystemAction::Refresh` on the target's calendar. A named event that exists and is
+not deleted answers `Found { event, before, evidence }`, with the provider's own `fabric_created` and the event's
+canonical JSON as evidence; otherwise `Absent`. E.1.4 has the rest.
+
+Read: C2 needs the agent's consumed authorization, as for a dispatch, and the calendars of the order's targets must be
+exactly the calendars the availability or read action names. `still_allowed` false before the page or after it is
+built answers `Stopped`; otherwise `Done` with one page, of busy intervals cut to the window or of event views that
+hold only the named fields, and a window that does not parse, is empty or starts before 1970 answers
+`Failed(ReadFailure::Rejected { code: InvalidArguments })` (ruling R4-40). E.1.4 has the rest.
+
+Reconcile: C2 needs a system proof of `SystemAction::Reconcile` on the target's calendar and the order's event id. A
+live event answers `Found { revision, matches_approved, evidence }`, where `matches_approved` compares title, start
+and end with the approved action only (ruling R4-41); a deleted event answers `Cancelled`, and no event `NotFound`.
+E.1.4 has the rest.
+
+List: C2 needs a system proof of `SystemAction::ListCalendars` on the order's account, and there is no row C3. For
+`synthetic-account` it answers `Listed` with one entry, the calendar named "Practice calendar (test build)"; for any
+other account `Failed(ReadFailure::Rejected { code: ProviderRejected })`. E.1.4 has the rest.
+
+In step P4 no code of the core makes an observe, read, reconcile or list order (ruling R4-4), and the core ignores
+their answers (ruling R4-15).
 
 ### 4.4 Observation hook (X6)
 
@@ -859,12 +908,12 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | Id | Test | Shows | Plan |
 |---|---|---|---|
 | pr01 | `create_uses_the_reserved_id_at_revision_1` | 4.3 row 7 | R12 |
-| pr02 | `a_retry_of_an_applied_effect_is_applied_once` | 4.3 row 4 | R12 |
+| pr02 | `a_resend_of_an_applied_effect_is_refused_by_row_7` (`a_retry_of_an_applied_effect_is_applied_once` until 2026-12-06) | 4.3 row 7: a resend of an applied create is refused "an event with this id exists", a resend of an applied update "the event changed", and neither changes anything (row 4 is gone) | R12 |
 | pr03 | `update_needs_the_current_revision` | 4.3 row 7 | PLAN 14 "Provider event changed after preview" |
 | pr04 | `delete_leaves_a_tombstone` | 4.3 row 7 | - |
-| pr05 | `other_calendars_and_other_tools_are_rejected` | 4.3 rows 3 and 5 | - |
-| pr06 | `an_order_that_does_not_hold_together_is_rejected` | 4.3 row 2 | R08 |
-| pr07 | `past_the_deadline_is_no_answer_and_no_change` | 4.3 row 1 | - |
+| pr05 | `other_calendars_and_other_tools_are_rejected` | 4.3 rows C3 and 5 | - |
+| pr06 | `an_order_that_does_not_hold_together_is_rejected` | 4.3 row C2 | R08 |
+| pr07 | `past_until_is_transient_and_no_change_whatever_the_deadline` (`past_the_deadline_is_no_answer_and_no_change` until 2026-12-06) | 4.3 row C1: a passed `until` answers `Transient` and changes nothing although `deadline_ms` is far ahead; an `until` in time carries the order out although `deadline_ms` has passed | - |
 | pr08 | `a_lost_answer_applies_and_answers_no_answer` | 4.3 row 8 | R12 |
 | pr09 | `transient_changes_nothing` | 4.3 row 6 | - |
 | pr10 | `the_observation_names_live_update_and_delete_targets_only` | 4.4 | - |
