@@ -1,11 +1,13 @@
 //! The records the store keeps, as the rest of the broker reads and writes them.
 
-use fabric_desktop_contracts::common::ToolName;
+use std::fmt;
+
+use fabric_desktop_contracts::common::{CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
-    Approval, ApprovalCard, Attempt, Authorization, Destination, ProofReport, Request, Ruling,
-    Scope,
+    AgentClient, Approval, ApprovalCard, Attempt, Authorization, Destination, ProofOutcome,
+    ProofReport, Request, Ruling, Scope,
 };
-use fabric_desktop_contracts::scalar::{Digest, Id, Label};
+use fabric_desktop_contracts::scalar::{Digest, Id, Label, ProviderRef, PublicKey};
 
 use crate::key::KeyKind;
 use crate::mutation::SessionEndReason;
@@ -18,6 +20,28 @@ pub enum ProverKind {
     Isabelle,
     /// The synthetic classifier of debug builds; it never permits.
     Synthetic,
+}
+
+impl ProverKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [ProverKind; 2] = [ProverKind::Isabelle, ProverKind::Synthetic];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProverKind::Isabelle => "isabelle",
+            ProverKind::Synthetic => "synthetic",
+        }
+    }
+
+    /// The kind a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ProverKind> {
+        ProverKind::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
 }
 
 /// The broker's cause of a move to `undecided`, stored on that move (`Mutation::RequestMoved`).
@@ -59,11 +83,21 @@ pub enum UndecidedCause {
     NoScope,
     /// The result had no report and stated no cause.
     NotStated,
+    /// An observe failed and the table of the observation says undecided.
+    ObservationFailed,
+    /// An observe answer was past the bound of the view before or of the evidence.
+    ObservationTooLarge,
+    /// The release commit found no held result or no event.
+    ResultNotHeld,
+    /// The answer with the result would pass the frame bound.
+    ResultTooLarge,
+    /// A release permit had no authorizing grant for a read or a list, or named a grant for a change.
+    ReleaseNotAuthorizable,
 }
 
 impl UndecidedCause {
     /// Every cause, in declaration order.
-    pub const ALL: [UndecidedCause; 16] = [
+    pub const ALL: [UndecidedCause; 21] = [
         UndecidedCause::ProverStarting,
         UndecidedCause::ProverNotRunning,
         UndecidedCause::NoProver,
@@ -80,6 +114,11 @@ impl UndecidedCause {
         UndecidedCause::ReadTool,
         UndecidedCause::NoScope,
         UndecidedCause::NotStated,
+        UndecidedCause::ObservationFailed,
+        UndecidedCause::ObservationTooLarge,
+        UndecidedCause::ResultNotHeld,
+        UndecidedCause::ResultTooLarge,
+        UndecidedCause::ReleaseNotAuthorizable,
     ];
 
     /// The stored text, the same as serde's.
@@ -102,6 +141,11 @@ impl UndecidedCause {
             UndecidedCause::ReadTool => "read_tool",
             UndecidedCause::NoScope => "no_scope",
             UndecidedCause::NotStated => "not_stated",
+            UndecidedCause::ObservationFailed => "observation_failed",
+            UndecidedCause::ObservationTooLarge => "observation_too_large",
+            UndecidedCause::ResultNotHeld => "result_not_held",
+            UndecidedCause::ResultTooLarge => "result_too_large",
+            UndecidedCause::ReleaseNotAuthorizable => "release_not_authorizable",
         }
     }
 
@@ -347,9 +391,1317 @@ pub struct CommandRow {
     pub answer: String,
 }
 
+// The types below are new with store version 2. Each is the store's own: no row type names a core type, and an
+// enum the contract also has is kept apart from it, so a stored text stays when the wire renames a value (X21).
+// Their encodings are fixed from the merge (R6); an `Option` member is written as `null`.
+
+/// The kind of an action the broker takes itself (`system_proofs.action_kind`). The store's own copy of the
+/// contract's enum of the same name: a stored text is never renamed with the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemActionKind {
+    /// Observe an event of a calendar (theory `System_refresh`).
+    Refresh,
+    /// Read an event of a calendar back (theory `System_reconcile`).
+    Reconcile,
+    /// List the calendars of an account.
+    ListCalendars,
+}
+
+impl SystemActionKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [SystemActionKind; 3] = [
+        SystemActionKind::Refresh,
+        SystemActionKind::Reconcile,
+        SystemActionKind::ListCalendars,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            SystemActionKind::Refresh => "refresh",
+            SystemActionKind::Reconcile => "reconcile",
+            SystemActionKind::ListCalendars => "list_calendars",
+        }
+    }
+
+    /// The kind a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<SystemActionKind> {
+        SystemActionKind::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// An action the broker takes itself, stored in `SystemProofRecord.action`, tagged by `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SystemAction {
+    /// Observe an event of the calendar.
+    Refresh {
+        /// The calendar.
+        calendar: CalendarRef,
+    },
+    /// Read an event of the calendar back.
+    Reconcile {
+        /// The calendar.
+        calendar: CalendarRef,
+        /// The event.
+        event_id: ProviderRef,
+    },
+    /// List the calendars of an account; not issued before the list of calendars merges (TH1).
+    ListCalendars {
+        /// The account.
+        account_id: Id,
+    },
+}
+
+impl SystemAction {
+    /// The kind of the action, as `system_proofs.action_kind` stores it.
+    #[must_use]
+    pub const fn kind(&self) -> SystemActionKind {
+        match self {
+            SystemAction::Refresh { .. } => SystemActionKind::Refresh,
+            SystemAction::Reconcile { .. } => SystemActionKind::Reconcile,
+            SystemAction::ListCalendars { .. } => SystemActionKind::ListCalendars,
+        }
+    }
+}
+
+/// The broker's observation of the event an action names, stored in `observations.facts`. The core keeps a
+/// struct of the same members until it re-exports this one.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedEvent {
+    /// The event's calendar.
+    pub calendar: CalendarRef,
+    /// The event.
+    pub event_id: String,
+    /// The observed revision.
+    pub revision: String,
+    /// True when Fabric created the event.
+    pub fabric_created: bool,
+    /// True for a recurring event.
+    pub recurring: bool,
+    /// True for an event of the default type.
+    pub default_type: bool,
+    /// True for a timed (not all-day) event.
+    pub timed: bool,
+    /// The owner is an attendee, not the organizer.
+    pub invitation: bool,
+    /// The other people's addresses as written.
+    pub attendees: Vec<String>,
+    /// The original start of an occurrence.
+    pub occurrence_start_ms: Option<i64>,
+}
+
+/// Prints the flags and counts; never an id, an address or a revision. Its purpose is to hide the event's facts
+/// (ruling R-22): ids and revisions are not content, so the rows that carry them (`ObservationRow`, the
+/// mutations, `SystemAction`) derive `Debug` under G-7, as `EffectRow` does.
+impl fmt::Debug for ObservedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedEvent")
+            .field("fabric_created", &self.fabric_created)
+            .field("recurring", &self.recurring)
+            .field("default_type", &self.default_type)
+            .field("timed", &self.timed)
+            .field("invitation", &self.invitation)
+            .field("attendees", &self.attendees.len())
+            .field("occurrence", &self.occurrence_start_ms.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether Google was asked to notify the attendees of a change (`effects.notification`). The store's own copy
+/// of the contract's enum of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notification {
+    /// The change asked Google to notify the attendees.
+    Sent,
+    /// The change asked for no notice.
+    NotRequested,
+    /// The answer did not say.
+    Unknown,
+}
+
+impl Notification {
+    /// Every value, in declaration order.
+    pub const ALL: [Notification; 3] = [
+        Notification::Sent,
+        Notification::NotRequested,
+        Notification::Unknown,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Notification::Sent => "sent",
+            Notification::NotRequested => "not_requested",
+            Notification::Unknown => "unknown",
+        }
+    }
+
+    /// The value a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<Notification> {
+        Notification::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// Why the latest sign-in to an account failed; a fixed label, never Google's text. Its column comes with
+/// migration 3. The store's own copy of the contract's enum of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectProblem {
+    /// The sign-in took too long.
+    TimedOut,
+    /// A newer sign-in replaced it.
+    Superseded,
+    /// The browser could not be opened.
+    BrowserNotOpened,
+    /// Google answered with an error.
+    GoogleError,
+    /// Google rejected the client.
+    ClientRejected,
+    /// The network failed.
+    Network,
+    /// The identity in the answer could not be checked.
+    IdentityCheckFailed,
+    /// Google granted scopes that were not asked for.
+    UnexpectedScope,
+    /// Google gave no refresh token.
+    NoRefreshToken,
+    /// The token could not be stored.
+    TokenStore,
+    /// The signed-in identity is already another account; set only by the core.
+    AlreadyAnAccount,
+}
+
+impl ConnectProblem {
+    /// Every problem, in declaration order.
+    pub const ALL: [ConnectProblem; 11] = [
+        ConnectProblem::TimedOut,
+        ConnectProblem::Superseded,
+        ConnectProblem::BrowserNotOpened,
+        ConnectProblem::GoogleError,
+        ConnectProblem::ClientRejected,
+        ConnectProblem::Network,
+        ConnectProblem::IdentityCheckFailed,
+        ConnectProblem::UnexpectedScope,
+        ConnectProblem::NoRefreshToken,
+        ConnectProblem::TokenStore,
+        ConnectProblem::AlreadyAnAccount,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ConnectProblem::TimedOut => "timed_out",
+            ConnectProblem::Superseded => "superseded",
+            ConnectProblem::BrowserNotOpened => "browser_not_opened",
+            ConnectProblem::GoogleError => "google_error",
+            ConnectProblem::ClientRejected => "client_rejected",
+            ConnectProblem::Network => "network",
+            ConnectProblem::IdentityCheckFailed => "identity_check_failed",
+            ConnectProblem::UnexpectedScope => "unexpected_scope",
+            ConnectProblem::NoRefreshToken => "no_refresh_token",
+            ConnectProblem::TokenStore => "token_store",
+            ConnectProblem::AlreadyAnAccount => "already_an_account",
+        }
+    }
+
+    /// The problem a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ConnectProblem> {
+        ConnectProblem::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// Why an account lost its authorization. Its column comes with migration 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLostCause {
+    /// The grant at Google ended.
+    GrantEnded,
+    /// Google rejected the client.
+    ClientRejected,
+}
+
+impl AuthLostCause {
+    /// Every cause, in declaration order.
+    pub const ALL: [AuthLostCause; 2] = [AuthLostCause::GrantEnded, AuthLostCause::ClientRejected];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            AuthLostCause::GrantEnded => "grant_ended",
+            AuthLostCause::ClientRejected => "client_rejected",
+        }
+    }
+
+    /// The cause a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<AuthLostCause> {
+        AuthLostCause::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// Why the latest calendar list of an account failed; a fixed label, never Google's text. Its column comes
+/// with migration 3. The store's own copy of the contract's enum of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListProblem {
+    /// The account has more calendars than the broker takes.
+    TooManyCalendars,
+    /// The answer was past its bound.
+    TooLarge,
+    /// Google rejected the call.
+    Rejected,
+    /// Google could not be reached.
+    Unreachable,
+}
+
+impl ListProblem {
+    /// Every problem, in declaration order.
+    pub const ALL: [ListProblem; 4] = [
+        ListProblem::TooManyCalendars,
+        ListProblem::TooLarge,
+        ListProblem::Rejected,
+        ListProblem::Unreachable,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ListProblem::TooManyCalendars => "too_many_calendars",
+            ListProblem::TooLarge => "too_large",
+            ListProblem::Rejected => "rejected",
+            ListProblem::Unreachable => "unreachable",
+        }
+    }
+
+    /// The problem a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ListProblem> {
+        ListProblem::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// Where an enrollment is in its life (`enrollments.state`). Nothing leaves `Removed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollmentState {
+    /// Added by the owner and not yet approved.
+    Pending,
+    /// Approved by the owner.
+    Approved,
+    /// Removed by the owner.
+    Removed,
+}
+
+impl EnrollmentState {
+    /// Every state, in declaration order.
+    pub const ALL: [EnrollmentState; 3] = [
+        EnrollmentState::Pending,
+        EnrollmentState::Approved,
+        EnrollmentState::Removed,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            EnrollmentState::Pending => "pending",
+            EnrollmentState::Approved => "approved",
+            EnrollmentState::Removed => "removed",
+        }
+    }
+
+    /// The state a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<EnrollmentState> {
+        EnrollmentState::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// An agent the owner added, stored in `enrollments.record`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnrollmentRow {
+    /// The enrollment; the agent's id once approved.
+    pub enrollment_id: Id,
+    /// The record's revision.
+    pub revision: u64,
+    /// The name the owner gave.
+    pub registered_name: Label,
+    /// Where data approved for the agent goes.
+    pub destination: Destination,
+    /// The kind of client the owner named; display only.
+    pub client: AgentClient,
+    /// Where the enrollment is in its life.
+    pub state: EnrollmentState,
+    /// The agent's key, once it presented one.
+    pub public_key: Option<PublicKey>,
+    /// When the owner added it.
+    pub added_at_ms: i64,
+    /// When the key was proven.
+    pub key_proven_at_ms: Option<i64>,
+    /// When the owner approved it.
+    pub approved_at_ms: Option<i64>,
+    /// When the owner removed it.
+    pub removed_at_ms: Option<i64>,
+}
+
+/// Both rows of one agent: an enrollment, an agents row, or both. A seeded agent has no enrollment.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentView {
+    /// The enrollment, if the agent has one.
+    pub enrollment: Option<EnrollmentRow>,
+    /// The agents row, if the agent has one.
+    pub agent: Option<AgentRow>,
+}
+
+/// Why a request needs the owner's resolution (`effects.resolution_cause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionCause {
+    /// The attempt's answer differs from the approved change.
+    AttemptDiffers,
+    /// The created event was found with other content.
+    CreatedFoundDiffers,
+    /// The created event was found cancelled.
+    CreatedFoundCancelled,
+    /// The event was found changed in another way.
+    FoundChanged,
+    /// The event was found gone.
+    FoundGone,
+    /// The reads back failed.
+    ReadsFailed,
+    /// The account was disconnected.
+    AccountDisconnected,
+}
+
+impl ResolutionCause {
+    /// Every cause, in declaration order.
+    pub const ALL: [ResolutionCause; 7] = [
+        ResolutionCause::AttemptDiffers,
+        ResolutionCause::CreatedFoundDiffers,
+        ResolutionCause::CreatedFoundCancelled,
+        ResolutionCause::FoundChanged,
+        ResolutionCause::FoundGone,
+        ResolutionCause::ReadsFailed,
+        ResolutionCause::AccountDisconnected,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ResolutionCause::AttemptDiffers => "attempt_differs",
+            ResolutionCause::CreatedFoundDiffers => "created_found_differs",
+            ResolutionCause::CreatedFoundCancelled => "created_found_cancelled",
+            ResolutionCause::FoundChanged => "found_changed",
+            ResolutionCause::FoundGone => "found_gone",
+            ResolutionCause::ReadsFailed => "reads_failed",
+            ResolutionCause::AccountDisconnected => "account_disconnected",
+        }
+    }
+
+    /// The cause a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ResolutionCause> {
+        ResolutionCause::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// The kind of a released result (`releases.kind`, `held_results.kind`): the contract's four result kinds. The
+/// store's own copy of the contract's enum of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKind {
+    /// A list of calendars.
+    Calendars,
+    /// The availability of calendars.
+    Availability,
+    /// Events read.
+    Events,
+    /// The outcome of a change.
+    Effect,
+}
+
+impl ReleaseKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [ReleaseKind; 4] = [
+        ReleaseKind::Calendars,
+        ReleaseKind::Availability,
+        ReleaseKind::Events,
+        ReleaseKind::Effect,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReleaseKind::Calendars => "calendars",
+            ReleaseKind::Availability => "availability",
+            ReleaseKind::Events => "events",
+            ReleaseKind::Effect => "effect",
+        }
+    }
+
+    /// The kind a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ReleaseKind> {
+        ReleaseKind::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// The record of one result released to its agent (P6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseRow {
+    /// The release.
+    pub release_id: Id,
+    /// The releasing request.
+    pub request_id: Id,
+    /// The request whose result is released.
+    pub subject_request_id: Id,
+    /// The agent of both requests.
+    pub agent_id: Id,
+    /// The kind of result.
+    pub kind: ReleaseKind,
+    /// The fresh permit of the releasing request.
+    pub proof_id: Id,
+    /// The grants that authorize the release; empty for an effect.
+    pub grant_ids: Vec<Id>,
+    /// The held result released, for availability and events.
+    pub held_result_id: Option<Id>,
+    /// The digest of the result, for calendars and an effect.
+    pub result_digest: Option<Digest>,
+    /// When it was released.
+    pub released_at_ms: i64,
+}
+
+/// A read's answer the broker holds until its release or purge.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldResultRow {
+    /// The held result.
+    pub held_result_id: Id,
+    /// The read request.
+    pub request_id: Id,
+    /// Its agent.
+    pub agent_id: Id,
+    /// The account read.
+    pub account_id: Id,
+    /// The kind of result.
+    pub kind: ReleaseKind,
+    /// The size of its content.
+    pub bytes: u64,
+    /// When it was stored.
+    pub stored_at_ms: i64,
+    /// When it is purged at the latest.
+    pub purge_due_at_ms: i64,
+}
+
+/// Why a held result was purged (`held_results.purge_cause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeCause {
+    /// It was released to its agent.
+    Released,
+    /// Its lifetime passed.
+    Expired,
+    /// Its account was disconnected.
+    AccountDisconnected,
+    /// Its agent was removed.
+    AgentRemoved,
+}
+
+impl PurgeCause {
+    /// Every cause, in declaration order.
+    pub const ALL: [PurgeCause; 4] = [
+        PurgeCause::Released,
+        PurgeCause::Expired,
+        PurgeCause::AccountDisconnected,
+        PurgeCause::AgentRemoved,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            PurgeCause::Released => "released",
+            PurgeCause::Expired => "expired",
+            PurgeCause::AccountDisconnected => "account_disconnected",
+            PurgeCause::AgentRemoved => "agent_removed",
+        }
+    }
+
+    /// The cause a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<PurgeCause> {
+        PurgeCause::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// A held result and, once purged, when and why.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldResultRecord {
+    /// The held result.
+    pub row: HeldResultRow,
+    /// When and why it was purged; `None` while held.
+    pub purged: Option<(i64, PurgeCause)>,
+}
+
+/// One attempt of a read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReadAttemptRow {
+    /// The read request.
+    pub request_id: Id,
+    /// The attempt's number, from 1.
+    pub number: u32,
+    /// The authorization the attempt consumed.
+    pub authorization_id: Id,
+    /// When it started.
+    pub started_at_ms: i64,
+}
+
+/// How a read attempt ended (`read_attempts.outcome`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOutcome {
+    /// The answer was stored as a held result.
+    Held,
+    /// The provider stopped the read.
+    Stopped,
+    /// The check before storing failed.
+    Stale,
+    /// A failure worth a retry.
+    Transient,
+    /// The provider rejected the read.
+    Rejected,
+    /// No answer came before the order's watchdog.
+    NoAnswerInTime,
+}
+
+impl ReadOutcome {
+    /// Every outcome, in declaration order.
+    pub const ALL: [ReadOutcome; 6] = [
+        ReadOutcome::Held,
+        ReadOutcome::Stopped,
+        ReadOutcome::Stale,
+        ReadOutcome::Transient,
+        ReadOutcome::Rejected,
+        ReadOutcome::NoAnswerInTime,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReadOutcome::Held => "held",
+            ReadOutcome::Stopped => "stopped",
+            ReadOutcome::Stale => "stale",
+            ReadOutcome::Transient => "transient",
+            ReadOutcome::Rejected => "rejected",
+            ReadOutcome::NoAnswerInTime => "no_answer_in_time",
+        }
+    }
+
+    /// The outcome a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ReadOutcome> {
+        ReadOutcome::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// A read attempt and, once finished, when and how.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReadAttemptRecord {
+    /// The attempt.
+    pub row: ReadAttemptRow,
+    /// When and how it finished; `None` while running.
+    pub finished: Option<(i64, ReadOutcome)>,
+}
+
+/// A proof of an action the broker takes itself.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SystemProofRow {
+    /// The proof.
+    pub proof_id: Id,
+    /// The kind of the action; equal to `record.action`'s.
+    pub action_kind: SystemActionKind,
+    /// The account the action reads.
+    pub account_id: Id,
+    /// The request the action serves, if any.
+    pub serves_request_id: Option<Id>,
+    /// The digest of the action.
+    pub action_digest: Digest,
+    /// The prover that produced it, set by the core.
+    pub prover_kind: ProverKind,
+    /// The rest of the proof.
+    pub record: SystemProofRecord,
+    /// When it was recorded.
+    pub recorded_at_ms: i64,
+}
+
+/// The record of a system proof, stored in `system_proofs.record`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SystemProofRecord {
+    /// The action.
+    pub action: SystemAction,
+    /// The outcome.
+    pub outcome: ProofOutcome,
+    /// The rule that failed, if any.
+    pub failing_rule: Option<String>,
+    /// The versions the proof's facts depended on.
+    pub fence: Fence,
+    /// Why no decision was reached; stored only in the encrypted store.
+    pub undecided_reason: Option<String>,
+    /// The theory text of the check; stored only in the encrypted store.
+    pub check_theory_text: Option<String>,
+}
+
+/// Why an event was observed (`observations.purpose`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationPurpose {
+    /// The observation before a proof.
+    Observe,
+    /// The read back of a reconciliation.
+    Reconcile,
+}
+
+impl ObservationPurpose {
+    /// Every purpose, in declaration order.
+    pub const ALL: [ObservationPurpose; 2] =
+        [ObservationPurpose::Observe, ObservationPurpose::Reconcile];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ObservationPurpose::Observe => "observe",
+            ObservationPurpose::Reconcile => "reconcile",
+        }
+    }
+
+    /// The purpose a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ObservationPurpose> {
+        ObservationPurpose::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// What an observation found (`observations.outcome`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationOutcome {
+    /// The event was found.
+    Found,
+    /// The event was found cancelled.
+    Cancelled,
+    /// No event was found.
+    Absent,
+}
+
+impl ObservationOutcome {
+    /// Every outcome, in declaration order.
+    pub const ALL: [ObservationOutcome; 3] = [
+        ObservationOutcome::Found,
+        ObservationOutcome::Cancelled,
+        ObservationOutcome::Absent,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ObservationOutcome::Found => "found",
+            ObservationOutcome::Cancelled => "cancelled",
+            ObservationOutcome::Absent => "absent",
+        }
+    }
+
+    /// The outcome a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<ObservationOutcome> {
+        ObservationOutcome::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// One observation of an event for a request.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservationRow {
+    /// The observation.
+    pub observation_id: Id,
+    /// The request.
+    pub request_id: Id,
+    /// Why the event was observed.
+    pub purpose: ObservationPurpose,
+    /// The system proof that permitted the read.
+    pub proof_id: Id,
+    /// The account.
+    pub account_id: Id,
+    /// The calendar.
+    pub calendar_id: Id,
+    /// The event.
+    pub event_id: String,
+    /// What was found.
+    pub outcome: ObservationOutcome,
+    /// The observed revision; set exactly when found.
+    pub revision: Option<String>,
+    /// The facts, for an observe that found the event.
+    pub facts: Option<ObservedEvent>,
+    /// Whether the event matches the approved change, for a reconcile that found it.
+    pub matches_approved: Option<bool>,
+    /// The evidence row, if any.
+    pub evidence_id: Option<Id>,
+    /// When it was observed.
+    pub observed_at_ms: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read::to_text;
+    use crate::testing::{digest, id};
+
+    /// Checks one stored enum against its table: `name`, `of_name` and serde give the same text, `ALL` holds
+    /// each value once, and the table names every value.
+    fn assert_stored_texts<T>(
+        table: &[(T, &str)],
+        all: &[T],
+        name: fn(T) -> &'static str,
+        of_name: fn(&str) -> Option<T>,
+    ) where
+        T: Copy + PartialEq + fmt::Debug + serde::Serialize,
+    {
+        assert_eq!(table.len(), all.len());
+        for &(value, text) in table {
+            assert_eq!(name(value), text);
+            assert_eq!(of_name(text), Some(value));
+            assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::json!(text)
+            );
+            assert!(all.contains(&value), "{value:?}");
+        }
+        for value in all {
+            assert!(table.iter().any(|(v, _)| v == value), "{value:?}");
+        }
+        assert_eq!(of_name("a_value_of_a_newer_build"), None);
+    }
+
+    /// Checks that a value is stored as exactly `text` and decodes back to itself.
+    fn assert_stored_json<T>(value: &T, text: &str)
+    where
+        T: PartialEq + fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        assert_eq!(to_text(value), text);
+        assert_eq!(&serde_json::from_str::<T>(text).unwrap(), value);
+    }
+
+    fn calendar() -> CalendarRef {
+        CalendarRef {
+            account_id: id("account-1"),
+            calendar_id: id("cal-1"),
+        }
+    }
+
+    fn observed(occurrence_start_ms: Option<i64>) -> ObservedEvent {
+        ObservedEvent {
+            calendar: calendar(),
+            event_id: "event-1".to_owned(),
+            revision: "\"etag-1\"".to_owned(),
+            fabric_created: true,
+            recurring: false,
+            default_type: true,
+            timed: true,
+            invitation: false,
+            attendees: vec!["ann@example.com".to_owned()],
+            occurrence_start_ms,
+        }
+    }
+
+    #[test]
+    fn every_system_action_kind_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (SystemActionKind::Refresh, "refresh"),
+                (SystemActionKind::Reconcile, "reconcile"),
+                (SystemActionKind::ListCalendars, "list_calendars"),
+            ],
+            &SystemActionKind::ALL,
+            SystemActionKind::name,
+            SystemActionKind::of_name,
+        );
+    }
+
+    #[test]
+    fn every_notification_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (Notification::Sent, "sent"),
+                (Notification::NotRequested, "not_requested"),
+                (Notification::Unknown, "unknown"),
+            ],
+            &Notification::ALL,
+            Notification::name,
+            Notification::of_name,
+        );
+    }
+
+    #[test]
+    fn every_connect_problem_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ConnectProblem::TimedOut, "timed_out"),
+                (ConnectProblem::Superseded, "superseded"),
+                (ConnectProblem::BrowserNotOpened, "browser_not_opened"),
+                (ConnectProblem::GoogleError, "google_error"),
+                (ConnectProblem::ClientRejected, "client_rejected"),
+                (ConnectProblem::Network, "network"),
+                (ConnectProblem::IdentityCheckFailed, "identity_check_failed"),
+                (ConnectProblem::UnexpectedScope, "unexpected_scope"),
+                (ConnectProblem::NoRefreshToken, "no_refresh_token"),
+                (ConnectProblem::TokenStore, "token_store"),
+                (ConnectProblem::AlreadyAnAccount, "already_an_account"),
+            ],
+            &ConnectProblem::ALL,
+            ConnectProblem::name,
+            ConnectProblem::of_name,
+        );
+    }
+
+    #[test]
+    fn every_auth_lost_cause_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (AuthLostCause::GrantEnded, "grant_ended"),
+                (AuthLostCause::ClientRejected, "client_rejected"),
+            ],
+            &AuthLostCause::ALL,
+            AuthLostCause::name,
+            AuthLostCause::of_name,
+        );
+    }
+
+    #[test]
+    fn every_list_problem_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ListProblem::TooManyCalendars, "too_many_calendars"),
+                (ListProblem::TooLarge, "too_large"),
+                (ListProblem::Rejected, "rejected"),
+                (ListProblem::Unreachable, "unreachable"),
+            ],
+            &ListProblem::ALL,
+            ListProblem::name,
+            ListProblem::of_name,
+        );
+    }
+
+    /// Ruling R-4: the texts `proof_reports.prover_kind` and `system_proofs.prover_kind` hold.
+    #[test]
+    fn every_prover_kind_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ProverKind::Isabelle, "isabelle"),
+                (ProverKind::Synthetic, "synthetic"),
+            ],
+            &ProverKind::ALL,
+            ProverKind::name,
+            ProverKind::of_name,
+        );
+    }
+
+    #[test]
+    fn every_enrollment_state_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (EnrollmentState::Pending, "pending"),
+                (EnrollmentState::Approved, "approved"),
+                (EnrollmentState::Removed, "removed"),
+            ],
+            &EnrollmentState::ALL,
+            EnrollmentState::name,
+            EnrollmentState::of_name,
+        );
+    }
+
+    #[test]
+    fn every_resolution_cause_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ResolutionCause::AttemptDiffers, "attempt_differs"),
+                (
+                    ResolutionCause::CreatedFoundDiffers,
+                    "created_found_differs",
+                ),
+                (
+                    ResolutionCause::CreatedFoundCancelled,
+                    "created_found_cancelled",
+                ),
+                (ResolutionCause::FoundChanged, "found_changed"),
+                (ResolutionCause::FoundGone, "found_gone"),
+                (ResolutionCause::ReadsFailed, "reads_failed"),
+                (ResolutionCause::AccountDisconnected, "account_disconnected"),
+            ],
+            &ResolutionCause::ALL,
+            ResolutionCause::name,
+            ResolutionCause::of_name,
+        );
+    }
+
+    #[test]
+    fn every_release_kind_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ReleaseKind::Calendars, "calendars"),
+                (ReleaseKind::Availability, "availability"),
+                (ReleaseKind::Events, "events"),
+                (ReleaseKind::Effect, "effect"),
+            ],
+            &ReleaseKind::ALL,
+            ReleaseKind::name,
+            ReleaseKind::of_name,
+        );
+    }
+
+    #[test]
+    fn every_purge_cause_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (PurgeCause::Released, "released"),
+                (PurgeCause::Expired, "expired"),
+                (PurgeCause::AccountDisconnected, "account_disconnected"),
+                (PurgeCause::AgentRemoved, "agent_removed"),
+            ],
+            &PurgeCause::ALL,
+            PurgeCause::name,
+            PurgeCause::of_name,
+        );
+    }
+
+    #[test]
+    fn every_read_outcome_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ReadOutcome::Held, "held"),
+                (ReadOutcome::Stopped, "stopped"),
+                (ReadOutcome::Stale, "stale"),
+                (ReadOutcome::Transient, "transient"),
+                (ReadOutcome::Rejected, "rejected"),
+                (ReadOutcome::NoAnswerInTime, "no_answer_in_time"),
+            ],
+            &ReadOutcome::ALL,
+            ReadOutcome::name,
+            ReadOutcome::of_name,
+        );
+    }
+
+    #[test]
+    fn every_observation_purpose_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ObservationPurpose::Observe, "observe"),
+                (ObservationPurpose::Reconcile, "reconcile"),
+            ],
+            &ObservationPurpose::ALL,
+            ObservationPurpose::name,
+            ObservationPurpose::of_name,
+        );
+    }
+
+    #[test]
+    fn every_observation_outcome_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (ObservationOutcome::Found, "found"),
+                (ObservationOutcome::Cancelled, "cancelled"),
+                (ObservationOutcome::Absent, "absent"),
+            ],
+            &ObservationOutcome::ALL,
+            ObservationOutcome::name,
+            ObservationOutcome::of_name,
+        );
+    }
+
+    /// A.4.3: the stored JSON of an observation's facts, with and without an occurrence.
+    #[test]
+    fn an_observed_event_keeps_its_stored_json() {
+        assert_stored_json(
+            &observed(None),
+            r#"{"attendees":["ann@example.com"],"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"default_type":true,"event_id":"event-1","fabric_created":true,"invitation":false,"occurrence_start_ms":null,"recurring":false,"revision":"\"etag-1\"","timed":true}"#,
+        );
+        assert_stored_json(
+            &observed(Some(1_795_190_400_000)),
+            r#"{"attendees":["ann@example.com"],"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"default_type":true,"event_id":"event-1","fabric_created":true,"invitation":false,"occurrence_start_ms":1795190400000,"recurring":false,"revision":"\"etag-1\"","timed":true}"#,
+        );
+    }
+
+    /// G-8: the debug form prints flags and counts, never an id, an address or a revision.
+    #[test]
+    fn an_observed_event_prints_no_content() {
+        let text = format!("{:?}", observed(Some(1_795_190_400_000)));
+        for content in ["event-1", "etag-1", "ann@example.com", "account-1", "cal-1"] {
+            assert!(!text.contains(content), "{text}");
+        }
+        assert!(text.contains("attendees: 1"), "{text}");
+    }
+
+    /// A.4.3: the three stored forms of a system action, tagged by `kind`, and the kind of each.
+    #[test]
+    fn a_system_action_keeps_its_three_stored_forms() {
+        let refresh = SystemAction::Refresh {
+            calendar: calendar(),
+        };
+        assert_stored_json(
+            &refresh,
+            r#"{"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"kind":"refresh"}"#,
+        );
+        assert_eq!(refresh.kind(), SystemActionKind::Refresh);
+        let reconcile = SystemAction::Reconcile {
+            calendar: calendar(),
+            event_id: ProviderRef::new("event-1").unwrap(),
+        };
+        assert_stored_json(
+            &reconcile,
+            r#"{"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"event_id":"event-1","kind":"reconcile"}"#,
+        );
+        assert_eq!(reconcile.kind(), SystemActionKind::Reconcile);
+        let list = SystemAction::ListCalendars {
+            account_id: id("account-1"),
+        };
+        assert_stored_json(
+            &list,
+            r#"{"account_id":"account-1","kind":"list_calendars"}"#,
+        );
+        assert_eq!(list.kind(), SystemActionKind::ListCalendars);
+    }
+
+    /// A pending enrollment writes its absent key and times as `null`; an approved one writes them set.
+    #[test]
+    fn an_enrollment_row_keeps_its_stored_json() {
+        let row = EnrollmentRow {
+            enrollment_id: id("agent-1"),
+            revision: 1,
+            registered_name: Label::new("Test agent").unwrap(),
+            destination: serde_json::from_value(
+                serde_json::json!({ "kind": "local", "endpoint": "in-process" }),
+            )
+            .unwrap(),
+            client: AgentClient::ClaudeCode,
+            state: EnrollmentState::Pending,
+            public_key: None,
+            added_at_ms: 1_795_190_400_000,
+            key_proven_at_ms: None,
+            approved_at_ms: None,
+            removed_at_ms: None,
+        };
+        assert_stored_json(
+            &row,
+            r#"{"added_at_ms":1795190400000,"approved_at_ms":null,"client":"claude_code","destination":{"endpoint":"in-process","kind":"local"},"enrollment_id":"agent-1","key_proven_at_ms":null,"public_key":null,"registered_name":"Test agent","removed_at_ms":null,"revision":1,"state":"pending"}"#,
+        );
+        let approved = EnrollmentRow {
+            revision: 3,
+            state: EnrollmentState::Approved,
+            public_key: Some(PublicKey::new(format!("ed25519:{}", "c".repeat(64))).unwrap()),
+            key_proven_at_ms: Some(1_795_190_460_000),
+            approved_at_ms: Some(1_795_190_520_000),
+            ..row
+        };
+        assert_stored_json(
+            &approved,
+            &format!(
+                r#"{{"added_at_ms":1795190400000,"approved_at_ms":1795190520000,"client":"claude_code","destination":{{"endpoint":"in-process","kind":"local"}},"enrollment_id":"agent-1","key_proven_at_ms":1795190460000,"public_key":"ed25519:{}","registered_name":"Test agent","removed_at_ms":null,"revision":3,"state":"approved"}}"#,
+                "c".repeat(64)
+            ),
+        );
+    }
+
+    #[test]
+    fn a_release_row_keeps_its_stored_json() {
+        let row = ReleaseRow {
+            release_id: id("release-1"),
+            request_id: id("request-2"),
+            subject_request_id: id("request-1"),
+            agent_id: id("agent-1"),
+            kind: ReleaseKind::Events,
+            proof_id: id("proof-1"),
+            grant_ids: vec![id("grant-1")],
+            held_result_id: Some(id("held-1")),
+            result_digest: None,
+            released_at_ms: 1_795_190_400_000,
+        };
+        assert_stored_json(
+            &row,
+            r#"{"agent_id":"agent-1","grant_ids":["grant-1"],"held_result_id":"held-1","kind":"events","proof_id":"proof-1","release_id":"release-1","released_at_ms":1795190400000,"request_id":"request-2","result_digest":null,"subject_request_id":"request-1"}"#,
+        );
+        let effect = ReleaseRow {
+            kind: ReleaseKind::Effect,
+            grant_ids: Vec::new(),
+            held_result_id: None,
+            result_digest: Some(digest('a')),
+            ..row
+        };
+        assert_stored_json(
+            &effect,
+            &format!(
+                r#"{{"agent_id":"agent-1","grant_ids":[],"held_result_id":null,"kind":"effect","proof_id":"proof-1","release_id":"release-1","released_at_ms":1795190400000,"request_id":"request-2","result_digest":"sha256:{}","subject_request_id":"request-1"}}"#,
+                "a".repeat(64)
+            ),
+        );
+    }
+
+    #[test]
+    fn a_held_result_row_keeps_its_stored_json() {
+        let row = HeldResultRow {
+            held_result_id: id("held-1"),
+            request_id: id("request-1"),
+            agent_id: id("agent-1"),
+            account_id: id("account-1"),
+            kind: ReleaseKind::Availability,
+            bytes: 512,
+            stored_at_ms: 1_795_190_400_000,
+            purge_due_at_ms: 1_795_190_700_000,
+        };
+        assert_stored_json(
+            &row,
+            r#"{"account_id":"account-1","agent_id":"agent-1","bytes":512,"held_result_id":"held-1","kind":"availability","purge_due_at_ms":1795190700000,"request_id":"request-1","stored_at_ms":1795190400000}"#,
+        );
+    }
+
+    #[test]
+    fn a_read_attempt_row_keeps_its_stored_json() {
+        let row = ReadAttemptRow {
+            request_id: id("request-1"),
+            number: 1,
+            authorization_id: id("authorization-1"),
+            started_at_ms: 1_795_190_400_000,
+        };
+        assert_stored_json(
+            &row,
+            r#"{"authorization_id":"authorization-1","number":1,"request_id":"request-1","started_at_ms":1795190400000}"#,
+        );
+    }
+
+    /// A system proof with its record, the absent members written as `null`.
+    #[test]
+    fn a_system_proof_row_keeps_its_stored_json() {
+        let row = SystemProofRow {
+            proof_id: id("proof-1"),
+            action_kind: SystemActionKind::Refresh,
+            account_id: id("account-1"),
+            serves_request_id: None,
+            action_digest: digest('b'),
+            prover_kind: ProverKind::Isabelle,
+            record: SystemProofRecord {
+                action: SystemAction::Refresh {
+                    calendar: calendar(),
+                },
+                outcome: ProofOutcome::Permit,
+                failing_rule: None,
+                fence: Fence {
+                    pause_epoch: 1,
+                    revocation_epoch: 2,
+                    event_revision: None,
+                },
+                undecided_reason: None,
+                check_theory_text: None,
+            },
+            recorded_at_ms: 1_795_190_400_000,
+        };
+        assert_stored_json(
+            &row.record,
+            r#"{"action":{"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"kind":"refresh"},"check_theory_text":null,"failing_rule":null,"fence":{"event_revision":null,"pause_epoch":1,"revocation_epoch":2},"outcome":"permit","undecided_reason":null}"#,
+        );
+        assert_stored_json(
+            &row,
+            &format!(
+                r#"{{"account_id":"account-1","action_digest":"sha256:{}","action_kind":"refresh","proof_id":"proof-1","prover_kind":"isabelle","record":{{"action":{{"calendar":{{"account_id":"account-1","calendar_id":"cal-1"}},"kind":"refresh"}},"check_theory_text":null,"failing_rule":null,"fence":{{"event_revision":null,"pause_epoch":1,"revocation_epoch":2}},"outcome":"permit","undecided_reason":null}},"recorded_at_ms":1795190400000,"serves_request_id":null}}"#,
+                "b".repeat(64)
+            ),
+        );
+    }
+
+    /// An observe that found the event, with its facts, a reconcile that found none, and one that found it matching.
+    #[test]
+    fn an_observation_row_keeps_its_stored_json() {
+        let found = ObservationRow {
+            observation_id: id("obs-1"),
+            request_id: id("request-1"),
+            purpose: ObservationPurpose::Observe,
+            proof_id: id("proof-1"),
+            account_id: id("account-1"),
+            calendar_id: id("cal-1"),
+            event_id: "event-1".to_owned(),
+            outcome: ObservationOutcome::Found,
+            revision: Some("\"etag-1\"".to_owned()),
+            facts: Some(observed(None)),
+            matches_approved: None,
+            evidence_id: Some(id("evidence-1")),
+            observed_at_ms: 1_795_190_400_000,
+        };
+        assert_stored_json(
+            &found,
+            r#"{"account_id":"account-1","calendar_id":"cal-1","event_id":"event-1","evidence_id":"evidence-1","facts":{"attendees":["ann@example.com"],"calendar":{"account_id":"account-1","calendar_id":"cal-1"},"default_type":true,"event_id":"event-1","fabric_created":true,"invitation":false,"occurrence_start_ms":null,"recurring":false,"revision":"\"etag-1\"","timed":true},"matches_approved":null,"observation_id":"obs-1","observed_at_ms":1795190400000,"outcome":"found","proof_id":"proof-1","purpose":"observe","request_id":"request-1","revision":"\"etag-1\""}"#,
+        );
+        let absent = ObservationRow {
+            observation_id: id("obs-2"),
+            purpose: ObservationPurpose::Reconcile,
+            outcome: ObservationOutcome::Absent,
+            revision: None,
+            facts: None,
+            evidence_id: None,
+            ..found
+        };
+        assert_stored_json(
+            &absent,
+            r#"{"account_id":"account-1","calendar_id":"cal-1","event_id":"event-1","evidence_id":null,"facts":null,"matches_approved":null,"observation_id":"obs-2","observed_at_ms":1795190400000,"outcome":"absent","proof_id":"proof-1","purpose":"reconcile","request_id":"request-1","revision":null}"#,
+        );
+        let matched = ObservationRow {
+            observation_id: id("obs-3"),
+            purpose: ObservationPurpose::Reconcile,
+            outcome: ObservationOutcome::Found,
+            revision: Some("\"etag-2\"".to_owned()),
+            facts: None,
+            matches_approved: Some(true),
+            evidence_id: None,
+            ..absent
+        };
+        assert_stored_json(
+            &matched,
+            r#"{"account_id":"account-1","calendar_id":"cal-1","event_id":"event-1","evidence_id":null,"facts":null,"matches_approved":true,"observation_id":"obs-3","observed_at_ms":1795190400000,"outcome":"found","proof_id":"proof-1","purpose":"reconcile","request_id":"request-1","revision":"\"etag-2\""}"#,
+        );
+    }
 
     /// s19. 3.6: every cause keeps its stored text; serde writes the same text, and `ALL` holds each once.
     #[test]
@@ -371,6 +1723,14 @@ mod tests {
             (UndecidedCause::ReadTool, "read_tool"),
             (UndecidedCause::NoScope, "no_scope"),
             (UndecidedCause::NotStated, "not_stated"),
+            (UndecidedCause::ObservationFailed, "observation_failed"),
+            (UndecidedCause::ObservationTooLarge, "observation_too_large"),
+            (UndecidedCause::ResultNotHeld, "result_not_held"),
+            (UndecidedCause::ResultTooLarge, "result_too_large"),
+            (
+                UndecidedCause::ReleaseNotAuthorizable,
+                "release_not_authorizable",
+            ),
         ];
         assert_eq!(table.len(), UndecidedCause::ALL.len());
         for (cause, text) in table {

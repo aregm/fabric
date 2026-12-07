@@ -1485,13 +1485,17 @@ fn a_second_broker_on_the_same_directory_answers_store_unavailable() {
 #[test]
 fn a_newer_schema_store_is_refused_but_hello_answers() {
     use fabric_storage::{MIGRATIONS, Migration, OpenOptions, Store, TestKey};
-    static TWO: [Migration; 2] = [
+    static THREE: [Migration; 3] = [
         Migration {
             to: 1,
             sql: MIGRATIONS[0].sql,
         },
         Migration {
             to: 2,
+            sql: MIGRATIONS[1].sql,
+        },
+        Migration {
+            to: 3,
             sql: "CREATE TABLE later_table (x INTEGER) STRICT;",
         },
     ];
@@ -1502,9 +1506,9 @@ fn a_newer_schema_store_is_refused_but_hello_answers() {
             key: Box::new(TestKey),
             now_ms: 1_795_190_400_000,
         },
-        &TWO,
+        &THREE,
     )
-    .expect("a store of schema 2 is written");
+    .expect("a store of schema 3 is written");
     store.close().expect("the store closes");
     let database = dir.data().join(fabric_storage::DATABASE_FILE);
     let before = std::fs::read(&database).unwrap();

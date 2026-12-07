@@ -2,7 +2,7 @@
 
 use fabric_desktop_contracts::lifecycle::RequestState;
 use fabric_desktop_contracts::owner::{Change, OwnerNotice};
-use fabric_desktop_contracts::scalar::{Id, PositiveCount};
+use fabric_desktop_contracts::scalar::{Digest, Id, PositiveCount};
 
 use crate::mutation::Mutation;
 use crate::read::ReadTx;
@@ -236,6 +236,10 @@ pub struct WriteTx<'a> {
     pub(crate) run_id: Option<i64>,
     /// The first fault that may have ended the transaction; once set, the write only fails.
     pub(crate) poisoned: Option<StoreFault>,
+    /// The evidence rows `put_evidence` wrote in this write, for the commit check.
+    pub(crate) evidence_ids: Vec<Id>,
+    /// The held results `put_held_payload` wrote a payload of in this write, for the commit check.
+    pub(crate) held_payload_ids: Vec<Id>,
 }
 
 impl WriteTx<'_> {
@@ -322,6 +326,89 @@ impl WriteTx<'_> {
         Ok(())
     }
 
+    /// Writes a held result's content outside the ledger. Refused unless this write applied
+    /// `HeldResultStored` with this id. The store computes the sha256 of `content` and refuses a
+    /// `digest` that differs. A fault poisons the write, as in `apply`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreFault::Invariant`] when refused, or a fault of the store.
+    pub fn put_held_payload(
+        &mut self,
+        held_result_id: &Id,
+        digest: &Digest,
+        content: &[u8],
+    ) -> Result<(), StoreFault> {
+        self.usable()?;
+        let stored = self.mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                Mutation::HeldResultStored { held } if held.held_result_id == *held_result_id
+            )
+        });
+        let written = if !stored {
+            Err(invariant(
+                "a held payload follows its HeldResultStored in the same write",
+            ))
+        } else if crate::read::content_digest(content) != digest.as_str() {
+            Err(invariant("a held payload matches its digest"))
+        } else {
+            self.tx
+                .execute(
+                    "INSERT INTO held_result_payloads (held_result_id, digest, content) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![held_result_id.as_str(), digest.as_str(), content],
+                )
+                .map(|_| ())
+                .map_err(|e| sql_fault("insert held payload", &e))
+        };
+        match written {
+            Ok(()) => {
+                self.held_payload_ids.push(held_result_id.clone());
+                Ok(())
+            }
+            Err(fault) => Err(self.fail(fault)),
+        }
+    }
+
+    /// Writes observation evidence outside the ledger, at most [`crate::MAX_EVIDENCE_BYTES`]. The
+    /// store computes the sha256 of `content` and refuses a `digest` that differs. The commit
+    /// check requires an `ObservationRecorded` or `EffectEventRecorded` of this write that names
+    /// it. The caller checks the size first (D.6.2). A fault poisons the write, as in `apply`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreFault::Invariant`] when refused, or a fault of the store.
+    pub fn put_evidence(
+        &mut self,
+        evidence_id: &Id,
+        digest: &Digest,
+        content: &[u8],
+    ) -> Result<(), StoreFault> {
+        self.usable()?;
+        let written = if content.len() > crate::MAX_EVIDENCE_BYTES {
+            Err(invariant("evidence is at most MAX_EVIDENCE_BYTES"))
+        } else if crate::read::content_digest(content) != digest.as_str() {
+            Err(invariant("evidence matches its digest"))
+        } else {
+            self.tx
+                .execute(
+                    "INSERT INTO observation_evidence (evidence_id, digest, content) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![evidence_id.as_str(), digest.as_str(), content],
+                )
+                .map(|_| ())
+                .map_err(|e| sql_fault("insert evidence", &e))
+        };
+        match written {
+            Ok(()) => {
+                self.evidence_ids.push(evidence_id.clone());
+                Ok(())
+            }
+            Err(fault) => Err(self.fail(fault)),
+        }
+    }
+
     /// Assigns `meta.notice_sequence + 1`; returned in `Committed::notices` in order.
     ///
     /// # Errors
@@ -359,6 +446,194 @@ impl WriteTx<'_> {
     pub fn run_id(&self) -> Option<i64> {
         self.run_id
     }
+}
+
+/// The commit check (AD6), run before the ledger row is appended: every `HeldResultStored` of the
+/// write has its payload row; every `ObservationRecorded` or `EffectEventRecorded` that names
+/// evidence finds its row, which an earlier write may have made; and every evidence row this
+/// write put is named by one of them. A failure commits nothing.
+///
+/// At store version 2 it also refuses a write whose end state an open invariant of version 2 would
+/// refuse at the next open (ruling R-16), on the rows the write touched only, each check the
+/// invariant's query restricted to one id: (a) I10 and I11 for each `EnrollmentPut`, (b) I8 for each
+/// `AgentPut`, (c) I15 for each `ResultReleased` (its releasing request) and each `RequestMoved` to
+/// `completed`, (d) I28 for each `RequestMoved` to `needs_owner_resolution`, `resolved_as_applied` or
+/// `resolved_as_absent`, and (e) I18 for each `HeldResultStored`, `HeldResultPurged` and
+/// `put_held_payload` (`held_payload_ids`). It runs at the end of the write, so the order inside a
+/// write stays free, and never in replay, so no ledger row can fail it later. In (e) the
+/// `HeldResultStored` trigger alone catches every case today, since `put_held_payload` needs a
+/// `HeldResultStored` of its id in the same write and a purge deletes the payload; the other two
+/// triggers, which R-16 names, are defence in depth should either rule change.
+pub(crate) fn check_commit(
+    connection: &rusqlite::Connection,
+    mutations: &[Mutation],
+    evidence_ids: &[Id],
+    held_payload_ids: &[Id],
+) -> Result<(), StoreFault> {
+    let found = |sql: &str, op: &'static str, id: &Id| -> Result<bool, StoreFault> {
+        let mut statement = connection
+            .prepare_cached(sql)
+            .map_err(|e| sql_fault(op, &e))?;
+        statement
+            .exists([id.as_str()])
+            .map_err(|e| sql_fault(op, &e))
+    };
+    let version_2 = ReadTx::new(connection).schema_at_least(2)?;
+    // (e) I18 for one held result.
+    let keeps_no_payload = |held_result_id: &Id| -> Result<(), StoreFault> {
+        if version_2
+            && found(
+                "SELECT 1 FROM held_result_payloads p JOIN held_results h \
+                 ON h.held_result_id = p.held_result_id \
+                 WHERE p.held_result_id = ?1 AND h.purged_at_ms IS NOT NULL",
+                "read held payloads",
+                held_result_id,
+            )?
+        {
+            return Err(invariant("a purged result keeps no payload"));
+        }
+        Ok(())
+    };
+    let mut named = Vec::new();
+    for mutation in mutations {
+        match mutation {
+            Mutation::HeldResultStored { held } => {
+                if !found(
+                    "SELECT 1 FROM held_result_payloads WHERE held_result_id = ?1",
+                    "read held payloads",
+                    &held.held_result_id,
+                )? {
+                    return Err(invariant("a held result commits with its payload"));
+                }
+                keeps_no_payload(&held.held_result_id)?;
+            }
+            Mutation::HeldResultPurged { held_result_id, .. } => {
+                keeps_no_payload(held_result_id)?;
+            }
+            Mutation::ObservationRecorded {
+                observation:
+                    crate::rows::ObservationRow {
+                        evidence_id: Some(evidence_id),
+                        ..
+                    },
+            }
+            | Mutation::EffectEventRecorded {
+                evidence_id: Some(evidence_id),
+                ..
+            } => {
+                if !found(
+                    "SELECT 1 FROM observation_evidence WHERE evidence_id = ?1",
+                    "read evidence",
+                    evidence_id,
+                )? {
+                    return Err(invariant("named evidence commits with its row"));
+                }
+                named.push(evidence_id);
+            }
+            // (a) I10 and I11 for one enrollment.
+            Mutation::EnrollmentPut { enrollment } if version_2 => {
+                if found(
+                    "SELECT 1 FROM enrollments e WHERE e.enrollment_id = ?1 \
+                     AND e.state <> 'approved' AND (EXISTS (SELECT 1 FROM grants g \
+                     WHERE g.agent_id = e.enrollment_id AND g.ended_at_ms IS NULL) \
+                     OR EXISTS (SELECT 1 FROM enrollment_grants x \
+                     WHERE x.agent_id = e.enrollment_id AND x.ended_at_ms IS NULL))",
+                    "read live grants",
+                    &enrollment.enrollment_id,
+                )? {
+                    return Err(invariant(
+                        "an agent that is not approved keeps no live grant",
+                    ));
+                }
+                if found(
+                    "SELECT 1 FROM sessions s JOIN enrollments e ON e.enrollment_id = s.agent_id \
+                     WHERE e.enrollment_id = ?1 AND s.ended_at_ms IS NULL \
+                     AND e.state <> 'approved'",
+                    "read live sessions",
+                    &enrollment.enrollment_id,
+                )? {
+                    return Err(invariant(
+                        "an agent that is not approved keeps no live session",
+                    ));
+                }
+            }
+            // (b) I8 for one agent.
+            Mutation::AgentPut { agent } if version_2 => {
+                if found(
+                    "SELECT 1 FROM agents a JOIN enrollments e ON e.enrollment_id = a.agent_id \
+                     WHERE a.agent_id = ?1 AND json_extract(e.record, '$.approved_at_ms') IS NULL",
+                    "read enrollments",
+                    &agent.agent_id,
+                )? {
+                    return Err(invariant(
+                        "an enrolled agent's row commits with its approval",
+                    ));
+                }
+            }
+            // (c) I15 for the releasing request.
+            Mutation::ResultReleased { release } if version_2 => {
+                completes_with_its_release(&found, &release.request_id)?;
+            }
+            Mutation::RequestMoved {
+                request_id, status, ..
+            } if version_2 => match status.state() {
+                RequestState::Completed => completes_with_its_release(&found, request_id)?,
+                // (d) I28 for one request.
+                RequestState::NeedsOwnerResolution
+                | RequestState::ResolvedAsApplied
+                | RequestState::ResolvedAsAbsent => resolves_with_its_cause(&found, request_id)?,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for held_result_id in held_payload_ids {
+        keeps_no_payload(held_result_id)?;
+    }
+    if evidence_ids.iter().any(|id| !named.contains(&id)) {
+        return Err(invariant(
+            "evidence is put only with the change that names it",
+        ));
+    }
+    Ok(())
+}
+
+/// Check (d) of [`check_commit`]: I28 restricted to one request.
+fn resolves_with_its_cause(
+    found: &impl Fn(&str, &'static str, &Id) -> Result<bool, StoreFault>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    if found(
+        "SELECT 1 FROM requests r WHERE r.request_id = ?1 \
+         AND r.state IN ('needs_owner_resolution', 'resolved_as_applied', 'resolved_as_absent') \
+         AND NOT EXISTS (SELECT 1 FROM effects e \
+         WHERE e.request_id = r.request_id AND e.resolution_cause IS NOT NULL)",
+        "read resolution cause",
+        request_id,
+    )? {
+        return Err(invariant("an owner's resolution commits with its cause"));
+    }
+    Ok(())
+}
+
+/// Check (c) of [`check_commit`]: I15 restricted to one request.
+fn completes_with_its_release(
+    found: &impl Fn(&str, &'static str, &Id) -> Result<bool, StoreFault>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    if found(
+        "SELECT 1 FROM requests r WHERE r.request_id = ?1 AND r.state = 'completed' \
+         AND NOT EXISTS (SELECT 1 FROM releases x WHERE x.request_id = r.request_id) \
+         UNION ALL SELECT 1 FROM releases x JOIN requests r ON r.request_id = x.request_id \
+         WHERE x.request_id = ?1 AND r.state <> 'completed'",
+        "read releases",
+        request_id,
+    )? {
+        return Err(invariant(
+            "a release and its request's completion commit together",
+        ));
+    }
+    Ok(())
 }
 
 /// Appends one audit row. The audit table is not chained and never replayed (D24).
@@ -456,7 +731,7 @@ mod tests {
                 Ok::<_, TxError<()>>(7)
             })
             .unwrap();
-        assert_eq!((committed.value, committed.ledger_seq), (7, Some(2)));
+        assert_eq!((committed.value, committed.ledger_seq), (7, Some(3)));
         let refused = store.write(testing::meta("owner.refused", T0), |tx| {
             tx.apply(Mutation::AgentPut {
                 agent: testing::agent("agent-2", 1),
@@ -464,7 +739,7 @@ mod tests {
             Err::<(), _>(TxError::Refused("no"))
         });
         assert!(matches!(refused, Err(TxError::Refused("no"))));
-        assert_eq!(ledger_rows(&store), 2);
+        assert_eq!(ledger_rows(&store), 3);
         assert!(
             store
                 .read(|r| r.agent(&testing::id("agent-2")))
@@ -485,7 +760,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(committed.ledger_seq, None);
-        assert_eq!(ledger_rows(&store), 1);
+        assert_eq!(ledger_rows(&store), 2);
     }
 
     #[test]
@@ -499,7 +774,7 @@ mod tests {
             detail: serde_json::json!({ "count": 3 }),
         };
         store.write_audit(T0, vec![entry.clone(), entry]).unwrap();
-        assert_eq!(ledger_rows(&store), 1);
+        assert_eq!(ledger_rows(&store), 2);
         let (audits, kind, detail): (i64, String, String) = store
             .connection()
             .query_row(
@@ -554,7 +829,7 @@ mod tests {
             }],
         );
         assert_eq!(testing::refused_with(result), "ledger time never goes back");
-        assert_eq!(ledger_rows(&store), 1);
+        assert_eq!(ledger_rows(&store), 2);
     }
 
     #[test]
@@ -662,18 +937,20 @@ mod tests {
         assert_eq!(run.value, Some(1));
         let row_run: Option<i64> = store
             .connection()
-            .query_row("SELECT run_id FROM ledger WHERE seq = 2", [], |row| {
+            .query_row("SELECT run_id FROM ledger WHERE seq = 3", [], |row| {
                 row.get(0)
             })
             .unwrap();
         assert_eq!(row_run, Some(1));
-        let migration_run: Option<i64> = store
+        let migration_runs: Vec<Option<i64>> = store
             .connection()
-            .query_row("SELECT run_id FROM ledger WHERE seq = 1", [], |row| {
-                row.get(0)
-            })
+            .prepare("SELECT run_id FROM ledger WHERE seq IN (1, 2) ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(migration_run, None);
+        assert_eq!(migration_runs, vec![None, None]);
     }
 
     #[test]
@@ -696,7 +973,7 @@ mod tests {
                 Ok::<_, TxError<()>>(())
             })
             .unwrap();
-        assert_eq!(committed.ledger_seq, Some(3));
+        assert_eq!(committed.ledger_seq, Some(4));
         let effect = store
             .read(|r| r.effect_of(&testing::id("request-1")))
             .unwrap()
@@ -760,7 +1037,7 @@ mod tests {
             .unwrap();
         assert_eq!((agents, audits), (0, 0));
         let meta = store.read(|r| r.meta()).unwrap();
-        assert_eq!((meta.ledger_head_seq, meta.notice_sequence), (1, 0));
+        assert_eq!((meta.ledger_head_seq, meta.notice_sequence), (2, 0));
         store.verify_chain().unwrap();
         store.verify_replay().unwrap();
     }

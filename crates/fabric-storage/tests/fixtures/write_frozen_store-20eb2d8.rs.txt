@@ -1,0 +1,1719 @@
+//! Writes a frozen version 1 store (phase 2 design A.8.1 and AD12; the P3 rulings F-1 to F-3).
+//!
+//! An ignored test, run once at its commit and never again. It builds a store through the public
+//! API with the test key, writes a fixed script of the writes main's core makes, checks that the
+//! store holds every kind of row a version 1 store can hold, closes it, and writes a text dump of
+//! it, `store-v1-<commit>.sql`, into the directory named by `FABRIC_FROZEN_STORE_DIR`. On macOS
+//! it also copies the closed SQLCipher file there as `store-v1-<commit>.macos.db`. The store
+//! also holds one answered `pause_agent` whose answer has the agent in the form of contract
+//! version 2, which a core test repeats on the migrated store (X3-4).
+//!
+//! The script is fixed: no seed, no random choice. Only the store id and the ledger's operation
+//! ids are random, so a second run writes other ids and other hashes.
+//!
+//! Run, from the root of a worktree at the commit:
+//! `FABRIC_FROZEN_STORE_DIR=<dir> sh scripts/run.sh cargo test -p fabric-storage --locked
+//! --test write_frozen_store -- --ignored --exact write_frozen_store --nocapture`
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use common::{T0, TempDir, apply_all, contract, id, meta, new_store, raw, ts, verify};
+use fabric_desktop_contracts::agent::Action;
+use fabric_desktop_contracts::digest::{command_digest, sha256_hex};
+use fabric_desktop_contracts::owner::{
+    AttemptOutcome, Change, GrantEnd, GrantEndReason, LifecycleStatus, OwnerRequest,
+};
+use fabric_desktop_contracts::scalar::Digest;
+use fabric_desktop_contracts::{canonical, decode_stored_owner_response};
+use fabric_storage::{
+    Actor, AgentRow, AttemptRow, AuditEntry, AuthorizationRecord, AuthorizationState, CommandRow,
+    Counter, DATABASE_FILE, EffectRow, Fence, IdempotencyScope, Mutation, OpMeta, ProofRecord,
+    ProverKind, Reproofs, RequestRow, SessionEndReason, SessionRow, Store, TxError, UndecidedCause,
+    VoidReason,
+};
+use serde_json::{Value, json};
+
+/// The commit this generator was run at.
+const COMMIT: &str = "20eb2d8";
+/// The day it was run.
+const MADE_ON: &str = "2026-11-30";
+/// The environment variable that names the output directory.
+const OUT_DIR: &str = "FABRIC_FROZEN_STORE_DIR";
+
+/// The 30 mutation kinds of store version 1. The creation row holds `store_created` and
+/// `schema_migrated`.
+const MUTATION_KINDS: [&str; 30] = [
+    "store_created",
+    "schema_migrated",
+    "run_started",
+    "run_ended",
+    "counter_raised",
+    "agent_put",
+    "session_started",
+    "session_ended",
+    "profile_version_added",
+    "profile_state_set",
+    "preferences_put",
+    "recipient_set_version_added",
+    "recipient_set_deleted",
+    "account_put",
+    "request_inserted",
+    "request_moved",
+    "request_scheduled",
+    "card_opened",
+    "approval_recorded",
+    "relied_grant_set",
+    "proof_recorded",
+    "grant_inserted",
+    "grant_ended",
+    "authorization_issued",
+    "authorization_consumed",
+    "authorization_voided",
+    "effect_reserved",
+    "dispatch_intent",
+    "attempt_finished",
+    "command_answered",
+];
+
+/// The request states of contract version 2 that main's core reaches: all but `cancelled`,
+/// `reconciling`, `reconciled`, `absence_confirmed` and `needs_owner_resolution`.
+const REQUEST_STATES: [&str; 18] = [
+    "received",
+    "validating",
+    "proving_classification",
+    "allowed",
+    "pending_approval",
+    "blocked",
+    "undecided",
+    "approved",
+    "denied",
+    "expired",
+    "stale",
+    "proving_fresh_permit",
+    "queued",
+    "dispatching",
+    "applied",
+    "retry_wait",
+    "outcome_unknown",
+    "terminal_failure",
+];
+
+/// Every session end reason.
+const SESSION_END_REASONS: [&str; 5] = [
+    "disconnected",
+    "replaced",
+    "idle_timeout",
+    "app_quit",
+    "broker_restart",
+];
+
+/// Every void reason.
+const VOID_REASONS: [&str; 5] = [
+    "expired",
+    "broker_restart",
+    "fence_changed",
+    "grant_invalid",
+    "agent_paused",
+];
+
+/// Every grant end reason main's core writes at this commit: not `agent_removed` and not
+/// `result_expired`.
+const GRANT_END_REASONS: [&str; 8] = [
+    "consumed",
+    "revoked_by_owner",
+    "account_disconnected",
+    "authority_reduced",
+    "session_disconnected",
+    "session_idle_timeout",
+    "app_quit",
+    "broker_restart",
+];
+
+/// Every authorization state.
+const AUTHORIZATION_STATES: [&str; 3] = ["issued", "consumed", "voided"];
+
+/// Every projection table of store version 1.
+const PROJECTION_TABLES: [&str; 17] = [
+    "runs",
+    "counters",
+    "profile_versions",
+    "profile_state",
+    "preferences",
+    "recipient_sets",
+    "recipient_set_versions",
+    "accounts",
+    "agents",
+    "sessions",
+    "requests",
+    "grants",
+    "proof_reports",
+    "authorizations",
+    "effects",
+    "attempts",
+    "commands",
+];
+
+/// The tools that change a calendar; every effect row has one.
+const CHANGE_TOOLS: [&str; 5] = [
+    "fabric_calendar_propose_create",
+    "fabric_calendar_propose_update",
+    "fabric_calendar_propose_invitation",
+    "fabric_calendar_propose_response",
+    "fabric_calendar_propose_delete",
+];
+
+/// The answered `pause_agent` command a core test repeats on the migrated store (X3-4).
+const PAUSE_COMMAND_ID: &str = "command-frozen-pause-agent";
+/// The agent it pauses.
+const PAUSED_AGENT: &str = "agent-codex-desktop";
+
+const AGENT_A: &str = "agent-claude-code";
+const AGENT_B: &str = "agent-claude-desktop";
+
+fn digest_of(text: &str) -> Digest {
+    Digest::new(format!("sha256:{}", sha256_hex(text))).unwrap()
+}
+
+fn plain(state: &str) -> LifecycleStatus {
+    contract(json!({ "state": state }))
+}
+
+fn ruling(rule: &str, proof_id: &str) -> Value {
+    json!({ "rule": rule, "explanation": "The profile asks the owner.", "proof_id": proof_id })
+}
+
+fn scope(account_id: &str, calendar_id: &str, recipients: &Value) -> Value {
+    json!({
+        "calendars": [{ "account_id": account_id, "calendar_id": calendar_id }],
+        "window": null,
+        "fields": null,
+        "recipients": recipients,
+        "send_updates": null
+    })
+}
+
+/// A request as the script knows it.
+struct Req {
+    agent_id: String,
+    account_id: String,
+    calendar_id: String,
+    revision: u64,
+    state: String,
+    action: Action,
+    reproofs: Reproofs,
+    /// The grant its fresh proofs name.
+    grant_id: Option<String>,
+    /// The one-request grant its approval made, ended `consumed` at its terminal move.
+    origin_grant: Option<String>,
+    authorizations: u32,
+    authorization_id: Option<String>,
+    fresh_proof_id: Option<String>,
+    effect_id: Option<String>,
+    attempts: u32,
+    proofs: u32,
+}
+
+/// The script's view of the store, so that each write is one main's core makes.
+struct World {
+    store: Store,
+    now: i64,
+    run: i64,
+    next: u64,
+    pause_epoch: u64,
+    revocation_epoch: u64,
+    preferences_revision: u64,
+    profiles_revision: u64,
+    agents: BTreeMap<String, AgentRow>,
+    /// The live session of each agent.
+    sessions: BTreeMap<String, String>,
+    /// The live session grants of each session.
+    session_grants: BTreeMap<String, Vec<String>>,
+    requests: BTreeMap<String, Req>,
+}
+
+impl World {
+    fn new(data_dir: &Path) -> World {
+        World {
+            store: new_store(data_dir),
+            now: T0,
+            run: 1,
+            next: 0,
+            pause_epoch: 0,
+            revocation_epoch: 0,
+            preferences_revision: 0,
+            profiles_revision: 0,
+            agents: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            session_grants: BTreeMap::new(),
+            requests: BTreeMap::new(),
+        }
+    }
+
+    fn tick(&mut self) -> i64 {
+        self.now += 1_000;
+        self.now
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}-{}", self.next)
+    }
+
+    fn fence(&self) -> Fence {
+        Fence {
+            pause_epoch: self.pause_epoch,
+            revocation_epoch: self.revocation_epoch,
+            event_revision: None,
+        }
+    }
+
+    fn commit(&mut self, meta: OpMeta, mutations: Vec<Mutation>, what: &str) {
+        if let Err(e) = apply_all(&mut self.store, meta, mutations) {
+            panic!("the write `{what}` was refused: {e:?}");
+        }
+    }
+
+    fn req(&mut self, request_id: &str) -> &mut Req {
+        self.requests.get_mut(request_id).unwrap()
+    }
+
+    /// The metadata of a pipeline write on a request.
+    fn request_meta(&self, operation_type: &'static str, request_id: &str) -> OpMeta {
+        let mut m = meta(operation_type, Actor::broker(), self.now);
+        m.correlation_id = Some(id(request_id));
+        m
+    }
+
+    /// An owner command's metadata and its stored answer.
+    fn command(
+        &mut self,
+        operation_type: &'static str,
+        method: &str,
+        correlation: Option<&str>,
+    ) -> (OpMeta, Mutation, String) {
+        let command_id = self.fresh("command");
+        let mut m = meta(operation_type, Actor::owner(), self.now);
+        m.idempotency = Some((IdempotencyScope::OwnerCommand, command_id.clone()));
+        m.causation_id = Some(command_id.clone());
+        m.correlation_id = correlation.map(id);
+        let answer = canonical(&json!({
+            "id": command_id,
+            "method": method,
+            "protocol": "fabric-desktop/1",
+            "result": {}
+        }));
+        let row = CommandRow {
+            command_id: id(&command_id),
+            method: method.to_owned(),
+            digest: digest_of(&command_id),
+            answer,
+        };
+        (m, Mutation::CommandAnswered { row }, command_id)
+    }
+
+    fn raise(&mut self, counter: Counter) -> Mutation {
+        let to = match counter {
+            Counter::PauseEpoch => {
+                self.pause_epoch += 1;
+                self.pause_epoch
+            }
+            Counter::RevocationEpoch => {
+                self.revocation_epoch += 1;
+                self.revocation_epoch
+            }
+        };
+        Mutation::CounterRaised { counter, to }
+    }
+
+    /// The agent's next revision, with `paused` when given.
+    fn agent_put(&mut self, agent_id: &str, paused: Option<bool>) -> Mutation {
+        let agent = self.agents.get_mut(agent_id).unwrap();
+        agent.revision += 1;
+        if let Some(paused) = paused {
+            agent.paused = paused;
+        }
+        Mutation::AgentPut {
+            agent: agent.clone(),
+        }
+    }
+
+    /// Ends a grant, and raises the revocation epoch as the core does.
+    fn end_grant(&mut self, grant_id: &str, reason: GrantEndReason) -> Vec<Mutation> {
+        vec![
+            Mutation::GrantEnded {
+                grant_id: id(grant_id),
+                revision: 2,
+                end: GrantEnd {
+                    at: ts(self.now),
+                    reason,
+                },
+            },
+            self.raise(Counter::RevocationEpoch),
+        ]
+    }
+
+    /// The move of a request to `status`.
+    fn moved(
+        &mut self,
+        request_id: &str,
+        status: LifecycleStatus,
+        due_at_ms: Option<i64>,
+        cause: Option<UndecidedCause>,
+    ) -> Mutation {
+        let now = self.now;
+        let r = self.req(request_id);
+        r.revision += 1;
+        r.state = serde_json::to_value(&status).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        Mutation::RequestMoved {
+            request_id: id(request_id),
+            revision: r.revision,
+            status,
+            at_ms: now,
+            due_at_ms,
+            undecided_cause: cause,
+        }
+    }
+
+    fn scheduled(&mut self, request_id: &str, due_at_ms: Option<i64>) -> Mutation {
+        let reproofs = self.req(request_id).reproofs;
+        Mutation::RequestScheduled {
+            request_id: id(request_id),
+            due_at_ms,
+            reproofs,
+        }
+    }
+
+    fn proof(
+        &mut self,
+        request_id: &str,
+        purpose: &str,
+        outcome: &str,
+        grants: &[String],
+    ) -> (String, Mutation) {
+        let now = self.now;
+        let fence = self.fence();
+        let r = self.req(request_id);
+        r.proofs += 1;
+        let proof_id = format!("proof-{request_id}-{}", r.proofs);
+        let action_digest = r.action.digest();
+        let (failing_rule, ruling) = match outcome {
+            "need_approval" => (
+                json!("owner_approval_required"),
+                Some(contract(ruling("owner_approval_required", &proof_id))),
+            ),
+            "block" => (
+                json!("recurring_mutation_unsupported"),
+                Some(contract(ruling(
+                    "recurring_mutation_unsupported",
+                    &proof_id,
+                ))),
+            ),
+            _ => (Value::Null, None),
+        };
+        let proof = ProofRecord {
+            report: contract(json!({
+                "proof_id": proof_id,
+                "request_id": request_id,
+                "purpose": purpose,
+                "outcome": outcome,
+                "failing_rule": failing_rule,
+                "rule_verdicts": [],
+                "isabelle_version": "Isabelle2025",
+                "theory_hash": digest_of("theory"),
+                "context_digest": digest_of(&proof_id),
+                "action_digest": action_digest,
+                "started_at": ts(now - 400),
+                "elapsed_ms": 287
+            })),
+            prover: ProverKind::Isabelle,
+            ruling,
+            authorizing_grants: grants.iter().map(|g| id(g)).collect(),
+            undecided_reason: None,
+            fence,
+            check_theory_text: None,
+        };
+        (proof_id, Mutation::ProofRecorded { proof, at_ms: now })
+    }
+
+    fn seed_agent(&mut self, agent_id: &str, name: &str, destination: Value) {
+        let now = self.tick();
+        let agent = AgentRow {
+            agent_id: id(agent_id),
+            revision: 1,
+            registered_name: contract(json!(name)),
+            destination: contract(destination),
+            paused: false,
+            enrolled_at_ms: now,
+        };
+        self.agents.insert(agent_id.to_owned(), agent.clone());
+        self.commit(
+            meta("broker.seed", Actor::broker(), now),
+            vec![Mutation::AgentPut { agent }],
+            "seed agent",
+        );
+    }
+
+    fn put_account(&mut self, account_id: &str, revision: u64, state: &str, calendar: &str) {
+        let now = self.tick();
+        let account = contract(json!({
+            "account_id": account_id,
+            "revision": revision,
+            "state": state,
+            "email": format!("owner.{account_id}@example.com"),
+            "calendars": [{
+                "calendar_id": calendar,
+                "name": "Owner",
+                "access": "owner",
+                "selected": true,
+                "agent_drafts": false
+            }]
+        }));
+        self.commit(
+            meta("broker.seed", Actor::broker(), now),
+            vec![Mutation::AccountPut { account }],
+            "put account",
+        );
+    }
+
+    fn save_preferences(&mut self) {
+        self.tick();
+        self.preferences_revision += 1;
+        let (m, answered, _) = self.command("owner.save_preferences", "save_preferences", None);
+        let preferences = contract(json!({
+            "revision": self.preferences_revision,
+            "settings": {
+                "zone": "America/Chicago",
+                "workday": null,
+                "protected_times": [],
+                "uninterrupted": null,
+                "buffer": { "enabled": true, "minutes": 10 },
+                "warning_calendars": []
+            }
+        }));
+        self.commit(
+            m,
+            vec![Mutation::PreferencesPut { preferences }, answered],
+            "save preferences",
+        );
+    }
+
+    fn save_group(&mut self, set_id: &str, revision: u64, member: &str) {
+        let now = self.tick();
+        let set = contract(json!({
+            "recipient_set_id": set_id,
+            "revision": revision,
+            "source": { "kind": "local" },
+            "definition": { "name": "Team", "members": [member], "domains": [] }
+        }));
+        let (m, answered, _) = self.command("owner.save_group", "save_group", None);
+        self.commit(
+            m,
+            vec![
+                Mutation::RecipientSetVersionAdded { set, at_ms: now },
+                answered,
+            ],
+            "save group",
+        );
+    }
+
+    /// Deletes a recipient set; each grant that names it ends `authority_reduced`.
+    fn delete_group(&mut self, set_id: &str, naming: &[&str]) {
+        let now = self.tick();
+        let (m, answered, _) = self.command("owner.save_group", "save_group", None);
+        let mut mutations = vec![Mutation::RecipientSetDeleted {
+            recipient_set_id: id(set_id),
+            at_ms: now,
+        }];
+        for grant_id in naming {
+            mutations.extend(self.end_grant(grant_id, GrantEndReason::AuthorityReduced));
+        }
+        mutations.push(answered);
+        self.commit(m, mutations, "delete group");
+    }
+
+    fn save_profile(&mut self, version: u64, active: (&str, u64)) {
+        let now = self.tick();
+        self.profiles_revision += 1;
+        let profile = contract(json!({
+            "profile_id": "custom-assistant",
+            "name": "Assistant hours",
+            "version": version,
+            "rows": {
+                "create_in_agent_drafts": "allow",
+                "create_in_existing_calendar": "ask",
+                "delete_calendar_or_change_sharing": "block",
+                "delete_event": "ask",
+                "edit_fabric_created_event": "ask",
+                "edit_preexisting_event": "ask",
+                "list_and_availability": "allow",
+                "read_event_details": "ask",
+                "respond_to_invitation": "ask",
+                "send_or_change_invitations": "ask"
+            }
+        }));
+        let (m, answered, _) = self.command("owner.save_profile", "save_profile", None);
+        self.commit(
+            m,
+            vec![
+                Mutation::ProfileVersionAdded {
+                    profile,
+                    at_ms: now,
+                },
+                Mutation::ProfileStateSet {
+                    active_profile_id: id(active.0),
+                    active_version: active.1,
+                    revision: self.profiles_revision,
+                },
+                answered,
+            ],
+            "save profile",
+        );
+    }
+
+    /// The mutations that end the agent's live session and its session grants.
+    fn end_session(&mut self, agent_id: &str, reason: SessionEndReason) -> Vec<Mutation> {
+        let session_id = self.sessions.remove(agent_id).unwrap();
+        let mut mutations = vec![Mutation::SessionEnded {
+            session_id: id(&session_id),
+            at_ms: self.now,
+            reason,
+        }];
+        for grant_id in self.session_grants.remove(&session_id).unwrap_or_default() {
+            mutations.extend(self.end_grant(&grant_id, reason.grant_end_reason()));
+        }
+        if reason != SessionEndReason::Replaced {
+            mutations.push(self.agent_put(agent_id, None));
+        }
+        mutations
+    }
+
+    /// `agent.connect`: a live session of the agent ends `replaced` first.
+    fn connect(&mut self, agent_id: &str) -> String {
+        let now = self.tick();
+        let mut mutations = Vec::new();
+        if self.sessions.contains_key(agent_id) {
+            mutations.extend(self.end_session(agent_id, SessionEndReason::Replaced));
+        }
+        let session_id = self.fresh("session");
+        mutations.push(Mutation::SessionStarted {
+            session: SessionRow {
+                session_id: id(&session_id),
+                agent_id: id(agent_id),
+                run_id: self.run,
+                started_at_ms: now,
+                ended: None,
+            },
+        });
+        mutations.push(self.agent_put(agent_id, None));
+        self.sessions
+            .insert(agent_id.to_owned(), session_id.clone());
+        self.commit(
+            meta("agent.connect", Actor::agent(id(agent_id)), now),
+            mutations,
+            "connect",
+        );
+        session_id
+    }
+
+    fn disconnect(&mut self, agent_id: &str) {
+        self.tick();
+        let mutations = self.end_session(agent_id, SessionEndReason::Disconnected);
+        self.commit(
+            meta("agent.disconnect", Actor::agent(id(agent_id)), self.now),
+            mutations,
+            "disconnect",
+        );
+    }
+
+    fn idle(&mut self, agent_id: &str) {
+        self.tick();
+        let mutations = self.end_session(agent_id, SessionEndReason::IdleTimeout);
+        self.commit(
+            meta("timer.session_idle", Actor::broker(), self.now),
+            mutations,
+            "idle timeout",
+        );
+    }
+
+    /// `agent.call`: a new request to create an event in the account's calendar.
+    fn insert(&mut self, agent_id: &str, account_id: &str, calendar_id: &str) -> String {
+        let now = self.tick();
+        let request_id = self.fresh("request");
+        let call_id = self.fresh("call");
+        let action: Action = contract(json!({
+            "tool": "fabric_calendar_propose_create",
+            "arguments": {
+                "account_id": account_id,
+                "calendar_id": calendar_id,
+                "event": {
+                    "title": "Planning",
+                    "start": { "date_time": "2026-12-07T14:00:00-06:00", "zone": "America/Chicago" },
+                    "end": { "date_time": "2026-12-07T15:00:00-06:00", "zone": "America/Chicago" },
+                    "description": "",
+                    "location": ""
+                },
+                "task": "Block time to plan next week."
+            }
+        }));
+        let request = contract(json!({
+            "request_id": request_id,
+            "revision": 1,
+            "agent_id": agent_id,
+            "tool": "fabric_calendar_propose_create",
+            "account_id": account_id,
+            "received_at": ts(now),
+            "updated_at": ts(now),
+            "request_digest": digest_of(&request_id),
+            "status": { "state": "received" }
+        }));
+        let session_id = self.sessions.get(agent_id).map(|s| id(s));
+        let row = RequestRow {
+            request,
+            action: action.clone(),
+            scope: Some(contract(scope(account_id, calendar_id, &Value::Null))),
+            session_id,
+            call_id: id(&call_id),
+        };
+        self.requests.insert(
+            request_id.clone(),
+            Req {
+                agent_id: agent_id.to_owned(),
+                account_id: account_id.to_owned(),
+                calendar_id: calendar_id.to_owned(),
+                revision: 1,
+                state: "received".to_owned(),
+                action,
+                reproofs: Reproofs::default(),
+                grant_id: None,
+                origin_grant: None,
+                authorizations: 0,
+                authorization_id: None,
+                fresh_proof_id: None,
+                effect_id: None,
+                attempts: 0,
+                proofs: 0,
+            },
+        );
+        let mut m = meta("agent.call", Actor::agent(id(agent_id)), now);
+        m.idempotency = Some((IdempotencyScope::AgentCall, format!("{agent_id}/{call_id}")));
+        m.correlation_id = Some(id(&request_id));
+        self.commit(
+            m,
+            vec![Mutation::RequestInserted {
+                row,
+                due_at_ms: Some(now),
+            }],
+            "insert request",
+        );
+        request_id
+    }
+
+    /// `received -> validating -> proving_classification`, the proof started.
+    fn classify(&mut self, request_id: &str) {
+        self.tick();
+        let due = self.now + 30_001;
+        let mutations = vec![
+            self.moved(request_id, plain("validating"), None, None),
+            self.moved(request_id, plain("proving_classification"), None, None),
+            self.scheduled(request_id, Some(due)),
+        ];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "classify");
+    }
+
+    /// `received -> validating -> terminal_failure`: the account is not known.
+    fn invalid(&mut self, request_id: &str) {
+        self.tick();
+        let failure = contract(json!({
+            "state": "terminal_failure",
+            "failure": { "code": "invalid_arguments", "explanation": "The account is not known." }
+        }));
+        let mutations = vec![
+            self.moved(request_id, plain("validating"), None, None),
+            self.moved(request_id, failure, None, None),
+        ];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "invalid arguments");
+    }
+
+    /// The classification asks the owner: a card and `pending_approval`.
+    fn ask(&mut self, request_id: &str, duration: &str) {
+        let now = self.tick();
+        let (proof_id, proved) = self.proof(request_id, "classification", "need_approval", &[]);
+        let expires_ms = now + 86_400_000;
+        let r = &self.requests[request_id];
+        let card = contract(json!({
+            "scope": scope(&r.account_id, &r.calendar_id, &Value::Null),
+            "proposed_duration": { "kind": duration },
+            "insufficiency": ruling("owner_approval_required", &proof_id),
+            "expires_at": ts(expires_ms)
+        }));
+        let pending = contract(json!({
+            "state": "pending_approval",
+            "approval_expires_at": ts(expires_ms)
+        }));
+        let mutations = vec![
+            proved,
+            Mutation::CardOpened {
+                request_id: id(request_id),
+                card,
+                opened_at_ms: now,
+            },
+            self.moved(request_id, pending, Some(expires_ms), None),
+        ];
+        let mut m = self.request_meta("request.proof", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "ask");
+    }
+
+    /// The classification permits on a lasting grant: `allowed`.
+    fn allow(&mut self, request_id: &str, grant_id: &str) {
+        let now = self.tick();
+        let grants = vec![grant_id.to_owned()];
+        let (proof_id, proved) = self.proof(request_id, "classification", "permit", &grants);
+        self.req(request_id).grant_id = Some(grant_id.to_owned());
+        let mutations = vec![
+            proved,
+            Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: vec![id(grant_id)],
+            },
+            self.moved(request_id, plain("allowed"), Some(now), None),
+        ];
+        let mut m = self.request_meta("request.proof", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "allow");
+    }
+
+    fn block(&mut self, request_id: &str) {
+        self.tick();
+        let (proof_id, proved) = self.proof(request_id, "classification", "block", &[]);
+        let blocked = contract(json!({
+            "state": "blocked",
+            "denial": ruling("recurring_mutation_unsupported", &proof_id)
+        }));
+        let mutations = vec![proved, self.moved(request_id, blocked, None, None)];
+        let mut m = self.request_meta("request.proof", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "block");
+    }
+
+    /// A proof that ends `undecided` with its cause and no report.
+    fn undecide(&mut self, request_id: &str, cause: UndecidedCause) {
+        self.tick();
+        let mutations = vec![self.moved(request_id, plain("undecided"), None, Some(cause))];
+        let m = self.request_meta("request.proof", request_id);
+        self.commit(m, mutations, "undecided");
+    }
+
+    /// The owner approves with `duration` (a grant) or denies (`None`).
+    fn decide(
+        &mut self,
+        request_id: &str,
+        duration: Option<&str>,
+        recipients: &Value,
+    ) -> Option<String> {
+        let now = self.tick();
+        let (m, answered, command_id) =
+            self.command("owner.decide_request", "decide_request", Some(request_id));
+        let Some(duration) = duration else {
+            let approval = contract(json!({
+                "decision": "deny",
+                "command_id": command_id,
+                "decided_at": ts(now),
+                "approval_digest": digest_of(&command_id),
+                "scope": null,
+                "duration": null,
+                "effective_request_digest": null,
+                "grant_id": null
+            }));
+            let mutations = vec![
+                Mutation::ApprovalRecorded {
+                    request_id: id(request_id),
+                    approval,
+                },
+                self.moved(request_id, plain("denied"), None, None),
+                answered,
+            ];
+            self.commit(m, mutations, "deny");
+            return None;
+        };
+        let grant_id = self.fresh("grant");
+        let r = &self.requests[request_id];
+        let scope = scope(&r.account_id, &r.calendar_id, recipients);
+        let term = match duration {
+            "one_request" => json!({ "kind": "one_request", "action_digest": r.action.digest() }),
+            "session" => json!({ "kind": "session", "session_id": self.sessions[&r.agent_id] }),
+            _ => json!({ "kind": "until_revoked", "expires_at": null }),
+        };
+        let approval = contract(json!({
+            "decision": "approve",
+            "command_id": command_id,
+            "decided_at": ts(now),
+            "approval_digest": digest_of(&command_id),
+            "scope": scope,
+            "duration": { "kind": duration },
+            "effective_request_digest": digest_of(request_id),
+            "grant_id": grant_id
+        }));
+        let grant = contract(json!({
+            "grant_id": grant_id,
+            "revision": 1,
+            "agent_id": r.agent_id,
+            "purpose": "Block time to plan next week.",
+            "tools": ["fabric_calendar_propose_create"],
+            "scope": scope,
+            "term": term,
+            "origin": { "request_id": request_id, "approval_digest": digest_of(&command_id) },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": self.revocation_epoch,
+            "created_at": ts(now),
+            "ended": null
+        }));
+        match duration {
+            "one_request" => self.req(request_id).origin_grant = Some(grant_id.clone()),
+            "session" => {
+                let session_id = self.sessions[&self.requests[request_id].agent_id].clone();
+                self.session_grants
+                    .entry(session_id)
+                    .or_default()
+                    .push(grant_id.clone());
+            }
+            _ => {}
+        }
+        self.req(request_id).grant_id = Some(grant_id.clone());
+        let mutations = vec![
+            Mutation::ApprovalRecorded {
+                request_id: id(request_id),
+                approval,
+            },
+            Mutation::GrantInserted { grant },
+            Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: vec![id(&grant_id)],
+            },
+            self.moved(request_id, plain("approved"), Some(now), None),
+            answered,
+        ];
+        self.commit(m, mutations, "approve");
+        Some(grant_id)
+    }
+
+    /// The card's lifetime passed: `expired`.
+    fn expire(&mut self, request_id: &str) {
+        self.tick();
+        let mutations = vec![self.moved(request_id, plain("expired"), None, None)];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "expire");
+    }
+
+    /// `allowed`, `approved` or `retry_wait` to `proving_fresh_permit`, the proof started.
+    fn prove_fresh(&mut self, request_id: &str) {
+        self.tick();
+        let due = self.now + 30_001;
+        let mutations = vec![
+            self.moved(request_id, plain("proving_fresh_permit"), None, None),
+            self.scheduled(request_id, Some(due)),
+        ];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "prove fresh");
+    }
+
+    /// The fresh proof permits: the authorization, the effect the first time, `queued`.
+    fn authorize(&mut self, request_id: &str) {
+        let now = self.tick();
+        let grant_id = self.requests[request_id].grant_id.clone().unwrap();
+        let grants = vec![grant_id.clone()];
+        let (proof_id, proved) = self.proof(request_id, "fresh_permit", "permit", &grants);
+        let authorization_id = self.fresh("authorization");
+        let fence = self.fence();
+        let run = self.run;
+        let r = self.req(request_id);
+        r.authorizations += 1;
+        r.authorization_id = Some(authorization_id.clone());
+        r.fresh_proof_id = Some(proof_id.clone());
+        let record = AuthorizationRecord {
+            authorization: contract(json!({
+                "profile": "fabric-broker-authorization/1",
+                "authorization_id": authorization_id,
+                "request_id": request_id,
+                "agent_id": r.agent_id,
+                "action_digest": r.action.digest(),
+                "proof_id": proof_id,
+                "grant_id": grant_id,
+                "issued_at": ts(now),
+                "expires_at": ts(now + 60_000),
+                "lifetime_seconds": 60,
+                "consumed_at": null
+            })),
+            grant_ids: vec![id(&grant_id)],
+            attempt: r.authorizations,
+            run_id: run,
+            fence,
+            state: AuthorizationState::Issued,
+        };
+        let mut mutations = vec![
+            proved,
+            Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: vec![id(&grant_id)],
+            },
+            Mutation::AuthorizationIssued { record },
+        ];
+        if self.requests[request_id].effect_id.is_none() {
+            let effect_id = self.fresh("effect");
+            let event_id = format!("fabricevt{:04}", self.next);
+            let r = self.req(request_id);
+            r.effect_id = Some(effect_id.clone());
+            mutations.push(Mutation::EffectReserved {
+                effect: EffectRow {
+                    effect_id: id(&effect_id),
+                    request_id: id(request_id),
+                    tool: r.action.tool(),
+                    account_id: id(&r.account_id),
+                    calendar_id: id(&r.calendar_id),
+                    action_digest: r.action.digest(),
+                    provider_event_id: Some(event_id),
+                    created_at_ms: now,
+                    attempts_started: 0,
+                    first_attempt_at_ms: None,
+                },
+            });
+        }
+        mutations.push(self.moved(request_id, plain("queued"), Some(now), None));
+        let mut m = self.request_meta("request.authorize", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "authorize");
+    }
+
+    /// The handoff: the authorization consumed, the dispatch intent, `dispatching`.
+    fn dispatch(&mut self, request_id: &str) {
+        let now = self.tick();
+        let r = self.req(request_id);
+        r.attempts += 1;
+        let authorization_id = r.authorization_id.clone().unwrap();
+        let attempt = AttemptRow {
+            effect_id: id(r.effect_id.as_deref().unwrap()),
+            authorization_id: id(&authorization_id),
+            attempt: contract(json!({
+                "number": r.attempts,
+                "proof_id": r.fresh_proof_id.clone().unwrap(),
+                "started_at": ts(now),
+                "finished_at": null,
+                "outcome": null
+            })),
+        };
+        let mutations = vec![
+            Mutation::AuthorizationConsumed {
+                authorization_id: id(&authorization_id),
+                at_ms: now,
+            },
+            Mutation::DispatchIntent { attempt },
+            self.moved(request_id, plain("dispatching"), None, None),
+        ];
+        let m = self.request_meta("request.dispatch", request_id);
+        self.commit(m, mutations, "dispatch");
+    }
+
+    /// A failed handoff check: the authorization voided and a fresh proof again, or `stale` when
+    /// the re-proofs are spent.
+    fn void(&mut self, request_id: &str, reason: VoidReason) {
+        self.tick();
+        let authorization_id = self.requests[request_id].authorization_id.clone().unwrap();
+        let mut mutations = vec![
+            Mutation::AuthorizationVoided {
+                authorization_id: id(&authorization_id),
+                at_ms: self.now,
+                reason,
+            },
+            self.moved(request_id, plain("proving_fresh_permit"), None, None),
+        ];
+        if self.requests[request_id].reproofs.fresh_permit < 3 {
+            self.req(request_id).reproofs.fresh_permit += 1;
+            let due = self.now + 30_001;
+            mutations.push(self.scheduled(request_id, Some(due)));
+        } else {
+            if let Some(grant_id) = self.req(request_id).origin_grant.take() {
+                mutations.extend(self.end_grant(&grant_id, GrantEndReason::Consumed));
+            }
+            mutations.push(self.moved(request_id, plain("stale"), None, None));
+        }
+        let m = self.request_meta("request.dispatch", request_id);
+        self.commit(m, mutations, "void");
+    }
+
+    /// The provider's answer to the open attempt.
+    fn attempt(&mut self, request_id: &str, outcome: AttemptOutcome) {
+        let now = self.tick();
+        let r = &self.requests[request_id];
+        let finished = Mutation::AttemptFinished {
+            effect_id: id(r.effect_id.as_deref().unwrap()),
+            number: r.attempts,
+            finished_at_ms: now,
+            outcome,
+        };
+        let moved = match outcome {
+            AttemptOutcome::Applied => self.moved(request_id, plain("applied"), None, None),
+            AttemptOutcome::TransientFailure => {
+                self.moved(request_id, plain("retry_wait"), Some(now + 2_000), None)
+            }
+            AttemptOutcome::TerminalFailure => {
+                let failure = contract(json!({
+                    "state": "terminal_failure",
+                    "failure": {
+                        "code": "provider_rejected",
+                        "explanation": "Google refused the change."
+                    }
+                }));
+                self.moved(request_id, failure, None, None)
+            }
+            AttemptOutcome::OutcomeUnknown => {
+                self.moved(request_id, plain("outcome_unknown"), None, None)
+            }
+        };
+        let m = self.request_meta("request.attempt", request_id);
+        self.commit(m, vec![finished, moved], "attempt");
+    }
+
+    /// From `allowed` or `approved` to `applied`.
+    fn drive_to_applied(&mut self, request_id: &str) {
+        self.prove_fresh(request_id);
+        self.authorize(request_id);
+        self.dispatch(request_id);
+        self.attempt(request_id, AttemptOutcome::Applied);
+    }
+
+    /// `owner.revoke_grant`.
+    fn revoke(&mut self, grant_id: &str) {
+        self.tick();
+        let (m, answered, _) = self.command("owner.revoke_grant", "revoke_grant", None);
+        let mut mutations = self.end_grant(grant_id, GrantEndReason::RevokedByOwner);
+        mutations.push(answered);
+        self.commit(m, mutations, "revoke");
+    }
+
+    /// `owner.pause_agent` for one agent; a pause raises the pause epoch first.
+    fn pause(&mut self, agent_id: &str, paused: bool) {
+        self.tick();
+        let (m, answered, _) = self.command("owner.pause_agent", "pause_agent", None);
+        let mut mutations = Vec::new();
+        if paused {
+            mutations.push(self.raise(Counter::PauseEpoch));
+        }
+        mutations.push(self.agent_put(agent_id, Some(paused)));
+        mutations.push(answered);
+        self.commit(m, mutations, "pause");
+    }
+
+    /// `owner.disconnect_google`: the account disconnected and each grant on it ended.
+    fn disconnect_google(&mut self, account_id: &str, calendar: &str, grants: &[&str]) {
+        self.tick();
+        let (m, answered, _) = self.command("owner.disconnect_google", "disconnect_google", None);
+        let account = contract(json!({
+            "account_id": account_id,
+            "revision": 2,
+            "state": "disconnected",
+            "email": format!("owner.{account_id}@example.com"),
+            "calendars": [{
+                "calendar_id": calendar,
+                "name": "Owner",
+                "access": "owner",
+                "selected": true,
+                "agent_drafts": false
+            }]
+        }));
+        let mut mutations = vec![Mutation::AccountPut { account }];
+        for grant_id in grants {
+            mutations.extend(self.end_grant(grant_id, GrantEndReason::AccountDisconnected));
+        }
+        mutations.push(answered);
+        self.commit(m, mutations, "disconnect google");
+    }
+
+    /// Recovery at the start of the next run after a crash (core `service/recovery.rs`): live
+    /// sessions end `broker_restart`, issued authorizations are voided, `queued` goes back to a
+    /// fresh proof and `dispatching` becomes `outcome_unknown`.
+    fn recover(&mut self, queued: &str, dispatching: &str) {
+        let now = self.tick();
+        self.run += 1;
+        let mut mutations = vec![Mutation::RunStarted {
+            run_id: self.run,
+            at_ms: now,
+        }];
+        let live: Vec<String> = self.sessions.keys().cloned().collect();
+        for agent_id in live {
+            mutations.extend(self.end_session(&agent_id, SessionEndReason::BrokerRestart));
+        }
+        let authorization_id = self.requests[queued].authorization_id.clone().unwrap();
+        mutations.push(Mutation::AuthorizationVoided {
+            authorization_id: id(&authorization_id),
+            at_ms: now,
+            reason: VoidReason::BrokerRestart,
+        });
+        mutations.push(self.moved(queued, plain("proving_fresh_permit"), Some(now), None));
+        let r = &self.requests[dispatching];
+        mutations.push(Mutation::AttemptFinished {
+            effect_id: id(r.effect_id.as_deref().unwrap()),
+            number: r.attempts,
+            finished_at_ms: now,
+            outcome: AttemptOutcome::OutcomeUnknown,
+        });
+        mutations.push(self.moved(dispatching, plain("outcome_unknown"), None, None));
+        let mut m = meta("broker.started", Actor::broker(), now);
+        m.idempotency = Some((IdempotencyScope::Startup, self.run.to_string()));
+        self.commit(m, mutations, "recover");
+    }
+
+    /// `broker.quit`: the live sessions end `app_quit` and the run ends cleanly.
+    fn quit(&mut self) {
+        self.tick();
+        let mut mutations = Vec::new();
+        let live: Vec<String> = self.sessions.keys().cloned().collect();
+        for agent_id in live {
+            mutations.extend(self.end_session(&agent_id, SessionEndReason::AppQuit));
+        }
+        mutations.push(Mutation::RunEnded {
+            run_id: self.run,
+            at_ms: self.now,
+            clean: true,
+        });
+        self.commit(
+            meta("broker.quit", Actor::broker(), self.now),
+            mutations,
+            "quit",
+        );
+    }
+
+    /// The answered `pause_agent` a core test repeats (X3-4, TEST-17): its answer holds the agent
+    /// in the form of contract version 2. Returns the params and the stored row.
+    fn frozen_pause(&mut self) -> (Value, CommandRow) {
+        let now = self.tick();
+        let expected_revision = self.agents[PAUSED_AGENT].revision;
+        let params = json!({
+            "target": {
+                "kind": "agent",
+                "agent_id": PAUSED_AGENT,
+                "expected_revision": expected_revision
+            },
+            "paused": true
+        });
+        let request: OwnerRequest = contract(json!({
+            "protocol": "fabric-desktop/1",
+            "id": PAUSE_COMMAND_ID,
+            "method": "pause_agent",
+            "params": params
+        }));
+        let digest = request.command_digest().unwrap();
+        assert_eq!(digest, command_digest("pause_agent", &params));
+        let raised = self.raise(Counter::PauseEpoch);
+        let put = self.agent_put(PAUSED_AGENT, Some(true));
+        let agent = self.agents[PAUSED_AGENT].clone();
+        let destination = serde_json::to_value(&agent.destination).unwrap();
+        // The notice is what main's core sends, in the form of contract version 3; only its
+        // sequence is kept, as the answer's commit sequence.
+        let notice: Change = contract(json!({
+            "kind": "agent",
+            "agent": {
+                "agent_id": PAUSED_AGENT,
+                "revision": agent.revision,
+                "registered_name": agent.registered_name,
+                "destination": destination,
+                "client": null,
+                "enrollment": "approved",
+                "pairing_code": null,
+                "added_at": null,
+                "key_proven_at": null,
+                "approved_at": null,
+                "removed_at": null,
+                "paused": true,
+                "session": null,
+                "last_tool_call_at": null
+            }
+        }));
+        let mut m = meta("owner.pause_agent", Actor::owner(), now);
+        m.idempotency = Some((IdempotencyScope::OwnerCommand, PAUSE_COMMAND_ID.to_owned()));
+        m.causation_id = Some(PAUSE_COMMAND_ID.to_owned());
+        let committed = self
+            .store
+            .write(m, |tx| {
+                tx.apply(raised)?;
+                tx.apply(put)?;
+                let sequence = tx.notify(notice)?;
+                let answer = canonical(&json!({
+                    "id": PAUSE_COMMAND_ID,
+                    "method": "pause_agent",
+                    "protocol": "fabric-desktop/1",
+                    "result": {
+                        "agents": [{
+                            "agent_id": PAUSED_AGENT,
+                            "destination": destination,
+                            "last_tool_call_at": null,
+                            "paused": true,
+                            "registered_name": agent.registered_name,
+                            "revision": agent.revision,
+                            "session": null
+                        }],
+                        "commit_sequence": sequence.get()
+                    }
+                }));
+                let row = CommandRow {
+                    command_id: id(PAUSE_COMMAND_ID),
+                    method: "pause_agent".to_owned(),
+                    digest: digest.clone(),
+                    answer,
+                };
+                tx.apply(Mutation::CommandAnswered { row: row.clone() })?;
+                Ok::<_, TxError<()>>(row)
+            })
+            .unwrap_or_else(|e| panic!("the frozen pause_agent was refused: {e:?}"));
+        let row = committed.value;
+        assert!(
+            decode_stored_owner_response(row.answer.as_bytes()).is_ok(),
+            "the stored answer does not decode as a stored version 2 answer"
+        );
+        (params, row)
+    }
+
+    /// One audit row, as the core writes for a command id used again.
+    fn audit(&mut self) {
+        self.tick();
+        self.store
+            .write_audit(
+                self.now,
+                vec![AuditEntry {
+                    kind: "command_reused",
+                    actor: Actor::owner(),
+                    request_id: None,
+                    detail: json!({
+                        "command_id": "command-1",
+                        "method": "revoke_grant",
+                        "stored_method": "save_preferences"
+                    }),
+                }],
+            )
+            .unwrap();
+    }
+}
+
+/// The fixed script. It returns the frozen command's params and row.
+fn script(w: &mut World) -> (Value, CommandRow) {
+    let no_recipients = Value::Null;
+    let team = json!({ "kind": "recipient_sets", "recipient_set_ids": ["rset-team"] });
+
+    // Run 1: the owner's records, two sessions, and requests to most ends; then a crash with
+    // one request queued and one dispatching.
+    w.seed_agent(
+        AGENT_A,
+        "Claude Code",
+        json!({ "kind": "cloud", "processor": "Anthropic" }),
+    );
+    w.seed_agent(
+        AGENT_B,
+        "Claude Desktop",
+        json!({ "kind": "cloud", "processor": "Anthropic" }),
+    );
+    w.seed_agent(
+        PAUSED_AGENT,
+        "Codex Desktop",
+        json!({ "kind": "cloud", "processor": "OpenAI" }),
+    );
+    w.put_account("acct-1", 1, "connected", "cal-primary");
+    w.put_account("acct-2", 1, "connected", "cal-work");
+    w.save_preferences();
+    w.save_group("rset-team", 1, "pat@example.net");
+    w.save_group("rset-team", 2, "sam@example.net");
+    w.save_profile(1, ("custom-assistant", 1));
+    w.save_profile(2, ("careful", 1));
+    w.connect(AGENT_A);
+    w.connect(AGENT_B);
+
+    // Approved until revoked, applied: the lasting grant g1.
+    let r1 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r1);
+    w.ask(&r1, "until_revoked");
+    let g1 = w
+        .decide(&r1, Some("until_revoked"), &no_recipients)
+        .unwrap();
+    w.drive_to_applied(&r1);
+
+    // Allowed on g1; a transient failure, a retry, then Google refuses.
+    let r2 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r2);
+    w.allow(&r2, &g1);
+    w.prove_fresh(&r2);
+    w.authorize(&r2);
+    w.dispatch(&r2);
+    w.attempt(&r2, AttemptOutcome::TransientFailure);
+    w.prove_fresh(&r2);
+    w.authorize(&r2);
+    w.dispatch(&r2);
+    w.attempt(&r2, AttemptOutcome::TerminalFailure);
+
+    let r3 = w.insert(AGENT_A, "acct-gone", "cal-primary");
+    w.invalid(&r3);
+
+    let r4 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r4);
+    w.block(&r4);
+
+    let r5 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r5);
+    w.undecide(&r5, UndecidedCause::CheckNotDecided);
+
+    let r6 = w.insert(AGENT_B, "acct-1", "cal-primary");
+    w.classify(&r6);
+    w.ask(&r6, "one_request");
+    w.decide(&r6, None, &no_recipients);
+
+    let r7 = w.insert(AGENT_B, "acct-1", "cal-primary");
+    w.classify(&r7);
+    w.ask(&r7, "one_request");
+    w.now += 86_400_000;
+    w.expire(&r7);
+
+    w.disconnect(AGENT_B);
+
+    // Approved for the session: queued when the broker stops.
+    let r9 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r9);
+    w.ask(&r9, "session");
+    w.decide(&r9, Some("session"), &no_recipients).unwrap();
+    w.prove_fresh(&r9);
+    w.authorize(&r9);
+
+    // Allowed on g1: dispatching when the broker stops.
+    let r13 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r13);
+    w.allow(&r13, &g1);
+    w.prove_fresh(&r13);
+    w.authorize(&r13);
+    w.dispatch(&r13);
+
+    // Run 2 starts after the crash.
+    w.recover(&r9, &r13);
+    w.tick();
+    let due = w.now + 30_001;
+    let mutations = vec![w.scheduled(&r9, Some(due))];
+    let m = w.request_meta("request.advance", &r9);
+    w.commit(m, mutations, "prove again");
+    w.undecide(&r9, UndecidedCause::DeadlinePassed);
+
+    // Session grants that end with their sessions: replaced, idle, quit.
+    w.connect(AGENT_A);
+    let r10 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r10);
+    w.ask(&r10, "session");
+    w.decide(&r10, Some("session"), &no_recipients).unwrap();
+    w.drive_to_applied(&r10);
+    w.connect(AGENT_A);
+    let r11 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r11);
+    w.ask(&r11, "session");
+    w.decide(&r11, Some("session"), &no_recipients).unwrap();
+    w.drive_to_applied(&r11);
+    w.idle(AGENT_A);
+    w.connect(AGENT_A);
+    let r12 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r12);
+    w.ask(&r12, "session");
+    w.decide(&r12, Some("session"), &no_recipients).unwrap();
+    w.drive_to_applied(&r12);
+
+    // A grant that names the recipient set ends when the set is deleted.
+    let r14 = w.insert(AGENT_B, "acct-1", "cal-primary");
+    w.classify(&r14);
+    w.ask(&r14, "until_revoked");
+    let g2 = w.decide(&r14, Some("until_revoked"), &team).unwrap();
+    w.drive_to_applied(&r14);
+    w.delete_group("rset-team", &[&g2]);
+
+    // A grant on the second account ends when Google is disconnected.
+    let r15 = w.insert(AGENT_B, "acct-2", "cal-work");
+    w.classify(&r15);
+    w.ask(&r15, "until_revoked");
+    let g8 = w
+        .decide(&r15, Some("until_revoked"), &no_recipients)
+        .unwrap();
+    w.drive_to_applied(&r15);
+    w.disconnect_google("acct-2", "cal-work", &[&g8]);
+
+    // One request through every void reason the handoff check gives, then stale.
+    let r8 = w.insert(AGENT_A, "acct-1", "cal-primary");
+    w.classify(&r8);
+    w.ask(&r8, "one_request");
+    w.decide(&r8, Some("one_request"), &no_recipients).unwrap();
+    w.prove_fresh(&r8);
+    w.authorize(&r8);
+    w.now += 61_000;
+    w.void(&r8, VoidReason::Expired);
+    w.authorize(&r8);
+    w.revoke(&g1);
+    w.void(&r8, VoidReason::FenceChanged);
+    w.pause(AGENT_A, true);
+    w.authorize(&r8);
+    w.void(&r8, VoidReason::AgentPaused);
+    w.pause(AGENT_A, false);
+    w.authorize(&r8);
+    w.void(&r8, VoidReason::GrantInvalid);
+
+    w.audit();
+    w.quit();
+
+    // Run 3: a clean start, and the answered pause_agent.
+    w.tick();
+    w.run += 1;
+    common::start_run(&mut w.store, w.run, w.now);
+    w.frozen_pause()
+}
+
+/// The `op` of every mutation in the ledger, and the payloads.
+fn ledger_mutations(c: &rusqlite::Connection) -> Vec<Value> {
+    let mut statement = c
+        .prepare("SELECT payload FROM ledger ORDER BY seq")
+        .unwrap();
+    let payloads: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    payloads
+        .iter()
+        .flat_map(|p| {
+            let payload: Value = serde_json::from_str(p).unwrap();
+            payload["mutations"].as_array().unwrap().clone()
+        })
+        .collect()
+}
+
+fn texts(c: &rusqlite::Connection, sql: &str) -> BTreeSet<String> {
+    let mut statement = c.prepare(sql).unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn expect_all(found: &BTreeSet<String>, wanted: &[&str], what: &str) {
+    for w in wanted {
+        assert!(found.contains(*w), "the ledger holds no {what} `{w}`");
+    }
+}
+
+/// The checks before anything is written (A.8.1, rulings F-3).
+fn check_coverage(c: &rusqlite::Connection, frozen: &CommandRow) {
+    let mutations = ledger_mutations(c);
+    let of = |op: &str, pick: &dyn Fn(&Value) -> Option<String>| -> BTreeSet<String> {
+        mutations
+            .iter()
+            .filter(|m| m["op"] == op)
+            .filter_map(pick)
+            .collect()
+    };
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let ops: BTreeSet<String> = mutations
+        .iter()
+        .map(|m| m["op"].as_str().unwrap().to_owned())
+        .collect();
+    expect_all(&ops, &MUTATION_KINDS, "mutation");
+    assert_eq!(
+        ops.len(),
+        MUTATION_KINDS.len(),
+        "an unknown mutation: {ops:?}"
+    );
+    expect_all(
+        &of("session_ended", &|m: &Value| text(&m["reason"])),
+        &SESSION_END_REASONS,
+        "session end reason",
+    );
+    expect_all(
+        &of("authorization_voided", &|m: &Value| text(&m["reason"])),
+        &VOID_REASONS,
+        "void reason",
+    );
+    let ends = of("grant_ended", &|m: &Value| text(&m["end"]["reason"]));
+    expect_all(&ends, &GRANT_END_REASONS, "grant end reason");
+    assert_eq!(ends.len(), GRANT_END_REASONS.len(), "{ends:?}");
+    let mut authorization_states = of("authorization_issued", &|m: &Value| {
+        text(&m["record"]["state"])
+    });
+    for (op, state) in [
+        ("authorization_consumed", "consumed"),
+        ("authorization_voided", "voided"),
+    ] {
+        if ops.contains(op) {
+            authorization_states.insert(state.to_owned());
+        }
+    }
+    expect_all(
+        &authorization_states,
+        &AUTHORIZATION_STATES,
+        "authorization state",
+    );
+    let mut states = of("request_moved", &|m: &Value| text(&m["status"]["state"]));
+    states.extend(of("request_inserted", &|m: &Value| {
+        text(&m["row"]["request"]["status"]["state"])
+    }));
+    expect_all(&states, &REQUEST_STATES, "request state");
+    assert_eq!(
+        states.len(),
+        REQUEST_STATES.len(),
+        "a state outside the list: {states:?}"
+    );
+    let now = texts(c, "SELECT DISTINCT state FROM requests");
+    assert!(!now.contains("needs_owner_resolution") && !now.contains("completed"));
+    assert!(
+        now.contains("applied") && now.contains("outcome_unknown"),
+        "{now:?}"
+    );
+    for tool in texts(c, "SELECT DISTINCT tool FROM effects") {
+        assert!(CHANGE_TOOLS.contains(&tool.as_str()), "an effect of {tool}");
+    }
+    for table in PROJECTION_TABLES {
+        let n: i64 = c
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert!(n > 0, "`{table}` is empty");
+    }
+    let stored: (String, String, String) = c
+        .query_row(
+            "SELECT method, digest, answer FROM commands WHERE command_id = ?1",
+            [PAUSE_COMMAND_ID],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (
+            frozen.method.clone(),
+            frozen.digest.as_str().to_owned(),
+            frozen.answer.clone()
+        )
+    );
+    assert!(ops.contains("command_answered"));
+}
+
+/// One SQL literal.
+fn literal(value: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => "NULL".to_owned(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(r) => panic!("a version 1 store holds no real number ({r})"),
+        ValueRef::Text(t) => format!("'{}'", std::str::from_utf8(t).unwrap().replace('\'', "''")),
+        ValueRef::Blob(b) => format!("X'{}'", common::hex(b)),
+    }
+}
+
+/// The text dump: the schema in `sqlite_schema` order, every table's rows in rowid order as
+/// `INSERT` statements, then `PRAGMA user_version`. Returns the row count of each table too.
+fn dump(c: &rusqlite::Connection) -> (String, Vec<(String, i64)>) {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "-- A frozen version 1 store (phase 2 design A.8.1), written by write_frozen_store at \
+         commit {COMMIT} on {MADE_ON}.\n-- Frozen: never regenerated and never edited. See \
+         README.md in this directory.\n\n"
+    ));
+    let schema = c
+        .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for sql in schema {
+        assert!(!sql.lines().last().unwrap().contains("--"), "{sql}");
+        out.push_str(&sql);
+        out.push_str(";\n");
+    }
+    let tables = c
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut counts = Vec::new();
+    for table in tables {
+        let mut statement = c
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        out.push('\n');
+        let mut rows = statement.query([]).unwrap();
+        let mut n = 0;
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<String> = (0..columns.len())
+                .map(|i| literal(row.get_ref(i).unwrap()))
+                .collect();
+            out.push_str(&format!(
+                "INSERT INTO {table} ({}) VALUES ({});\n",
+                columns.join(", "),
+                values.join(", ")
+            ));
+            n += 1;
+        }
+        counts.push((table, n));
+    }
+    let version: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    out.push_str(&format!("\nPRAGMA user_version = {version};\n"));
+    (out, counts)
+}
+
+/// Writes the frozen store of this commit. Run once; never again after the fixtures merge.
+#[test]
+#[ignore = "writes a frozen fixture; run by hand at its commit only"]
+fn write_frozen_store() {
+    let out = PathBuf::from(
+        std::env::var_os(OUT_DIR).unwrap_or_else(|| panic!("{OUT_DIR} names no directory")),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let temp = TempDir::new("frozen");
+    let data = temp.data_dir();
+    let mut world = World::new(&data);
+    let (params, frozen) = script(&mut world);
+    let store = world.store;
+    verify(&store);
+    let meta = store.read(|r| r.meta()).unwrap();
+    assert_eq!(meta.schema_version, 1);
+    store.close().unwrap();
+    let wal = data.join(format!("{DATABASE_FILE}-wal"));
+    assert!(!wal.exists(), "a -wal file remains after close");
+
+    #[cfg(target_os = "macos")]
+    let encrypted = std::fs::read(data.join(DATABASE_FILE)).unwrap();
+
+    let (text, counts) = {
+        let c = raw(&data);
+        check_coverage(&c, &frozen);
+        let dumped = dump(&c);
+        c.close().unwrap();
+        dumped
+    };
+    std::fs::write(out.join(format!("store-v1-{COMMIT}.sql")), &text).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(&encrypted[..16], b"SQLite format 3\0");
+        std::fs::write(out.join(format!("store-v1-{COMMIT}.macos.db")), &encrypted).unwrap();
+    }
+    println!("commit {COMMIT}, ledger head {}", meta.ledger_head_seq);
+    for (table, n) in counts {
+        println!("rows {table} {n}");
+    }
+    println!("frozen command id {PAUSE_COMMAND_ID}");
+    println!("frozen command params {}", canonical(&params));
+    println!("frozen command digest {}", frozen.digest.as_str());
+    println!("frozen command answer {}", frozen.answer);
+}

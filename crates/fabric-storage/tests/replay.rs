@@ -10,24 +10,30 @@ mod common;
 use std::path::Path;
 
 use common::{
-    T0, TempDir, agent_row, apply_all, contract, count_rows, id, meta, new_store, open,
-    preferences, raw, ts, verify,
+    T0, TempDir, agent_row, contract, count_rows, id, meta, new_store, open, preferences, raw, ts,
+    verify,
 };
 use fabric_desktop_contracts::agent::Action;
+use fabric_desktop_contracts::common::{CalendarRef, EventRef, ToolName};
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
-    AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus, ProfileRows,
+    AgentClient, AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus,
+    ProfileRows, ProofOutcome,
 };
-use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount};
+use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount, PublicKey};
 use fabric_storage::{
     Actor, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counter, EffectRow,
-    Fence, IdempotencyScope, Mutation, OpMeta, ProofRecord, ProverKind, RequestRow,
-    SessionEndReason, SessionRow, Store, UndecidedCause,
+    EnrollmentRow, EnrollmentState, Fence, HeldResultRow, IdempotencyScope, Mutation, Notification,
+    ObservationOutcome, ObservationPurpose, ObservationRow, OpMeta, ProofRecord, ProverKind,
+    PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow, RequestRow, ResolutionCause,
+    SessionEndReason, SessionRow, Store, SystemAction, SystemActionKind, SystemProofRecord,
+    SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
-/// Every projection table (3.5: every table except `meta`, `ledger` and `audit`).
-const PROJECTION_TABLES: [&str; 17] = [
+/// Every projection table the model writes (3.5: every table except `meta`, `ledger` and `audit`;
+/// phase 2 design A.8.3: every table of migration 2 but the two kept outside the ledger).
+const PROJECTION_TABLES: [&str; 24] = [
     "runs",
     "counters",
     "profile_versions",
@@ -45,6 +51,13 @@ const PROJECTION_TABLES: [&str; 17] = [
     "effects",
     "attempts",
     "commands",
+    "enrollments",
+    "enrollment_grants",
+    "held_results",
+    "releases",
+    "read_attempts",
+    "system_proofs",
+    "observations",
 ];
 
 /// A small deterministic generator (xorshift64*).
@@ -100,6 +113,12 @@ enum Stage {
     ProvingFreshPermit,
     Queued,
     Dispatching,
+    /// A change whose attempt's outcome is unknown.
+    OutcomeUnknown,
+    /// A change being reconciled, before its read-back is proved.
+    Reconciling,
+    /// A change whose read-back is proved, before the read.
+    ReconcileProved,
     Done,
 }
 
@@ -115,6 +134,17 @@ struct Pipeline {
     fresh_proof_id: Option<String>,
     effect_id: Option<String>,
     approved_path: bool,
+}
+
+impl Pipeline {
+    /// Whether the request reads (availability or events): it holds a result and reserves no
+    /// effect (phase 2 design A.4.8).
+    fn reads(&self) -> bool {
+        matches!(
+            self.action.tool(),
+            ToolName::CalendarAvailability | ToolName::CalendarRead
+        )
+    }
 }
 
 /// What the test knows of the store, so that each write it makes is one the core could make.
@@ -136,13 +166,25 @@ struct Model {
     pipelines: Vec<Pipeline>,
     completed_approved: usize,
     undecided_with_cause: usize,
+    /// Each enrollment's last row, and whether its list grant ended.
+    enrollments: Vec<(EnrollmentRow, bool)>,
+    /// Held results not yet released or purged: the read request, its agent and its grant.
+    held: Vec<(String, String, String)>,
+    releases: usize,
+    /// Changes Google applied with content that differs (V23), and changes reconciled.
+    differing: usize,
+    reconciled: usize,
 }
 
-/// One write: its metadata, its mutations and what it is, for the failure message.
+/// One write: its metadata, its mutations and what it is, for the failure message. A held read's
+/// payload and an observation's or attempt's evidence are put right after the mutation at their
+/// index (phase 2 design A.4.8).
 struct Step {
     meta: OpMeta,
     mutations: Vec<Mutation>,
     what: String,
+    payload: Option<(usize, String, Vec<u8>)>,
+    evidence: Option<(usize, String, Vec<u8>)>,
 }
 
 impl Model {
@@ -165,6 +207,11 @@ impl Model {
             pipelines: Vec::new(),
             completed_approved: 0,
             undecided_with_cause: 0,
+            enrollments: Vec::new(),
+            held: Vec::new(),
+            releases: 0,
+            differing: 0,
+            reconciled: 0,
         }
     }
 
@@ -191,6 +238,8 @@ impl Model {
             meta,
             mutations,
             what: what.into(),
+            payload: None,
+            evidence: None,
         }
     }
 
@@ -223,6 +272,160 @@ impl Model {
             vec![Mutation::AgentPut { agent: row }],
             format!("add {agent_id}"),
         )
+    }
+
+    /// One step of an enrollment, as the owner and the agent take them (phase 2 design A.6,
+    /// A.4.8): `owner.add_agent`, `agent.prove_key` (a new key each time) or
+    /// `owner.approve_agent` with the agents row, the approval and the list grant. An approved
+    /// agent then acts as any other.
+    fn enrollment_step(&mut self) -> Step {
+        let now = self.tick();
+        let pending: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| self.enrollments[i].0.state == EnrollmentState::Pending)
+            .collect();
+        if pending.is_empty() || self.rng.chance(30) {
+            let agent_id = self.fresh("enrolled");
+            let row = EnrollmentRow {
+                enrollment_id: id(&agent_id),
+                revision: 1,
+                registered_name: Label::new("Enrolled agent").unwrap(),
+                destination: contract(json!({ "kind": "cloud", "processor": "Anthropic" })),
+                client: AgentClient::ClaudeDesktop,
+                state: EnrollmentState::Pending,
+                public_key: None,
+                added_at_ms: now,
+                key_proven_at_ms: None,
+                approved_at_ms: None,
+                removed_at_ms: None,
+            };
+            self.enrollments.push((row.clone(), false));
+            let (m, answered) = self.command("owner.add_agent", "add_agent");
+            return self.step(
+                m,
+                vec![Mutation::EnrollmentPut { enrollment: row }, answered],
+                format!("add enrollment {agent_id}"),
+            );
+        }
+        let i = pending[usize::try_from(self.rng.below(pending.len() as u64)).unwrap()];
+        let old = self.enrollments[i].0.clone();
+        let agent_id = old.enrollment_id.as_str().to_owned();
+        if old.public_key.is_none() || self.rng.chance(30) {
+            self.next += 1;
+            let row = EnrollmentRow {
+                revision: old.revision + 1,
+                public_key: Some(PublicKey::new(format!("ed25519:{:064x}", self.next)).unwrap()),
+                key_proven_at_ms: Some(now),
+                ..old
+            };
+            self.enrollments[i].0 = row.clone();
+            return self.step(
+                meta("agent.prove_key", Actor::agent(id(&agent_id)), now),
+                vec![Mutation::EnrollmentPut { enrollment: row }],
+                format!("prove the key of {agent_id}"),
+            );
+        }
+        let row = EnrollmentRow {
+            revision: old.revision + 1,
+            state: EnrollmentState::Approved,
+            approved_at_ms: Some(now),
+            ..old
+        };
+        self.enrollments[i].0 = row.clone();
+        self.agents.push((agent_id.clone(), 1, false));
+        let mut agent = agent_row(&agent_id, 1, "Enrolled agent");
+        agent.enrolled_at_ms = now;
+        let grant = contract(json!({
+            "grant_id": format!("list-{agent_id}"),
+            "revision": 1,
+            "agent_id": agent_id,
+            "purpose": "",
+            "tools": ["fabric_calendar_list"],
+            "scope": {
+                "calendars": [], "window": null, "fields": null, "recipients": null,
+                "send_updates": null
+            },
+            "term": { "kind": "until_revoked", "expires_at": null },
+            "origin": { "enrollment_id": agent_id },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": self.revocation_epoch,
+            "created_at": ts(now),
+            "ended": null
+        }));
+        let (m, answered) = self.command("owner.approve_agent", "approve_agent");
+        self.step(
+            m,
+            vec![
+                Mutation::AgentPut { agent },
+                Mutation::EnrollmentPut { enrollment: row },
+                Mutation::EnrollmentGrantInserted { grant },
+                answered,
+            ],
+            format!("approve {agent_id}"),
+        )
+    }
+
+    /// The owner revokes the list grant of an approved agent (G3).
+    fn revoke_list(&mut self) -> Option<Step> {
+        let live: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| {
+                self.enrollments[i].0.state == EnrollmentState::Approved && !self.enrollments[i].1
+            })
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let now = self.tick();
+        let i = live[usize::try_from(self.rng.below(live.len() as u64)).unwrap()];
+        self.enrollments[i].1 = true;
+        let agent_id = self.enrollments[i].0.enrollment_id.as_str().to_owned();
+        self.revocation_epoch += 1;
+        let (m, answered) = self.command("owner.revoke_grant", "revoke_grant");
+        Some(self.step(
+            m,
+            vec![
+                Mutation::GrantEnded {
+                    grant_id: id(&format!("list-{agent_id}")),
+                    revision: 2,
+                    end: GrantEnd {
+                        at: ts(now),
+                        reason: GrantEndReason::RevokedByOwner,
+                    },
+                },
+                Mutation::CounterRaised {
+                    counter: Counter::RevocationEpoch,
+                    to: self.revocation_epoch,
+                },
+                answered,
+            ],
+            format!("revoke the list grant of {agent_id}"),
+        ))
+    }
+
+    /// The owner removes an enrollment before its approval.
+    fn remove_pending(&mut self) -> Option<Step> {
+        let pending: Vec<usize> = (0..self.enrollments.len())
+            .filter(|&i| self.enrollments[i].0.state == EnrollmentState::Pending)
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let now = self.tick();
+        let i = pending[usize::try_from(self.rng.below(pending.len() as u64)).unwrap()];
+        let old = self.enrollments[i].0.clone();
+        let agent_id = old.enrollment_id.as_str().to_owned();
+        let row = EnrollmentRow {
+            revision: old.revision + 1,
+            state: EnrollmentState::Removed,
+            removed_at_ms: Some(now),
+            ..old
+        };
+        self.enrollments[i].0 = row.clone();
+        let (m, answered) = self.command("owner.remove_agent", "remove_agent");
+        Some(self.step(
+            m,
+            vec![Mutation::EnrollmentPut { enrollment: row }, answered],
+            format!("remove {agent_id}"),
+        ))
     }
 
     fn pause_agent(&mut self) -> Option<Step> {
@@ -506,6 +709,12 @@ impl Model {
     }
 
     fn insert_request(&mut self) -> Option<Step> {
+        let reads = self.rng.chance(25);
+        self.insert(reads)
+    }
+
+    /// A new request of a random agent: a create, or a read of availability or events.
+    fn insert(&mut self, reads: bool) -> Option<Step> {
         if self.agents.is_empty() {
             return None;
         }
@@ -516,26 +725,36 @@ impl Model {
         .clone();
         let request_id = self.fresh("request");
         let call_id = self.fresh("call");
-        let action: Action = contract(json!({
-            "tool": "fabric_calendar_propose_create",
-            "arguments": {
-                "account_id": "acct-1",
-                "calendar_id": "cal-primary",
-                "event": {
-                    "title": "Planning",
-                    "start": { "date_time": "2026-11-20T14:00:00-06:00", "zone": "America/Chicago" },
-                    "end": { "date_time": "2026-11-20T15:00:00-06:00", "zone": "America/Chicago" },
-                    "description": "",
-                    "location": ""
-                },
-                "task": "Block time to plan next week."
-            }
-        }));
+        let window = json!({ "start": ts(now), "end": ts(now + 86_400_000) });
+        let action: Action = if !reads {
+            self.create_action()
+        } else if self.rng.chance(50) {
+            contract(json!({
+                "tool": "fabric_calendar_availability",
+                "arguments": {
+                    "account_id": "acct-1",
+                    "calendar_ids": ["cal-primary"],
+                    "window": window,
+                    "task": "Find a free hour."
+                }
+            }))
+        } else {
+            contract(json!({
+                "tool": "fabric_calendar_read",
+                "arguments": {
+                    "account_id": "acct-1",
+                    "calendar_ids": ["cal-primary"],
+                    "window": window,
+                    "fields": ["time", "title"],
+                    "task": "See the week."
+                }
+            }))
+        };
         let request = contract(json!({
             "request_id": request_id,
             "revision": 1,
             "agent_id": agent_id,
-            "tool": "fabric_calendar_propose_create",
+            "tool": action.tool(),
             "account_id": "acct-1",
             "received_at": ts(now),
             "updated_at": ts(now),
@@ -572,6 +791,25 @@ impl Model {
             }],
             format!("insert {request_id}"),
         ))
+    }
+
+    /// The action of a create.
+    fn create_action(&self) -> Action {
+        contract(json!({
+            "tool": "fabric_calendar_propose_create",
+            "arguments": {
+                "account_id": "acct-1",
+                "calendar_id": "cal-primary",
+                "event": {
+                    "title": "Planning",
+                    "start": { "date_time": "2026-11-20T14:00:00-06:00", "zone": "America/Chicago" },
+                    "end": { "date_time": "2026-11-20T15:00:00-06:00", "zone": "America/Chicago" },
+                    "description": "",
+                    "location": ""
+                },
+                "task": "Block time to plan next week."
+            }
+        }))
     }
 
     fn proof(&self, p: &Pipeline, proof_id: &str, purpose: &str, outcome: &str) -> ProofRecord {
@@ -737,7 +975,7 @@ impl Model {
                         "revision": 1,
                         "agent_id": p.agent_id,
                         "purpose": "Block time to plan next week.",
-                        "tools": ["fabric_calendar_propose_create"],
+                        "tools": [p.action.tool()],
                         "scope": scope(),
                         "term": { "kind": "one_request", "action_digest": p.action.digest() },
                         "origin": { "request_id": p.request_id, "approval_digest": digest_of(&command_id) },
@@ -808,6 +1046,73 @@ impl Model {
                 ];
                 (m, mutations, "queued")
             }
+            // A read reserves no effect: its attempt is a read attempt (phase 2 design A.4.8).
+            Stage::Queued if p.reads() => {
+                let authorization_id = p.authorization_id.clone().unwrap();
+                p.stage = Stage::Dispatching;
+                let mut m = m;
+                m.operation_type = "request.dispatch";
+                let mutations = vec![
+                    Mutation::AuthorizationConsumed {
+                        authorization_id: id(&authorization_id),
+                        at_ms: now,
+                    },
+                    Mutation::ReadIntent {
+                        attempt: ReadAttemptRow {
+                            request_id: request_id.clone(),
+                            number: 1,
+                            authorization_id: id(&authorization_id),
+                            started_at_ms: now,
+                        },
+                    },
+                    moved(&mut p, status("dispatching")),
+                ];
+                (m, mutations, "dispatching")
+            }
+            // The read's answer is held; its grant ends at the release or the purge.
+            Stage::Dispatching if p.reads() => {
+                p.stage = Stage::Done;
+                let mut m = m;
+                m.operation_type = "request.read";
+                let held_result_id = format!("held-{}", p.request_id);
+                let content = format!("{{\"result\":\"{}\"}}", p.request_id).into_bytes();
+                let kind = if p.action.tool() == ToolName::CalendarRead {
+                    ReleaseKind::Events
+                } else {
+                    ReleaseKind::Availability
+                };
+                let held = HeldResultRow {
+                    held_result_id: id(&held_result_id),
+                    request_id: request_id.clone(),
+                    agent_id: id(&p.agent_id),
+                    account_id: id("acct-1"),
+                    kind,
+                    bytes: u64::try_from(content.len()).unwrap(),
+                    stored_at_ms: now,
+                    purge_due_at_ms: now + 86_400_000,
+                };
+                self.held.push((
+                    p.request_id.clone(),
+                    p.agent_id.clone(),
+                    p.grant_id.clone().unwrap(),
+                ));
+                let mutations = vec![
+                    Mutation::ReadFinished {
+                        request_id: request_id.clone(),
+                        number: 1,
+                        finished_at_ms: now,
+                        outcome: ReadOutcome::Held,
+                    },
+                    Mutation::HeldResultStored { held },
+                    moved(&mut p, status("applied")),
+                    moved(&mut p, status("reconciled")),
+                ];
+                let what = format!("{} -> held", p.request_id);
+                self.pipelines[index] = p;
+                let mut step = self.step(m, mutations, what);
+                step.payload = Some((1, held_result_id, content));
+                return step;
+            }
             Stage::Queued => {
                 let effect_id = format!("effect-{}", p.request_id);
                 let authorization_id = p.authorization_id.clone().unwrap();
@@ -849,38 +1154,351 @@ impl Model {
                 ];
                 (m, mutations, "dispatching")
             }
+            // The attempt's answer: applied and confirmed, applied with content that differs from
+            // the approval (V23, B.14), or unknown, which goes to reconciliation.
             Stage::Dispatching => {
-                p.stage = Stage::Done;
                 let mut m = m;
                 m.operation_type = "request.attempt";
-                let grant_id = p.grant_id.clone().unwrap();
+                let effect_id = id(p.effect_id.as_deref().unwrap());
+                let event = self.created_event(&p, now);
+                let roll = self.rng.below(10);
+                let outcome = if roll < 3 {
+                    AttemptOutcome::OutcomeUnknown
+                } else {
+                    AttemptOutcome::Applied
+                };
+                let mut mutations = vec![Mutation::AttemptFinished {
+                    effect_id: effect_id.clone(),
+                    number: 1,
+                    finished_at_ms: now,
+                    outcome,
+                }];
+                if roll < 3 {
+                    p.stage = Stage::OutcomeUnknown;
+                    mutations.push(moved(&mut p, status("outcome_unknown")));
+                    (m, mutations, "outcome_unknown")
+                } else if roll < 5 {
+                    p.stage = Stage::Done;
+                    let evidence_id = self.fresh("evidence");
+                    mutations.push(Mutation::EffectEventRecorded {
+                        effect_id: effect_id.clone(),
+                        event: Some(event),
+                        notification: Notification::Sent,
+                        evidence_id: Some(id(&evidence_id)),
+                        at_ms: now,
+                    });
+                    mutations.push(moved(&mut p, status("needs_owner_resolution")));
+                    mutations.push(Mutation::ResolutionCauseRecorded {
+                        effect_id,
+                        cause: ResolutionCause::AttemptDiffers,
+                    });
+                    mutations.push(self.consumed(&p, now));
+                    self.differing += 1;
+                    self.completed_approved += 1;
+                    let what = format!("{} -> needs_owner_resolution", p.request_id);
+                    self.pipelines[index] = p;
+                    let mut step = self.step(m, mutations, what);
+                    step.evidence = Some((1, evidence_id, evidence_of(&request_id)));
+                    return step;
+                } else {
+                    p.stage = Stage::Done;
+                    mutations.push(Mutation::EffectEventRecorded {
+                        effect_id,
+                        event: Some(event),
+                        notification: Notification::NotRequested,
+                        evidence_id: None,
+                        at_ms: now,
+                    });
+                    mutations.push(moved(&mut p, status("applied")));
+                    mutations.push(self.consumed(&p, now));
+                    (m, mutations, "applied")
+                }
+            }
+            Stage::OutcomeUnknown => {
+                p.stage = Stage::Reconciling;
+                (m, vec![moved(&mut p, status("reconciling"))], "reconciling")
+            }
+            // The system proof of the read-back (V8).
+            Stage::Reconciling => {
+                p.stage = Stage::ReconcileProved;
+                let proof_id = format!("{}-system-1", p.request_id);
+                let mut m = m;
+                m.operation_type = "system.proof";
+                m.causation_id = Some(proof_id.clone());
+                let calendar: CalendarRef =
+                    contract(json!({ "account_id": "acct-1", "calendar_id": "cal-primary" }));
+                let event_id = self.created_event(&p, now).event_id;
+                let proof = SystemProofRow {
+                    proof_id: id(&proof_id),
+                    action_kind: SystemActionKind::Reconcile,
+                    account_id: id("acct-1"),
+                    serves_request_id: Some(request_id.clone()),
+                    action_digest: digest_of(&proof_id),
+                    prover_kind: ProverKind::Isabelle,
+                    record: SystemProofRecord {
+                        action: SystemAction::Reconcile { calendar, event_id },
+                        outcome: ProofOutcome::Permit,
+                        failing_rule: None,
+                        fence: self.fence(),
+                        undecided_reason: None,
+                        check_theory_text: None,
+                    },
+                    recorded_at_ms: now,
+                };
+                (
+                    m,
+                    vec![Mutation::SystemProofRecorded { proof }],
+                    "reconcile proved",
+                )
+            }
+            // The read-back finds the approved change: its observation and evidence, the event,
+            // and the move to `applied` (D.7).
+            Stage::ReconcileProved => {
+                p.stage = Stage::Done;
+                let mut m = m;
+                m.operation_type = "request.reconcile";
+                let event = self.created_event(&p, now);
+                let evidence_id = self.fresh("evidence");
+                let observation = ObservationRow {
+                    observation_id: id(&self.fresh("obs")),
+                    request_id: request_id.clone(),
+                    purpose: ObservationPurpose::Reconcile,
+                    proof_id: id(&format!("{}-system-1", p.request_id)),
+                    account_id: id("acct-1"),
+                    calendar_id: id("cal-primary"),
+                    event_id: event.event_id.as_str().to_owned(),
+                    outcome: ObservationOutcome::Found,
+                    revision: Some(event.revision.as_str().to_owned()),
+                    facts: None,
+                    matches_approved: Some(true),
+                    evidence_id: Some(id(&evidence_id)),
+                    observed_at_ms: now,
+                };
                 let mutations = vec![
-                    Mutation::AttemptFinished {
+                    Mutation::ObservationRecorded { observation },
+                    Mutation::EffectEventRecorded {
                         effect_id: id(p.effect_id.as_deref().unwrap()),
-                        number: 1,
-                        finished_at_ms: now,
-                        outcome: AttemptOutcome::Applied,
+                        event: Some(event),
+                        notification: Notification::Unknown,
+                        evidence_id: None,
+                        at_ms: now,
                     },
                     moved(&mut p, status("applied")),
-                    Mutation::GrantEnded {
-                        grant_id: id(&grant_id),
-                        revision: 2,
-                        end: GrantEnd {
-                            at: ts(now),
-                            reason: GrantEndReason::Consumed,
-                        },
-                    },
+                    self.consumed(&p, now),
                 ];
-                (m, mutations, "applied")
+                self.reconciled += 1;
+                let what = format!("{} -> reconciled applied", p.request_id);
+                self.pipelines[index] = p;
+                let mut step = self.step(m, mutations, what);
+                step.evidence = Some((0, evidence_id, evidence_of(&request_id)));
+                self.completed_approved += 1;
+                return step;
             }
             Stage::Done => unreachable!("a done request is not advanced"),
         };
-        if p.stage == Stage::Done && p.approved_path {
+        if p.stage == Stage::Done && p.approved_path && !p.reads() {
             self.completed_approved += 1;
         }
         let what = format!("{} -> {what}", p.request_id);
         self.pipelines[index] = p;
         self.step(m, mutations, what)
+    }
+
+    /// The event a create's attempt reserved, at a revision of `now`.
+    fn created_event(&self, p: &Pipeline, now: i64) -> EventRef {
+        contract(json!({
+            "event_id": format!("evt{}", p.request_id.replace('-', "")),
+            "revision": format!("rev{now}")
+        }))
+    }
+
+    /// The end of a change's one-request grant once Google made the change.
+    fn consumed(&self, p: &Pipeline, now: i64) -> Mutation {
+        Mutation::GrantEnded {
+            grant_id: id(p.grant_id.as_deref().unwrap()),
+            revision: 2,
+            end: GrantEnd {
+                at: ts(now),
+                reason: GrantEndReason::Consumed,
+            },
+        }
+    }
+
+    /// Ends a held result: its release to its agent through a `fabric_request_result` request
+    /// (`request.release`), or, with `may_expire`, sometimes its purge when its time passed
+    /// (`timer.result_purge`). Each ends the read's grant (phase 2 design A.4.8).
+    fn finish_held(&mut self, may_expire: bool) -> Vec<Step> {
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let i = usize::try_from(self.rng.below(self.held.len() as u64)).unwrap();
+        let (subject, agent_id, grant_id) = self.held.remove(i);
+        let held_result_id = format!("held-{subject}");
+        let end_grant = |model: &mut Model, now, reason| {
+            model.revocation_epoch += 1;
+            vec![
+                Mutation::GrantEnded {
+                    grant_id: id(&grant_id),
+                    revision: 2,
+                    end: GrantEnd {
+                        at: ts(now),
+                        reason,
+                    },
+                },
+                Mutation::CounterRaised {
+                    counter: Counter::RevocationEpoch,
+                    to: model.revocation_epoch,
+                },
+            ]
+        };
+        if may_expire && self.rng.chance(25) {
+            let now = self.tick();
+            let mut mutations = vec![Mutation::HeldResultPurged {
+                held_result_id: id(&held_result_id),
+                at_ms: now,
+                cause: PurgeCause::Expired,
+            }];
+            mutations.extend(end_grant(self, now, GrantEndReason::ResultExpired));
+            let step = self.step(
+                meta("timer.result_purge", Actor::broker(), now),
+                mutations,
+                format!("purge {held_result_id}"),
+            );
+            return vec![step];
+        }
+        let now = self.tick();
+        let request_id = self.fresh("request");
+        let call_id = self.fresh("call");
+        let action: Action = contract(json!({
+            "tool": "fabric_request_result",
+            "arguments": { "request_id": subject }
+        }));
+        let mut p = Pipeline {
+            request_id: request_id.clone(),
+            agent_id: agent_id.clone(),
+            revision: 1,
+            stage: Stage::Received,
+            action: action.clone(),
+            grant_id: Some(grant_id.clone()),
+            authorization_id: None,
+            fresh_proof_id: None,
+            effect_id: None,
+            approved_path: false,
+        };
+        let request = contract(json!({
+            "request_id": request_id,
+            "revision": 1,
+            "agent_id": agent_id,
+            "tool": "fabric_request_result",
+            "account_id": null,
+            "received_at": ts(now),
+            "updated_at": ts(now),
+            "request_digest": digest_of(&request_id),
+            "status": { "state": "received" }
+        }));
+        let correlated = |operation_type, actor, now| {
+            let mut m = meta(operation_type, actor, now);
+            m.correlation_id = Some(id(&request_id));
+            m
+        };
+        let mut call = correlated("agent.call", Actor::agent(id(&agent_id)), now);
+        call.idempotency = Some((IdempotencyScope::AgentCall, format!("{agent_id}/{call_id}")));
+        let mut steps = vec![self.step(
+            call,
+            vec![Mutation::RequestInserted {
+                row: RequestRow {
+                    request,
+                    action,
+                    scope: None,
+                    session_id: None,
+                    call_id: id(&call_id),
+                },
+                due_at_ms: None,
+            }],
+            format!("insert {request_id}"),
+        )];
+        let moved = |p: &mut Pipeline, state: &str, now| {
+            p.revision += 1;
+            Mutation::RequestMoved {
+                request_id: id(&p.request_id),
+                revision: p.revision,
+                status: status(state),
+                at_ms: now,
+                due_at_ms: None,
+                undecided_cause: None,
+            }
+        };
+        let now = self.tick();
+        steps.push(self.step(
+            correlated("request.advance", Actor::broker(), now),
+            vec![
+                moved(&mut p, "validating", now),
+                moved(&mut p, "proving_classification", now),
+            ],
+            format!("{request_id} -> proving_classification"),
+        ));
+        let now = self.tick();
+        let classification = format!("{request_id}-classification");
+        let mut m = correlated("request.proof", Actor::broker(), now);
+        m.causation_id = Some(classification.clone());
+        steps.push(self.step(
+            m,
+            vec![
+                Mutation::ProofRecorded {
+                    proof: self.proof(&p, &classification, "classification", "permit"),
+                    at_ms: now,
+                },
+                moved(&mut p, "allowed", now),
+                moved(&mut p, "proving_fresh_permit", now),
+            ],
+            format!("{request_id} -> proving_fresh_permit"),
+        ));
+        let now = self.tick();
+        let permit = format!("{request_id}-permit-1");
+        let mut m = correlated("request.release", Actor::broker(), now);
+        m.causation_id = Some(permit.clone());
+        let held_kind = self
+            .pipelines
+            .iter()
+            .find(|q| q.request_id == subject)
+            .is_some_and(|q| q.action.tool() == ToolName::CalendarRead);
+        let release = ReleaseRow {
+            release_id: id(&self.fresh("release")),
+            request_id: id(&request_id),
+            subject_request_id: id(&subject),
+            agent_id: id(&agent_id),
+            kind: if held_kind {
+                ReleaseKind::Events
+            } else {
+                ReleaseKind::Availability
+            },
+            proof_id: id(&permit),
+            grant_ids: vec![id(&grant_id)],
+            held_result_id: Some(id(&held_result_id)),
+            result_digest: None,
+            released_at_ms: now,
+        };
+        let mut mutations = vec![
+            Mutation::ProofRecorded {
+                proof: self.proof(&p, &permit, "fresh_permit", "permit"),
+                at_ms: now,
+            },
+            Mutation::ReliedGrantSet {
+                request_id: id(&request_id),
+                grant_ids: vec![id(&grant_id)],
+            },
+            Mutation::ResultReleased { release },
+            Mutation::HeldResultPurged {
+                held_result_id: id(&held_result_id),
+                at_ms: now,
+                cause: PurgeCause::Released,
+            },
+        ];
+        mutations.extend(end_grant(self, now, GrantEndReason::Consumed));
+        mutations.push(moved(&mut p, "completed", now));
+        steps.push(self.step(m, mutations, format!("{request_id} releases {subject}")));
+        self.releases += 1;
+        steps
     }
 
     fn open_pipeline(&mut self) -> Option<usize> {
@@ -900,7 +1518,32 @@ fn commit(store: &mut Store, step: Step) {
         .iter()
         .map(|m| serde_json::to_value(m).unwrap()["op"].to_string())
         .collect();
-    if let Err(e) = apply_all(store, step.meta, step.mutations) {
+    let Step {
+        meta,
+        mutations,
+        payload,
+        evidence,
+        ..
+    } = step;
+    let digest =
+        |content: &[u8]| Digest::new(format!("sha256:{}", common::hex(&sha256(content)))).unwrap();
+    let result = store.write(meta, |tx| {
+        for (i, mutation) in mutations.into_iter().enumerate() {
+            tx.apply(mutation)?;
+            if let Some((at, held_result_id, content)) = &payload
+                && *at == i
+            {
+                tx.put_held_payload(&id(held_result_id), &digest(content), content)?;
+            }
+            if let Some((at, evidence_id, content)) = &evidence
+                && *at == i
+            {
+                tx.put_evidence(&id(evidence_id), &digest(content), content)?;
+            }
+        }
+        Ok::<_, fabric_storage::TxError<()>>(())
+    });
+    if let Err(e) = result {
         panic!(
             "the write `{}` ({}) was refused: {e:?}",
             step.what,
@@ -910,14 +1553,31 @@ fn commit(store: &mut Store, step: Step) {
 }
 
 /// Advances request `index` one step; an issued authorization is consumed by the dispatch
-/// that follows it at once, as the core does, well inside its 60 s lifetime.
+/// that follows it at once, as the core does, well inside its 60 s lifetime. A read's answer
+/// follows its dispatch at once, so its authorization's epochs are still the counters'.
 fn advance(store: &mut Store, model: &mut Model, index: usize) {
     let step = model.advance(index);
     commit(store, step);
-    if model.pipelines[index].stage == Stage::Queued {
+    while model.pipelines[index].stage == Stage::Queued
+        || (model.pipelines[index].stage == Stage::Dispatching && model.pipelines[index].reads())
+    {
         let step = model.advance(index);
         commit(store, step);
     }
+}
+
+/// The evidence of a read-back or an attempt, as the core writes it (D.6.2, B.14).
+fn evidence_of(request_id: &fabric_desktop_contracts::scalar::Id) -> Vec<u8> {
+    let raw = json!({ "id": request_id.as_str() }).to_string();
+    json!({ "before": null, "raw": raw })
+        .to_string()
+        .into_bytes()
+}
+
+/// The sha256 of `content`.
+fn sha256(content: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(content).to_vec()
 }
 
 /// Runs one seeded sequence of `steps` random writes on a new store in `data_dir`, then drives
@@ -934,8 +1594,17 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
     commit(&mut store, model.save_group());
     commit(&mut store, model.raise_revocation());
     commit(&mut store, model.save_profile(true));
+    // An agent added, proved and approved, with its list grant (phase 2 design A.8.3).
+    while !model
+        .enrollments
+        .iter()
+        .any(|(row, _)| row.state == EnrollmentState::Approved)
+    {
+        let step = model.enrollment_step();
+        commit(&mut store, step);
+    }
     for _ in 0..steps {
-        let step = match model.rng.below(16) {
+        let step = match model.rng.below(20) {
             0 => Some(model.add_agent()),
             1 => model.pause_agent(),
             2 => model.start_session(),
@@ -951,6 +1620,15 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
                 None
             }
             11 | 12 => model.insert_request(),
+            13 => Some(model.enrollment_step()),
+            14 => model.revoke_list(),
+            15 => model.remove_pending(),
+            16 => {
+                for step in model.finish_held(true) {
+                    commit(&mut store, step);
+                }
+                None
+            }
             _ => {
                 if let Some(index) = model.open_pipeline() {
                     advance(&mut store, &mut model, index);
@@ -962,14 +1640,34 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
             commit(&mut store, step);
         }
     }
-    // Every table is touched: at least one request goes the whole approved way, and at least one
-    // ends undecided with its cause.
-    while model.completed_approved == 0 || model.undecided_with_cause == 0 {
-        let step = model.insert_request().unwrap();
+    // Every table is touched: at least one request goes the whole approved way, at least one
+    // ends undecided with its cause, and changes end both differing and reconciled (phase 2
+    // design A.8.3).
+    while model.completed_approved == 0
+        || model.undecided_with_cause == 0
+        || model.differing == 0
+        || model.reconciled == 0
+    {
+        let step = model.insert(false).unwrap();
         commit(&mut store, step);
         let index = model.pipelines.len() - 1;
         while model.pipelines[index].stage != Stage::Done {
             advance(&mut store, &mut model, index);
+        }
+    }
+    // A read is held and released (phase 2 design A.8.3).
+    while model.releases == 0 {
+        if model.held.is_empty() {
+            let step = model.insert(true).unwrap();
+            commit(&mut store, step);
+            let index = model.pipelines.len() - 1;
+            while model.pipelines[index].stage != Stage::Done {
+                advance(&mut store, &mut model, index);
+            }
+        } else {
+            for step in model.finish_held(false) {
+                commit(&mut store, step);
+            }
         }
     }
     while let Some(index) = model.open_pipeline() {
@@ -1011,6 +1709,28 @@ fn replay_detects_a_projection_changed_outside_apply() {
         ),
         ("requests", "UPDATE requests SET revision = revision + 1"),
         ("grants", "DELETE FROM grants"),
+        (
+            "enrollments",
+            "UPDATE enrollments SET added_at_ms = added_at_ms + 1",
+        ),
+        (
+            "enrollment_grants",
+            "UPDATE enrollment_grants SET revision = revision + 1",
+        ),
+        (
+            "read_attempts",
+            "UPDATE read_attempts SET started_at_ms = started_at_ms + 1",
+        ),
+        ("held_results", "UPDATE held_results SET bytes = bytes + 1"),
+        (
+            "releases",
+            "UPDATE releases SET released_at_ms = released_at_ms + 1",
+        ),
+        (
+            "observations",
+            "UPDATE observations SET observed_at_ms = observed_at_ms + 1",
+        ),
+        ("effects", "UPDATE effects SET resolution_cause = NULL"),
     ] {
         let dir = TempDir::new(&format!("s13-tamper-{table}"));
         let data = dir.data_dir();
