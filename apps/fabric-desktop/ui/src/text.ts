@@ -462,13 +462,36 @@ export const BEFORE_TERMS: EventTerms = {
   title: "Before: title", starts: "Before: starts", ends: "Before: ends", dates: "Before: dates", place: "Before: place",
   description: "Before: description", guests: "Guests before",
 };
+export const SEEN_TERMS: EventTerms = {
+  title: "As Fabric saw it: title", starts: "As Fabric saw it: starts", ends: "As Fabric saw it: ends",
+  dates: "As Fabric saw it: dates", place: "As Fabric saw it: place", description: "As Fabric saw it: description",
+  guests: "Guests as Fabric saw them",
+};
+
+// The broker sends the event as it saw it at its last read before a check of the request, whatever
+// the request's end (ruling R5-47). The words are "now" while the request waits for a decision, and
+// "before" only where the request's change is or may be in the calendar. In every other state no
+// change followed or none was sent yet, so the words say only that Fabric saw the event so.
+export type EventMoment = "now" | "before" | "seen";
+export const EVENT_MOMENT: Record<RequestState, EventMoment> = {
+  received: "seen", validating: "seen", proving_classification: "seen", allowed: "seen", pending_approval: "now",
+  blocked: "seen", undecided: "seen", approved: "seen", denied: "seen", expired: "seen", cancelled: "seen", stale: "seen",
+  proving_fresh_permit: "seen", queued: "seen", dispatching: "before", applied: "before", reconciled: "before",
+  retry_wait: "seen", outcome_unknown: "before", terminal_failure: "seen", reconciling: "before", absence_confirmed: "seen",
+  needs_owner_resolution: "before", resolved_as_applied: "before", resolved_as_absent: "seen",
+  completed: "seen",
+};
+const MOMENT_TERMS: Record<EventMoment, EventTerms> = { now: NOW_TERMS, before: BEFORE_TERMS, seen: SEEN_TERMS };
+const MOMENT_NOT_SENT: Record<EventMoment, string> = {
+  now: "The event as it is now", before: "The event as it was before the change", seen: "The event as Fabric saw it",
+};
 export const RETURNED_TERMS: EventTerms = {
   title: "Title", starts: "Starts", ends: "Ends", dates: "Dates", place: "Place", description: "Description", guests: "Guests",
 };
 
-// An event's facts, by default as it is now in the calendar, before the change ("Now: title", …,
-// "Guests now"). A field the broker did not read is null and left out.
-function eventFacts(e: EventView, zone: string, terms: EventTerms = NOW_TERMS): Fact[] {
+// An event's facts, under the given terms ("Now: title", …, "Guests now" and so on). A field the
+// broker did not read is null and left out.
+function eventFacts(e: EventView, zone: string, terms: EventTerms): Fact[] {
   const facts: Fact[] = [];
   const add = (term: string, ...values: string[]): void => void facts.push({ term, values });
   if (e.title !== null) add(terms.title, e.title === "" ? "No title" : e.title);
@@ -492,9 +515,9 @@ const NAMES_EVENT: ReadonlySet<Action["tool"]> = new Set([
   "fabric_calendar_propose_delete",
 ]);
 
-// `pending`: the request waits for a decision, so the event before the change is the event as it is
-// now; in every other state it is the event as it was before the change.
-function actionFacts(action: Action, before: EventView | null, names: Names, pending: boolean): Fact[] {
+// `moment` chooses the words for the event the broker sent: as it is now, as it was before the
+// change, or as Fabric saw it.
+function actionFacts(action: Action, before: EventView | null, names: Names, moment: EventMoment): Fact[] {
   const a = action.arguments;
   const z = names.zone;
   const facts: Fact[] = [];
@@ -502,9 +525,9 @@ function actionFacts(action: Action, before: EventView | null, names: Names, pen
   if ("account_id" in a) add("Account", accountName(names, a.account_id));
   if ("calendar_id" in a) add("Calendar", calendarName(names, { account_id: a.account_id, calendar_id: a.calendar_id }));
   if ("calendar_ids" in a) add("Calendars", ...a.calendar_ids.map((id) => calendarName(names, { account_id: a.account_id, calendar_id: id })));
-  if (before !== null) facts.push(...eventFacts(before, z, pending ? NOW_TERMS : BEFORE_TERMS));
+  if (before !== null) facts.push(...eventFacts(before, z, MOMENT_TERMS[moment]));
   else if (NAMES_EVENT.has(action.tool)) {
-    add(pending ? "The event as it is now" : "The event as it was before the change", "The broker did not send it. Only the event's id is shown.");
+    add(MOMENT_NOT_SENT[moment], "The broker did not send it. Only the event's id is shown.");
   }
   switch (action.tool) {
     case "fabric_calendar_availability":
@@ -573,9 +596,11 @@ export const LIST_SEES_TERM = "What the agent would see";
 export const LIST_SEES = "Your selected calendars: their names, their accounts and whether you can write to them. No events.";
 
 // The facts of an approval card, in reading order up to "who is notified". A calendar list's card
-// also says what the agent would see and which calendars, before who is notified.
-export function cardFacts(details: RequestDetails, names: Names): Fact[] {
-  const asked = askedFacts(details, names);
+// also says what the agent would see and which calendars, before who is notified. `state` is the
+// request's state now, which can be newer than the details record: a closed card keeps the record
+// read while the request waited.
+export function cardFacts(details: RequestDetails, names: Names, state: RequestState): Fact[] {
+  const asked = askedFacts(details, names, state);
   if (details.request.tool === "fabric_calendar_list" && details.card !== null) {
     const at = asked.findIndex((f) => f.term === "Who is notified");
     asked.splice(at < 0 ? asked.length : at, 0, { term: LIST_SEES_TERM, values: [LIST_SEES] },
@@ -588,9 +613,11 @@ export function cardFacts(details: RequestDetails, names: Names): Fact[] {
   ];
 }
 
-// What was asked: the agent's words (untrusted), the operation, the event before the change ("Now"
-// only while the request waits for a decision) and the change, the warnings and who is notified.
-export function askedFacts(details: RequestDetails, names: Names): Fact[] {
+// What was asked: the agent's words (untrusted), the operation, the event the broker sent (its words
+// chosen by the request's state, see EVENT_MOMENT) and the change, the warnings and who is notified.
+// `state` is the request's state now, which can be newer than the details record: a closed card
+// keeps the record read while the request waited.
+export function askedFacts(details: RequestDetails, names: Names, state: RequestState): Fact[] {
   const facts: Fact[] = [];
   const action = details.private?.action;
   if (action === undefined) {
@@ -602,7 +629,7 @@ export function askedFacts(details: RequestDetails, names: Names): Fact[] {
     facts.push({ term: "In the agent's own words (not checked by Fabric)", values: [action.arguments.task], untrusted: true });
   }
   facts.push({ term: "What it wants to do", values: [OPERATION[action.tool]] });
-  facts.push(...actionFacts(action, details.private?.before ?? null, names, details.request.status.state === "pending_approval"));
+  facts.push(...actionFacts(action, details.private?.before ?? null, names, EVENT_MOMENT[state]));
   for (const w of details.private?.warnings ?? []) facts.push({ term: "Warning", values: [w.explanation] });
   facts.push({ term: "Who is notified", values: [notified(action)] });
   return facts;
@@ -662,7 +689,7 @@ export function comparisonFacts(details: RequestDetails, names: Names): { readon
   if (details.owner_resolution_reason !== "applied_differs" || p === null) return null;
   const before = ALLOWED_WITH_BEFORE.has(p.action.tool) ? p.before : null;
   return {
-    allowed: [{ term: "What it wants to do", values: [OPERATION[p.action.tool]] }, ...actionFacts(p.action, before, names, false)],
+    allowed: [{ term: "What it wants to do", values: [OPERATION[p.action.tool]] }, ...actionFacts(p.action, before, names, "before")],
     returned: p.after === null ? null : eventFacts(p.after, names.zone, RETURNED_TERMS),
   };
 }

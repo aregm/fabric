@@ -922,7 +922,7 @@ test("the list card's lines depend only on the proposed and the selected duratio
 
 test("a calendar list's card says what the agent would see and that it covers every selected calendar", () => {
   const { model, d } = listCard("until_revoked");
-  const facts = cardFacts(d, model.names);
+  const facts = cardFacts(d, model.names, d.request.status.state);
   const terms = facts.map((f) => f.term);
   assert.deepEqual(facts.find((f) => f.term === "What the agent would see")?.values,
     ["Your selected calendars: their names, their accounts and whether you can write to them. No events."]);
@@ -932,7 +932,7 @@ test("a calendar list's card says what the agent would see and that it covers ev
   assert.deepEqual(terms.slice(-4), ["What it wants to do", "What the agent would see", "Calendars", "Who is notified"]);
   // Another tool's card has neither.
   const { model: other } = pendingCard("until_revoked");
-  const create = cardFacts(details(request("pending_approval", 4), "until_revoked"), other.names);
+  const create = cardFacts(details(request("pending_approval", 4), "until_revoked"), other.names, "pending_approval");
   assert.equal(create.some((f) => f.term === "What the agent would see"), false);
 });
 
