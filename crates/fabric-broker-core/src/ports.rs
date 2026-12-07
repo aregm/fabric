@@ -325,6 +325,14 @@ pub struct AttemptDone {
 pub trait Provider: Send {
     /// Carries out one attempt.
     fn dispatch(&mut self, order: &DispatchOrder, until: Instant) -> AttemptDone;
+    /// Reads one event before a change.
+    fn observe(&mut self, order: &ObserveOrder, until: Instant) -> ObserveDone;
+    /// Reads every page of the calendars a read action names.
+    fn read(&mut self, order: &ReadOrder, until: Instant) -> ReadDone;
+    /// Reads one changed event back.
+    fn reconcile(&mut self, order: &ReconcileOrder, until: Instant) -> ReconcileDone;
+    /// Lists the calendars of one account.
+    fn list(&mut self, order: &ListOrder, until: Instant) -> ListDone;
 }
 
 /// One calendar as the provider must name it. The core resolves it from the store.

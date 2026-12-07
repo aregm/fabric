@@ -5,30 +5,38 @@
 //! It exists only in a debug build with the synthetic agent and a configured Isabelle
 //! (`Config::practice` checks these three). The synthetic agent needs the test key, which the
 //! configuration checks; the scratch data directory is the host's and the harness's rule, not
-//! the broker's. It acts only on a dispatch order,
-//! which the core makes only after a consumed authorization resting on an accepted Isabelle
-//! permit. Its state lives in memory and is never written to a file. No event title reaches
-//! stderr or its `Debug` form.
+//! the broker's. It changes the calendar only on a dispatch order. It answers the provider's
+//! orders: a dispatch or a read, which rests on a consumed authorization, and an observe, a
+//! reconcile or a list, which rests on a system proof; it checks the proof of each. The
+//! shell's observation hook also reads it through [`PracticeCalendar::observation`]. Its
+//! state lives in memory and is never written to a file. No event title reaches stderr or
+//! its `Debug` form.
 //!
 //! "PW" numbers, such as PW 4.3, refer to
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use fabric_broker_core::format_timestamp;
 use fabric_broker_core::ports::{
-    AttemptDone, AttemptReport, CalendarTarget, DispatchOrder, Notification, ObservedEvent,
-    OrderProof, Provider, ReturnedEvent,
+    AttemptDone, AttemptReport, CalendarTarget, DispatchOrder, ListAnswer, ListDone, ListOrder,
+    ListedCalendarEntry, Notification, ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent,
+    OrderProof, Provider, ReadAnswer, ReadBack, ReadDone, ReadFailure, ReadOrder, ReadSpan,
+    ReconcileDone, ReconcileOrder, ReturnedEvent, SystemAction, system_action_digest,
 };
-use fabric_desktop_contracts::agent::{self, Action};
+use fabric_desktop_contracts::agent::{
+    self, Action, AttendeeList, BusyInterval, CalendarAvailabilityArguments, CalendarReadArguments,
+    EventSpan, EventView, ToolResult,
+};
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::{
-    CalendarRef, EventRef, EventTime, FailureCode, SendUpdates,
+    CalendarRef, EventField, EventRef, EventTime, FailureCode, SendUpdates, Window,
 };
 use fabric_desktop_contracts::scalar::{
-    EventDescription, EventLocation, EventTitle, Explanation, IanaZone, Id, OffsetDateTime,
-    ProviderRef, Timestamp,
+    AnyList, Email, EventDescription, EventLocation, EventTitle, Explanation, IanaZone, Id, Label,
+    OffsetDateTime, ProviderRef, ReadTitle, Timestamp,
 };
 use serde_json::json;
 
@@ -38,6 +46,11 @@ use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
 pub const FOREIGN_EVENT_ID: &str = "practice-foreign-1";
 /// The title of the seeded event that Fabric did not create.
 pub const FOREIGN_TITLE: &str = "Practice: dentist (not made by Fabric)";
+/// The name of the practice calendar in a list of the practice account's calendars.
+pub const PRACTICE_CALENDAR_NAME: &str = "Practice calendar (test build)";
+
+/// The practice account's address: the organizer of every practice event.
+const PRACTICE_OWNER: &str = "synthetic@example.invalid";
 
 /// The rejection of an order whose parts disagree.
 const NOT_TOGETHER: &str = "the order does not hold together";
@@ -146,6 +159,117 @@ impl Stored {
             "location": self.location.as_ref().map(|l| l.as_str()),
         }))
     }
+
+    /// The observed event on `calendar`: its current revision and its own `fabric_created`; a
+    /// practice event is timed, single, of the default type, no invitation, with no attendees.
+    fn observed(&self, calendar: CalendarRef) -> ObservedEvent {
+        ObservedEvent {
+            calendar,
+            event_id: self.event_id.clone(),
+            revision: self.revision.to_string(),
+            fabric_created: self.fabric_created,
+            recurring: false,
+            default_type: true,
+            timed: true,
+            invitation: false,
+            attendees: Vec::new(),
+            occurrence_start_ms: None,
+        }
+    }
+
+    /// The start and the end in UTC milliseconds; `None` when either does not parse.
+    fn span_ms(&self) -> Option<(i64, i64)> {
+        Some((time_ms(&self.start)?, time_ms(&self.end)?))
+    }
+
+    /// True when the event is live, its times parse and it overlaps `[start_ms, end_ms)`.
+    fn overlaps(&self, start_ms: i64, end_ms: i64) -> bool {
+        !self.deleted
+            && self
+                .span_ms()
+                .is_some_and(|(s, e)| s < end_ms && e > start_ms)
+    }
+
+    /// The event before a change: its ids, its own `fabric_created`, its title, start and end,
+    /// and every other member null. `None` only for an id that is not a provider reference.
+    fn before(&self, calendar_id: &Id) -> Option<EventView> {
+        let reference = self.reference()?;
+        Some(EventView {
+            event_id: reference.event_id,
+            revision: reference.revision,
+            calendar_id: calendar_id.clone(),
+            fabric_created: self.fabric_created,
+            occurrence: None,
+            time: Some(EventSpan::Timed {
+                start: self.start.clone(),
+                end: self.end.clone(),
+            }),
+            title: Some(ReadTitle::new(self.title.as_str()).ok()?),
+            location: None,
+            description: None,
+            attendees: None,
+            organizer: None,
+            own_response: None,
+        })
+    }
+
+    /// The event as a read with `fields` discloses it, in the form the Google adapter gives an
+    /// event of the same content: a single event with no attendees and the owner as
+    /// organizer; a granted text the event does not have is empty, and every member not
+    /// granted is null. Times are the stored ones, with no zone conversion.
+    fn read_view(
+        &self,
+        calendar_id: &Id,
+        fields: &[EventField],
+        fabric_created: bool,
+    ) -> Option<EventView> {
+        let reference = self.reference()?;
+        let granted = |field: EventField| fields.contains(&field);
+        Some(EventView {
+            event_id: reference.event_id,
+            revision: reference.revision,
+            calendar_id: calendar_id.clone(),
+            fabric_created,
+            occurrence: None,
+            time: granted(EventField::Time).then(|| EventSpan::Timed {
+                start: self.start.clone(),
+                end: self.end.clone(),
+            }),
+            title: if granted(EventField::Title) {
+                Some(ReadTitle::new(self.title.as_str()).ok()?)
+            } else {
+                None
+            },
+            location: if granted(EventField::Location) {
+                Some(match &self.location {
+                    Some(location) => location.clone(),
+                    None => EventLocation::new("").ok()?,
+                })
+            } else {
+                None
+            },
+            description: if granted(EventField::Description) {
+                Some(match &self.description {
+                    Some(description) => description.clone(),
+                    None => EventDescription::new("").ok()?,
+                })
+            } else {
+                None
+            },
+            attendees: if granted(EventField::Attendees) {
+                Some(AttendeeList::new(Vec::new()).ok()?)
+            } else {
+                None
+            },
+            organizer: if granted(EventField::Organizer) {
+                Some(Email::new(PRACTICE_OWNER).ok()?)
+            } else {
+                None
+            },
+            // The owner has no attendee entry of its own on a practice event.
+            own_response: None,
+        })
+    }
 }
 
 /// The practice calendar's state: the events in insertion order, the faults still to inject,
@@ -217,7 +341,7 @@ impl PracticeCalendar {
         }
     }
 
-    /// The provider that carries out dispatch orders on this calendar.
+    /// The provider that answers the orders of the provider port on this calendar.
     #[must_use]
     pub fn provider(&self) -> PracticeProvider {
         PracticeProvider {
@@ -241,21 +365,10 @@ impl PracticeCalendar {
         if stored.deleted {
             return None;
         }
-        Some(ObservedEvent {
-            calendar: CalendarRef {
-                account_id: account_id.clone(),
-                calendar_id: calendar_id.clone(),
-            },
-            event_id: stored.event_id.clone(),
-            revision: stored.revision.to_string(),
-            fabric_created: stored.fabric_created,
-            recurring: false,
-            default_type: true,
-            timed: true,
-            invitation: false,
-            attendees: Vec::new(),
-            occurrence_start_ms: None,
-        })
+        Some(stored.observed(CalendarRef {
+            account_id: account_id.clone(),
+            calendar_id: calendar_id.clone(),
+        }))
     }
 
     /// The event with `event_id`, deleted or not.
@@ -373,6 +486,329 @@ impl PracticeCalendar {
         // Row 9: a delete names no event.
         applied(event)
     }
+
+    /// The state with one more call counted; `None` when a holder panicked, which counts
+    /// nothing.
+    fn begin(&self) -> Option<MutexGuard<'_, State>> {
+        let mut state = self.lock()?;
+        state.calls = state.calls.saturating_add(1);
+        Some(state)
+    }
+
+    /// The answer to one observe order (E.1.4): rows C1 to C3, then the named event.
+    fn observe_answer(&self, order: &ObserveOrder, until: Instant) -> ObserveAnswer {
+        let Some(state) = self.begin() else {
+            return ObserveAnswer::Failed(transient_read());
+        };
+        // Row C1.
+        if Instant::now() >= until {
+            return ObserveAnswer::Failed(transient_read());
+        }
+        // Row C2.
+        let refresh = SystemAction::Refresh {
+            calendar: order.target.calendar.clone(),
+        };
+        if !system_proof_holds(&order.proof, &refresh) {
+            return ObserveAnswer::Failed(refused_read());
+        }
+        // Row C3.
+        if !is_practice_target(&order.target) {
+            return ObserveAnswer::Failed(refused_read());
+        }
+        let Some(stored) = state
+            .find(order.event_id.as_str())
+            .filter(|stored| !stored.deleted)
+        else {
+            return ObserveAnswer::Absent;
+        };
+        let Some(before) = stored.before(&order.target.calendar.calendar_id) else {
+            return ObserveAnswer::Failed(refused_read());
+        };
+        ObserveAnswer::Found {
+            event: stored.observed(order.target.calendar.clone()),
+            before,
+            evidence: stored.canonical().into_bytes(),
+        }
+    }
+
+    /// The answer to one read order (E.1.4): rows C1 to C3, then one page, with
+    /// `still_allowed` asked before the page and again after the result is built.
+    fn read_answer(
+        &self,
+        order: &ReadOrder,
+        until: Instant,
+        still_allowed: &dyn Fn() -> bool,
+    ) -> ReadAnswer {
+        let Some(state) = self.begin() else {
+            return ReadAnswer::Failed(transient_read());
+        };
+        // Row C1.
+        if Instant::now() >= until {
+            return ReadAnswer::Failed(transient_read());
+        }
+        // Row C2: the agent's proof, and targets that are the calendars the action names.
+        if !agent_proof_holds(&order.proof, &order.request_id, &order.action)
+            || !targets_agree(order)
+        {
+            return ReadAnswer::Failed(refused_read());
+        }
+        // Row C3.
+        if !order.targets.iter().all(is_practice_target) {
+            return ReadAnswer::Failed(refused_read());
+        }
+        if !still_allowed() {
+            return ReadAnswer::Stopped;
+        }
+        let built = match &order.action {
+            Action::CalendarAvailability(a) => availability(&state, a),
+            Action::CalendarRead(a) => events(&state, a, &order.fabric_created),
+            _ => Err(refused_read()),
+        };
+        let (result, spans) = match built {
+            Ok(page) => page,
+            Err(failure) => return ReadAnswer::Failed(failure),
+        };
+        if !still_allowed() {
+            return ReadAnswer::Stopped;
+        }
+        ReadAnswer::Done { result, spans }
+    }
+
+    /// The answer to one reconcile order (E.1.4): rows C1 to C3, then the named event.
+    fn read_back(&self, order: &ReconcileOrder, until: Instant) -> ReadBack {
+        let Some(state) = self.begin() else {
+            return ReadBack::Failed(transient_read());
+        };
+        // Row C1.
+        if Instant::now() >= until {
+            return ReadBack::Failed(transient_read());
+        }
+        // Row C2.
+        let reconcile = SystemAction::Reconcile {
+            calendar: order.target.calendar.clone(),
+            event_id: order.event_id.clone(),
+        };
+        if !system_proof_holds(&order.proof, &reconcile) {
+            return ReadBack::Failed(refused_read());
+        }
+        // Row C3.
+        if !is_practice_target(&order.target) {
+            return ReadBack::Failed(refused_read());
+        }
+        match state.find(order.event_id.as_str()) {
+            None => ReadBack::NotFound,
+            Some(stored) if stored.deleted => ReadBack::Cancelled,
+            Some(stored) => ReadBack::Found {
+                revision: stored.revision.to_string(),
+                matches_approved: matches_approved(&order.action, stored),
+                evidence: stored.canonical().into_bytes(),
+            },
+        }
+    }
+
+    /// The answer to one list order (E.1.4): rows C1 and C2, then the practice calendar for
+    /// the synthetic account only.
+    fn list_answer(&self, order: &ListOrder, until: Instant) -> ListAnswer {
+        let Some(_state) = self.begin() else {
+            return ListAnswer::Failed(transient_read());
+        };
+        // Row C1.
+        if Instant::now() >= until {
+            return ListAnswer::Failed(transient_read());
+        }
+        // Row C2.
+        let list = SystemAction::ListCalendars {
+            account_id: order.account_id.clone(),
+        };
+        if !system_proof_holds(&order.proof, &list) {
+            return ListAnswer::Failed(refused_read());
+        }
+        if order.account_id.as_str() != ACCOUNT_ID {
+            return ListAnswer::Failed(refused_read());
+        }
+        let entry = (|| {
+            Some(ListedCalendarEntry {
+                provider_calendar_id: CALENDAR_ID.to_owned(),
+                name: Label::new(PRACTICE_CALENDAR_NAME).ok()?,
+                access_role: "owner".to_owned(),
+                is_primary: true,
+                time_zone: IanaZone::new("Etc/UTC").ok()?,
+            })
+        })();
+        match entry {
+            Some(entry) => ListAnswer::Listed(vec![entry]),
+            None => ListAnswer::Failed(refused_read()),
+        }
+    }
+}
+
+/// A read that may pass: nothing was read.
+fn transient_read() -> ReadFailure {
+    ReadFailure::Transient {
+        retry_after_ms: None,
+    }
+}
+
+/// The refusal of a read order that does not hold together or names another calendar.
+fn refused_read() -> ReadFailure {
+    ReadFailure::Rejected {
+        code: FailureCode::ProviderRejected,
+    }
+}
+
+/// True for an agent's authorization, consumed, that names `request_id` and `action`.
+fn agent_proof_holds(proof: &OrderProof, request_id: &Id, action: &Action) -> bool {
+    let OrderProof::Agent(authorization) = proof else {
+        return false;
+    };
+    authorization.request_id == *request_id
+        && authorization.action_digest == action.digest()
+        && authorization.consumed_at.is_some()
+}
+
+/// True for a system proof of exactly `action`.
+fn system_proof_holds(proof: &OrderProof, action: &SystemAction) -> bool {
+    matches!(proof, OrderProof::System { action_digest, .. }
+        if *action_digest == system_action_digest(action))
+}
+
+/// True when the calendars of the order's targets are the calendars its read action names:
+/// the action's account with each of its calendar ids, no more and no fewer.
+fn targets_agree(order: &ReadOrder) -> bool {
+    let (account_id, calendar_ids) = match &order.action {
+        Action::CalendarAvailability(a) => (&a.account_id, &a.calendar_ids),
+        Action::CalendarRead(a) => (&a.account_id, &a.calendar_ids),
+        _ => return false,
+    };
+    let named = |calendar: &CalendarRef| {
+        calendar.account_id == *account_id && calendar_ids.contains(&calendar.calendar_id)
+    };
+    order.targets.iter().all(|target| named(&target.calendar))
+        && calendar_ids.iter().all(|calendar_id| {
+            order
+                .targets
+                .iter()
+                .any(|target| target.calendar.calendar_id == *calendar_id)
+        })
+}
+
+/// The window in UTC milliseconds; `None` when a bound does not parse or the window is
+/// empty.
+fn window_ms(window: &Window) -> Option<(i64, i64)> {
+    let start = window.start.unix_millis()?;
+    let end = window.end.unix_millis()?;
+    (start < end).then_some((start, end))
+}
+
+/// The refusal of a read whose window does not parse.
+fn invalid_window() -> ReadFailure {
+    ReadFailure::Rejected {
+        code: FailureCode::InvalidArguments,
+    }
+}
+
+/// The time at `ms` as a timestamp; `None` before 1970.
+fn timestamp(ms: i64) -> Option<Timestamp> {
+    u64::try_from(ms).ok().map(format_timestamp)
+}
+
+/// One page of availability: one busy interval per live event that overlaps the window, cut
+/// to the window, for each calendar the action names.
+fn availability(
+    state: &State,
+    a: &CalendarAvailabilityArguments,
+) -> Result<(ToolResult, Vec<ReadSpan>), ReadFailure> {
+    let (start_ms, end_ms) = window_ms(&a.window).ok_or_else(invalid_window)?;
+    let mut busy = Vec::new();
+    for calendar_id in a.calendar_ids.iter() {
+        for stored in state.events.iter().filter(|e| e.overlaps(start_ms, end_ms)) {
+            let Some((s, e)) = stored.span_ms() else {
+                continue;
+            };
+            let start = if s > start_ms {
+                timestamp(s)
+            } else {
+                Some(a.window.start.clone())
+            };
+            let end = if e < end_ms {
+                timestamp(e)
+            } else {
+                Some(a.window.end.clone())
+            };
+            let (Some(start), Some(end)) = (start, end) else {
+                continue;
+            };
+            busy.push(BusyInterval {
+                calendar_id: calendar_id.clone(),
+                start,
+                end,
+            });
+        }
+    }
+    let result = ToolResult::Availability {
+        observed_at: format_timestamp(crate::shell::now_ms()),
+        busy: AnyList::new(busy).map_err(|_| refused_read())?,
+    };
+    Ok((result, Vec::new()))
+}
+
+/// One page of events: one view per live event that overlaps the window, for each calendar
+/// the action names, with its span. `fabric_created` is true exactly for the pairs the order
+/// lists.
+fn events(
+    state: &State,
+    a: &CalendarReadArguments,
+    fabric_created: &[(CalendarRef, String)],
+) -> Result<(ToolResult, Vec<ReadSpan>), ReadFailure> {
+    let (start_ms, end_ms) = window_ms(&a.window).ok_or_else(invalid_window)?;
+    let mut views = Vec::new();
+    let mut spans = Vec::new();
+    for calendar_id in a.calendar_ids.iter() {
+        let calendar = CalendarRef {
+            account_id: a.account_id.clone(),
+            calendar_id: calendar_id.clone(),
+        };
+        for stored in state.events.iter().filter(|e| e.overlaps(start_ms, end_ms)) {
+            let Some((s, e)) = stored.span_ms() else {
+                continue;
+            };
+            let created = fabric_created
+                .iter()
+                .any(|(c, event_id)| *c == calendar && *event_id == stored.event_id);
+            let view = stored
+                .read_view(calendar_id, &a.fields, created)
+                .ok_or_else(refused_read)?;
+            views.push(view);
+            spans.push(ReadSpan::Timed {
+                start_ms: s,
+                end_ms: e,
+            });
+        }
+    }
+    let result = ToolResult::Events {
+        observed_at: format_timestamp(crate::shell::now_ms()),
+        events: AnyList::new(views).map_err(|_| refused_read())?,
+    };
+    Ok((result, spans))
+}
+
+/// True when the event is what the approved action asked for: for a create, its title, start
+/// and end are the create's; for an update, each of title, start and end that the update sets
+/// is the event's; for any other action, false.
+fn matches_approved(action: &Action, stored: &Stored) -> bool {
+    match action {
+        Action::ProposeCreate(a) => {
+            a.event.title == stored.title
+                && a.event.start == stored.start
+                && a.event.end == stored.end
+        }
+        Action::ProposeUpdate(a) => {
+            a.changes.title.as_ref().is_none_or(|t| *t == stored.title)
+                && a.changes.start.as_ref().is_none_or(|t| *t == stored.start)
+                && a.changes.end.as_ref().is_none_or(|t| *t == stored.end)
+        }
+        _ => false,
+    }
 }
 
 /// True unless the action is an update or a delete that asks the provider to notify someone.
@@ -484,13 +920,7 @@ fn live<'s>(state: &'s mut State, event: &EventRef) -> Result<&'s mut Stored, At
 /// names this request and this action; the order's target names the action's calendar; and a
 /// create carries a reserved id that is a provider reference.
 fn holds_together(order: &DispatchOrder) -> bool {
-    let OrderProof::Agent(authorization) = &order.proof else {
-        return false;
-    };
-    if authorization.request_id != order.request_id
-        || authorization.action_digest != order.action.digest()
-        || authorization.consumed_at.is_none()
-    {
+    if !agent_proof_holds(&order.proof, &order.request_id, &order.action) {
         return false;
     }
     let target = match &order.action {
@@ -575,6 +1005,52 @@ impl Provider for PracticeProvider {
             account_signal: None,
         }
     }
+
+    /// Rows C1 to C3, then the named event; every call counts.
+    fn observe(&mut self, order: &ObserveOrder, until: Instant) -> ObserveDone {
+        let answer = self.calendar.observe_answer(order, until);
+        ObserveDone {
+            order_id: order.order_id,
+            answer,
+            finished_at_ms: crate::shell::now_ms(),
+            account_signal: None,
+        }
+    }
+
+    /// Rows C1 to C3, then one page, asking the order's flag before it and after it.
+    fn read(&mut self, order: &ReadOrder, until: Instant) -> ReadDone {
+        let still_allowed = || order.still_allowed.load(Ordering::SeqCst);
+        let answer = self.calendar.read_answer(order, until, &still_allowed);
+        ReadDone {
+            order_id: order.order_id,
+            answer,
+            finished_at_ms: crate::shell::now_ms(),
+            account_signal: None,
+        }
+    }
+
+    /// Rows C1 to C3, then the named event read back.
+    fn reconcile(&mut self, order: &ReconcileOrder, until: Instant) -> ReconcileDone {
+        let read_back = self.calendar.read_back(order, until);
+        ReconcileDone {
+            order_id: order.order_id,
+            read_back,
+            finished_at_ms: crate::shell::now_ms(),
+            account_signal: None,
+        }
+    }
+
+    /// Rows C1 and C2, then the practice calendar for the synthetic account.
+    fn list(&mut self, order: &ListOrder, until: Instant) -> ListDone {
+        let answer = self.calendar.list_answer(order, until);
+        ListDone {
+            order_id: order.order_id,
+            account_id: order.account_id.clone(),
+            answer,
+            finished_at_ms: crate::shell::now_ms(),
+            account_signal: None,
+        }
+    }
 }
 
 /// Orders for the unit tests of this module and of the synthetic agent.
@@ -643,9 +1119,11 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{RESERVED, authorization, id, order};
+    use super::testing::{RESERVED, authorization, id, order, target};
     use super::*;
     use serde_json::{Value, json};
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     const NOW_MS: u64 = 1_795_190_400_123;
@@ -1548,5 +2026,800 @@ mod tests {
         dispatch(&calendar, &create);
         assert_eq!(calendar.dispatches(), 3);
         assert_eq!(calendar.calls(), 3);
+    }
+    // ---- e11: observe, read, reconcile and list (E.1.4, E.1.12) ---------------------------
+
+    /// A failed read that may pass.
+    fn transient() -> ReadFailure {
+        ReadFailure::Transient {
+            retry_after_ms: None,
+        }
+    }
+
+    /// The refusal of rows C2 and C3 for a read kind.
+    fn refused() -> ReadFailure {
+        ReadFailure::Rejected {
+            code: FailureCode::ProviderRejected,
+        }
+    }
+
+    /// The practice calendar's reference.
+    fn practice() -> CalendarRef {
+        target().calendar
+    }
+
+    /// A system proof of `action`.
+    fn system(action: &SystemAction) -> OrderProof {
+        OrderProof::System {
+            proof_id: id("proof-1"),
+            action_digest: system_action_digest(action),
+        }
+    }
+
+    fn reference(text: &str) -> ProviderRef {
+        ProviderRef::new(text).expect("a valid reference")
+    }
+
+    fn event_time(text: &str) -> EventTime {
+        EventTime {
+            date_time: OffsetDateTime::new(text).expect("a valid time"),
+            zone: IanaZone::new("Etc/UTC").expect("a valid zone"),
+        }
+    }
+
+    /// UTC milliseconds of a contract timestamp.
+    fn ms(text: &str) -> i64 {
+        Timestamp::new(text)
+            .expect("a valid timestamp")
+            .unix_millis()
+            .expect("a day of its month")
+    }
+
+    fn stamp(text: &str) -> Timestamp {
+        Timestamp::new(text).expect("a valid timestamp")
+    }
+
+    /// A consistent observe order for `event_id` on the practice calendar.
+    fn observe_order(event_id: &str) -> ObserveOrder {
+        ObserveOrder {
+            order_id: 3,
+            request_id: id("request-o"),
+            target: target(),
+            event_id: reference(event_id),
+            fabric_created: false,
+            proof: system(&SystemAction::Refresh {
+                calendar: practice(),
+            }),
+            deadline_ms: u64::MAX,
+        }
+    }
+
+    /// A consistent read order for `action` on the practice calendar, still allowed.
+    fn read_order(action: Action) -> ReadOrder {
+        ReadOrder {
+            order_id: 4,
+            request_id: id("request-r"),
+            targets: vec![target()],
+            proof: OrderProof::Agent(authorization("request-r", &action, true)),
+            action,
+            fabric_created: Vec::new(),
+            still_allowed: Arc::new(AtomicBool::new(true)),
+            deadline_ms: u64::MAX,
+        }
+    }
+
+    /// A consistent reconcile order for `event_id` under the approved `action`.
+    fn reconcile_order(event_id: &str, action: Action) -> ReconcileOrder {
+        ReconcileOrder {
+            order_id: 5,
+            request_id: id("request-c"),
+            effect_id: id("effect-c"),
+            target: target(),
+            event_id: reference(event_id),
+            action,
+            approved_revision: None,
+            proof: system(&SystemAction::Reconcile {
+                calendar: practice(),
+                event_id: reference(event_id),
+            }),
+            deadline_ms: u64::MAX,
+        }
+    }
+
+    /// A consistent list order for `account`.
+    fn list_order(account: &str) -> ListOrder {
+        ListOrder {
+            order_id: 6,
+            account_id: id(account),
+            proof: system(&SystemAction::ListCalendars {
+                account_id: id(account),
+            }),
+            deadline_ms: u64::MAX,
+        }
+    }
+
+    fn availability_on(calendar_ids: Value, start: &str, end: &str) -> Action {
+        action(
+            "fabric_calendar_availability",
+            json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_ids": calendar_ids,
+                "window": {"start": start, "end": end},
+                "task": "test"
+            }),
+        )
+    }
+
+    fn availability(start: &str, end: &str) -> Action {
+        availability_on(json!([CALENDAR_ID]), start, end)
+    }
+
+    fn read_of(fields: Value, start: &str, end: &str) -> Action {
+        action(
+            "fabric_calendar_read",
+            json!({
+                "account_id": ACCOUNT_ID,
+                "calendar_ids": [CALENDAR_ID],
+                "window": {"start": start, "end": end},
+                "fields": fields,
+                "task": "test"
+            }),
+        )
+    }
+
+    fn observe(calendar: &PracticeCalendar, order: &ObserveOrder) -> ObserveAnswer {
+        calendar.provider().observe(order, in_time()).answer
+    }
+
+    fn read(calendar: &PracticeCalendar, order: &ReadOrder) -> ReadAnswer {
+        calendar.provider().read(order, in_time()).answer
+    }
+
+    fn reconcile(calendar: &PracticeCalendar, order: &ReconcileOrder) -> ReadBack {
+        calendar.provider().reconcile(order, in_time()).read_back
+    }
+
+    fn list(calendar: &PracticeCalendar, order: &ListOrder) -> ListAnswer {
+        calendar.provider().list(order, in_time()).answer
+    }
+
+    /// The result and spans of a read that is done.
+    fn done(answer: ReadAnswer) -> (ToolResult, Vec<ReadSpan>) {
+        match answer {
+            ReadAnswer::Done { result, spans } => (result, spans),
+            other => panic!("a done read, not {other:?}"),
+        }
+    }
+
+    /// The busy intervals of an availability result.
+    fn busy_of(result: ToolResult) -> Vec<BusyInterval> {
+        match result {
+            ToolResult::Availability { busy, .. } => busy.into_vec(),
+            other => panic!("availability, not {other:?}"),
+        }
+    }
+
+    /// The views of an events result.
+    fn views_of(result: ToolResult) -> Vec<EventView> {
+        match result {
+            ToolResult::Events { events, .. } => events.into_vec(),
+            other => panic!("events, not {other:?}"),
+        }
+    }
+
+    /// e11, observe: C1, C2 (a proof of the wrong kind, a system digest of another action or
+    /// another calendar), C3 (another calendar, another Google id) each answer before the
+    /// event is read; a live event is found with the provider's own flag; a missing or deleted
+    /// one is absent.
+    #[test]
+    fn e11_observe_answers_its_rows_and_finds_a_live_event() {
+        let calendar = calendar();
+        let mut found = observe_order(FOREIGN_EVENT_ID);
+        // The order's flag is not trusted: the provider reports its own.
+        found.fabric_created = true;
+        let done = calendar.provider().observe(&found, in_time());
+        assert_eq!(done.order_id, 3);
+        assert_eq!(done.account_signal, None);
+        assert_eq!(
+            done.answer,
+            ObserveAnswer::Found {
+                event: ObservedEvent {
+                    calendar: practice(),
+                    event_id: FOREIGN_EVENT_ID.to_owned(),
+                    revision: "1".to_owned(),
+                    fabric_created: false,
+                    recurring: false,
+                    default_type: true,
+                    timed: true,
+                    invitation: false,
+                    attendees: Vec::new(),
+                    occurrence_start_ms: None,
+                },
+                before: EventView {
+                    event_id: reference(FOREIGN_EVENT_ID),
+                    revision: reference("1"),
+                    calendar_id: id(CALENDAR_ID),
+                    fabric_created: false,
+                    occurrence: None,
+                    time: Some(EventSpan::Timed {
+                        start: event_time("2026-11-27T09:00:00+00:00"),
+                        end: event_time("2026-11-27T10:00:00+00:00"),
+                    }),
+                    title: Some(ReadTitle::new(FOREIGN_TITLE).expect("a valid title")),
+                    location: None,
+                    description: None,
+                    attendees: None,
+                    organizer: None,
+                    own_response: None,
+                },
+                evidence: canonical_of(&calendar, FOREIGN_EVENT_ID).into_bytes(),
+            }
+        );
+
+        // C1.
+        let late = calendar.provider().observe(&found, Instant::now());
+        assert_eq!(late.answer, ObserveAnswer::Failed(transient()));
+        // C2.
+        let mut agent = observe_order(FOREIGN_EVENT_ID);
+        agent.proof = OrderProof::Agent(authorization("request-o", &create(), true));
+        let mut other_action = observe_order(FOREIGN_EVENT_ID);
+        other_action.proof = system(&SystemAction::Reconcile {
+            calendar: practice(),
+            event_id: reference(FOREIGN_EVENT_ID),
+        });
+        let mut other_calendar_proof = observe_order(FOREIGN_EVENT_ID);
+        other_calendar_proof.proof = system(&SystemAction::Refresh {
+            calendar: CalendarRef {
+                account_id: id(ACCOUNT_ID),
+                calendar_id: id("other"),
+            },
+        });
+        // C3: a proof that matches its target, on another calendar.
+        let mut other_calendar = observe_order(FOREIGN_EVENT_ID);
+        other_calendar.target.calendar.calendar_id = id("other");
+        other_calendar.proof = system(&SystemAction::Refresh {
+            calendar: other_calendar.target.calendar.clone(),
+        });
+        let mut other_google_id = observe_order(FOREIGN_EVENT_ID);
+        other_google_id.target.provider_calendar_id = "other".to_owned();
+        for refused_order in [
+            agent,
+            other_action,
+            other_calendar_proof,
+            other_calendar,
+            other_google_id,
+        ] {
+            assert_eq!(
+                observe(&calendar, &refused_order),
+                ObserveAnswer::Failed(refused())
+            );
+        }
+
+        // Absent: no such event, and a deleted one.
+        assert_eq!(
+            observe(&calendar, &observe_order("no-such-event")),
+            ObserveAnswer::Absent
+        );
+        let delete = order("request-d", "effect-d", delete(FOREIGN_EVENT_ID, "1"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+        assert_eq!(
+            observe(&calendar, &observe_order(FOREIGN_EVENT_ID)),
+            ObserveAnswer::Absent
+        );
+        assert_eq!(calendar.calls(), 10);
+        assert_eq!(calendar.dispatches(), 1);
+    }
+
+    /// e11, observe: an event Fabric created is found with its own flag set.
+    #[test]
+    fn e11_observe_reports_its_own_fabric_created() {
+        let calendar = with_created();
+        let ObserveAnswer::Found { event, before, .. } =
+            observe(&calendar, &observe_order(RESERVED))
+        else {
+            panic!("found");
+        };
+        assert!(event.fabric_created);
+        assert!(before.fabric_created);
+        assert_eq!(event.revision, "1");
+    }
+
+    /// e11, read: C1, C2 (a proof of the wrong kind, an unconsumed authorization, one for
+    /// another action, targets that are not the calendars the action names) and C3 each
+    /// answer before the page.
+    #[test]
+    fn e11_read_answers_its_rows() {
+        let calendar = calendar();
+        let window = ("2026-11-27T00:00:00.000Z", "2026-11-28T00:00:00.000Z");
+        let action = availability(window.0, window.1);
+
+        // C1.
+        let late = calendar
+            .provider()
+            .read(&read_order(action.clone()), Instant::now());
+        assert_eq!(late.order_id, 4);
+        assert_eq!(late.answer, ReadAnswer::Failed(transient()));
+
+        // C2: the proof.
+        let mut system_proof = read_order(action.clone());
+        system_proof.proof = system(&SystemAction::Refresh {
+            calendar: practice(),
+        });
+        let mut unconsumed = read_order(action.clone());
+        unconsumed.proof = OrderProof::Agent(authorization("request-r", &action, false));
+        let mut other_action = read_order(action.clone());
+        other_action.proof = OrderProof::Agent(authorization(
+            "request-r",
+            &read_of(json!(["title"]), window.0, window.1),
+            true,
+        ));
+        // C2: the targets do not match the action.
+        let mut no_targets = read_order(action.clone());
+        no_targets.targets = Vec::new();
+        let mut extra_target = read_order(action.clone());
+        let mut other = target();
+        other.calendar.calendar_id = id("other");
+        extra_target.targets.push(other.clone());
+        let two = availability_on(json!([CALENDAR_ID, "other"]), window.0, window.1);
+        let missing_target = read_order(two.clone());
+        let mut other_account = read_order(action.clone());
+        other_account.targets[0].calendar.account_id = id("other");
+        // Not a read action.
+        let not_a_read = read_order(create());
+        // C3: the targets match the action, and one is not the practice calendar.
+        let mut both = read_order(two);
+        both.targets.push(other);
+        let mut other_google_id = read_order(action.clone());
+        other_google_id.targets[0].provider_calendar_id = "other".to_owned();
+        for refused_order in [
+            system_proof,
+            unconsumed,
+            other_action,
+            no_targets,
+            extra_target,
+            missing_target,
+            other_account,
+            not_a_read,
+            both,
+            other_google_id,
+        ] {
+            assert_eq!(
+                read(&calendar, &refused_order),
+                ReadAnswer::Failed(refused()),
+                "{refused_order:?}"
+            );
+        }
+        assert_eq!(calendar.calls(), 11);
+        assert_eq!(calendar.dispatches(), 0);
+
+        // A window with a day its month lacks, or an empty window, is refused as invalid.
+        let invalid = ReadAnswer::Failed(ReadFailure::Rejected {
+            code: FailureCode::InvalidArguments,
+        });
+        for (start, end) in [
+            ("2026-02-30T00:00:00.000Z", "2026-03-02T00:00:00.000Z"),
+            ("2026-11-27T09:00:00.000Z", "2026-11-27T09:00:00.000Z"),
+        ] {
+            for action in [
+                availability(start, end),
+                read_of(json!(["title"]), start, end),
+            ] {
+                assert_eq!(
+                    read(&calendar, &read_order(action)),
+                    invalid,
+                    "{start} to {end}"
+                );
+            }
+        }
+    }
+
+    /// e11, read: `still_allowed` false before the page stops it; false after the result is
+    /// built stops it too (through the inner function, which asks twice).
+    #[test]
+    fn e11_read_stops_before_and_after_the_page() {
+        let calendar = calendar();
+        let order = read_order(availability(
+            "2026-11-27T00:00:00.000Z",
+            "2026-11-28T00:00:00.000Z",
+        ));
+        order.still_allowed.store(false, Ordering::SeqCst);
+        assert_eq!(read(&calendar, &order), ReadAnswer::Stopped);
+
+        let asked = Cell::new(0);
+        let first_only = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        assert_eq!(
+            calendar.read_answer(&order, in_time(), &first_only),
+            ReadAnswer::Stopped
+        );
+        assert_eq!(asked.get(), 2);
+
+        let always = || true;
+        assert!(matches!(
+            calendar.read_answer(&order, in_time(), &always),
+            ReadAnswer::Done { .. }
+        ));
+        assert_eq!(calendar.calls(), 3);
+    }
+
+    /// e11, read: availability has one interval per live overlapping event, cut to the
+    /// window; an event outside the window and a deleted one are left out; no spans.
+    #[test]
+    fn e11_read_availability_is_cut_to_the_window() {
+        let calendar = with_created();
+        // The foreign event is 09:00 to 10:00, the created one 16:00 to 17:00.
+        let (result, spans) = done(read(
+            &calendar,
+            &read_order(availability(
+                "2026-11-27T09:30:00.000Z",
+                "2026-11-27T16:30:00.000Z",
+            )),
+        ));
+        assert_eq!(spans, Vec::new());
+        assert_eq!(
+            busy_of(result),
+            vec![
+                BusyInterval {
+                    calendar_id: id(CALENDAR_ID),
+                    start: stamp("2026-11-27T09:30:00.000Z"),
+                    end: stamp("2026-11-27T10:00:00.000Z"),
+                },
+                BusyInterval {
+                    calendar_id: id(CALENDAR_ID),
+                    start: stamp("2026-11-27T16:00:00.000Z"),
+                    end: stamp("2026-11-27T16:30:00.000Z"),
+                },
+            ]
+        );
+
+        // A window between the two events, and one that ends where an event starts.
+        for (start, end) in [
+            ("2026-11-27T10:00:00.000Z", "2026-11-27T16:00:00.000Z"),
+            ("2026-11-27T08:00:00.000Z", "2026-11-27T09:00:00.000Z"),
+        ] {
+            let (result, _) = done(read(&calendar, &read_order(availability(start, end))));
+            assert_eq!(busy_of(result), Vec::new(), "{start} to {end}");
+        }
+
+        // A deleted event is left out.
+        let delete = order("request-d", "effect-d", delete(FOREIGN_EVENT_ID, "1"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+        let (result, _) = done(read(
+            &calendar,
+            &read_order(availability(
+                "2026-11-27T00:00:00.000Z",
+                "2026-11-28T00:00:00.000Z",
+            )),
+        ));
+        let busy = busy_of(result);
+        assert_eq!(busy.len(), 1);
+        assert_eq!(busy[0].start, stamp("2026-11-27T16:00:00.000Z"));
+        assert_eq!(busy[0].end, stamp("2026-11-27T17:00:00.000Z"));
+
+        // A live event whose time does not parse is left out (R4-26).
+        calendar
+            .lock()
+            .expect("not poisoned")
+            .events
+            .iter_mut()
+            .find(|e| e.event_id == RESERVED)
+            .expect("the created event")
+            .start = event_time("2026-11-31T16:00:00+00:00");
+        let (result, _) = done(read(
+            &calendar,
+            &read_order(availability(
+                "2026-11-27T00:00:00.000Z",
+                "2026-11-28T00:00:00.000Z",
+            )),
+        ));
+        assert_eq!(busy_of(result), Vec::new());
+    }
+
+    /// e11, read: events hold only the fields the action names, `fabric_created` comes from
+    /// the order's list, each has a timed span, and an event outside the window or whose time
+    /// does not parse is left out.
+    #[test]
+    fn e11_read_events_hold_only_the_named_fields() {
+        let calendar = with_created();
+        let day = ("2026-11-27T00:00:00.000Z", "2026-11-28T00:00:00.000Z");
+        let mut order = read_order(read_of(json!(["title"]), day.0, day.1));
+        order.fabric_created = vec![(practice(), RESERVED.to_owned())];
+        let (result, spans) = done(read(&calendar, &order));
+        assert_eq!(
+            spans,
+            vec![
+                ReadSpan::Timed {
+                    start_ms: ms("2026-11-27T09:00:00.000Z"),
+                    end_ms: ms("2026-11-27T10:00:00.000Z"),
+                },
+                ReadSpan::Timed {
+                    start_ms: ms("2026-11-27T16:00:00.000Z"),
+                    end_ms: ms("2026-11-27T17:00:00.000Z"),
+                },
+            ]
+        );
+        let title_only = |event_id: &str, title: &str, fabric_created: bool| EventView {
+            event_id: reference(event_id),
+            revision: reference("1"),
+            calendar_id: id(CALENDAR_ID),
+            fabric_created,
+            occurrence: None,
+            time: None,
+            title: Some(ReadTitle::new(title).expect("a valid title")),
+            location: None,
+            description: None,
+            attendees: None,
+            organizer: None,
+            own_response: None,
+        };
+        assert_eq!(
+            views_of(result),
+            vec![
+                title_only(FOREIGN_EVENT_ID, FOREIGN_TITLE, false),
+                title_only(RESERVED, "Practice test block", true),
+            ]
+        );
+
+        // The provider's own flag is not used: an empty list makes every event not Fabric's.
+        let order = read_order(read_of(json!(["title"]), day.0, day.1));
+        let (result, _) = done(read(&calendar, &order));
+        assert!(views_of(result).iter().all(|view| !view.fabric_created));
+
+        // Every field: a text the event does not have is empty, no attendees, the owner as
+        // organizer, no own response, the stored times.
+        let every = json!([
+            "time",
+            "title",
+            "location",
+            "description",
+            "attendees",
+            "organizer",
+            "own_response"
+        ]);
+        let order = read_order(read_of(
+            every,
+            "2026-11-27T16:30:00.000Z",
+            "2026-11-27T18:00:00.000Z",
+        ));
+        let (result, spans) = done(read(&calendar, &order));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            views_of(result),
+            vec![EventView {
+                event_id: reference(RESERVED),
+                revision: reference("1"),
+                calendar_id: id(CALENDAR_ID),
+                fabric_created: false,
+                occurrence: None,
+                time: Some(EventSpan::Timed {
+                    start: event_time("2026-11-27T16:00:00+00:00"),
+                    end: event_time("2026-11-27T17:00:00+00:00"),
+                }),
+                title: Some(ReadTitle::new("Practice test block").expect("a valid title")),
+                location: Some(EventLocation::new("").expect("a valid place")),
+                description: Some(EventDescription::new("").expect("a valid description")),
+                attendees: Some(AttendeeList::new(Vec::new()).expect("an empty list")),
+                organizer: Some(Email::new(PRACTICE_OWNER).expect("a valid address")),
+                own_response: None,
+            }]
+        );
+
+        // A time that does not parse leaves the event out (R4-26).
+        calendar.lock().expect("not poisoned").events[0].start =
+            event_time("2026-11-31T09:00:00+00:00");
+        let order = read_order(read_of(json!(["title"]), day.0, day.1));
+        let (result, spans) = done(read(&calendar, &order));
+        assert_eq!(spans.len(), 1);
+        let views = views_of(result);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].event_id, reference(RESERVED));
+    }
+
+    /// e11, reconcile: C1, C2 (a proof of the wrong kind, a system digest of another action
+    /// or another event) and C3 answer first; then `matches_approved` for a create, for an
+    /// update that sets one member and for a delete found live; `Cancelled`; `NotFound`.
+    #[test]
+    fn e11_reconcile_answers_its_rows_and_reads_the_event_back() {
+        let calendar = with_created();
+        let done = calendar
+            .provider()
+            .reconcile(&reconcile_order(RESERVED, create()), in_time());
+        assert_eq!(done.order_id, 5);
+        assert_eq!(done.account_signal, None);
+        assert_eq!(
+            done.read_back,
+            ReadBack::Found {
+                revision: "1".to_owned(),
+                matches_approved: true,
+                evidence: canonical_of(&calendar, RESERVED).into_bytes(),
+            }
+        );
+
+        // C1.
+        let late = calendar
+            .provider()
+            .reconcile(&reconcile_order(RESERVED, create()), Instant::now());
+        assert_eq!(late.read_back, ReadBack::Failed(transient()));
+        // C2.
+        let mut agent = reconcile_order(RESERVED, create());
+        agent.proof = OrderProof::Agent(authorization("request-c", &create(), true));
+        let mut refresh = reconcile_order(RESERVED, create());
+        refresh.proof = system(&SystemAction::Refresh {
+            calendar: practice(),
+        });
+        let mut other_event = reconcile_order(RESERVED, create());
+        other_event.proof = system(&SystemAction::Reconcile {
+            calendar: practice(),
+            event_id: reference(FOREIGN_EVENT_ID),
+        });
+        // C3.
+        let mut other_calendar = reconcile_order(RESERVED, create());
+        other_calendar.target.calendar.calendar_id = id("other");
+        other_calendar.proof = system(&SystemAction::Reconcile {
+            calendar: other_calendar.target.calendar.clone(),
+            event_id: reference(RESERVED),
+        });
+        let mut other_google_id = reconcile_order(RESERVED, create());
+        other_google_id.target.provider_calendar_id = "other".to_owned();
+        for refused_order in [agent, refresh, other_event, other_calendar, other_google_id] {
+            assert_eq!(
+                reconcile(&calendar, &refused_order),
+                ReadBack::Failed(refused())
+            );
+        }
+
+        // An update that sets the title only: the times it leaves out are not compared.
+        let retitle = update_of(RESERVED, "1", json!({"title": "Moved"}));
+        let sent = order("request-u", "effect-u", retitle.clone());
+        assert_eq!(dispatch(&calendar, &sent), applied(RESERVED, "2"));
+        let matched =
+            |action: Action| match reconcile(&calendar, &reconcile_order(RESERVED, action)) {
+                ReadBack::Found {
+                    revision,
+                    matches_approved,
+                    ..
+                } => {
+                    assert_eq!(revision, "2");
+                    matches_approved
+                }
+                other => panic!("found, not {other:?}"),
+            };
+        assert!(matched(retitle));
+        assert!(!matched(update_of(
+            RESERVED,
+            "1",
+            json!({"title": "Other"})
+        )));
+        assert!(!matched(update_of(
+            RESERVED,
+            "1",
+            json!({"start": time("2026-11-27T15:00:00+00:00")})
+        )));
+        // The create no longer matches: its title changed.
+        assert!(!matched(create()));
+        // A delete found live does not match.
+        assert!(!matched(delete(RESERVED, "2")));
+
+        // Cancelled after a delete; NotFound when no event has the id.
+        let delete = order("request-d", "effect-d", delete(RESERVED, "2"));
+        assert_eq!(dispatch(&calendar, &delete), deleted());
+        assert_eq!(
+            reconcile(&calendar, &reconcile_order(RESERVED, create())),
+            ReadBack::Cancelled
+        );
+        assert_eq!(
+            reconcile(&calendar, &reconcile_order("no-such-event", create())),
+            ReadBack::NotFound
+        );
+    }
+
+    /// e11, list: the practice account's one calendar; another account is refused; C1 and C2
+    /// answer first.
+    #[test]
+    fn e11_list_names_the_practice_calendar_for_the_practice_account_only() {
+        let calendar = calendar();
+        let done = calendar.provider().list(&list_order(ACCOUNT_ID), in_time());
+        assert_eq!(done.order_id, 6);
+        assert_eq!(done.account_id, id(ACCOUNT_ID));
+        assert_eq!(done.account_signal, None);
+        assert_eq!(
+            done.answer,
+            ListAnswer::Listed(vec![ListedCalendarEntry {
+                provider_calendar_id: CALENDAR_ID.to_owned(),
+                name: Label::new(PRACTICE_CALENDAR_NAME).expect("a valid label"),
+                access_role: "owner".to_owned(),
+                is_primary: true,
+                time_zone: IanaZone::new("Etc/UTC").expect("a valid zone"),
+            }])
+        );
+
+        let other = calendar.provider().list(&list_order("other"), in_time());
+        assert_eq!(other.account_id, id("other"));
+        assert_eq!(other.answer, ListAnswer::Failed(refused()));
+
+        // C1.
+        let late = calendar
+            .provider()
+            .list(&list_order(ACCOUNT_ID), Instant::now());
+        assert_eq!(late.answer, ListAnswer::Failed(transient()));
+        // C2.
+        let mut agent = list_order(ACCOUNT_ID);
+        agent.proof = OrderProof::Agent(authorization("request-l", &create(), true));
+        let mut refresh = list_order(ACCOUNT_ID);
+        refresh.proof = system(&SystemAction::Refresh {
+            calendar: practice(),
+        });
+        let mut other_account = list_order(ACCOUNT_ID);
+        other_account.proof = system(&SystemAction::ListCalendars {
+            account_id: id("other"),
+        });
+        for refused_order in [agent, refresh, other_account] {
+            assert_eq!(
+                list(&calendar, &refused_order),
+                ListAnswer::Failed(refused())
+            );
+        }
+        assert_eq!(calendar.calls(), 6);
+    }
+
+    /// e11, R4-19: with a poisoned lock, observe, read, reconcile and list answer a failed
+    /// read that may pass, and nothing is counted.
+    #[test]
+    fn e11_a_poisoned_lock_fails_every_read_kind_as_transient() {
+        let calendar = with_created();
+        let held = calendar.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.state.lock();
+            panic!("poison the practice state");
+        })
+        .join();
+        assert_eq!(
+            observe(&calendar, &observe_order(RESERVED)),
+            ObserveAnswer::Failed(transient())
+        );
+        let order = read_order(availability(
+            "2026-11-27T00:00:00.000Z",
+            "2026-11-28T00:00:00.000Z",
+        ));
+        assert_eq!(read(&calendar, &order), ReadAnswer::Failed(transient()));
+        assert_eq!(
+            reconcile(&calendar, &reconcile_order(RESERVED, create())),
+            ReadBack::Failed(transient())
+        );
+        assert_eq!(
+            list(&calendar, &list_order(ACCOUNT_ID)),
+            ListAnswer::Failed(transient())
+        );
+        assert_eq!(calendar.calls(), 0);
+    }
+
+    /// e11, R4-20: `calls()` counts one call of each method, a refused one and one past its
+    /// bound included; `dispatches()` counts the dispatches only.
+    #[test]
+    fn e11_calls_counts_each_method() {
+        let calendar = calendar();
+        dispatch(&calendar, &order("request-a", "effect-a", create()));
+        assert_eq!(calendar.calls(), 1);
+        observe(&calendar, &observe_order(FOREIGN_EVENT_ID));
+        assert_eq!(calendar.calls(), 2);
+        let order = read_order(availability(
+            "2026-11-27T00:00:00.000Z",
+            "2026-11-28T00:00:00.000Z",
+        ));
+        read(&calendar, &order);
+        assert_eq!(calendar.calls(), 3);
+        reconcile(&calendar, &reconcile_order(RESERVED, create()));
+        assert_eq!(calendar.calls(), 4);
+        list(&calendar, &list_order(ACCOUNT_ID));
+        assert_eq!(calendar.calls(), 5);
+        // A refused order and one past its bound count too.
+        list(&calendar, &list_order("other"));
+        calendar
+            .provider()
+            .observe(&observe_order(FOREIGN_EVENT_ID), Instant::now());
+        assert_eq!(calendar.calls(), 7);
+        assert_eq!(calendar.dispatches(), 1);
     }
 }
