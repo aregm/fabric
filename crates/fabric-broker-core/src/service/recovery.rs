@@ -4,8 +4,8 @@
 //! transaction (idempotency `startup`/run id): a new run; every live session ends with its
 //! session grants (`broker_restart`); every issued authorization is voided; `queued` goes back
 //! to a fresh proof; `dispatching` becomes `outcome_unknown` with its open attempt finished so;
-//! every request the pipeline drives is due now. Quit is the matching transaction at the end of
-//! input.
+//! `applied` becomes `reconciled`; every request the pipeline drives is due now. Quit is the
+//! matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
@@ -70,6 +70,11 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
                     plain(RequestState::OutcomeUnknown)?,
                     None,
                 )?;
+            }
+            // No commit leaves a request in `applied`; one found there is settled with no event
+            // recorded (B.14). The move is terminal, so its one-request grants end consumed.
+            RequestState::Applied => {
+                move_request(tx, cx, &request_id, plain(RequestState::Reconciled)?, None)?;
             }
             RequestState::Received
             | RequestState::Validating

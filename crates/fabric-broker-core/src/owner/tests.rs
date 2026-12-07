@@ -3,11 +3,12 @@
 //! deduplication tests come from the CD-W02 stand-in broker.
 
 use fabric_desktop_contracts::agent::AgentRequest;
+use fabric_desktop_contracts::common::EventRef;
 use fabric_desktop_contracts::error::{ErrorCode, Fault};
 use fabric_desktop_contracts::owner::{
     Account, Mode, OwnerResponse, ProfileRows, ProofReport, ProverProblem, Ruling,
 };
-use fabric_desktop_contracts::scalar::{Id, Label};
+use fabric_desktop_contracts::scalar::{Id, Label, ProviderRef};
 use fabric_desktop_contracts::{
     Entry, Frame, Limits, MAX_FRAME_BYTES, canonical, decode, expansion_digest,
 };
@@ -1088,13 +1089,17 @@ fn details_carry_a_reason_only_when_undecided() {
         })
         .expect("a dispatch order");
     let now = run.now;
+    let reserved = order.provider_event_id.expect("a create's reserved id");
     let _ = run.handle(Input::Attempt(AttemptDone {
         order_id: order.order_id,
         request_id: order.request_id,
         effect_id: order.effect_id,
         attempt: order.attempt,
         report: AttemptReport::Applied {
-            event: None,
+            event: Some(EventRef {
+                event_id: ProviderRef::new(reserved).unwrap(),
+                revision: ProviderRef::new("1").unwrap(),
+            }),
             confirmed: true,
             notification: Notification::NotRequested,
             returned: None,
@@ -1110,7 +1115,7 @@ fn details_carry_a_reason_only_when_undecided() {
         (&blocked, "blocked", "redacted"),
         (&pending, "pending_approval", "redacted"),
         (&pending, "pending_approval", "full"),
-        (&applied, "applied", "redacted"),
+        (&applied, "reconciled", "redacted"),
         (&failed, "terminal_failure", "redacted"),
     ];
     for (request_id, state, redaction) in rows {

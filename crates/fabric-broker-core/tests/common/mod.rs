@@ -18,21 +18,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, ObserveAnswer,
-    ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofDone, ProofJob, ProverCause,
-    ProverIdentity, ProverKind, ProverStatus, SystemProofDone, SystemProofJob,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, Notification,
+    ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofDone, ProofJob,
+    ProverCause, ProverIdentity, ProverKind, ProverStatus, ReturnedEvent, SystemProofDone,
+    SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
     format_timestamp,
 };
-use fabric_desktop_contracts::agent::{Action, EventView};
-use fabric_desktop_contracts::common::{FailureCode, ToolName};
+use fabric_desktop_contracts::agent::{Action, EventView, ResponseTarget};
+use fabric_desktop_contracts::common::{EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
     Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
     Ruling,
 };
-use fabric_desktop_contracts::scalar::{Digest, Explanation, Id, Label};
+use fabric_desktop_contracts::scalar::{Digest, Explanation, Id, Label, ProviderRef};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
 use fabric_storage::{
     Actor, DATABASE_FILE, Mutation, OpMeta, OpenOptions, ReadTx, Store, StoreFault, TEST_KEY,
@@ -724,6 +725,55 @@ pub fn rejected() -> AttemptReport {
     }
 }
 
+/// The event `order` changes: a create's reserved id, or the event its action names (for a
+/// response to one occurrence, the occurrence's instance).
+#[must_use]
+pub fn order_event_id(order: &DispatchOrder) -> String {
+    if let Some(reserved) = &order.provider_event_id {
+        return reserved.clone();
+    }
+    let event_id = match &order.action {
+        Action::ProposeUpdate(a) => &a.event.event_id,
+        Action::ProposeInvitation(a) => &a.event.event_id,
+        Action::ProposeDelete(a) => &a.event.event_id,
+        Action::ProposeResponse(a) => match &a.target {
+            ResponseTarget::Event(e) => &e.event_id,
+            ResponseTarget::Occurrence(o) => &o.instance_id,
+        },
+        _ => panic!("the order's action names no event"),
+    };
+    event_id.as_str().to_owned()
+}
+
+/// An `Applied` answer naming `event_id` at `revision`.
+#[must_use]
+pub fn applied_report(
+    event: Option<(&str, &str)>,
+    confirmed: bool,
+    returned: Option<ReturnedEvent>,
+) -> AttemptReport {
+    AttemptReport::Applied {
+        event: event.map(|(event_id, revision)| EventRef {
+            event_id: ProviderRef::new(event_id).expect("an event id"),
+            revision: ProviderRef::new(revision).expect("a revision"),
+        }),
+        confirmed,
+        notification: Notification::NotRequested,
+        returned,
+    }
+}
+
+/// A confirmed `Applied` of `order`: for a delete with no event, otherwise the order's event at
+/// revision 1 for a create and 2 for any other change.
+#[must_use]
+pub fn applied_as_approved(order: &DispatchOrder) -> AttemptReport {
+    match order.action.tool() {
+        ToolName::ProposeDelete => applied_report(None, true, None),
+        ToolName::ProposeCreate => applied_report(Some((&order_event_id(order), "1")), true, None),
+        _ => applied_report(Some((&order_event_id(order), "2")), true, None),
+    }
+}
+
 /// One ledger row, read with a second connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRow {
@@ -748,6 +798,7 @@ struct UndecidedMove {
 pub struct AuditRow {
     pub kind: String,
     pub actor_agent_id: Option<String>,
+    pub request_id: Option<String>,
     pub detail: Value,
 }
 
@@ -1566,6 +1617,24 @@ impl Harness {
             .expect("read the ledger rows")
     }
 
+    /// The operations of the ledger row `seq`, in order: the `op` of each mutation.
+    #[must_use]
+    pub fn operations(&self, seq: i64) -> Vec<String> {
+        let payload: String = self
+            .raw()
+            .query_row("SELECT payload FROM ledger WHERE seq = ?1", [seq], |row| {
+                row.get(0)
+            })
+            .expect("read the ledger row");
+        let payload: Value = serde_json::from_str(&payload).expect("a JSON payload");
+        payload["mutations"]
+            .as_array()
+            .expect("the row's mutations")
+            .iter()
+            .map(|m| m["op"].as_str().expect("an op").to_owned())
+            .collect()
+    }
+
     /// The highest ledger sequence, 0 when empty.
     #[must_use]
     pub fn ledger_head(&self) -> i64 {
@@ -1581,14 +1650,15 @@ impl Harness {
     pub fn audit(&self) -> Vec<AuditRow> {
         let connection = self.raw();
         let mut statement = connection
-            .prepare("SELECT kind, actor_agent_id, detail FROM audit ORDER BY audit_id")
+            .prepare("SELECT kind, actor_agent_id, request_id, detail FROM audit ORDER BY audit_id")
             .expect("read the audit table");
         statement
             .query_map([], |row| {
-                let detail: String = row.get(2)?;
+                let detail: String = row.get(3)?;
                 Ok(AuditRow {
                     kind: row.get(0)?,
                     actor_agent_id: row.get(1)?,
+                    request_id: row.get(2)?,
                     detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
                 })
             })

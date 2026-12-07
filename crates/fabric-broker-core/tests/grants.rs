@@ -143,7 +143,8 @@ fn until_revoked_survives_restart_and_revoked_stays_revoked() {
 }
 
 /// c04. Design 5.5 and D18: a one-request grant is offered only to its origin request, stays
-/// live while its change is dispatched or applied, and ends `consumed` when its request ends.
+/// live while its change is dispatched or its outcome is unknown, and ends `consumed` when its
+/// request ends, also when its change is settled in its attempt's commit (V7).
 #[test]
 fn a_one_request_grant_ends_consumed_with_its_request_and_serves_no_other() {
     let mut h = Harness::new("c04", isabelle());
@@ -177,20 +178,19 @@ fn a_one_request_grant_ends_consumed_with_its_request_and_serves_no_other() {
     );
     assert!(!h.live_grants().contains(&grant));
 
-    // A second one-request grant whose change was applied stays live (D18).
-    let (applied, applied_grant, fresh) = h.approved(1, "call-3", "one_request");
+    // A second one-request grant whose change has an unknown outcome stays live (D18).
+    let (unknown, unknown_grant, fresh) = h.approved(1, "call-3", "one_request");
+    let order = h.dispatch(&fresh, &[&unknown_grant]);
+    let _ = h.attempt(&order, fabric_broker_core::ports::AttemptReport::NoAnswer);
+    assert_eq!(h.state(&unknown), "outcome_unknown");
+    assert!(h.live_grants().contains(&unknown_grant));
+
+    // A third one-request grant ends consumed when its change is confirmed and settled.
+    let (applied, applied_grant, fresh) = h.approved(1, "call-4", "one_request");
     let order = h.dispatch(&fresh, &[&applied_grant]);
-    let _ = h.attempt(
-        &order,
-        fabric_broker_core::ports::AttemptReport::Applied {
-            event: None,
-            confirmed: true,
-            notification: fabric_broker_core::ports::Notification::NotRequested,
-            returned: None,
-        },
-    );
-    assert_eq!(h.state(&applied), "applied");
-    assert!(h.live_grants().contains(&applied_grant));
+    let _ = h.attempt(&order, applied_as_approved(&order));
+    assert_eq!(h.state(&applied), "reconciled");
+    assert!(!h.live_grants().contains(&applied_grant));
 
     h.kill();
     let ended = h

@@ -185,7 +185,7 @@ fn read_details(
         private: Some(PrivateDetails {
             action: record.row.action,
             before,
-            // This build compares no applied event with the approval.
+            // The details do not read the attempt's evidence.
             after: None,
             // The broker checks no warning (CD-W09).
             warnings: List::new(Vec::new()).map_err(|_| invariant("no warnings"))?,
@@ -197,9 +197,9 @@ fn read_details(
         attempts: List::new(attempts).map_err(|_| invariant("at most 20 attempts"))?,
         provider_event: None,
         undecided_reason,
-        // This build hands no request to the owner to resolve.
+        // The details do not read the stored resolution cause.
         owner_resolution_reason: None,
-        // The broker records no notification and no release.
+        // The details do not read the stored notification; no release exists.
         notification: None,
         system_proofs: List::new(system_proofs)
             .map_err(|_| invariant("at most 200 system proofs"))?,

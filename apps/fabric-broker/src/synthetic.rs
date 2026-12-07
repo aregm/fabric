@@ -244,9 +244,13 @@ struct Practice {
 }
 
 impl Practice {
-    /// A's practice event and A's start, when A was applied and its event is still there.
+    /// A's practice event and A's start, when A was applied or reconciled and its event is still
+    /// there.
     fn a_event(&self) -> Option<(PracticeEvent, u64)> {
-        if self.a_ended != Some(Ended::In(RequestState::Applied)) {
+        if !matches!(
+            self.a_ended,
+            Some(Ended::In(RequestState::Applied | RequestState::Reconciled))
+        ) {
             return None;
         }
         let event = self
@@ -565,8 +569,8 @@ impl SyntheticAgent {
             | AgentResponse::Cancel { id, .. } => (Some(id), None),
         };
         let practice = self.practice.is_some();
-        // In a practice run `applied` and `outcome_unknown` end the wait too: they stay open
-        // until reconciliation exists (CD-W05).
+        // In a practice run `applied` and `outcome_unknown` end the wait too, though neither is
+        // terminal: no poll would see the request move on from them.
         let open = |status: &fabric_desktop_contracts::agent::RequestStatus| {
             let state = status.status.state();
             !(state.is_terminal()
@@ -966,6 +970,43 @@ mod tests {
         assert_eq!(agent.next_due_ms(), None);
         assert!(calendar.event(RESERVED).expect("a tombstone").deleted);
         assert!(!calendar.event(FOREIGN_EVENT_ID).expect("seeded").deleted);
+    }
+
+    /// e19: after step A ends `reconciled`, its event is there, so the script proposes C and D.
+    #[test]
+    fn after_step_a_is_reconciled_the_script_proposes_c_and_d() {
+        let calendar = PracticeCalendar::new(NOW_MS, Faults::default());
+        let mut agent = practice_agent(&calendar);
+        let a = proposed(&mut agent);
+        answer(&mut agent, &a, "request-a", pending());
+        carry_out(&calendar, &a, "request-a");
+        poll(&mut agent, "request-a", state("reconciled"));
+        assert!(matches!(agent.waiting, Waiting::Nothing));
+
+        let b = proposed(&mut agent);
+        assert_eq!(params(&b)["event"]["event_id"], FOREIGN_EVENT_ID);
+        answer(&mut agent, &b, "request-b", blocked());
+
+        let c = proposed(&mut agent);
+        assert_eq!(c.call.method(), "fabric_calendar_propose_update");
+        assert_eq!(params(&c)["event"]["event_id"], RESERVED);
+        assert_eq!(params(&c)["event"]["revision"], "1");
+        answer(&mut agent, &c, "request-c", pending());
+        carry_out(&calendar, &c, "request-c");
+        poll(&mut agent, "request-c", state("reconciled"));
+
+        let d = proposed(&mut agent);
+        assert_eq!(d.call.method(), "fabric_calendar_propose_delete");
+        assert_eq!(params(&d)["event"]["event_id"], RESERVED);
+        assert_eq!(params(&d)["event"]["revision"], "2");
+        answer(&mut agent, &d, "request-d", pending());
+        carry_out(&calendar, &d, "request-d");
+        poll(&mut agent, "request-d", state("reconciled"));
+
+        let (call, stderr) = propose(&mut agent);
+        assert!(call.is_none());
+        assert_eq!(stderr, vec![SCRIPT_FINISHED.to_owned()]);
+        assert_eq!(agent.proposals, PRACTICE_PROPOSALS);
     }
 
     #[test]

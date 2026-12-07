@@ -3,12 +3,12 @@
 //! the way `decide_request` writes it, with the service's own helpers.
 
 use fabric_desktop_contracts::agent::AgentRequest;
-use fabric_desktop_contracts::common::CalendarRef;
+use fabric_desktop_contracts::common::{CalendarRef, EventRef};
 use fabric_desktop_contracts::owner::{
     Account, Approval, Approved, AttemptOutcome, Authorization, Duration, DurationKind,
     GrantEndReason, LifecycleStatus, OwnerNotice, ProofPurpose, ProofReport, Ruling,
 };
-use fabric_desktop_contracts::scalar::{IanaZone, Id, Label};
+use fabric_desktop_contracts::scalar::{IanaZone, Id, Label, ProviderRef};
 use fabric_desktop_contracts::{Decision, Entry, Frame, RequestState, approval_digest};
 use fabric_storage::{
     Actor, AuthorizationState, Mutation, ProverKind, StoreFault, TxError, UndecidedCause,
@@ -1555,10 +1555,17 @@ fn attempt_outcomes(run: &mut Run, request_id: &Id) -> Vec<Option<AttemptOutcome
         .collect()
 }
 
-/// A confirmed `Applied` with no event.
-fn applied() -> AttemptReport {
+/// A confirmed `Applied` of the create `order` carries out: its reserved event at revision 1.
+fn applied(order: &DispatchOrder) -> AttemptReport {
+    let event_id = order
+        .provider_event_id
+        .as_deref()
+        .expect("a create's reserved id");
     AttemptReport::Applied {
-        event: None,
+        event: Some(EventRef {
+            event_id: ProviderRef::new(event_id).unwrap(),
+            revision: ProviderRef::new("1").unwrap(),
+        }),
         confirmed: true,
         notification: Notification::NotRequested,
         returned: None,
@@ -1669,7 +1676,7 @@ fn a_dispatch_is_watched() {
     assert_eq!(run.ledger_head(), head + 1, "the watchdog repeated");
 
     // The late answer is ignored and stores nothing.
-    let out = run.attempt(&order, applied());
+    let out = run.attempt(&order, applied(&order));
     assert!(out.jobs.is_empty());
     assert!(out.notices.is_empty());
     assert_eq!(run.ledger_head(), head + 1, "a late answer was recorded");
@@ -1701,7 +1708,7 @@ fn an_answer_is_matched_by_its_order_id() {
         order_id: order.order_id + 1,
         ..order.clone()
     };
-    let out = run.attempt(&stray, applied());
+    let out = run.attempt(&stray, applied(&stray));
     assert_eq!(outbox_shape(&out), outbox_shape(&tick));
     assert_eq!(
         run.ledger_head(),
@@ -1712,16 +1719,16 @@ fn an_answer_is_matched_by_its_order_id() {
     assert_eq!(attempt_outcomes(&mut run, &request_id), vec![None]);
 
     // The order's own answer.
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(run.ledger_head(), head + 1);
-    assert_eq!(run.state(&request_id), RequestState::Applied);
+    assert_eq!(run.state(&request_id), RequestState::Reconciled);
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::Applied)]
     );
 
     // It left the orders in flight: the same answer again is ignored.
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(
         run.ledger_head(),
         head + 1,
@@ -1752,7 +1759,7 @@ fn a_due_dispatch_with_no_order_in_flight_ends_outcome_unknown() {
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::OutcomeUnknown)]
     );
-    let _ = run.attempt(&order, applied());
+    let _ = run.attempt(&order, applied(&order));
     assert_eq!(
         run.ledger_head(),
         head + 1,
@@ -1807,8 +1814,8 @@ fn an_early_due_dispatch_is_rescheduled_to_its_watchdog() {
     let _ = run.tick();
     assert_eq!(run.ledger_head(), head + 1, "the reschedule repeated");
 
-    let _ = run.attempt(&order, applied());
-    assert_eq!(run.state(&request_id), RequestState::Applied);
+    let _ = run.attempt(&order, applied(&order));
+    assert_eq!(run.state(&request_id), RequestState::Reconciled);
     assert_eq!(
         attempt_outcomes(&mut run, &request_id),
         vec![Some(AttemptOutcome::Applied)]

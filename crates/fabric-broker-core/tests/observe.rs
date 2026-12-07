@@ -1758,8 +1758,8 @@ fn two_observations_of_one_event_at_one_revision_leave_one_evidence_row() {
 /// D.6.3's absent row and R5-27: an event Fabric created a moment ago that the provider does not
 /// show is observed again as for a transient failure, at 2, 4 and 8 s, with nothing stored;
 /// when the tries end, the absence is stored and the request ends `invalid_arguments` "There is
-/// no such event." Once the create moved to `applied` `FRESH_CREATE_ABSENT_MS` ago, an absent
-/// answer ends the request at once.
+/// no such event." Once the create was applied `FRESH_CREATE_ABSENT_MS` ago, an absent answer
+/// ends the request at once.
 #[test]
 fn an_absent_fresh_create_is_observed_again_until_its_tries_end() {
     let mut h = Harness::new("obs-fresh-create", isabelle());
@@ -1767,16 +1767,8 @@ fn an_absent_fresh_create_is_observed_again_until_its_tries_end() {
     let (create, grant, fresh) = h.approved(1, "call-create", "one_request");
     let order = h.dispatch(&fresh, &[&grant]);
     let created = order.provider_event_id.clone().expect("a reserved id");
-    let _ = h.attempt(
-        &order,
-        fabric_broker_core::ports::AttemptReport::Applied {
-            event: None,
-            confirmed: true,
-            notification: fabric_broker_core::ports::Notification::NotRequested,
-            returned: None,
-        },
-    );
-    assert_eq!(h.state(&create), "applied");
+    let _ = h.attempt(&order, applied_as_approved(&order));
+    assert_eq!(h.state(&create), "reconciled");
     let applied_at = h.now;
 
     let (request_id, mut output) = call(&mut h, UPDATE, params(UPDATE, &created, NAMED));

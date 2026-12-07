@@ -6,25 +6,28 @@
 
 use std::collections::btree_map;
 
-use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
+use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
     ApprovalCard, Attempt, AttemptOutcome, Authorization, Duration, Failure, GrantTerm,
     LifecycleStatus, LifetimeSeconds, ProofOutcome, ProofPurpose, ProofReport, Ruling,
 };
 use fabric_desktop_contracts::scalar::{Explanation, Fixed, Id, PositiveCount};
-use fabric_desktop_contracts::{AUTHORIZATION_LIFETIME_SECONDS, RequestState};
+use fabric_desktop_contracts::{AUTHORIZATION_LIFETIME_SECONDS, RequestState, canonical};
 use fabric_storage::{
-    Actor, AttemptRow, AuthorizationRecord, AuthorizationState, EffectRow, Mutation, ProofRecord,
-    ProverKind, ReadTx, Reproofs, RequestRecord, StoreFault, UndecidedCause, VoidReason, WriteTx,
+    Actor, AttemptRow, AuditEntry, AuthorizationRecord, AuthorizationState, EffectRow,
+    MAX_EVIDENCE_BYTES, Mutation, ProofRecord, ProverKind, ReadTx, Reproofs, RequestRecord,
+    ResolutionCause, StoreFault, UndecidedCause, VoidReason, WriteTx,
 };
 
 use crate::broker::{
     Attachments, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROVIDER_CALL_MS, RetryPolicy,
 };
-use crate::ports::{AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause};
+use crate::ports::{
+    AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause, ReturnedEvent,
+};
 use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
-use crate::service::observe::named_event;
+use crate::service::observe::{evidence_digest, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
@@ -34,6 +37,12 @@ use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, t
 
 /// The `undecided_reason` of a result naming a grant outside its job's facts (D17).
 const OUTSIDE_THE_FACTS: &str = "authorizing grant outside the facts";
+/// The audit kind of an `Applied` answer that does not fit its order (B.14, V9).
+pub(crate) const PROVIDER_MISMATCH: &str = "provider_mismatch";
+/// The audit kind of a fitting `Applied` answer that is not confirmed (B.14, V23).
+pub(crate) const PROVIDER_DIFFERS: &str = "provider_differs";
+/// The label of a returned event whose body or revision could not be read (W05 6.12).
+const EVENT_LABEL: &str = "event";
 
 /// The state a proof of `purpose` runs in.
 #[must_use]
@@ -1223,8 +1232,67 @@ fn open_card(
     )
 }
 
-/// Finishes the open attempt and moves the request by the report (5.7). Every `Applied` moves
-/// the request to `applied`; `confirmed`, `notification` and `returned` are not read.
+/// What an `Applied` answer is to the order it answers (B.14, V7, V9, V23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// It fits and is confirmed: the change was made as approved (V7).
+    Confirmed,
+    /// It fits and is not confirmed: the change was made and differs from the approval (V23).
+    Differs,
+    /// A delete that is not confirmed: its outcome is unknown (BD16).
+    UnconfirmedDelete,
+    /// It does not fit the order (V9).
+    Mismatch,
+}
+
+/// What an `Applied` answer is to its order (B.14). `target` is the event the effect targets,
+/// the store's own value (`OpenEffect.event_id`). A delete fits only with no event. Any other
+/// tool fits with the target's event, or with no event when it is not confirmed and its
+/// returned labels hold `event` (I.9 row 10). A confirmed answer ignores what it returned.
+#[must_use]
+pub(crate) fn fit(
+    tool: ToolName,
+    target: &str,
+    event: Option<&EventRef>,
+    confirmed: bool,
+    returned: Option<&ReturnedEvent>,
+) -> Fit {
+    let fits = match (tool, event) {
+        (ToolName::ProposeDelete, event) => event.is_none(),
+        (_, Some(event)) => event.event_id.as_str() == target,
+        (_, None) => !confirmed && returned.is_some_and(|r| r.differs.contains(&EVENT_LABEL)),
+    };
+    match (fits, confirmed, tool) {
+        (false, _, _) => Fit::Mismatch,
+        (true, true, _) => Fit::Confirmed,
+        (true, false, ToolName::ProposeDelete) => Fit::UnconfirmedDelete,
+        (true, false, _) => Fit::Differs,
+    }
+}
+
+/// The evidence of a V23 attempt in canonical form, `{"before": null, "raw": text}` (B.14):
+/// `None` when the returned bytes are not UTF-8 or the whole passes `MAX_EVIDENCE_BYTES`.
+#[must_use]
+pub(crate) fn returned_evidence(raw: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(raw).ok()?;
+    let content = canonical(&serde_json::json!({"before": null, "raw": raw}));
+    (content.len() <= MAX_EVIDENCE_BYTES).then_some(content)
+}
+
+/// The event `effect` targets, as the store computes it for its open effects.
+fn open_target(tx: &WriteTx<'_>, effect: &EffectRow) -> Result<String, StoreFault> {
+    tx.read()
+        .open_effects()?
+        .into_iter()
+        .find(|open| open.effect.effect_id == effect.effect_id)
+        .map(|open| open.event_id)
+        .ok_or(invariant("a dispatching request's effect is open"))
+}
+
+/// Finishes the open attempt and moves the request by the report (5.7). An `Applied` answer
+/// leads where B.14 says: a confirmed, fitting one records its event and settles the change; a
+/// fitting one that is not confirmed records its event and waits for the owner; an unconfirmed
+/// delete and an answer that does not fit leave the outcome unknown.
 fn finish_attempt(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -1251,9 +1319,77 @@ fn finish_attempt(
         })
     };
     match done.report {
-        AttemptReport::Applied { .. } => {
-            finish(tx, cx.now_ms, AttemptOutcome::Applied)?;
-            advance(tx, cx, request_id, Event::Applied, None, None)
+        AttemptReport::Applied {
+            event,
+            confirmed,
+            notification,
+            returned,
+        } => {
+            let target = open_target(tx, effect)?;
+            match fit(
+                effect.tool,
+                &target,
+                event.as_ref(),
+                confirmed,
+                returned.as_ref(),
+            ) {
+                Fit::Confirmed => {
+                    finish(tx, cx.now_ms, AttemptOutcome::Applied)?;
+                    tx.apply(Mutation::EffectEventRecorded {
+                        effect_id: effect.effect_id.clone(),
+                        event,
+                        notification,
+                        evidence_id: None,
+                        at_ms: cx.now_ms,
+                    })?;
+                    advance(tx, cx, request_id, Event::Applied, None, None)?;
+                    advance(tx, cx, request_id, Event::Settle, None, None)
+                }
+                Fit::Differs => {
+                    finish(tx, cx.now_ms, AttemptOutcome::Applied)?;
+                    let content = returned.as_ref().and_then(|r| returned_evidence(&r.raw));
+                    let evidence_id = match content {
+                        Some(content) => {
+                            let digest = evidence_digest(&content)?;
+                            Some(put_new_evidence(tx, &digest, &content)?)
+                        }
+                        None => None,
+                    };
+                    tx.apply(Mutation::EffectEventRecorded {
+                        effect_id: effect.effect_id.clone(),
+                        event,
+                        notification,
+                        evidence_id,
+                        at_ms: cx.now_ms,
+                    })?;
+                    let labels = returned.map(|r| r.differs).unwrap_or_default();
+                    tx.audit(AuditEntry {
+                        kind: PROVIDER_DIFFERS,
+                        actor: Actor::broker(),
+                        request_id: Some(request_id.clone()),
+                        detail: serde_json::json!({ "differs": labels }),
+                    })?;
+                    advance(tx, cx, request_id, Event::AppliedDiffers, None, None)?;
+                    tx.apply(Mutation::ResolutionCauseRecorded {
+                        effect_id: effect.effect_id.clone(),
+                        cause: ResolutionCause::AttemptDiffers,
+                    })
+                }
+                Fit::UnconfirmedDelete => {
+                    finish(tx, cx.now_ms, AttemptOutcome::OutcomeUnknown)?;
+                    advance(tx, cx, request_id, Event::Unknown, None, None)
+                }
+                Fit::Mismatch => {
+                    finish(tx, cx.now_ms, AttemptOutcome::OutcomeUnknown)?;
+                    tx.audit(AuditEntry {
+                        kind: PROVIDER_MISMATCH,
+                        actor: Actor::broker(),
+                        request_id: Some(request_id.clone()),
+                        detail: serde_json::json!({}),
+                    })?;
+                    advance(tx, cx, request_id, Event::Unknown, None, None)
+                }
+            }
         }
         AttemptReport::Transient { retry_after_ms } => {
             finish(tx, cx.now_ms, AttemptOutcome::TransientFailure)?;
@@ -1302,6 +1438,7 @@ fn finish_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric_desktop_contracts::scalar::ProviderRef;
 
     fn id(text: &str) -> Id {
         Id::new(text).unwrap()
@@ -1686,5 +1823,229 @@ mod tests {
         assert_eq!(retry_due(&policy, 1, FIRST, Some(121_000), FIRST), None);
         // So does a backoff that would wake after the budget.
         assert_eq!(retry_due(&policy, 2, FIRST, None, FIRST + 117_000), None);
+    }
+
+    /// The event `event_id` at `revision`.
+    fn event(event_id: &str, revision: &str) -> EventRef {
+        EventRef {
+            event_id: ProviderRef::new(event_id).unwrap(),
+            revision: ProviderRef::new(revision).unwrap(),
+        }
+    }
+
+    /// What a provider returned with `labels`.
+    fn returned(labels: &[&'static str]) -> ReturnedEvent {
+        ReturnedEvent {
+            raw: br#"{"event_id":"evt-1"}"#.to_vec(),
+            differs: labels.to_vec(),
+        }
+    }
+
+    /// The tools whose answer names the event they changed.
+    const NAMING: [ToolName; 4] = [
+        ToolName::ProposeCreate,
+        ToolName::ProposeUpdate,
+        ToolName::ProposeInvitation,
+        ToolName::ProposeResponse,
+    ];
+
+    /// B.14, rows 1 and 2: a confirmed answer naming the target fits, for a create (its reserved
+    /// id), an update, an invitation and a response, also a response to one occurrence, whose
+    /// target is the occurrence's instance.
+    #[test]
+    fn a_confirmed_answer_naming_the_target_is_applied() {
+        let target = event("evt-1", "3");
+        for tool in NAMING {
+            assert_eq!(
+                fit(tool, "evt-1", Some(&target), true, None),
+                Fit::Confirmed,
+                "{tool:?}"
+            );
+        }
+        let instance = event("evt-1_20261127T160000Z", "3");
+        assert_eq!(
+            fit(
+                ToolName::ProposeResponse,
+                "evt-1_20261127T160000Z",
+                Some(&instance),
+                true,
+                None
+            ),
+            Fit::Confirmed
+        );
+        // The series of the occurrence is another event.
+        assert_eq!(
+            fit(
+                ToolName::ProposeResponse,
+                "evt-1_20261127T160000Z",
+                Some(&target),
+                true,
+                None
+            ),
+            Fit::Mismatch
+        );
+    }
+
+    /// B.14, row 3: a confirmed delete fits only with no event.
+    #[test]
+    fn a_confirmed_delete_with_no_event_is_applied() {
+        assert_eq!(
+            fit(ToolName::ProposeDelete, "evt-1", None, true, None),
+            Fit::Confirmed
+        );
+    }
+
+    /// B.14, row 4 and R5-53: a fitting answer that is not confirmed differs, also when it
+    /// returned nothing.
+    #[test]
+    fn a_fitting_unconfirmed_answer_differs() {
+        let target = event("evt-1", "3");
+        for tool in NAMING {
+            let differs = returned(&["title"]);
+            assert_eq!(
+                fit(tool, "evt-1", Some(&target), false, Some(&differs)),
+                Fit::Differs,
+                "{tool:?}"
+            );
+            assert_eq!(
+                fit(tool, "evt-1", Some(&target), false, None),
+                Fit::Differs,
+                "{tool:?} with nothing returned"
+            );
+        }
+    }
+
+    /// B.14, row 5 (I.9 row 10): an answer with no event fits a create, an update, an invitation
+    /// or a response only unconfirmed and with the label `event`.
+    #[test]
+    fn an_unconfirmed_answer_with_no_event_differs_only_with_the_label_event() {
+        for tool in NAMING {
+            let labelled = returned(&["title", "event"]);
+            assert_eq!(
+                fit(tool, "evt-1", None, false, Some(&labelled)),
+                Fit::Differs,
+                "{tool:?}"
+            );
+            let unlabelled = returned(&["title"]);
+            assert_eq!(
+                fit(tool, "evt-1", None, false, Some(&unlabelled)),
+                Fit::Mismatch,
+                "{tool:?} without the label"
+            );
+            assert_eq!(
+                fit(tool, "evt-1", None, false, None),
+                Fit::Mismatch,
+                "{tool:?} with nothing returned"
+            );
+            assert_eq!(
+                fit(tool, "evt-1", None, true, Some(&labelled)),
+                Fit::Mismatch,
+                "{tool:?} confirmed"
+            );
+        }
+    }
+
+    /// B.14, row 6: a delete that is not confirmed has an unknown outcome, whatever it returned.
+    #[test]
+    fn an_unconfirmed_delete_is_an_unknown_outcome() {
+        assert_eq!(
+            fit(ToolName::ProposeDelete, "evt-1", None, false, None),
+            Fit::UnconfirmedDelete
+        );
+        let labelled = returned(&["event"]);
+        assert_eq!(
+            fit(
+                ToolName::ProposeDelete,
+                "evt-1",
+                None,
+                false,
+                Some(&labelled)
+            ),
+            Fit::UnconfirmedDelete
+        );
+    }
+
+    /// B.14, row 7: an event on a delete, another id, or no event on a confirmed non-delete is a
+    /// mismatch; a create answered with another id than its reserved one too.
+    #[test]
+    fn an_answer_that_does_not_fit_is_a_mismatch() {
+        let target = event("evt-1", "3");
+        for confirmed in [true, false] {
+            assert_eq!(
+                fit(
+                    ToolName::ProposeDelete,
+                    "evt-1",
+                    Some(&target),
+                    confirmed,
+                    None
+                ),
+                Fit::Mismatch,
+                "an event on a delete, confirmed {confirmed}"
+            );
+            let other = event("evt-2", "3");
+            for tool in NAMING {
+                let differs = returned(&["title"]);
+                assert_eq!(
+                    fit(tool, "evt-1", Some(&other), confirmed, Some(&differs)),
+                    Fit::Mismatch,
+                    "{tool:?} with another id, confirmed {confirmed}"
+                );
+            }
+        }
+        for tool in NAMING {
+            assert_eq!(
+                fit(tool, "evt-1", None, true, None),
+                Fit::Mismatch,
+                "{tool:?}"
+            );
+        }
+        let reserved = "fabric0123456789abcdef0123456789";
+        assert_eq!(
+            fit(
+                ToolName::ProposeCreate,
+                reserved,
+                Some(&event("fabricother", "1")),
+                true,
+                None
+            ),
+            Fit::Mismatch
+        );
+    }
+
+    /// R5-53: a confirmed answer ignores what it returned.
+    #[test]
+    fn a_confirmed_answer_ignores_a_stray_returned_event() {
+        let stray = returned(&["title"]);
+        let target = event("evt-1", "3");
+        for tool in NAMING {
+            assert_eq!(
+                fit(tool, "evt-1", Some(&target), true, Some(&stray)),
+                Fit::Confirmed,
+                "{tool:?}"
+            );
+        }
+        assert_eq!(
+            fit(ToolName::ProposeDelete, "evt-1", None, true, Some(&stray)),
+            Fit::Confirmed
+        );
+    }
+
+    /// B.14: the evidence of a V23 attempt is `{"before": null, "raw": text}` in canonical form,
+    /// kept only for UTF-8 bytes whose whole is at most `MAX_EVIDENCE_BYTES`.
+    #[test]
+    fn the_returned_event_is_kept_in_the_two_member_form_within_the_bound() {
+        assert_eq!(
+            returned_evidence(br#"{"a":1}"#).as_deref(),
+            Some(r#"{"before":null,"raw":"{\"a\":1}"}"#)
+        );
+        assert_eq!(returned_evidence(&[0xff, 0xfe]), None);
+        let frame = r#"{"before":null,"raw":""}"#.len();
+        let fits = "x".repeat(MAX_EVIDENCE_BYTES - frame);
+        assert_eq!(
+            returned_evidence(fits.as_bytes()).map(|c| c.len()),
+            Some(MAX_EVIDENCE_BYTES)
+        );
+        let past = "x".repeat(MAX_EVIDENCE_BYTES - frame + 1);
+        assert_eq!(returned_evidence(past.as_bytes()), None);
     }
 }
