@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { REQUEST_STATES } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { Grant, OwnerError, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { DurationKind, Grant, OwnerError, Request, RequestDetails, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import { ENDED_GRANT_LIMIT, ENDED_REQUEST_LIMIT } from "../ui/src/model.ts";
-import { STATE_TEXT, TERMINAL, bannerText, lastingCoversText } from "../ui/src/text.ts";
+import {
+  CARD_ALL_SELECTED, DURATION_NOTE, LIST_SEES, STATE_TEXT, TERMINAL, bannerText, cardFacts, durationNote, lastingCoversText, listCardLines,
+} from "../ui/src/text.ts";
 import {
   AGENT, DIGEST_A, DIGEST_B, HELLO_RESULT, RECEIVED_AT, RECEIVED_MS, assertRequestsValid, connect, details, entry, fixture,
   flush, pendingCard, request, setup, snapshot,
@@ -599,6 +601,24 @@ test("without a live session of the agent, the session duration is not taken and
   assert.equal(model.duration(e), "session", "with a live session again, the choice holds");
 });
 
+test("only an approved agent's session counts; a removed agent's card names it as removed", () => {
+  const { host, model, announced } = live();
+  const pending = request("pending_approval", 4);
+  host.notice(1, { kind: "request", request: pending });
+  host.reply("get_request_details", details(pending, "until_revoked"));
+  const e = entry(model);
+  assert.equal(model.sessionAvailable(e), true);
+  // A record that says removed is not trusted for its session.
+  host.notice(2, { kind: "agent", agent: { ...AGENT, revision: 2, enrollment: "removed", removed_at: RECEIVED_AT } });
+  assert.equal(model.sessionAvailable(e), false);
+  host.notice(3, { kind: "agent", agent: { ...AGENT, revision: 3, enrollment: "pending", approved_at: null } });
+  assert.equal(model.sessionAvailable(e), false);
+  host.notice(4, { kind: "agent", agent: { ...AGENT, revision: 4, enrollment: "removed", removed_at: RECEIVED_AT, session: null } });
+  host.notice(5, { kind: "request", request: request("pending_approval", 5, DIGEST_B) });
+  host.reply("get_request_details", details(request("pending_approval", 5, DIGEST_B)));
+  assert.equal(announced.at(-1), "A request changed and needs your decision again: Create an event, from Synthetic agent (spike) (removed).");
+});
+
 test("a card says so when the broker's state could not be read, and is ready again after a new sync", () => {
   const { host, model } = pendingCard();
   model.refresh();
@@ -761,6 +781,81 @@ test("an expired request whose details still carry an approval is closed as no l
   assert.equal(e.approval, null);
   assert.equal(model.decisionText(e), null);
   assert.deepEqual(model.cardStatus(e), { kind: "closed", text: "This request is no longer waiting for you: Not done: nobody decided in time." });
+});
+
+// ---- The card for a calendar list (SR-7, SR-16) ----
+
+const LIST_NO_LIST = "Whatever you choose, this request gives the agent no list: its call was answered when this card opened. To get the list the agent must ask again.";
+const LIST_ONE_REQUEST = "Allowing only this request lets nothing through, and the permission ends with this request.";
+const LIST_ONLY_WHILE = "An agent gets the list only while your profile allows \"See calendar names and when you are free or busy\".";
+const LIST_LASTING = "For as long as this permission lasts, and while your profile allows \"See calendar names and when you are free or busy\", this agent's later lists need no approval. Each list shows the calendars selected at that time, including calendars you select and accounts you connect later.";
+
+// A calendar list waiting with its card read: the list action, a scope that names no calendar.
+function listCard(proposed: DurationKind) {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const r: Request = { ...request("pending_approval", 4), tool: "fabric_calendar_list", account_id: null };
+  s.host.notice(1, { kind: "request", request: r });
+  const base = details(r, proposed);
+  assert.ok(base.private !== null && base.card !== null);
+  const d: RequestDetails = {
+    ...base,
+    private: { ...base.private, action: { tool: "fabric_calendar_list", arguments: {} } },
+    card: { ...base.card, scope: { ...base.card.scope, calendars: [] } },
+  };
+  s.host.reply("get_request_details", d);
+  s.announced.length = 0;
+  return { ...s, d, e: entry(s.model) };
+}
+
+test("a calendar list's card that offers only this request: its three lines, and no general duration note", () => {
+  const { model, e } = listCard("one_request");
+  assert.deepEqual(model.offeredDurations(e), ["one_request"]);
+  assert.deepEqual(model.coverLines(e), [LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE]);
+  assert.equal(model.lastingCovers(e), [LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE].join(" "));
+  assert.equal(durationNote("fabric_calendar_list"), null);
+  assert.equal(durationNote("fabric_calendar_propose_create"), DURATION_NOTE);
+});
+
+test("a calendar list's card that offers three durations: its lines by the one selected, said when chosen", () => {
+  const { model, e, announced } = listCard("until_revoked");
+  assert.deepEqual(model.offeredDurations(e), ["one_request", "session", "until_revoked"]);
+  assert.deepEqual(model.coverLines(e), [LIST_NO_LIST, LIST_ONE_REQUEST], "only this request is selected first");
+  model.chooseDuration("spike-request-1", "session");
+  assert.deepEqual(model.coverLines(e), [LIST_NO_LIST, LIST_LASTING]);
+  assert.equal(announced.at(-1), `${LIST_NO_LIST} ${LIST_LASTING}`);
+  model.chooseDuration("spike-request-1", "until_revoked");
+  assert.deepEqual(model.coverLines(e), [LIST_NO_LIST, LIST_LASTING]);
+  assert.equal(model.lastingCovers(e), `${LIST_NO_LIST} ${LIST_LASTING}`, "the model's lasting sentence for the list tool is the new one");
+  model.chooseDuration("spike-request-1", "one_request");
+  assert.deepEqual(model.coverLines(e), [LIST_NO_LIST, LIST_ONE_REQUEST]);
+  assert.equal(announced.at(-1), `${LIST_NO_LIST} ${LIST_ONE_REQUEST}`);
+  assert.equal(durationNote(e.request.tool), null);
+});
+
+test("the list card's lines depend only on the proposed and the selected duration", () => {
+  assert.deepEqual(listCardLines("one_request", "one_request"), [LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE]);
+  assert.deepEqual(listCardLines("session", "one_request"), [LIST_NO_LIST, LIST_ONE_REQUEST]);
+  assert.deepEqual(listCardLines("session", "session"), [LIST_NO_LIST, LIST_LASTING]);
+  assert.deepEqual(listCardLines("until_revoked", "one_request"), [LIST_NO_LIST, LIST_ONE_REQUEST]);
+  assert.deepEqual(listCardLines("until_revoked", "session"), [LIST_NO_LIST, LIST_LASTING]);
+  assert.deepEqual(listCardLines("until_revoked", "until_revoked"), [LIST_NO_LIST, LIST_LASTING]);
+});
+
+test("a calendar list's card says what the agent would see and that it covers every selected calendar", () => {
+  const { model, d } = listCard("until_revoked");
+  const facts = cardFacts(d, model.names);
+  const terms = facts.map((f) => f.term);
+  assert.deepEqual(facts.find((f) => f.term === "What the agent would see")?.values,
+    ["Your selected calendars: their names, their accounts and whether you can write to them. No events."]);
+  assert.equal(LIST_SEES, "Your selected calendars: their names, their accounts and whether you can write to them. No events.");
+  assert.deepEqual(facts.find((f) => f.term === "Calendars")?.values, ["Every calendar you have selected"]);
+  assert.equal(CARD_ALL_SELECTED, "Every calendar you have selected");
+  assert.deepEqual(terms.slice(-4), ["What it wants to do", "What the agent would see", "Calendars", "Who is notified"]);
+  // Another tool's card has neither.
+  const { model: other } = pendingCard("until_revoked");
+  const create = cardFacts(details(request("pending_approval", 4), "until_revoked"), other.names);
+  assert.equal(create.some((f) => f.term === "What the agent would see"), false);
 });
 
 test("a stale request whose details still carry an approval is closed as no longer waiting, without a decision", () => {

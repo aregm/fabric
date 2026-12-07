@@ -177,6 +177,15 @@ p {
   font-weight: 700;
 }
 
+/* A pending agent's code: larger and fixed-width, so that its three groups are easy to compare. */
+.pairing-code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  margin: 0.5rem 0;
+}
+
 /* A small bordered label, text only. */
 .tag {
   display: inline-block;

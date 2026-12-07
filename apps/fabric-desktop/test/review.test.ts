@@ -1,18 +1,23 @@
 // The Review screen's model (review.ts) against the fake host: requests and their details, proofs,
-// taking a permission back, pausing and resuming agents. No browser, no DOM.
+// pausing and resuming all agents. Each agent and its permissions are tested in agents.test.ts. No
+// browser, no DOM.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { OwnerError, Request, RequestDetails, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import { ReviewModel } from "../ui/src/review.ts";
-import { NO_PROOF, UNDECIDED_REASON } from "../ui/src/text.ts";
-import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup } from "./support.ts";
+import type {
+  EventView, OwnerError, OwnerResolutionReason, ReleaseRecord, Request, RequestDetails, RequestState, Snapshot, ToolName,
+} from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import { ReviewModel, requestTitle } from "../ui/src/review.ts";
+import {
+  MORE_RELEASES, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, OWNER_RESOLUTION_REASON, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RETURNED_MISSING,
+  STATE_TEXT, UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts,
+} from "../ui/src/text.ts";
+import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup, snapshot } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
 const result = (name: string): any => fixture(name).result;
 const BLOCKED: Request = fixture("accept-owner-notice-request-blocked.json").change.request;
 const APPLIED: RequestDetails = result("accept-owner-response-get-request-details-applied-create.json");
 const FAILED: RequestDetails = result("accept-owner-response-get-request-details-terminal-failure.json");
-const CONFLICT: OwnerError = fixture("accept-owner-response-error-conflict.json").error; // current_revision 8
 const NOT_FOUND: OwnerError = fixture("accept-owner-response-error-not-found.json").error;
 // request-30 of agent-claude-desktop, revision 3, undecided, redacted; one per recorded reason.
 const UNDECIDED = (reason: string): RequestDetails => result(`accept-owner-response-get-request-details-undecided-${reason}.json`);
@@ -255,9 +260,10 @@ test("the details of an undecided request say why it was not decided; another st
 test("an unknown outcome says what the owner can do today", () => {
   const { model, review, notice } = live();
   notice({ kind: "request", request: { ...APPLIED.request, revision: 10, status: { state: "outcome_unknown" } } });
-  assert.match(review.lines(entry(model, "request-25")).help ?? "", /Look in your calendar/);
+  assert.equal(review.lines(entry(model, "request-25")).help,
+    "Look in your calendar to see whether the change is there. Fabric keeps asking the calendar; if it cannot settle it, it asks you.");
   notice({ kind: "request", request: { ...APPLIED.request, revision: 11, status: { state: "needs_owner_resolution" } } });
-  assert.match(review.lines(entry(model, "request-25")).help ?? "", /no way to mark it as resolved/);
+  assert.equal(review.lines(entry(model, "request-25")).help, "Look in your calendar, then say in the details below what you found.");
 });
 
 test("open details are read again when a newer revision arrives; closed ones are not", () => {
@@ -284,128 +290,56 @@ test("the counts of the requests", () => {
   assert.equal(review.countsText(), "1 waits for your decision, 1 in progress, 2 ended while this window was open.");
 });
 
-test("revoke: the frame, in flight once, success announced and the grant kept as ended", () => {
-  const { host, model, review, announced, notice } = live();
-  assert.equal(review.revokeBlocked("grant-6"), null);
-  assert.equal(review.revoke("grant-6"), true);
-  assert.deepEqual(host.last("revoke_grant").params, { grant_id: "grant-6", expected_revision: 2 });
-  assert.equal(review.revokeBlocked("grant-6"), "Taking it back…");
-  assert.equal(review.revoke("grant-6"), false, "not sent twice");
-  assert.equal(count(host, "revoke_grant"), 1);
-  const revoked = result("accept-owner-response-revoke-grant.json");
-  notice({ kind: "grant", grant: revoked.grant });
-  host.reply("revoke_grant", revoked);
-  assert.deepEqual(announced, ["You took back the permission of Claude Desktop."]);
-  assert.equal(review.revokeState("grant-6")?.inFlight, false);
-  assert.deepEqual(review.grants().map((g) => g.grant_id), ["grant-4", "grant-5", "grant-6"], "the ended one stays, after the live ones");
-  assert.equal(model.grants.get("grant-6")?.ended?.reason, "revoked_by_owner");
-  assert.equal(review.revoke("grant-6"), false, "an ended grant has no button");
-  const facts = review.grantFacts(revoked.grant);
-  assert.deepEqual(facts.map((f) => f.term).filter((t) => /^(What it|How long)/.test(t)), ["What it allowed", "How long it was given for"]);
-  assert.deepEqual(facts.find((f) => f.term === "Given for request")?.values, ["request-9"], "a request the page does not hold: its id");
-  const live6 = review.grantFacts({ ...revoked.grant, ended: null, origin: { ...revoked.grant.origin, request_id: "request-17" } });
-  assert.deepEqual(live6.map((f) => f.term).filter((t) => /^(What it|How long)/.test(t)), ["What it may do", "How long it lasts"]);
-  assert.deepEqual(live6.find((f) => f.term === "Given for request")?.values,
-    ["Change who is invited to an event, from Claude Desktop (request request-17)"]);
-  assert.match(facts.find((f) => f.term === "Ended")?.values[0] ?? "", /You took it back\.$/);
-  assert.deepEqual(facts.find((f) => f.term === "Given under")?.values, ["The profile Assistant hours, version 2"]);
-  assert.deepEqual(facts.find((f) => f.term === "How long it was given for")?.values, ["Until you take it back. It has no end date."]);
-  assert.deepEqual(facts.find((f) => f.term === "Groups")?.values, ["Team", "Family (Google contacts)"]);
-  assert.equal(facts[0]?.untrusted, true);
-});
-
-test("revoke: a conflict changed nothing and the page reads the current state", () => {
-  const { host, review, announced } = live();
-  review.revoke("grant-5");
-  host.fail("revoke_grant", CONFLICT);
-  assert.equal(review.revokeState("grant-5")?.note, "This permission changed just now, so nothing was taken back. Look at it again, then try again.");
-  assert.equal(announced.at(-1), review.revokeState("grant-5")?.note);
-  assert.equal(host.methods().at(-1), "get_snapshot");
-});
-
-test("revoke: no answer says it is not known, and the retry is the same command", async () => {
-  const { host, review } = live();
-  host.refusal = { kind: "io", detail: "broken pipe" };
-  review.revoke("grant-4");
-  const first = host.last("revoke_grant").id;
-  await flush();
-  assert.match(review.revokeState("grant-4")?.note ?? "", /^It is not known whether the permission was taken back\. Taking it back again is safe\./);
-  host.refusal = null;
-  review.revoke("grant-4");
-  assert.equal(host.last("revoke_grant").id, first);
-  host.error("revoke_grant", "internal");
-  assert.equal(review.revokeState("grant-4")?.note, "The broker did not take the permission back: Refused by the test.");
-});
-
-test("revoke and pause are not sent while the broker is not ready", () => {
+test("pause all is not sent while the broker is not ready", () => {
   const { host, model, review } = live();
   host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
   const sent = host.raw.length;
-  assert.equal(review.revokeBlocked("grant-6"), model.notReadyText);
-  assert.equal(review.pauseBlocked("agent-claude-code"), "Not available while the broker is not running.");
-  assert.equal(review.revoke("grant-6"), false);
-  assert.equal(review.pause("agent-claude-code", true), false);
+  assert.equal(review.pauseAllBlocked(), model.notReadyText);
+  assert.equal(review.pauseAllBlocked(), "Not available while the broker is not running.");
   assert.equal(review.pauseAll(true), false);
   assert.equal(host.raw.length, sent);
 });
 
-test("pause and resume one agent, pause and resume all: the frames and the announcements", () => {
-  const { host, review, announced, notice } = live();
-  const one = result("accept-owner-response-pause-agent-one.json");
-  assert.equal(review.pause("agent-claude-code", true), true);
-  assert.deepEqual(host.last("pause_agent").params, { target: { kind: "agent", agent_id: "agent-claude-code", expected_revision: 5 }, paused: true });
-  assert.equal(review.pauseBlocked("agent-claude-code"), "Sending…");
-  assert.equal(review.pause("agent-claude-code", true), false);
-  notice({ kind: "agent", agent: one.agents[0] });
-  host.reply("pause_agent", one);
-  assert.equal(announced.at(-1), "Claude Code is paused.");
-  review.pause("agent-claude-code", false);
-  assert.deepEqual(host.last("pause_agent").params, { target: { kind: "agent", agent_id: "agent-claude-code", expected_revision: 6 }, paused: false });
-  host.reply("pause_agent", { commit_sequence: 1, agents: [{ ...one.agents[0], revision: 7, paused: false }] });
-  assert.equal(announced.at(-1), "Claude Code can work again.");
+test("pause and resume all: the frames and the announcements", () => {
+  const { host, review, announced } = live();
   review.pauseAll(true);
   assert.deepEqual(host.last("pause_agent").params, { target: { kind: "all_agents" }, paused: true });
-  assert.equal(review.pauseBlocked(null), "Sending…");
+  assert.equal(review.pauseAllBlocked(), "Sending…");
+  assert.equal(review.pauseAll(true), false, "not sent twice");
   host.reply("pause_agent", result("accept-owner-response-pause-all-agents.json"));
   assert.equal(announced.at(-1), "All agents are paused.");
   review.pauseAll(false);
   assert.deepEqual(host.last("pause_agent").params, { target: { kind: "all_agents" }, paused: false });
   host.reply("pause_agent", result("accept-owner-response-pause-all-agents.json"));
   assert.equal(announced.at(-1), "All agents can work again.");
+  review.pauseAll(true);
+  host.error("pause_agent", "internal");
+  assert.equal(review.pauseAllState()?.note, "The broker did not pause the agents: Refused by the test.");
 });
 
-test("pause: a conflict changed nothing; the page refreshes only when it does not hold the newer record", () => {
-  const { host, review, notice, model } = live();
-  review.pause("agent-claude-code", true);
-  host.fail("pause_agent", CONFLICT);
-  assert.equal(review.agentState("agent-claude-code")?.note, "This agent's record changed just now, so nothing was paused. Try again.");
-  assert.equal(host.methods().at(-1), "get_snapshot");
-  host.reply("get_snapshot", RICH);
-  host.reply("subscribe", { cursor: RICH.cursor });
-  assert.equal(model.ready, true);
-  // The newer record arrived as a notice before the answer: no refresh.
-  review.pause("agent-ollama", false);
-  const agent = RICH.agents.find((a) => a.agent_id === "agent-ollama");
-  assert.ok(agent !== undefined);
-  notice({ kind: "agent", agent: { ...agent, revision: 8, paused: true } });
-  const sent = host.raw.length;
-  host.fail("pause_agent", CONFLICT);
-  assert.equal(host.raw.length, sent);
-  assert.equal(review.agentState("agent-ollama")?.note, "This agent's record changed just now, so nothing was resumed. Try again.");
+test("pause all needs an approved agent: pending and removed ones do not count", () => {
+  const { model, review, notice } = live();
+  for (const a of RICH.agents) {
+    if (a.enrollment === "approved") notice({ kind: "agent", agent: { ...a, revision: a.revision + 1, enrollment: "removed", removed_at: "2026-11-20T16:10:00.000Z", session: null } });
+  }
+  assert.deepEqual([...model.agents.values()].map((a) => a.enrollment).sort(), ["pending", "removed", "removed", "removed", "removed", "removed"]);
+  assert.equal(review.pauseAllBlocked(), NO_APPROVED_AGENT);
+  assert.equal(review.pauseAll(true), false);
 });
 
-test("an agent's facts in words", () => {
-  const { model, review } = live();
-  const facts = (id: string) => {
-    const a = model.agents.get(id);
-    assert.ok(a !== undefined);
-    return Object.fromEntries(review.agentFacts(a).map((f) => [f.term, f.values[0]]));
-  };
-  assert.deepEqual(facts("agent-codex-desktop"), {
-    "Where its data goes": "Leaves this computer: OpenAI", Connected: "Not connected", "Last call": "None since the broker started",
-    Paused: "Yes: it can do nothing until you resume it",
-  });
-  assert.match(facts("agent-claude-code").Connected ?? "", /^Since Friday, November 20, 2026/);
+test("a removed agent's name is followed by (removed) where a request names its agent", () => {
+  const { host, model, notice } = live();
+  const removed = RICH.agents.find((a) => a.enrollment === "removed");
+  assert.ok(removed !== undefined);
+  notice({ kind: "request", request: { ...BLOCKED, agent_id: removed.agent_id } });
+  const e = entry(model, "request-22");
+  assert.equal(requestTitle(model, e), "Change an event, from Codex Desktop (old key) (removed)");
+  assert.equal(model.activity.at(-1)?.text, "Change an event, from Codex Desktop (old key) (removed): Blocked by a rule (rule recurring_mutation_unsupported)");
+  assert.equal(requestTitle(model, entry(model, "request-17")), "Change who is invited to an event, from Claude Desktop");
+  const pending = request("pending_approval", 4);
+  notice({ kind: "request", request: { ...pending, agent_id: removed.agent_id } });
+  host.reply("get_request_details", details({ ...pending, agent_id: removed.agent_id }));
+  assert.deepEqual(cardFacts(entry(model).details!, model.names)[0], { term: "Who asks", values: ["Codex Desktop (old key) (removed)"] });
 });
 
 test("every command and query of the screen sends a valid owner request", async () => {
@@ -415,16 +349,14 @@ test("every command and query of the screen sends a valid owner request", async 
   review.toggleDetails("request-22");
   model.chooseDuration("request-17", "until_revoked");
   model.decide("request-17", "approve");
-  review.revoke("grant-6");
-  review.pause("agent-claude-code", true);
   review.pauseAll(false);
   host.refusal = { kind: "io", detail: "broken pipe" };
-  review.revoke("grant-5");
+  review.pauseAll(true);
   await flush();
   host.refusal = null;
-  review.revoke("grant-5");
+  review.pauseAll(true);
   assert.deepEqual(new Set(host.methods()), new Set([
-    "hello", "get_snapshot", "subscribe", "get_request_details", "get_proof", "decide_request", "revoke_grant", "pause_agent",
+    "hello", "get_snapshot", "subscribe", "get_request_details", "get_proof", "decide_request", "pause_agent",
   ]));
   assertRequestsValid(host);
 });
@@ -446,4 +378,351 @@ test("an open card says why you are asked and when it expires; a closed one why 
   const why = review.whyFacts(e);
   assert.deepEqual(why.map((f) => f.term), ["Why you were asked"]);
   assert.equal(why[0]?.values[1], "Rule: spike_no_rule_theory");
+});
+
+// ---- Resolving an outcome by hand (SR-18) ----
+
+const UNKNOWN: OwnerError = fixture("accept-owner-response-error-unknown-method.json").error;
+const DIFFERS: RequestDetails = result("accept-owner-response-get-request-details-needs-owner-applied-differs.json"); // request-31, redacted
+const RESOLVED = fixture("accept-owner-response-resolve-outcome.json"); // request-34, a delete, revision 12, resolved_as_applied
+
+// A live model with one request of `tool` in `state`, its details open and read in full.
+function opened(tool: ToolName = "fabric_calendar_propose_create", reason: OwnerResolutionReason | null = "event_gone",
+  state: RequestState = "needs_owner_resolution", patch: Partial<RequestDetails> = {}) {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const r: Request = { ...request(state, 4), tool };
+  s.host.notice(1, { kind: "request", request: r });
+  const review = new ReviewModel(s.model);
+  review.toggleDetails(r.request_id);
+  s.host.reply("get_request_details", { ...details(r), card: null, owner_resolution_reason: reason, ...patch });
+  s.announced.length = 0;
+  return { ...s, review, e: entry(s.model) };
+}
+
+const labels = (review: ReviewModel, e: ReturnType<typeof entry>) => review.resolveView(e)?.choices.map((c) => [c.resolution, c.label]);
+
+test("resolving is offered only in open details read of the current revision, while the request needs the owner", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const review = new ReviewModel(s.model);
+  s.host.notice(1, { kind: "request", request: request("needs_owner_resolution", 4) });
+  const e = entry(s.model);
+  assert.equal(review.resolveView(e), null, "never from the list row");
+  review.toggleDetails("spike-request-1");
+  assert.equal(review.resolveView(e), null, "not before the details are read");
+  s.host.reply("get_request_details", { ...details(request("needs_owner_resolution", 4)), card: null, owner_resolution_reason: "reads_failed" });
+  const v = review.resolveView(e);
+  assert.equal(v?.note, RESOLVE_NOTE);
+  assert.equal(RESOLVE_NOTE, "Your answer records what you saw in the calendar. Fabric sends nothing to the calendar and does not try again. The agent gets no result for this request either way. The answer cannot be changed afterwards.");
+  assert.equal(v?.only, null);
+  assert.equal(v?.blocked, null);
+  s.host.notice(2, { kind: "request", request: request("needs_owner_resolution", 5) });
+  assert.equal(review.resolveView(e), null, "the details are of an earlier revision until read again");
+  s.host.reply("get_request_details", { ...details(request("needs_owner_resolution", 5)), card: null, owner_resolution_reason: "reads_failed" });
+  assert.notEqual(review.resolveView(e), null);
+  review.toggleDetails("spike-request-1");
+  assert.equal(review.resolveView(e), null, "not while the details are closed");
+  review.toggleDetails("spike-request-1");
+  for (const state of ["outcome_unknown", "resolved_as_applied", "resolved_as_absent", "reconciling"] as const) {
+    const o = opened("fabric_calendar_propose_create", "event_gone", state);
+    assert.equal(o.review.resolveView(o.e), null, state);
+  }
+});
+
+test("the two answers are worded by tool, for all five change tools", () => {
+  const words: [ToolName, string, string][] = [
+    ["fabric_calendar_propose_create", "The event is in the calendar", "The event is not in the calendar"],
+    ["fabric_calendar_propose_update", "The change is in the calendar", "The change is not in the calendar"],
+    ["fabric_calendar_propose_invitation", "The change of who is invited is in the calendar", "It is not in the calendar"],
+    ["fabric_calendar_propose_response", "The answer is in the calendar", "The answer is not in the calendar"],
+    ["fabric_calendar_propose_delete", "The event is gone from the calendar", "The event is still in the calendar"],
+  ];
+  for (const [tool, applied, absent] of words) {
+    const { review, e } = opened(tool);
+    assert.deepEqual(labels(review, e), [["applied", applied], ["absent", absent]], tool);
+  }
+});
+
+test("for applied_differs only the first answer is offered, with its line", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const review = new ReviewModel(s.model);
+  s.host.notice(1, { kind: "request", request: DIFFERS.request });
+  review.toggleDetails("request-31");
+  s.host.reply("get_request_details", DIFFERS);
+  const e = entry(s.model, "request-31");
+  assert.deepEqual(labels(review, e), [["applied", "The event is in the calendar"]]);
+  assert.equal(review.resolveView(e)?.only, RESOLVE_ONLY_APPLIED);
+  assert.equal(RESOLVE_ONLY_APPLIED, "The calendar made this change, so this is the only answer.");
+  assert.equal(review.askResolve("request-31", "absent"), false);
+  assert.equal(review.askResolve("request-31", "applied"), true);
+});
+
+test("two steps: the first asks, Go back sends nothing, Record it sends one command with the revision shown", () => {
+  const { host, review, e, announced } = opened("fabric_calendar_propose_update");
+  assert.equal(review.askResolve("spike-request-1", "absent"), true);
+  assert.deepEqual(review.resolveView(e)?.confirming, { answer: "Your answer: The change is not in the calendar.", question: RESOLVE_QUESTION });
+  assert.equal(RESOLVE_QUESTION, "Record this answer? It cannot be changed afterwards.");
+  assert.equal(count(host, "resolve_outcome"), 0);
+  review.cancelResolve();
+  assert.equal(review.resolveView(e)?.confirming, null);
+  assert.equal(review.confirmResolve(), false, "no second step without a first");
+  assert.equal(count(host, "resolve_outcome"), 0);
+  review.askResolve("spike-request-1", "absent");
+  assert.equal(review.confirmResolve(), true);
+  assert.equal(review.confirmResolve(), false, "a second press does nothing while it is in flight");
+  assert.equal(count(host, "resolve_outcome"), 1);
+  assert.deepEqual(host.last("resolve_outcome").params, { request_id: "spike-request-1", expected_revision: 4, resolution: "absent" });
+  assert.equal(review.resolveView(e)?.blocked, "Sending…");
+  assert.equal(review.askResolve("spike-request-1", "applied"), false);
+  assertRequestsValid(host);
+  assert.deepEqual(announced, []);
+});
+
+test("done: the answer is announced, the request reads as resolved and its details are read again", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const review = new ReviewModel(s.model);
+  const before: Request = { ...RESOLVED.result.request, revision: 11, status: { state: "needs_owner_resolution" } };
+  s.host.notice(1, { kind: "request", request: before });
+  review.toggleDetails("request-34");
+  s.host.reply("get_request_details", { ...details(before), card: null, owner_resolution_reason: "event_changed" });
+  const e = entry(s.model, "request-34");
+  review.askResolve("request-34", "applied");
+  review.confirmResolve();
+  assert.deepEqual(s.host.last("resolve_outcome").params, fixture("accept-owner-request-resolve-outcome-applied.json").params);
+  const reads = count(s.host, "get_request_details");
+  s.host.reply("resolve_outcome", RESOLVED.result);
+  assert.equal(s.announced.at(-1), "Your answer was recorded.");
+  assert.equal(STATE_TEXT[e.request.status.state], "You told Fabric that this was done");
+  assert.equal(STATE_TEXT.resolved_as_absent, "You told Fabric that this was not done");
+  assert.equal(count(s.host, "get_request_details"), reads + 1);
+  assert.equal(review.resolveView(e), null);
+  assert.equal(review.resolveNote("request-34"), null);
+});
+
+test("stale_request: nothing was recorded, the details are read again, and a new first step is needed", () => {
+  const { host, review, e, announced } = opened();
+  review.askResolve("spike-request-1", "applied");
+  review.confirmResolve();
+  const reads = count(host, "get_request_details");
+  host.error("resolve_outcome", "stale_request");
+  const stale = "This request changed just now, so nothing was recorded. It was read again.";
+  assert.equal(review.resolveNote("spike-request-1"), stale);
+  assert.equal(announced.at(-1), stale);
+  assert.equal(count(host, "get_request_details"), reads + 1);
+  assert.equal(review.resolveView(e)?.confirming, null);
+});
+
+test("no answer, a refusal and unknown_method each say so in words; only no answer keeps the second step", async () => {
+  {
+    const { host, review, e } = opened();
+    host.refusal = { kind: "not_connected" };
+    review.askResolve("spike-request-1", "applied");
+    review.confirmResolve();
+    await flush();
+    assert.equal(review.resolveNote("spike-request-1"),
+      "It is not known whether your answer was recorded. Recording it again is safe. (the broker is not running)");
+    assert.notEqual(review.resolveView(e)?.confirming, null, "the same answer may be sent again");
+  }
+  {
+    const { host, review, e } = opened();
+    review.askResolve("spike-request-1", "applied");
+    review.confirmResolve();
+    host.error("resolve_outcome", "internal");
+    assert.equal(review.resolveNote("spike-request-1"), "The broker did not record your answer: Refused by the test.");
+    assert.equal(review.resolveView(e)?.confirming, null);
+  }
+  {
+    const { host, review, e } = opened();
+    review.askResolve("spike-request-1", "absent");
+    review.confirmResolve();
+    host.fail("resolve_outcome", UNKNOWN);
+    assert.equal(review.resolveNote("spike-request-1"), UNKNOWN_METHOD);
+    assert.equal(UNKNOWN_METHOD, "The broker of this build does not know this command yet, so nothing was done.");
+    assert.equal(review.resolveView(e)?.confirming, null);
+  }
+});
+
+test("the details say why Fabric asked the owner, in the three states, also when the broker recorded no reason", () => {
+  const why = (o: ReturnType<typeof opened>) => o.review.details(o.e)?.general.find((f) => f.term === "Why Fabric asked you")?.values;
+  for (const state of ["needs_owner_resolution", "resolved_as_applied", "resolved_as_absent"] as const) {
+    for (const reason of ["applied_differs", "event_changed", "event_gone", "reads_failed", "account_disconnected"] as const) {
+      assert.deepEqual(why(opened("fabric_calendar_propose_create", reason, state)), [OWNER_RESOLUTION_REASON[reason]]);
+    }
+    assert.deepEqual(why(opened("fabric_calendar_propose_create", null, state)), ["The broker did not record why."]);
+  }
+  assert.equal(why(opened("fabric_calendar_propose_create", null, "outcome_unknown")), undefined);
+  assert.equal(why(opened("fabric_calendar_propose_create", null, "applied")), undefined);
+});
+
+const AFTER: EventView = {
+  event_id: "evt-fabric-0051", revision: "3181162000000001", calendar_id: "spike-calendar", fabric_created: true, occurrence: null,
+  time: { kind: "timed", start: { date_time: "2026-11-20T10:00:00-06:00", zone: "America/Chicago" }, end: { date_time: "2026-11-20T11:30:00-06:00", zone: "America/Chicago" } },
+  title: "Planning", location: null, description: null, attendees: [], organizer: null, own_response: null,
+};
+
+test("applied_differs: what was allowed beside what the calendar returned; without a kept event, a line; redacted, nothing", () => {
+  const base = details(request("needs_owner_resolution", 4));
+  const p = base.private;
+  assert.ok(p !== null);
+  const kept = opened("fabric_calendar_propose_create", "applied_differs", "needs_owner_resolution", { private: { ...p, after: AFTER } });
+  const c = kept.review.details(kept.e)?.comparison;
+  assert.deepEqual(c?.allowed.map((f) => f.term), ["What it wants to do", "Account", "Calendar", "Title", "Starts", "Ends", "Place", "Description"]);
+  assert.deepEqual(c?.returned?.map((f) => [f.term, f.values]), [
+    ["Title", ["Planning"]],
+    ["Starts", ["Friday, November 20, 2026 at 10:00 AM Central Standard Time"]],
+    ["Ends", ["Friday, November 20, 2026 at 11:30 AM Central Standard Time"]],
+    ["Guests", ["Nobody"]],
+  ]);
+  assert.equal(c?.missing, null);
+  const none = opened("fabric_calendar_propose_create", "applied_differs");
+  assert.equal(none.review.details(none.e)?.comparison?.returned, null);
+  assert.equal(none.review.details(none.e)?.comparison?.missing, RETURNED_MISSING);
+  assert.equal(RETURNED_MISSING, "Fabric did not keep the event the calendar returned, so it cannot be shown here.");
+  const redacted = opened("fabric_calendar_propose_create", "applied_differs", "needs_owner_resolution", { redaction: "redacted", private: null });
+  assert.equal(redacted.review.details(redacted.e)?.comparison, null);
+  assert.ok(redacted.review.details(redacted.e)?.general.some((f) => f.term === "Why Fabric asked you"), "the reason still shows");
+  const other = opened("fabric_calendar_propose_create", "event_gone", "needs_owner_resolution", { private: { ...p, after: AFTER } });
+  assert.equal(other.review.details(other.e)?.comparison, null, "only for applied_differs");
+});
+
+test("applied_differs of an update: what was allowed includes the event as it was before", () => {
+  const before: EventView = { ...AFTER, title: "Standup", attendees: null, time: null };
+  const action = {
+    tool: "fabric_calendar_propose_update",
+    arguments: {
+      account_id: "spike-account", calendar_id: "spike-calendar", event: { event_id: "evt-fabric-0051", revision: "3181162000000000" },
+      send_updates: "none", task: "Rename it.", changes: { title: "Planning", start: null, end: null, description: null, location: null },
+    },
+  } as const;
+  const o = opened("fabric_calendar_propose_update", "applied_differs", "needs_owner_resolution", { private: { action, before, after: AFTER, warnings: [] } });
+  const allowed = o.review.details(o.e)?.comparison?.allowed;
+  assert.deepEqual(allowed?.map((f) => [f.term, f.values]), [
+    ["What it wants to do", ["Change an event"]],
+    ["Account", ["spike-account"]],
+    ["Calendar", ["spike-calendar"]],
+    ["Before: title", ["Standup"]],
+    ["Event", ["evt-fabric-0051"]],
+    ["New title", ["Planning"]],
+  ]);
+});
+
+// ---- Releases in request details (SR-10) ----
+
+const release = (kind: ReleaseRecord["kind"], at: string, n: number): ReleaseRecord => ({
+  release_id: `release-${n}`, request_id: `request-${n}`, kind, proof_id: `proof-${n}`, grant_ids: [], released_at: at,
+});
+
+test("releases: one line per record in the order the broker sent them, each kind in its words", () => {
+  const records = [
+    release("calendars", "2026-11-20T16:03:00.000Z", 3),
+    release("availability", "2026-11-20T16:01:00.000Z", 1),
+    release("events", "2026-11-20T16:04:00.000Z", 4),
+    release("effect", "2026-11-20T16:02:00.000Z", 2),
+  ];
+  const o = opened("fabric_calendar_propose_create", null, "applied", { releases: records });
+  assert.deepEqual(o.review.details(o.e)?.releases, {
+    lines: [
+      "The list of calendars: released at Friday, November 20, 2026 at 10:03 AM Central Standard Time, asked for by request request-3",
+      "When you are free or busy: released at Friday, November 20, 2026 at 10:01 AM Central Standard Time, asked for by request request-1",
+      "The events that were read: released at Friday, November 20, 2026 at 10:04 AM Central Standard Time, asked for by request request-4",
+      "How the change went: released at Friday, November 20, 2026 at 10:02 AM Central Standard Time, asked for by request request-2",
+    ],
+    empty: null,
+    more: null,
+  });
+});
+
+test("no release: said only for a read or availability in applied or reconciled; otherwise the list is not shown", () => {
+  for (const tool of ["fabric_calendar_availability", "fabric_calendar_read"] as const) {
+    for (const state of ["applied", "reconciled"] as const) {
+      const o = opened(tool, null, state);
+      assert.deepEqual(o.review.details(o.e)?.releases, { lines: [], empty: NO_RELEASE, more: null }, `${tool} ${state}`);
+    }
+    for (const state of ["dispatching", "terminal_failure", "blocked"] as const) {
+      const o = opened(tool, null, state);
+      assert.equal(o.review.details(o.e)?.releases, null, `${tool} ${state}`);
+    }
+  }
+  for (const tool of ["fabric_calendar_list", "fabric_calendar_propose_create"] as const) {
+    const o = opened(tool, null, "applied");
+    assert.equal(o.review.details(o.e)?.releases, null, tool);
+  }
+  assert.equal(NO_RELEASE, "No release of this result is recorded.");
+});
+
+test("older releases left out add one line under the list", () => {
+  const { host, model, review, notice } = live();
+  const d: RequestDetails = result("accept-owner-response-get-request-details-older-entries-left-out.json");
+  notice({ kind: "request", request: d.request });
+  review.toggleDetails("request-25");
+  host.reply("get_request_details", d);
+  const releases = review.details(entry(model, "request-25"))?.releases;
+  assert.deepEqual(releases?.lines, ["How the change went: released at Friday, November 20, 2026 at 10:05 AM Central Standard Time, asked for by request request-25"]);
+  assert.equal(releases?.more, MORE_RELEASES);
+  assert.equal(MORE_RELEASES, "Older releases are not shown.");
+});
+
+// ---- The event before the change: "Now" only while the request waits for a decision ----
+
+const RENAME = {
+  tool: "fabric_calendar_propose_update",
+  arguments: {
+    account_id: "spike-account", calendar_id: "spike-calendar", event: { event_id: "evt-fabric-0051", revision: "3181162000000000" },
+    send_updates: "none", task: "Rename it.", changes: { title: "Planning", start: null, end: null, description: null, location: null },
+  },
+} as const;
+
+test("a pending card says Now; the same request approved, applied or needing the owner says Before, on the closed card and in the details", () => {
+  const before: EventView = { ...AFTER, title: "Standup", attendees: [], time: null };
+  const withBefore = (r: Request, card: boolean): RequestDetails => {
+    const d = details(r);
+    return { ...d, card: card ? d.card : null, private: { action: RENAME, before, after: null, warnings: [] } };
+  };
+  const terms = (facts: readonly { term: string }[] | undefined) => facts?.map((f) => f.term).filter((t) => /^(Now|Before): title$|^Guests (now|before)$/.test(t));
+  const pending = { ...request("pending_approval", 4), tool: "fabric_calendar_propose_update" } as const;
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  assert.deepEqual(terms(cardFacts(withBefore(pending, true), s.model.names)), ["Now: title", "Guests now"]);
+  for (const state of ["approved", "applied", "needs_owner_resolution"] as const) {
+    const r: Request = { ...request(state, 5), tool: "fabric_calendar_propose_update" };
+    assert.deepEqual(terms(cardFacts(withBefore(r, true), s.model.names)), ["Before: title", "Guests before"], `closed card, ${state}`);
+    const o = opened("fabric_calendar_propose_update", null, state, { private: { action: RENAME, before, after: null, warnings: [] } });
+    assert.deepEqual(terms(o.review.details(o.e)?.asked), ["Before: title", "Guests before"], `details, ${state}`);
+  }
+});
+
+test("an event the broker did not send: as it is now while pending, as it was before the change otherwise", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const missing = (state: RequestState) => {
+    const d = details({ ...request(state, 4), tool: "fabric_calendar_propose_update" });
+    const f = cardFacts({ ...d, private: { action: RENAME, before: null, after: null, warnings: [] } }, s.model.names);
+    return f.filter((x) => x.term.startsWith("The event as")).map((x) => [x.term, x.values]);
+  };
+  const sentence = ["The broker did not send it. Only the event's id is shown."];
+  assert.deepEqual(missing("pending_approval"), [["The event as it is now", sentence]]);
+  for (const state of ["approved", "applied", "needs_owner_resolution"] as const) {
+    assert.deepEqual(missing(state), [["The event as it was before the change", sentence]], state);
+  }
+});
+
+test("an approved calendar list's decision names every selected calendar, by its duration; a denial shows no scope", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const approval = APPLIED.approval;
+  assert.ok(approval !== null && approval.decision === "approve");
+  const listed = (kind: "one_request" | "session" | "until_revoked") =>
+    approvalFacts({ ...approval, scope: { ...approval.scope, calendars: [] }, duration: { kind } }, s.model.names, new Map())
+      .find((f) => f.term === "Approved: calendars")?.values;
+  assert.deepEqual(listed("one_request"), ["Every calendar you have selected"]);
+  assert.deepEqual(listed("session"), ["Every calendar you have selected, also those you select later"]);
+  assert.deepEqual(listed("until_revoked"), ["Every calendar you have selected, also those you select later"]);
+  const denied = approvalFacts({
+    decision: "deny", command_id: approval.command_id, decided_at: approval.decided_at, approval_digest: approval.approval_digest,
+    scope: null, duration: null, effective_request_digest: null, grant_id: null,
+  }, s.model.names, new Map());
+  assert.equal(denied.some((f) => f.term.startsWith("Approved:")), false);
 });

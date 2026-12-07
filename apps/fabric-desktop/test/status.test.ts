@@ -1,10 +1,12 @@
 // The attention strip's items: what needs the owner now, in a fixed order.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import { attention, buildLine, calendarLine, connectionText, proverCauseText, proverText, storeText } from "../ui/src/status.ts";
-import { PROVER_PROBLEM } from "../ui/src/text.ts";
-import { HELLO_RESULT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
+import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import {
+  ATTENTION_LINK, attention, buildLine, calendarLine, connectionText, proverCauseText, proverText, storeText,
+} from "../ui/src/status.ts";
+import { ACCOUNTS_LINK_LINE, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
+import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
 
 const keys = (s: ReturnType<typeof setup>): string[] => attention(s.model).map((i) => i.key);
 
@@ -131,16 +133,53 @@ test("requests waiting for a decision: one item, action review", () => {
   assert.equal(attention(s.model)[0]?.title, "1 request waits for your decision.");
 });
 
-test("the items come in the order of the design: broker, sync, store, rule checker, accounts, requests", () => {
+test("the items come in the order of the design: broker, sync, store, rule checker, accounts, requests, codes", () => {
   const s = setup();
   const rich: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
   connect(s.host, 1, { ...rich, cursor: 0, health: { prover: "unavailable", prover_problem: null, store: "locked", agent_channel: "listening", agent_channel_problem: null } });
-  assert.deepEqual(keys(s), ["store", "prover", "account-acct-2", "waiting"]);
+  assert.deepEqual(keys(s), ["store", "prover", "account-acct-2", "waiting", "codes"]);
+  s.host.notice(1, { kind: "request", request: { ...request("needs_owner_resolution", 9, undefined, "request-check") } });
+  assert.deepEqual(keys(s), ["store", "prover", "account-acct-2", "waiting", "resolve", "codes"]);
   s.model.refresh();
   s.host.error("get_snapshot", "internal");
-  assert.deepEqual(keys(s), ["sync", "store", "prover", "account-acct-2", "waiting"]);
+  assert.deepEqual(keys(s), ["sync", "store", "prover", "account-acct-2", "waiting", "resolve", "codes"]);
   s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
-  assert.deepEqual(keys(s), ["broker", "account-acct-2", "waiting"]);
+  assert.deepEqual(keys(s), ["broker", "account-acct-2", "waiting", "resolve", "codes"]);
+});
+
+test("pending agents with a code: one item, action agents; one without a code, or an approved one, is not counted", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  const pending: Agent = fixture("accept-owner-notice-agent-pending.json").change.agent;
+  s.host.notice(1, { kind: "agent", agent: pending });
+  assert.deepEqual(attention(s.model), [], "no code yet");
+  s.host.notice(2, fixture("accept-owner-notice-agent-pending-key-proven.json").change);
+  assert.deepEqual(attention(s.model), [{
+    key: "codes", kind: "notice", title: "1 agent waits for you to compare its code.", text: "", detail: null, action: "agents",
+  }]);
+  s.host.notice(3, { kind: "agent", agent: { ...pending, agent_id: "agent-second", pairing_code: "0A1B-2C3D-4E5F", key_proven_at: RECEIVED_AT } });
+  assert.equal(attention(s.model)[0]?.title, "2 agents wait for you to compare their codes.");
+  s.host.notice(4, fixture("accept-owner-notice-agent-approved.json").change);
+  assert.equal(attention(s.model)[0]?.title, "1 agent waits for you to compare its code.");
+});
+
+test("requests that need the owner to check the calendar: one item, action resolve", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0));
+  s.host.notice(1, { kind: "request", request: request("needs_owner_resolution", 9) });
+  assert.deepEqual(attention(s.model), [{
+    key: "resolve", kind: "notice", title: "1 request needs you to check the calendar.", text: "", detail: null, action: "resolve",
+  }]);
+  s.host.notice(2, { kind: "request", request: request("needs_owner_resolution", 9, undefined, "spike-request-2") });
+  assert.equal(attention(s.model)[0]?.title, "2 requests need you to check the calendar.");
+  s.host.notice(3, { kind: "request", request: request("resolved_as_applied", 10) });
+  assert.equal(attention(s.model)[0]?.title, "1 request needs you to check the calendar.");
+});
+
+test("each link of the strip has its own words: the waiting requests, the requests to check, the agents", () => {
+  assert.deepEqual(ATTENTION_LINK, {
+    review: "Review the waiting requests", resolve: "Go to the first such request", agents: "Go to Agents",
+  });
 });
 
 test("a calendar line names its access and its flags", () => {
@@ -148,4 +187,20 @@ test("a calendar line names its access and its flags", () => {
     "Agent Drafts: you own it; agents may use it; this is the Agent Drafts calendar");
   assert.equal(calendarLine({ calendar_id: "c", name: "Holidays", access: "reader", selected: false, agent_drafts: false }),
     "Holidays: you can see its events");
+});
+
+test("a calendar of the fifth access level: its line says Fabric does not change its events; only owner and writer are written to", () => {
+  assert.equal(calendarLine({ calendar_id: "c", name: "Family", access: "writer_without_private_access", selected: true, agent_drafts: false }),
+    "Family: you can change its events, but you see private ones without their details; agents may use it. Fabric does not change events in this calendar in this version.");
+  assert.equal(NO_WRITE_LINE, "Fabric does not change events in this calendar in this version.");
+  assert.equal(calendarLine({ calendar_id: "c", name: "Team", access: "writer", selected: false, agent_drafts: false }), "Team: you can change its events");
+  assert.deepEqual((["owner", "writer", "writer_without_private_access", "reader", "free_busy_reader"] as const).map(fabricWrites),
+    [true, true, false, false, false]);
+  assert.deepEqual((["owner", "writer", "writer_without_private_access", "reader", "free_busy_reader"] as const).map(accessLine),
+    [null, null, NO_WRITE_LINE, null, null]);
+});
+
+test("the Status screen's note on accounts: connecting is not in this build, calendars are chosen under the new screen", () => {
+  assert.deepEqual(ACCOUNTS_LINK_LINE, ["Connecting an account is not in this build. Calendars are chosen under ", "Accounts and calendars", "."]);
+  assert.equal(ACCOUNTS_LINK_LINE.join(""), "Connecting an account is not in this build. Calendars are chosen under Accounts and calendars.");
 });

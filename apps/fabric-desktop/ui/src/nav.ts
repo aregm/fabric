@@ -1,8 +1,8 @@
-// The five screens and the hash navigation between them. One screen's section is visible; the
+// The seven screens and the hash navigation between them. One screen's section is visible; the
 // current screen is location.hash, and an empty or unknown hash means the Review screen.
 import { byId } from "./dom.ts";
 
-export type ScreenId = "review" | "permissions" | "contacts" | "preferences" | "status";
+export type ScreenId = "review" | "permissions" | "agents" | "accounts" | "contacts" | "preferences" | "status";
 
 export interface Screen {
   readonly id: ScreenId;
@@ -12,6 +12,8 @@ export interface Screen {
 export const SCREENS: readonly Screen[] = [
   { id: "review", title: "Review agent actions" },
   { id: "permissions", title: "Agent permissions" },
+  { id: "agents", title: "Agents" },
+  { id: "accounts", title: "Accounts and calendars" },
   { id: "contacts", title: "Contacts" },
   { id: "preferences", title: "Calendar preferences" },
   { id: "status", title: "Status" },

@@ -1,7 +1,7 @@
 // What needs the owner now, and the facts of the Status screen, in words. Pure: no DOM.
 import type { Calendar } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Model } from "./model.ts";
-import { ACCESS_TEXT, ACCOUNT_TEXT, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, bannerText, formatTimeOfDay, proverProblemText } from "./text.ts";
+import { ACCESS_TEXT, ACCOUNT_TEXT, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, accessLine, bannerText, formatTimeOfDay, proverProblemText } from "./text.ts";
 
 export interface AttentionItem {
   readonly key: string;
@@ -9,8 +9,15 @@ export interface AttentionItem {
   readonly title: string;
   readonly text: string;
   readonly detail: string | null;
-  readonly action: "restart" | "retry" | "review" | null;
+  readonly action: "restart" | "retry" | "review" | "resolve" | "agents" | null;
 }
+
+// The link of each item that goes to a screen.
+export const ATTENTION_LINK = {
+  review: "Review the waiting requests",
+  resolve: "Go to the first such request",
+  agents: "Go to Agents",
+} as const;
 
 const NO_ACCOUNT_CONNECT = "This build cannot connect or reconnect a Google account yet.";
 const ACCOUNT_NEEDS_OWNER = new Set(["reauthentication_required", "consent_denied", "partial_grant", "account_mismatch", "cancelled"]);
@@ -20,7 +27,8 @@ function currentHealth(m: Model) {
   return m.connection?.name === "connected" && m.healthRun === m.run ? m.health : null;
 }
 
-// In this order: the broker, the sync, the store, the rule checker, the accounts, waiting requests.
+// In this order: the broker, the sync, the store, the rule checker, the accounts, waiting requests,
+// requests the owner must check in the calendar, pending agents whose code waits to be compared.
 export function attention(m: Model): AttentionItem[] {
   const items: AttentionItem[] = [];
   const state = m.connection;
@@ -74,6 +82,24 @@ export function attention(m: Model): AttentionItem[] {
       text: "", detail: null, action: "review",
     });
   }
+  let resolve = 0;
+  for (const e of m.requests.values()) if (e.available && e.request.status.state === "needs_owner_resolution") resolve += 1;
+  if (resolve > 0) {
+    items.push({
+      key: "resolve", kind: "notice",
+      title: resolve === 1 ? "1 request needs you to check the calendar." : `${resolve} requests need you to check the calendar.`,
+      text: "", detail: null, action: "resolve",
+    });
+  }
+  let codes = 0;
+  for (const a of m.agents.values()) if (a.enrollment === "pending" && a.pairing_code !== null) codes += 1;
+  if (codes > 0) {
+    items.push({
+      key: "codes", kind: "notice",
+      title: codes === 1 ? "1 agent waits for you to compare its code." : `${codes} agents wait for you to compare their codes.`,
+      text: "", detail: null, action: "agents",
+    });
+  }
   return items;
 }
 
@@ -121,5 +147,6 @@ export function calendarLine(c: Calendar): string {
   const parts = [`${c.name}: ${ACCESS_TEXT[c.access]}`];
   if (c.selected) parts.push("agents may use it");
   if (c.agent_drafts) parts.push("this is the Agent Drafts calendar");
-  return parts.join("; ");
+  const line = accessLine(c.access);
+  return line === null ? parts.join("; ") : `${parts.join("; ")}. ${line}`;
 }

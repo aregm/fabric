@@ -3,24 +3,31 @@
 // `fabric-desktop/1` on stdin and stdout by replaying the contract's fixtures, so the page can be
 // looked at with what the real broker cannot show yet (it has no rule prover): a blocked request
 // with its proof, a request carried out, a failure, requests that no proof decided with the reason
-// the broker recorded, an account that needs a new sign-in, several agents, a custom profile, and
-// the causes of a rule checker that is not running. It is for looking at the page only, never
-// evidence for a gate.
+// the broker recorded, requests handed to the owner to resolve with each reason and one resolved,
+// releases of a result with older ones left out, a calendar list that completed, an account that
+// needs a new sign-in, several agents with the text for a program, a custom profile, and the causes
+// of a rule checker that is not running. It is for looking at the page only, never evidence for a
+// gate.
 //
 // No fixture proposes a duration longer than one request. So that a card with three durations can
 // be looked at, one more pending request is made here from the create fixture: its card proposes
 // "until_revoked". Its agent has no live session in the snapshot, so the session choice is there
-// and cannot be taken.
+// and cannot be taken. Three more are made here. The resolved applied_differs fixture becomes a
+// request still waiting for the owner, so that its full details show what was allowed beside what
+// the calendar returned. No fixture has the card of a calendar list, so two pending lists are made
+// from the received notice and the list record, one proposing "until_revoked", one "one_request";
+// their agent has no live session either.
 //
 // It answers hello and get_snapshot with the rich fixtures, get_request_details and get_proof with
-// the fixture whose id matches (otherwise not_found), and every command with `internal`: it changes
-// nothing. The four undecided fixtures share one request id; here each gets its own, from its file
-// name. The first subscribe of the process is followed by notices built from the fixtures: eight
-// requests and the one made here, three grant changes, four seconds later the prover becoming
-// unavailable with no cause named, and then, six seconds apart, each cause the broker can name,
-// the wrong rules last. Every
-// frame is judged by the contract's checker before it is written; a frame the checker does not
-// accept is not written, and one line about it goes to stderr. stdout carries frames only.
+// the fixture whose id matches (otherwise not_found), get_agent_configuration with the text for the
+// agent the text names and with no text for any other, and every command with `internal`: it
+// changes nothing. The four undecided fixtures share one request id, as do the two with releases;
+// here each gets its own, from its file name. The first subscribe of the process is followed by
+// notices built from the fixtures: seventeen requests and the four made here, three grant changes,
+// four seconds later the prover becoming unavailable with no cause named, and then, six seconds
+// apart, each cause the broker can name, the wrong rules last. Every frame is judged by the
+// contract's checker before it is written; a frame the checker does not accept is not written, and
+// one line about it goes to stderr. stdout carries frames only.
 //
 // It ignores the environment serve.ts passes for the real broker and writes nothing to disk. End
 // of input ends it.
@@ -38,22 +45,40 @@ const encoder = new TextEncoder();
 
 // The `value` of a message fixture (null for a fixture written as text or bytes).
 const value = (name: string): any => JSON.parse(readFileSync(DIR + name, "utf8")).value ?? null;
-// The values of the fixtures whose names start with `prefix`, but not with `except`.
-const valuesOf = (prefix: string, except: string | null = null): any[] =>
-  readdirSync(DIR).filter((f) => f.startsWith(prefix) && (except === null || !f.startsWith(except)) && f.endsWith(".json"))
+// The values of the fixtures whose names start with `prefix`, but not with one of `except`.
+const valuesOf = (prefix: string, except: string[] = []): any[] =>
+  readdirSync(DIR).filter((f) => f.startsWith(prefix) && !except.some((e) => f.startsWith(e)) && f.endsWith(".json"))
     .map(value).filter((v) => v !== null);
 
 const HELLO = value("accept-owner-response-hello.json").result;
 const SNAPSHOT = value("accept-owner-response-get-snapshot-rich.json").result;
+const DETAILS_PREFIX = "accept-owner-response-get-request-details-";
+// The details fixture `name`, its request id followed by `suffix`, for fixtures that share an id. A
+// release the request asked for itself names the new id too; one asked for by another stays.
+const ownId = (name: string, suffix: string): any => {
+  const d = value(`${DETAILS_PREFIX}${name}.json`).result;
+  const old = d.request.request_id;
+  const own = `${old}-${suffix}`;
+  return {
+    ...d, request: { ...d.request, request_id: own },
+    releases: d.releases.map((r: any) => (r.request_id === old ? { ...r, request_id: own } : r)),
+  };
+};
 // The undecided requests, one per recorded reason, each with an id of its own.
-const UNDECIDED_PREFIX = "accept-owner-response-get-request-details-undecided-";
-const UNDECIDED: any[] = ["prover-unavailable", "out-of-time", "failed", "reason-unknown"].map((name) => {
-  const d = value(`${UNDECIDED_PREFIX}${name}.json`).result;
-  return { ...d, request: { ...d.request, request_id: `${d.request.request_id}-${name}` } };
-});
+const UNDECIDED_PREFIX = `${DETAILS_PREFIX}undecided-`;
+const UNDECIDED: any[] = ["prover-unavailable", "out-of-time", "failed", "reason-unknown"].map(
+  (name) => ownId(`undecided-${name}`, name),
+);
+// The two applied creates with a release, the second with older releases left out.
+const RELEASED_NAMES = ["applied-notification-unknown", "older-entries-left-out"];
+const RELEASED: any[] = RELEASED_NAMES.map((name) => ownId(name, name));
+// The requests handed to the owner to resolve, one per reason.
+const NEEDS_OWNER: any[] = ["account-disconnected", "applied-differs", "event-changed", "event-gone", "reads-failed"].map(
+  (name) => value(`${DETAILS_PREFIX}needs-owner-${name}.json`).result,
+);
 // The create fixture as a pending request whose card proposes "until_revoked", with only what a
-// pending request has: no approval, authorization, attempt or event, and the one proof that led to
-// its card.
+// pending request has: no approval, authorization, attempt, event or notification, and the one
+// proof that led to its card.
 const LONGER: any = (() => {
   const d = value("accept-owner-response-get-request-details-applied-create.json").result;
   return {
@@ -64,12 +89,50 @@ const LONGER: any = (() => {
     },
     card: { ...d.card, proposed_duration: { kind: "until_revoked" } },
     approval: null, proof_ids: [d.card.insufficiency.proof_id], authorization: null, attempts: [], provider_event: null,
+    notification: null,
   };
 })();
+// The resolved applied_differs fixture as it was before the owner resolved it: only the state, the
+// revision and the time change, since the reason and the event Google returned are there already.
+const UNRESOLVED: any = (() => {
+  const d = value(`${DETAILS_PREFIX}resolved-applied-differs.json`).result;
+  const last = d.attempts[d.attempts.length - 1];
+  return {
+    ...d,
+    request: {
+      ...d.request, request_id: "request-35-unresolved", revision: d.request.revision - 1,
+      updated_at: last.finished_at, status: { state: "needs_owner_resolution" },
+    },
+  };
+})();
+// A pending calendar list with a card, which no fixture has: the request of the received notice
+// waiting for the owner, the action of the list record, and a card whose scope names no calendar,
+// with the create card's rule, that proposes "until_revoked". A second one proposes "one_request".
+const LISTS: any[] = (() => {
+  const r = value("accept-owner-notice-request-received.json").change.request;
+  const expires_at = new Date(Date.parse(r.received_at) + 24 * 3600 * 1000).toISOString();
+  const insufficiency = {
+    rule: LONGER.card.insufficiency.rule, proof_id: "proof-27-classification",
+    explanation: "Listing calendars asks when the permission given at the agent's approval was taken back.",
+  };
+  const scope = { calendars: [], window: null, fields: null, recipients: null, send_updates: null };
+  return ["until_revoked", "one_request"].map((kind) => ({
+    ...LONGER,
+    request: { ...r, request_id: `request-27-${kind.replace("_", "-")}`, status: { state: "pending_approval", approval_expires_at: expires_at } },
+    private: { action: value("accept-record-action-calendar-list.json"), before: null, after: null, warnings: [] },
+    card: { scope, proposed_duration: { kind }, insufficiency, expires_at },
+    proof_ids: [insufficiency.proof_id],
+  }));
+})();
 const DETAILS: any[] = [
-  ...valuesOf("accept-owner-response-get-request-details-", UNDECIDED_PREFIX).map((v) => v.result), ...UNDECIDED, LONGER,
+  ...valuesOf(DETAILS_PREFIX, [UNDECIDED_PREFIX, ...RELEASED_NAMES.map((n) => DETAILS_PREFIX + n)]).map((v) => v.result),
+  ...UNDECIDED, ...RELEASED, LONGER, UNRESOLVED, ...LISTS,
 ];
 const PROOFS: any[] = valuesOf("accept-owner-response-get-proof-").map((v) => v.result);
+// The text for the agent the request fixture names, the one the text names; every other agent gets none.
+const CONFIGURED_AGENT: string = value("accept-owner-request-get-agent-configuration.json").params.agent_id;
+const CONFIGURATION = value("accept-owner-response-get-agent-configuration.json").result;
+const NO_CONFIGURATION = value("accept-owner-response-get-agent-configuration-unavailable.json").result;
 
 // The changes announced after the first subscribe, in order; the health changes come later.
 const CHANGES: object[] = [
@@ -78,7 +141,10 @@ const CHANGES: object[] = [
     request: value(`accept-owner-response-get-request-details-${name}.json`).result.request,
   })),
   ...UNDECIDED.map((d) => ({ kind: "request", request: d.request })),
-  { kind: "request", request: LONGER.request },
+  ...[LONGER, ...NEEDS_OWNER, UNRESOLVED, ...RELEASED].map((d) => ({ kind: "request", request: d.request })),
+  { kind: "request", request: value(`${DETAILS_PREFIX}resolved-applied-differs.json`).result.request },
+  ...LISTS.map((d) => ({ kind: "request", request: d.request })),
+  value("accept-owner-notice-request-completed.json").change,
   ...["grant-created", "grant-ended-consumed", "grant-ended-session-idle-timeout"].map(
     (name) => value(`accept-owner-notice-${name}.json`).change,
   ),
@@ -148,6 +214,9 @@ function handle(frame: any): void {
       const found = matches.find((d) => d.redaction === params.redaction) ?? matches[0];
       return found !== undefined ? respond(id, method, found)
         : fail(id, method, "not_found", `There is no request ${params.request_id} among the fixtures.`);
+    }
+    case "get_agent_configuration": {
+      return respond(id, method, params.agent_id === CONFIGURED_AGENT ? CONFIGURATION : NO_CONFIGURATION);
     }
     case "get_proof": {
       const found = PROOFS.find((p) => p.proof_id === params.proof_id);

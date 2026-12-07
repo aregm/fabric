@@ -1,6 +1,8 @@
 // Wiring: the Tauri host, the real clock and ids, the model, the navigation, the shell and the
 // screens. After every change the shell and the visible screen render; a screen also renders
 // when it becomes visible.
+import { AgentsView } from "./agents-view.ts";
+import { CalendarsView } from "./calendars-view.ts";
 import { byId, make } from "./dom.ts";
 import { GroupsView } from "./groups-view.ts";
 import { tauriHost } from "./host.ts";
@@ -30,15 +32,18 @@ if (host === null) {
     announce: (text) => shell?.announce(text),
   });
   const review = new ReviewView(model);
+  const agents = new AgentsView(model);
   const screens: Record<ScreenId, { render(): void } | null> = {
     review,
     permissions: new ProfilesView(model),
+    agents,
+    accounts: new CalendarsView(model),
     contacts: new GroupsView(model),
     preferences: new PreferencesView(model),
     status: null, // the shell renders the Status screen
   };
   const nav = new Nav((id) => screens[id]?.render());
-  shell = new Shell(model, nav, review);
+  shell = new Shell(model, nav, review, agents);
   render = () => {
     shell?.render();
     screens[nav.current]?.render();

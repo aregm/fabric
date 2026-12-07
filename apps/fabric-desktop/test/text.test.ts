@@ -7,13 +7,21 @@ import {
   LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REQUEST_STATES, REVOCATIONS, SYSTEM_ACTION_KINDS, TOOL_NAMES,
   UNDECIDED_REASONS,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { Action, Grant, ProofReport, RecipientSet, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
+import * as agentWords from "../ui/src/agents.ts";
+import * as calendarWords from "../ui/src/calendars.ts";
+import { approvalAllows, destinationNotice } from "../ui/src/agents.ts";
 import {
-  ACCESS_TEXT, ACCOUNT_TEXT, AGENT_CHANNEL_PROBLEM, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
+  ACCESS_TEXT, ACCOUNT_TEXT, AGENTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, NO_APPROVED_AGENT,
+  SESSION_NOTE, UNKNOWN_METHOD, grantTitle, requestStateLine, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
   DURATIONS, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, GRANT_END_TEXT, LIST_PROBLEM_TEXT, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
   PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
+  ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
+  MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
+  RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
+  RETURNED_MISSING, RETURNED_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
   VERDICT_TEXT, bannerText, cardFacts, changeText, durationWithin, formatInstant, lastingCoversText, proofFacts, scopeFacts, stateText, termText,
 } from "../ui/src/text.ts";
 import { assertValid, details, request } from "./support.ts";
@@ -67,6 +75,25 @@ test("every grant end reason, proof outcome and purpose, rule verdict and attemp
   }
   assert.deepEqual([PROOF_OUTCOME.permit, PROOF_OUTCOME.need_approval, PROOF_OUTCOME.block, PROOF_OUTCOME.undecided],
     ["Allowed", "Needs your approval", "Blocked", "Not decided"]);
+});
+
+test("a permission's heading: the operations, then how long it lasts; a session's end in its new words", () => {
+  const rich: Snapshot = message("accept-owner-response-get-snapshot-rich.json").result;
+  assert.deepEqual(rich.grants.map((g) => grantTitle(g)), [
+    "Create an event, for one request",
+    "Read the details of events; Read the result of an earlier request, until this agent's current session ends",
+    "Change who is invited to an event; Change an event, until you take it back",
+  ]);
+  assert.equal(GRANT_END_TEXT.session_disconnected, "The agent's session ended: the agent disconnected, or another copy of its program connected in its place.");
+  assert.deepEqual(AGENTS_LINK_LINE.join(""), "Each agent, its Pause control and the permissions you gave it are under Agents.");
+  assert.equal(requestStateLine(request("dispatching", 3)), "Create an event: Being sent to the calendar.");
+});
+
+test("a request's state line words the state by the request's tool", () => {
+  const list: Request = { ...request("completed", 6), tool: "fabric_calendar_list", account_id: null };
+  assert.equal(requestStateLine(list),
+    "See the names of your calendars: Done: the list of your selected calendars was released to the agent.");
+  assert.equal(requestStateLine(request("applied", 6)), `Create an event: ${STATE_TEXT.applied}.`);
 });
 
 test("each grant term in words", () => {
@@ -212,10 +239,44 @@ test("no text that a practice run can show names Google", () => {
     ].flatMap((words) => Object.values(words)),
     PROVER_PROBLEM_UNKNOWN, UNDECIDED_REASON_UNKNOWN, DURATION_ONLY, DURATION_NOTE,
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
+    SESSION_NOTE, UNKNOWN_METHOD, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL,
+    // The card for a calendar list, resolving an outcome and the releases.
+    ...[BEFORE_TERMS, RETURNED_TERMS, RELEASE_TEXT, ...Object.values(RESOLUTION_TEXT)].flatMap((words) => Object.values(words)),
+    CARD_ALL_SELECTED, LIST_SEES_TERM, LIST_SEES, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_LASTING,
+    ...DURATION_KINDS.flatMap((p) => DURATION_KINDS.flatMap((d) => listCardLines(p, d))),
+    WHY_ASKED_TERM, OWNER_RESOLUTION_REASON_UNKNOWN, ALLOWED_HEADING, RETURNED_HEADING, RETURNED_MISSING, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED,
+    RESOLVE_QUESTION, RESOLVE_CONFIRM, RESOLVE_BACK, RESOLVE_DONE, RESOLVE_STALE, RESOLVE_NOT_KNOWN, RESOLVE_REFUSED,
+    ...Object.values(RESOLUTION_TEXT).flatMap((w) => Object.values(w).map(resolveAnswer)),
+    RELEASES_HEADING, NO_RELEASE, MORE_RELEASES,
+    ...(["calendars", "availability", "events", "effect"] as const).map((kind) => releaseLine({
+      release_id: "release-1", request_id: "request-1", kind, proof_id: "proof-1", grant_ids: [], released_at: "2026-11-20T16:00:00.000Z",
+    }, "America/Chicago")),
     ...REQUEST_STATES.flatMap((s) => TOOL_NAMES.map((t) => stateText(s, t))),
   ];
+  // The Agents screen: every constant, and every sentence made from an agent of each program and destination.
+  for (const value of Object.values(agentWords)) {
+    if (typeof value === "string") texts.push(value);
+    else if (typeof value === "object" && value !== null) texts.push(...Object.values(value as Record<string, unknown>).filter((v): v is string => typeof v === "string"));
+  }
+  const rich: Snapshot = message("accept-owner-response-get-snapshot-rich.json").result;
+  for (const a of rich.agents) {
+    const name = agentWords.clientName(a);
+    texts.push(...approvalAllows(a), destinationNotice(a), agentWords.showTextLabel(name), agentWords.hideTextLabel(name),
+      agentWords.textLabel(name), agentWords.pasteLine(name), agentWords.addedText(a.registered_name), agentWords.approvedText(a.registered_name),
+      agentWords.removeQuestion(a.registered_name), agentWords.bridgeCommand(a.agent_id), agentWords.removedHeading(2, 1));
+  }
+  for (const g of rich.grants) texts.push(grantTitle(g));
+  // Accounts and calendars, and the Status screen's account lines: every constant, and the words made from each account and calendar.
+  for (const value of Object.values(calendarWords)) if (typeof value === "string") texts.push(value);
+  texts.push(...ACCOUNTS_LINK_LINE, NO_WRITE_LINE, ...Object.values(ACCOUNT_TEXT), ...CALENDAR_ACCESS.map((a) => accessLine(a)).filter((l): l is string => l !== null));
+  for (const a of rich.accounts) {
+    texts.push(accountTitle(a), accountTitle({ ...a, email: null }), calendarWords.savedText(accountTitle(a)));
+    for (const c of a.calendars) for (const access of CALENDAR_ACCESS) texts.push(calendarWords.calendarLabel({ ...c, access }));
+  }
   const create = details(request("pending_approval", 4));
   const cards = [create, ...(["all", "external_only", "none"] as const).flatMap((u) => [waiting(moveTime(u)), waiting(remove(u))])];
+  // The same cards once the request no longer waits: the event as it was before the change.
+  cards.push(...cards.map((d) => ({ ...d, request: { ...d.request, revision: 5, status: { state: "applied" as const } } })));
   for (const d of cards) {
     for (const f of cardFacts(d, NAMES)) if (f.untrusted !== true) texts.push(f.term, ...f.values);
   }
@@ -268,4 +329,13 @@ test("the durations in the contract's order, and which lie within a proposed one
   assert.equal(durationWithin("until_revoked", "session"), false);
   assert.equal(durationWithin("session", "until_revoked"), true);
   assert.equal(durationWithin("until_revoked", "until_revoked"), true);
+});
+
+test("a scope that names no calendar: one rule, each place in its own words", () => {
+  const scope = { calendars: [], window: null, fields: null, recipients: null, send_updates: null };
+  assert.deepEqual(calendarsFact(scope, NAMES).values, []);
+  assert.deepEqual(calendarsFact(scope, NAMES, CARD_ALL_SELECTED).values, ["Every calendar you have selected"]);
+  assert.deepEqual(scopeFacts(scope, NAMES, new Map(), ALL_SELECTED_CALENDARS)[0]?.values, ["Every calendar you have selected, also those you select later"]);
+  const named = { ...scope, calendars: [{ account_id: "spike-account", calendar_id: "spike-calendar" }] };
+  assert.deepEqual(calendarsFact(named, NAMES, CARD_ALL_SELECTED).values, ["spike-calendar"]);
 });

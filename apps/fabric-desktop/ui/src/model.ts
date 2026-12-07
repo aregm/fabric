@@ -8,8 +8,8 @@ import type {
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
-  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, OPERATION, STORE_PROBLEM, TERMINAL, agentName, approvalHolds, changeText,
-  durationWithin, lastingCoversText, proverProblemText, stateText,
+  ALLOWED_TEXT, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
+  durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
 } from "./text.ts";
 import type { Names } from "./text.ts";
 
@@ -104,7 +104,7 @@ export class Model {
   healthRun = -1; // the run whose snapshot last set `health`
   profiles: Profiles | null = null;
   preferences: Preferences | null = null;
-  agents = new Map<string, Agent>();
+  agents = new Map<string, Agent>(); // pending, approved and removed ones: a removed agent's record stays
   accounts = new Map<string, Account>();
   recipientSets = new Map<string, RecipientSet>();
   readonly grants = new Map<string, Grant>(); // live ones, and those that ended while this window was open
@@ -247,8 +247,8 @@ export class Model {
 
   // A duration the card does not offer is not taken, nor "session" while the request's agent has no
   // live session (the broker would refuse either); the views render again, so that a radio the owner
-  // pressed shows the choice that holds. A choice that was taken and lasts longer than the request
-  // is followed by what it covers.
+  // pressed shows the choice that holds. A choice that was taken is followed by the lines under the
+  // durations, when it has any.
   chooseDuration(requestId: string, kind: DurationKind): void {
     const e = this.requests.get(requestId);
     if (e === undefined || this.cardStatus(e).kind === "closed") return;
@@ -324,6 +324,14 @@ export class Model {
     return true;
   }
 
+  // Reads a request's open details again now, as after a command that found the request changed.
+  readAgain(requestId: string): void {
+    const e = this.requests.get(requestId);
+    if (e === undefined || !e.detailsOpen || !this.ready || e.reading) return;
+    this.readDetails(e);
+    this.deps.changed();
+  }
+
   // ---- What the views ask ----
 
   cardStatus(e: Entry): CardStatus {
@@ -351,9 +359,11 @@ export class Model {
     return { kind: "ready" };
   }
 
-  // Whether the request's agent has a live session to tie a "session" permission to.
+  // Whether the request's agent has a live session to tie a "session" permission to. Only an
+  // approved agent has one; a pending or removed agent's record says so too, but is not trusted for it.
   sessionAvailable(e: Entry): boolean {
-    return (this.agents.get(e.request.agent_id)?.session ?? null) !== null;
+    const a = this.agents.get(e.request.agent_id);
+    return a !== undefined && a.enrollment === "approved" && a.session !== null;
   }
 
   // The duration a decision sends: the owner's choice, but "session" falls back to "one_request"
@@ -369,10 +379,20 @@ export class Model {
     return DURATIONS.filter((kind) => durationWithin(kind, ceiling));
   }
 
-  // What the permission would cover beyond this request, in words, while the duration that a
-  // decision would send lasts longer than the request; null for "only this request".
+  // The lines under a card's durations: what the permission would cover beyond this request while
+  // the duration that a decision would send lasts longer than it; none for "only this request".
+  // A calendar list's card has its own lines, by its proposed and its selected duration.
+  coverLines(e: Entry): string[] {
+    if (e.request.tool === "fabric_calendar_list") {
+      return listCardLines(e.details?.card?.proposed_duration.kind ?? "one_request", this.duration(e));
+    }
+    return this.duration(e) === "one_request" ? [] : [lastingCoversText(e.request.tool)];
+  }
+
+  // The same lines as one text, for the live region; null when there is none.
   lastingCovers(e: Entry): string | null {
-    return this.duration(e) === "one_request" ? null : lastingCoversText(e.request.tool);
+    const lines = this.coverLines(e);
+    return lines.length === 0 ? null : lines.join(" ");
   }
 
   // The owner's decision of the request's current round; null when there is none. An approval of a
@@ -648,7 +668,7 @@ export class Model {
       if (this.needsRead(e)) return this.readDetails(e); // a newer revision arrived meanwhile
       if (this.needsReason(e)) this.readReason(e); // it became undecided meanwhile
       if (d.card === null || d.request.status.state !== "pending_approval") return;
-      const what = `${OPERATION[d.request.tool]}, from ${agentName(this.names, d.request.agent_id)}`;
+      const what = requestTitle(this.names, d.request);
       if (before === null || before.card === null) this.deps.announce(`A request needs your decision: ${what}.`);
       else if (e.changed) this.deps.announce(`A request changed and needs your decision again: ${what}.`);
       else if (this.cardStatus(e).kind === "ready") this.deps.announce(`You can decide again: ${what}.`);

@@ -5,10 +5,13 @@ import { button, byId, keyed, make, setDisabled, setText, show, textLine, uid } 
 import type { Model } from "./model.ts";
 import { ACTIVITY_LIMIT } from "./model.ts";
 import type { Nav } from "./nav.ts";
+import type { AgentsView } from "./agents-view.ts";
 import type { ReviewView } from "./review-view.ts";
-import { attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, proverCauseText, proverText, storeText } from "./status.ts";
+import {
+  ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, connectionText, lastCheckText, proverCauseText, proverText, storeText,
+} from "./status.ts";
 import type { AttentionItem } from "./status.ts";
-import { ACCOUNT_TEXT } from "./text.ts";
+import { ACCOUNTS_LINK_LINE, ACCOUNT_TEXT, accountTitle } from "./text.ts";
 
 interface ItemDom {
   readonly node: HTMLLIElement;
@@ -41,6 +44,7 @@ export class Shell {
   private readonly model: Model;
   private readonly nav: Nav;
   private readonly review: ReviewView;
+  private readonly agents: AgentsView;
   private readonly announcer = byId("announcer");
   private readonly strip = byId("attention");
   private readonly stripList = byId("attention-list");
@@ -66,10 +70,11 @@ export class Shell {
   private readonly activityEmpty: HTMLParagraphElement;
   private readonly activity: HTMLUListElement;
 
-  constructor(model: Model, nav: Nav, review: ReviewView) {
+  constructor(model: Model, nav: Nav, review: ReviewView, agents: AgentsView) {
     this.model = model;
     this.nav = nav;
     this.review = review;
+    this.agents = agents;
     const section = byId("status");
 
     const broker = part(section, "Broker");
@@ -104,10 +109,12 @@ export class Shell {
     this.accountsHeading = accounts.heading;
     this.accountsEmpty = make("p", "", "No account is connected.");
     this.accounts = make("div", "list");
-    accounts.part.append(
-      make("p", "note", "Connecting an account, choosing calendars and naming the Agent Drafts calendar are not in this build."),
-      this.accountsEmpty, this.accounts,
-    );
+    const [before, linkText, after] = ACCOUNTS_LINK_LINE;
+    const link = make("a", "", linkText);
+    link.href = "#accounts";
+    const line = make("p", "note", before);
+    line.append(link, after);
+    accounts.part.append(line, this.accountsEmpty, this.accounts);
 
     const activity = part(section, "Activity");
     this.activityHeading = activity.heading;
@@ -170,12 +177,21 @@ export class Shell {
     let control: HTMLElement | null = null;
     if (item.action === "restart") control = button("Restart broker", () => this.model.restart());
     else if (item.action === "retry") control = button("Read the current state again", () => this.model.retrySync());
-    else if (item.action === "review") {
-      const link = make("a", "", "Review the waiting requests");
+    else if (item.action === "review" || item.action === "resolve") {
+      const state = item.action === "review" ? "pending_approval" : "needs_owner_resolution";
+      const link = make("a", "", ATTENTION_LINK[item.action]);
       link.href = "#review";
       link.addEventListener("click", (event) => {
         event.preventDefault();
-        this.nav.go("review", () => this.review.focusFirstWaiting());
+        this.nav.go("review", () => this.review.focusFirst(state));
+      });
+      control = link;
+    } else if (item.action === "agents") {
+      const link = make("a", "", ATTENTION_LINK.agents);
+      link.href = "#agents";
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        this.nav.go("agents", () => this.agents.focusFirstCode());
       });
       control = link;
     }
@@ -218,7 +234,7 @@ export class Shell {
   private updateAccount(node: HTMLElement, a: Account): void {
     const dom = this.accountNodes.get(node);
     if (dom === undefined) return;
-    setText(dom.heading, a.email ?? `Account ${a.account_id}`);
+    setText(dom.heading, accountTitle(a));
     setText(dom.state, `${ACCOUNT_TEXT[a.state]}.`);
     const lines = a.calendars.length === 0 ? ["No calendar is known for this account."] : a.calendars.map(calendarLine);
     const key = JSON.stringify(lines);
