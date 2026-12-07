@@ -474,6 +474,7 @@ pub fn system_done(job: &SystemProofJob, outcome: Outcome) -> SystemProofDone {
         failing_rule,
         undecided_reason: None,
         check_theory_text: None,
+        cause: None,
     }
 }
 
@@ -488,6 +489,7 @@ pub fn system_no_report(job: &SystemProofJob) -> SystemProofDone {
         failing_rule: None,
         undecided_reason: Some("the test prover did not check".to_owned()),
         check_theory_text: None,
+        cause: None,
     }
 }
 

@@ -4,6 +4,8 @@
 //! outside answer, in one commit; a proof result and an attempt result are each one commit.
 //! Nothing leaves for a worker before the commit that records it returned (7.1).
 
+use std::collections::btree_map;
+
 use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
 use fabric_desktop_contracts::owner::{
     ApprovalCard, Attempt, AttemptOutcome, Authorization, Duration, Failure, GrantTerm,
@@ -944,15 +946,11 @@ impl Core {
     /// order expects, or when its request, effect, account or attempt number is not the open
     /// attempt's. The account signal is not read.
     pub(crate) fn attempt_done(&mut self, done: AttemptDone) -> Result<(), StoreFault> {
-        let matched = self
-            .orders
-            .get(&done.order_id)
-            .is_some_and(|o| o.kind == OrderKind::Dispatch);
-        if !matched {
-            return Ok(());
-        }
-        let Some(order) = self.orders.remove(&done.order_id) else {
-            return Ok(());
+        let order = match self.orders.entry(done.order_id) {
+            btree_map::Entry::Occupied(entry) if entry.get().kind == OrderKind::Dispatch => {
+                entry.remove()
+            }
+            _ => return Ok(()),
         };
         if order.request_id != done.request_id {
             return Ok(());

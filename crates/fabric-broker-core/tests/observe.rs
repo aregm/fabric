@@ -2,18 +2,22 @@
 //! to R5-28): the system proof on `Refresh`, the observe order it permits, and every row of
 //! D.6.3's `validating` column.
 
+#![cfg(debug_assertions)]
+
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::*;
 use fabric_broker_core::ports::{
-    ObserveAnswer, ObserveOrder, OrderProof, ProofDone, ProofJob, ProverStatus, ReadFailure,
-    SystemProofJob,
+    CalendarFact, FactActor, ObserveAnswer, ObserveOrder, OrderProof, ProofDone, ProofJob,
+    ProverCause, ProverStatus, ReadFailure, SystemProofJob, system_action_digest,
 };
-use fabric_broker_core::{Input, MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES, Output};
+use fabric_broker_core::{
+    Input, MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES, Output, PROOF_WATCHDOG_MS,
+};
 use fabric_desktop_contracts::agent::EventView;
-use fabric_desktop_contracts::common::FailureCode;
+use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
 use fabric_desktop_contracts::owner::{
     Mode, ProfileRows, ProofOutcome, ProofPurpose, RequestDetails,
 };
@@ -312,29 +316,31 @@ fn a_paused_agent_causes_no_observe_and_gets_agent_not_paused_for_every_event_st
     h.verify();
 }
 
-/// B.16.2 s01 (B.11.3, R5-10, R5-11): a system proof is recorded whatever its outcome, with its
-/// job's digest, and only an Isabelle permit issues its observe, which names the proof. A
-/// result with no report, or with a report bound to another digest, is not recorded. Every
-/// refused result ends the request `undecided` with the cause `observation_failed`, through
-/// `proving_classification`, in one `system.proof` commit. A result of no job in flight changes
-/// nothing a `Tick` at the same time does not.
+/// B.16.2 s01 (B.11.3, R5-10, R5-11, R5-36): a system proof is recorded whatever its outcome,
+/// with its job's digest, and only an Isabelle permit issues its observe, which names the
+/// proof. A result with no report, or with a report bound to another digest, is not recorded.
+/// Every other result ends the request `undecided` through `proving_classification`, in one
+/// `system.proof` commit: a block or a need-approval with the cause `observation_failed`; an
+/// undecided verdict, no report and an unbound report with the cause an agent proof gets for
+/// them (`check_not_decided`, `not_stated` and `report_unusable` when the prover states no
+/// cause). A result of no job in flight changes nothing a `Tick` at the same time does not.
 #[test]
 fn a_system_proof_is_recorded_whatever_its_outcome_and_only_a_permit_issues_its_order() {
     let mut h = Harness::new("obs-s01", isabelle());
     h.setup();
     let mut cases = Vec::new();
-    for outcome in [
-        Outcome::Permit,
-        Outcome::Block,
-        Outcome::NeedApproval,
-        Outcome::Undecided,
+    for (outcome, cause) in [
+        (Outcome::Permit, None),
+        (Outcome::Block, Some("observation_failed")),
+        (Outcome::NeedApproval, Some("observation_failed")),
+        (Outcome::Undecided, Some("check_not_decided")),
     ] {
         let (request_id, output) = update(&mut h);
         let job = system_job(&output);
         let done = system_done(&job, outcome);
         let head = h.ledger_head();
         let output = h.prove_system(done.clone());
-        assert_eq!(operations_after(&h, head)[0], "system.proof");
+        assert_eq!(operations_after(&h, head), ["system.proof"], "{outcome:?}");
         if outcome == Outcome::Permit {
             let order = observe_order(&output);
             assert_eq!(
@@ -351,30 +357,33 @@ fn a_system_proof_is_recorded_whatever_its_outcome_and_only_a_permit_issues_its_
         } else {
             assert!(observes_nothing(&output), "{outcome:?} issued an order");
             assert_eq!(h.state(&request_id), "undecided", "{outcome:?}");
-            assert_eq!(
-                h.stored_cause(&request_id).as_deref(),
-                Some("observation_failed")
-            );
+            assert_eq!(h.stored_cause(&request_id).as_deref(), cause);
         }
         cases.push((request_id, job, Some(done)));
     }
     let (request_id, output) = update(&mut h);
     let job = system_job(&output);
-    let _ = h.prove_system(system_no_report(&job));
+    let head = h.ledger_head();
+    let output = h.prove_system(system_no_report(&job));
+    assert_eq!(operations_after(&h, head), ["system.proof"]);
+    assert!(observes_nothing(&output));
     assert_eq!(h.state(&request_id), "undecided");
-    assert_eq!(
-        h.stored_cause(&request_id).as_deref(),
-        Some("observation_failed")
-    );
+    assert_eq!(h.stored_cause(&request_id).as_deref(), Some("not_stated"));
     cases.push((request_id, job, None));
     let (request_id, output) = update(&mut h);
     let job = system_job(&output);
     let mut unbound = system_done(&job, Outcome::Permit);
     unbound.action_digest =
         Some(Digest::new(format!("sha256:{}", "e".repeat(64))).expect("a digest"));
+    let head = h.ledger_head();
     let output = h.prove_system(unbound);
+    assert_eq!(operations_after(&h, head), ["system.proof"]);
     assert!(observes_nothing(&output));
     assert_eq!(h.state(&request_id), "undecided");
+    assert_eq!(
+        h.stored_cause(&request_id).as_deref(),
+        Some("report_unusable")
+    );
     cases.push((request_id, job, None));
 
     // A result of no job in flight.
@@ -599,16 +608,21 @@ fn a_rejected_observe_ends_with_its_code() {
 }
 
 /// R5-23: a found answer that does not fit its order (another event, a before-view of another
-/// revision, evidence that is not UTF-8) is handled as `Failed(Rejected { provider_rejected })`:
-/// nothing is stored.
+/// event or of another revision, evidence that is not UTF-8) is handled as
+/// `Failed(Rejected { provider_rejected })`: nothing is stored.
 #[test]
 fn a_found_answer_that_does_not_fit_its_order_is_a_refused_read() {
     let mut h = Harness::new("obs-misfit", isabelle());
     h.setup();
-    let breaks: [fn(&mut ObserveAnswer); 3] = [
+    let breaks: [fn(&mut ObserveAnswer); 4] = [
         |answer| {
             if let ObserveAnswer::Found { event, .. } = answer {
                 event.event_id = "evt-other-0001".to_owned();
+            }
+        },
+        |answer| {
+            if let ObserveAnswer::Found { before, .. } = answer {
+                before.event_id = ProviderRef::new("evt-other-0001").expect("an event id");
             }
         },
         |answer| {
@@ -852,7 +866,9 @@ fn an_event_found_at_the_named_revision_before_a_fresh_permit_is_proved_in_the_a
 }
 
 /// The proofs, orders and commits of one approved update, from the call to its dispatch: two
-/// system proofs, two observes, two agent proofs and one dispatch, in eleven commits.
+/// system proofs, two observes, two agent proofs and one dispatch, in eleven commits. The two
+/// observes and the dispatch are orders 1, 2 and 3, and the jobs of both kinds take rising ids
+/// from one counter (R5-9, R5-17).
 #[test]
 fn an_approved_update_is_observed_before_its_classification_and_before_its_fresh_permit() {
     let mut h = Harness::new("obs-fresh-count", isabelle());
@@ -860,10 +876,13 @@ fn an_approved_update_is_observed_before_its_classification_and_before_its_fresh
     let head = h.ledger_head();
     let (request_id, output) = update(&mut h);
     let system = system_job(&output);
+    let mut job_ids = vec![system.job_id];
     let output = h.prove_system(system_done(&system, Outcome::Permit));
     let order = observe_order(&output);
+    let mut order_ids = vec![order.order_id];
     let output = h.answer_observe(&order, found(&order, NAMED));
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    job_ids.push(job.job_id);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
     let (response, output) = h.decide(&request_id, "approve", json!({"kind": "one_request"}));
     let grant = result(&response)["approval"]["grant_id"]
@@ -871,11 +890,21 @@ fn an_approved_update_is_observed_before_its_classification_and_before_its_fresh
         .expect("a grant")
         .to_owned();
     let system = system_job(&output);
+    job_ids.push(system.job_id);
     let output = h.prove_system(system_done(&system, Outcome::Permit));
     let order = observe_order(&output);
+    order_ids.push(order.order_id);
     let output = h.answer_observe(&order, found(&order, NAMED));
     let job = job_for(&output, &request_id, ProofPurpose::FreshPermit);
-    let _ = h.dispatch(&job, &[&grant]);
+    job_ids.push(job.job_id);
+    order_ids.push(h.dispatch(&job, &[&grant]).order_id);
+    // R5-17: one counter numbers observe and dispatch orders, from 1.
+    assert_eq!(order_ids, [1, 2, 3]);
+    // R5-9: one counter numbers agent and system jobs: the ids rise, none repeats.
+    assert!(
+        job_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "{job_ids:?}"
+    );
     let operations = operations_after(&h, head);
     assert_eq!(
         operations,
@@ -894,6 +923,87 @@ fn an_approved_update_is_observed_before_its_classification_and_before_its_fresh
         ],
         "{operations:?}"
     );
+    h.verify();
+}
+
+/// B.11.2: the facts of a system job are the broker's own, also for a request whose agent has a
+/// live session and a lasting grant and whose event is already observed: the actor `System`,
+/// not paused, no session, no grant, no recipient set, no relied grant, no held result, no event
+/// and a fence with no event revision. The connected accounts, the calendars, the warning
+/// calendars, the profile, the open effects and both epochs are what the store holds, as the
+/// agent's own proof reads them.
+#[test]
+fn a_system_job_holds_the_brokers_facts_and_none_of_the_agents() {
+    let mut h = Harness::new("obs-system-facts", isabelle());
+    h.setup();
+    let (_, lasting, create) = h.approved(1, "call-lasting", "until_revoked");
+    let _ = h.dispatch(&create, &[&lasting]);
+    let (request_id, _, output) = approved_update(&mut h);
+    let system = system_job(&output);
+    assert_eq!(system.serves, Some(id(&request_id)));
+    assert_eq!(
+        system.expects,
+        Some(fabric_desktop_contracts::RequestState::ProvingFreshPermit)
+    );
+    let facts = system.facts.clone();
+    assert_eq!(facts.actor, FactActor::System);
+    assert!(!facts.paused);
+    assert_eq!(facts.session, None);
+    assert!(facts.grants.is_empty());
+    assert!(facts.recipient_sets.is_empty());
+    assert!(facts.relied.is_empty());
+    assert!(!facts.result_held);
+    assert_eq!(facts.event, None);
+    assert_eq!(system.fence.event_revision, None);
+    assert_eq!(system.action_digest, system_action_digest(&system.action));
+    assert_eq!(system.deadline_ms, system.started_at_ms + PROOF_WATCHDOG_MS);
+
+    // The agent's fresh permit after the observe: its own session, grants and event.
+    let output = h.prove_system(system_done(&system, Outcome::Permit));
+    let order = observe_order(&output);
+    let output = h.answer_observe(&order, found(&order, NAMED));
+    let agent = job_for(&output, &request_id, ProofPurpose::FreshPermit).facts;
+    assert!(agent.session.is_some());
+    assert!(
+        agent
+            .grants
+            .iter()
+            .any(|g| g.grant.grant_id.as_str() == lasting)
+    );
+    assert!(agent.event.is_some());
+    assert_eq!(facts.connected, agent.connected);
+    assert_eq!(facts.connected, [id(ACCOUNT)]);
+    assert_eq!(facts.calendars, agent.calendars);
+    // The seeded account's two selected calendars, both of access `owner`.
+    let calendar = |calendar_id: &str, agent_drafts: bool| CalendarFact {
+        calendar: CalendarRef {
+            account_id: id(ACCOUNT),
+            calendar_id: id(calendar_id),
+        },
+        writable: true,
+        agent_drafts,
+    };
+    assert_eq!(
+        facts.calendars,
+        [calendar(CALENDAR, false), calendar(DRAFTS, true)]
+    );
+    assert_eq!(facts.pending_effects, agent.pending_effects);
+    assert_eq!(facts.pending_effects.len(), 1, "the dispatched create");
+
+    h.kill();
+    let (profile, warnings, counters) = h.read(|r| {
+        Ok((
+            r.active_profile()?.2,
+            r.preferences()?.settings.warning_calendars.to_vec(),
+            r.counters()?,
+        ))
+    });
+    assert_eq!(facts.profile, profile);
+    assert_eq!(facts.warning_calendars, warnings);
+    assert_eq!(facts.pause_epoch, counters.pause_epoch);
+    assert_eq!(facts.revocation_epoch, counters.revocation_epoch);
+    assert_eq!(system.fence.pause_epoch, counters.pause_epoch);
+    assert_eq!(system.fence.revocation_epoch, counters.revocation_epoch);
     h.verify();
 }
 
@@ -1034,32 +1144,162 @@ fn a_rejected_observe_before_a_fresh_permit_ends_observation_failed() {
     h.verify();
 }
 
-/// D.6.3, `proving_fresh_permit`, the system proof does not permit: a block, a result with no
-/// report and the system proof's watchdog each end the request `undecided` with the cause
-/// `observation_failed`, in one `system.proof` commit; while the Isabelle prover is not ready,
-/// no system proof starts and the cause is the one an agent proof gets for that status.
+/// How a system proof ends with no permit (R5-36).
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    /// A result with no report that states this cause.
+    NoReport(ProverCause),
+    /// A recorded undecided verdict that states this cause.
+    Undecided(ProverCause),
+    /// No result before the job's deadline: its watchdog.
+    Watchdog,
+    /// A recorded block.
+    Block,
+}
+
+/// Each way a system proof ends with no permit, the cause the served request is then
+/// `undecided` with, and whether the system proof is recorded.
+const REFUSALS: [(Refusal, &str, bool); 5] = [
+    (
+        Refusal::NoReport(ProverCause::NotRunning),
+        "prover_not_running",
+        false,
+    ),
+    (
+        Refusal::NoReport(ProverCause::CheckLimitReached),
+        "check_limit_reached",
+        false,
+    ),
+    (
+        Refusal::Undecided(ProverCause::CheckLimitReached),
+        "check_limit_reached",
+        true,
+    ),
+    (Refusal::Watchdog, "deadline_passed", false),
+    (Refusal::Block, "observation_failed", true),
+];
+
+/// Ends the system job `job` by `refusal`; returns the output.
+fn refuse(h: &mut Harness, job: &SystemProofJob, refusal: Refusal) -> Output {
+    match refusal {
+        Refusal::NoReport(cause) => {
+            let mut done = system_no_report(job);
+            done.cause = Some(cause);
+            h.prove_system(done)
+        }
+        Refusal::Undecided(cause) => {
+            let mut done = system_done(job, Outcome::Undecided);
+            done.cause = Some(cause);
+            h.prove_system(done)
+        }
+        Refusal::Watchdog => {
+            h.advance(job.deadline_ms + 1 - h.now);
+            h.tick()
+        }
+        Refusal::Block => h.prove_system(system_done(job, Outcome::Block)),
+    }
+}
+
+/// R5-36, `validating`: a system proof that ends with no report, with an undecided verdict or
+/// by its watchdog ends the request `undecided` with the cause an agent proof gets for the same
+/// result; a block ends it `observation_failed`. Each ends in one `system.proof` commit, through
+/// `proving_classification`, and sends no observe and no proof.
+#[test]
+fn a_system_proof_that_decides_nothing_ends_the_classification_with_its_prover_cause() {
+    let mut h = Harness::new("obs-refused-cause", isabelle());
+    h.setup();
+    let mut requests = Vec::new();
+    for (refusal, cause, recorded) in REFUSALS {
+        let (request_id, output) = update(&mut h);
+        let job = system_job(&output);
+        let head = h.ledger_head();
+        let output = refuse(&mut h, &job, refusal);
+        assert!(proof_jobs(&output).is_empty() && observes_nothing(&output));
+        assert_eq!(operations_after(&h, head), ["system.proof"], "{refusal:?}");
+        assert_eq!(h.state(&request_id), "undecided", "{refusal:?}");
+        assert_eq!(
+            h.stored_cause(&request_id).as_deref(),
+            Some(cause),
+            "{refusal:?}"
+        );
+        requests.push((request_id, recorded));
+    }
+    h.kill();
+    for (request_id, recorded) in requests {
+        let (observations, proofs) = stored(&mut h, &request_id);
+        assert!(observations.is_empty());
+        assert_eq!(proofs.len(), usize::from(recorded), "{request_id}");
+    }
+    h.verify();
+}
+
+/// B.11.3, R5-12, `proving_fresh_permit`: a permit whose fence changed starts a new system
+/// proof for the fresh permit's observe, at most `MAX_REPROOFS` times; the next permit past
+/// them ends the request `undecided` with the cause `observation_failed`, in one
+/// `system.proof` commit, and nothing is observed.
+#[test]
+fn a_fresh_permit_past_its_system_reproofs_ends_observation_failed() {
+    let mut h = Harness::new("obs-fresh-fence", isabelle());
+    h.setup();
+    let (request_id, _, output) = approved_update(&mut h);
+    let mut job = system_job(&output);
+    for _ in 0..3 {
+        h.change_fence();
+        let output = h.prove_system(system_done(&job, Outcome::Permit));
+        assert!(observe_orders(&output).is_empty() && proof_jobs(&output).is_empty());
+        job = system_job(&output);
+        assert_eq!(
+            job.expects,
+            Some(fabric_desktop_contracts::RequestState::ProvingFreshPermit)
+        );
+        assert_eq!(h.state(&request_id), "proving_fresh_permit");
+    }
+    h.change_fence();
+    let head = h.ledger_head();
+    let output = h.prove_system(system_done(&job, Outcome::Permit));
+    assert!(observes_nothing(&output) && proof_jobs(&output).is_empty());
+    assert_eq!(operations_after(&h, head), ["system.proof"]);
+    assert_eq!(h.state(&request_id), "undecided");
+    assert_eq!(
+        h.stored_cause(&request_id).as_deref(),
+        Some("observation_failed")
+    );
+    h.kill();
+    let (observations, proofs) = stored(&mut h, &request_id);
+    assert_eq!(
+        observations.len(),
+        1,
+        "the classification's observation only"
+    );
+    assert_eq!(
+        proofs.len(),
+        5,
+        "one before the classification, four before the permit"
+    );
+    h.verify();
+}
+
+/// D.6.3, `proving_fresh_permit`, the system proof does not permit (R5-36): a result with no
+/// report, an undecided verdict and the system proof's watchdog end the request `undecided`
+/// with the cause an agent proof gets for the same result, a block with the cause
+/// `observation_failed`, each in one `system.proof` commit; while the Isabelle prover is not
+/// ready, no system proof starts and the cause is the one an agent proof gets for that status.
 #[test]
 fn a_system_proof_that_does_not_permit_a_fresh_permit_ends_it_undecided() {
     let mut h = Harness::new("obs-fresh-refused", isabelle());
     h.setup();
-    for refusal in 0..3 {
+    for (refusal, cause, _) in REFUSALS {
         let (request_id, _, output) = approved_update(&mut h);
         let job = system_job(&output);
         let head = h.ledger_head();
-        let output = match refusal {
-            0 => h.prove_system(system_done(&job, Outcome::Block)),
-            1 => h.prove_system(system_no_report(&job)),
-            _ => {
-                h.advance(job.deadline_ms + 1 - h.now);
-                h.tick()
-            }
-        };
+        let output = refuse(&mut h, &job, refusal);
         assert!(proof_jobs(&output).is_empty() && observes_nothing(&output));
-        assert_eq!(operations_after(&h, head), ["system.proof"], "{refusal}");
-        assert_eq!(h.state(&request_id), "undecided", "{refusal}");
+        assert_eq!(operations_after(&h, head), ["system.proof"], "{refusal:?}");
+        assert_eq!(h.state(&request_id), "undecided", "{refusal:?}");
         assert_eq!(
             h.stored_cause(&request_id).as_deref(),
-            Some("observation_failed")
+            Some(cause),
+            "{refusal:?}"
         );
     }
     let (request_id, output) = update(&mut h);
@@ -1718,34 +1958,82 @@ fn private_before_is_the_latest_found_view_and_null_with_none_or_past_its_bound(
     h.verify();
 }
 
-/// D.6.2's frame test, ruled by the lead (R5-34): the largest `get_request_details` answer fits
-/// `MAX_FRAME_BYTES`. A real invitation of 200 addresses of 320 bytes with the longest task,
-/// observed, approved and applied, with in its answer: a before-view at `MAX_BEFORE_VIEW_BYTES`
-/// and an after-view of the rest of `MAX_DETAIL_VIEWS_BYTES`, 200 proof ids, 20 attempts, 50
-/// warnings with the longest explanation, a notification, a provider event, 20 system proofs
-/// and 20 releases at their largest, each release with 50 grant ids, and both `more_*`
-/// booleans. The request's status is a denial and the card's insufficiency has an explanation,
-/// each with the longest rule and explanation. What the broker does not fill (the after-view,
-/// the warnings, the releases, the provider event, the reason) are stand-ins of the largest
-/// size the schema and the broker's ids allow. Ids the broker or the prover make have the length they make; values a provider
-/// makes have the schema's longest.
+/// D.6.2's frame test, ruled by the lead (R5-34, R5-35): the largest `get_request_details`
+/// answer fits `MAX_FRAME_BYTES`. A real invitation, observed, approved and applied, then the
+/// members the broker does not fill in this build put in as stand-ins of their largest size.
+///
+/// Values from outside the broker take the longest canonical form their schema allows:
+/// - the agent's task: 1000 code points of U+0001, which canonical JSON writes in 6 bytes each;
+/// - the invitation's 200 attendees: addresses of 320 bytes, the longest the schema allows;
+/// - every provider ref (the action's event id and revision, the provider event, the event id
+///   of each system proof's action): 1024 backslashes, which canonical JSON writes in 2 bytes
+///   each;
+/// - the account id and the calendar id, in the call and in each system proof's action: 128
+///   characters, the longest id;
+/// - the owner's frame ids of the decision and of the details request: 128 characters, so the
+///   approval's command id and the answer's own id are the longest id;
+/// - each enumeration at its longest value: `external_only` for the invitation's updates,
+///   `uninterrupted_time` and `incomplete_data` for a warning, `need_approval` and `synthetic`
+///   for a system proof, `availability` for a release, `transient_failure` for an attempt,
+///   `not_requested` for the notification, `account_disconnected` for the owner's resolution,
+///   `until_revoked` for the card's proposed duration and the approval's duration.
+///   Three members pick the value whose whole member is largest instead: the status is
+///   `blocked` with a denial, each system proof's action is a `reconcile`, which names a
+///   calendar and an event, and the redaction is `full`, which shows the private member.
+///
+/// Texts the broker writes itself (the explanation of each warning, of the denial and of the
+/// card's insufficiency) are 1000 code points of U+1F600, 4 bytes each: the broker's sentences
+/// hold no control character, and no other character takes more than 4 bytes. The rule of the
+/// denial and of the insufficiency has 64 characters.
+///
+/// The views: a before-view at `MAX_BEFORE_VIEW_BYTES` and an after-view of the rest of
+/// `MAX_DETAIL_VIEWS_BYTES`. The lists: 200 proof ids, 20 attempts, 50 warnings, 20 system
+/// proofs and 20 releases of 50 grant ids each, with both `more_*` booleans. Ids the broker or
+/// the prover makes have the length they make.
 #[test]
 fn the_largest_request_details_answer_fits_one_frame() {
+    let account = format!("account{}", "a".repeat(121));
+    let calendar = format!("calendar{}", "c".repeat(120));
+    assert_eq!((account.len(), calendar.len()), (128, 128));
+    let provider_ref = || "\\".repeat(1024);
+    assert_eq!(canonical(&json!(provider_ref())).len(), 2 + 2 * 1024);
+    let task = "\u{1}".repeat(1000);
+    assert_eq!(canonical(&json!(task)).len(), 2 + 6 * 1000);
+    let frame_id = |tag: &str| format!("{tag}{}", "o".repeat(128 - tag.len()));
     let mut h = Harness::new("details-frame", isabelle());
-    h.setup();
-    let mut arguments = params(INVITATION, EVENT, NAMED);
+    let _ = h.seed(
+        &[AGENT],
+        vec![account_with_drafts(&account, &[&calendar], DRAFTS)],
+    );
+    let _ = h.connect(1, AGENT);
+    let mut arguments = params(INVITATION, &provider_ref(), &provider_ref());
+    arguments["account_id"] = json!(account);
+    arguments["calendar_id"] = json!(calendar);
     arguments["attendees"] = json!((0..200).map(|n| long_address("i", n)).collect::<Vec<_>>());
-    arguments["task"] = json!("\u{1F600}".repeat(1000));
+    arguments["send_updates"] = json!("external_only");
+    arguments["task"] = json!(task);
     let (request_id, output) = call(&mut h, INVITATION, arguments);
-    let output = h.observe(&output, NAMED);
+    let output = h.observe(&output, &provider_ref());
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
-    let (response, output) = h.decide(&request_id, "approve", json!({"kind": "one_request"}));
+    let pending = h.details(&request_id)["request"].clone();
+    let (response, output) = h.send(
+        &frame_id("decide-"),
+        "decide_request",
+        json!({
+            "request_id": request_id,
+            "request_digest": pending["request_digest"],
+            "expected_revision": pending["revision"],
+            "decision": "approve",
+            "selected": null,
+            "duration": {"kind": "one_request"}
+        }),
+    );
     let grant = result(&response)["approval"]["grant_id"]
         .as_str()
         .expect("a grant")
         .to_owned();
-    let output = h.observe(&output, NAMED);
+    let output = h.observe(&output, &provider_ref());
     let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
     let order = h.dispatch(&fresh, &[&grant]);
     let _ = h.attempt(
@@ -1757,14 +2045,14 @@ fn the_largest_request_details_answer_fits_one_frame() {
             returned: None,
         },
     );
-    let (mut response, _) = h.owner(
+    let (mut response, _) = h.send(
+        &frame_id("details-"),
         "get_request_details",
         json!({"request_id": request_id, "redaction": "full"}),
     );
     let at = timestamp(h.now);
     let hex = |tag: &str, n: usize| format!("{tag}{n:032x}");
     let proof_id = |n: usize| format!("{n:064x}");
-    let provider_ref = |c: char| c.to_string().repeat(1024);
     let details = &mut response["result"];
     details["private"]["before"] = view_of_size(EVENT, NAMED, MAX_BEFORE_VIEW_BYTES);
     details["private"]["after"] =
@@ -1772,7 +2060,7 @@ fn the_largest_request_details_answer_fits_one_frame() {
     details["private"]["warnings"] = json!(
         (0..50)
             .map(
-                |_| json!({"kind": "protected_time", "status": "incomplete_data",
+                |_| json!({"kind": "uninterrupted_time", "status": "incomplete_data",
                             "explanation": "\u{1F600}".repeat(1000), "observed_at": at})
             )
             .collect::<Vec<_>>()
@@ -1786,24 +2074,26 @@ fn the_largest_request_details_answer_fits_one_frame() {
             )
             .collect::<Vec<_>>()
     );
-    details["provider_event"] =
-        json!({"event_id": provider_ref('e'), "revision": provider_ref('r')});
+    details["provider_event"] = json!({"event_id": provider_ref(), "revision": provider_ref()});
     details["request"]["status"] = json!({
         "state": "blocked",
         "denial": {"rule": "r".repeat(64), "explanation": "\u{1F600}".repeat(1000),
                    "proof_id": proof_id(3_000)},
     });
     details["card"]["insufficiency"]["explanation"] = json!("\u{1F600}".repeat(1000));
-    details["owner_resolution_reason"] = json!("applied_differs");
+    details["card"]["insufficiency"]["rule"] = json!("r".repeat(64));
+    details["card"]["proposed_duration"] = json!({"kind": "until_revoked"});
+    details["approval"]["duration"] = json!({"kind": "until_revoked"});
+    details["owner_resolution_reason"] = json!("account_disconnected");
     details["notification"] = json!("not_requested");
     details["system_proofs"] = json!(
         (0..20)
             .map(|n| json!({"proof_id": proof_id(1_000 + n),
                             "action": {"kind": "reconcile",
-                                       "account_id": hex("account-", n),
-                                       "calendar_id": hex("cal-", n),
-                                       "event_id": provider_ref('e')},
-                            "outcome": "undecided", "prover_kind": "synthetic",
+                                       "account_id": account,
+                                       "calendar_id": calendar,
+                                       "event_id": provider_ref()},
+                            "outcome": "need_approval", "prover_kind": "synthetic",
                             "recorded_at": at}))
             .collect::<Vec<_>>()
     );

@@ -20,7 +20,7 @@ use crate::ports::{ObserveOrder, OrderProof, ProverStatus, SystemProofDone};
 use crate::service::core::{Core, OrderKind, SystemInFlight};
 use crate::service::observe::{NamedEvent, fabric_created, named_event};
 use crate::service::pipeline::{
-    advance, carries_out, order_overdue, order_watchdog_ms, start_proof, undecide,
+    advance, carries_out, order_overdue, order_watchdog_ms, start_proof, stored_cause, undecide,
 };
 use crate::service::provider::resolve_target;
 use crate::service::reducer::Event;
@@ -272,13 +272,18 @@ fn start_system_proof(
     Ok(())
 }
 
-/// How a matched system proof result is handled (B.11.3, R5-11).
+/// How a matched system proof result is handled (B.11.3, R5-11, R5-36).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
-    /// No report, or a report bound to another digest: nothing is recorded; refused.
+    /// No report: nothing is recorded; undecided with the cause the prover stated.
     NoReport,
-    /// Recorded; another prover kind or an outcome other than `Permit`: refused.
+    /// A report bound to another digest, handled as no report: nothing is recorded; undecided
+    /// with the cause of a report bound to another job.
+    Unbound,
+    /// Recorded; another prover kind, or a `Block` or `NeedApproval`: refused.
     Refused,
+    /// Recorded; an undecided verdict: undecided with the cause the prover stated.
+    Undecided,
     /// Recorded; a permit whose fence changed: a new system proof for the same need.
     FenceChanged,
     /// Recorded; a permit whose fence changed after the re-proofs are spent: refused.
@@ -287,25 +292,64 @@ enum Verdict {
     Accepted,
 }
 
-/// Judges a matched result in one read (R5-11): the digest first, then the prover's kind, the
-/// outcome and the fence, which names no event revision.
+impl Verdict {
+    /// True when the result's report is recorded.
+    fn recorded(self) -> bool {
+        !matches!(self, Verdict::NoReport | Verdict::Unbound)
+    }
+}
+
+/// Judges a matched result in one read (R5-11): the report and its digest first, then the
+/// prover's kind, the outcome and the fence, which names no event revision.
 fn judge_system(
     r: &ReadTx<'_>,
     job: &SystemInFlight,
     done: &SystemProofDone,
     kind: Option<ProverKind>,
 ) -> Result<Verdict, StoreFault> {
-    if done.proof_id.is_none() || done.action_digest.as_ref() != Some(&job.action_digest) {
+    if done.proof_id.is_none() {
         return Ok(Verdict::NoReport);
     }
-    if kind != Some(ProverKind::Isabelle) || done.outcome != ProofOutcome::Permit {
+    if done.action_digest.as_ref() != Some(&job.action_digest) {
+        return Ok(Verdict::Unbound);
+    }
+    if kind != Some(ProverKind::Isabelle) {
         return Ok(Verdict::Refused);
+    }
+    match done.outcome {
+        ProofOutcome::Permit => {}
+        ProofOutcome::Undecided => return Ok(Verdict::Undecided),
+        ProofOutcome::Block | ProofOutcome::NeedApproval => return Ok(Verdict::Refused),
     }
     let now = epochs::fence_now(r.counters()?, None);
     if !epochs::fence_holds(&job.fence, &now) {
         return Ok(Verdict::FenceChanged);
     }
     Ok(Verdict::Accepted)
+}
+
+/// The cause a served request is undecided with when its system proof does not permit
+/// (R5-36): with no report, an unbound report or an undecided verdict, the cause an agent proof
+/// gets for the same result; `observation_failed` when Isabelle decided and did not permit,
+/// when the re-proofs are spent, or when the result is of another prover kind.
+fn refusal_cause(
+    verdict: Verdict,
+    done: &SystemProofDone,
+    kind: Option<ProverKind>,
+) -> UndecidedCause {
+    if kind != Some(ProverKind::Isabelle) {
+        return UndecidedCause::ObservationFailed;
+    }
+    match verdict {
+        Verdict::NoReport => done.cause.map_or(UndecidedCause::NotStated, stored_cause),
+        Verdict::Unbound => UndecidedCause::ReportUnusable,
+        Verdict::Undecided => done
+            .cause
+            .map_or(UndecidedCause::CheckNotDecided, stored_cause),
+        Verdict::Refused | Verdict::Spent | Verdict::FenceChanged | Verdict::Accepted => {
+            UndecidedCause::ObservationFailed
+        }
+    }
 }
 
 /// The account a system action reads.
@@ -401,7 +445,8 @@ impl Core {
     /// ignored and not recorded. Every other result with a report is recorded. An accepted
     /// permit sends the observe in the same commit; a permit whose fence changed starts a new
     /// system proof through the gate, at most `MAX_REPROOFS` times per request and kind in this
-    /// run; every other result is handled as a system proof that does not permit.
+    /// run; every other result is handled as a system proof that does not permit, with the
+    /// cause of [`refusal_cause`].
     pub(crate) fn system_proof_done(&mut self, done: SystemProofDone) -> Result<(), StoreFault> {
         let Some(job) = self.system_in_flight.remove(&done.job_id) else {
             return Ok(());
@@ -411,16 +456,20 @@ impl Core {
         };
         let kind = self.prover_kind();
         let judged = self.store.read(|r| {
-            let waiting = r
+            let state = r
                 .request(&request_id)?
-                .is_some_and(|q| q.row.request.status.state() == expects);
-            if !waiting {
-                return Ok(None);
+                .map(|q| q.row.request.status.state());
+            if state != Some(expects) {
+                return Ok(Err(state));
             }
-            judge_system(r, &job, &done, kind).map(Some)
+            judge_system(r, &job, &done, kind).map(Ok)
         })?;
-        let Some(verdict) = judged else {
-            return Ok(());
+        let verdict = match judged {
+            Ok(verdict) => verdict,
+            Err(state) => {
+                self.end_observe_outside(&request_id, state);
+                return Ok(());
+            }
         };
         let verdict = if verdict == Verdict::FenceChanged {
             let count = self
@@ -436,16 +485,12 @@ impl Core {
         } else {
             verdict
         };
-        if matches!(
-            verdict,
-            Verdict::NoReport | Verdict::Refused | Verdict::Spent
-        ) {
+        if !matches!(verdict, Verdict::Accepted | Verdict::FenceChanged) {
             self.observe_tries.remove(&request_id);
         }
+        let cause = refusal_cause(verdict, &done, kind);
         let report = match (&done.proof_id, kind) {
-            (Some(proof_id), Some(kind)) if verdict != Verdict::NoReport => {
-                Some((proof_id.clone(), kind))
-            }
+            (Some(proof_id), Some(kind)) if verdict.recorded() => Some((proof_id.clone(), kind)),
             _ => None,
         };
         let attached = self.attached();
@@ -465,18 +510,24 @@ impl Core {
                     send_observe(tx, cx, &request_id, &job, proof_id, &attached.attachments)
                 }
                 (Verdict::FenceChanged, _) => begin_observe(tx, cx, &request_id, &attached),
-                _ => does_not_permit(tx, cx, &request_id, UndecidedCause::ObservationFailed),
+                _ => does_not_permit(tx, cx, &request_id, cause),
             }
-        })
+        })?;
+        if verdict == Verdict::FenceChanged {
+            // The gate may have started no new system proof: then the need is over.
+            self.end_observe_unless_proving_system(&request_id);
+        }
+        Ok(())
     }
 
     /// The step of a due request in `validating` or a proving state that waits for a system
     /// proof or an observe of this run (R5-30); `false` when it waits for neither. A system
     /// proof past its deadline ends by its watchdog in a `system.proof` commit, as a system
-    /// proof that does not permit (R5-14); an observe past its watchdog ends as a transient
-    /// failure in a `provider.observation` commit (D.5). Before that, the request is made due
-    /// again at the watchdog. A job or an order whose request left the state it expects is
-    /// forgotten.
+    /// proof that does not permit with the cause `deadline_passed` (R5-14, R5-36); an observe
+    /// past its watchdog ends as a transient failure in a `provider.observation` commit (D.5).
+    /// Before that, the request is made due again at the watchdog. A job or an order whose
+    /// request left the state it expects is forgotten, and so are the request's observe tries
+    /// when it no longer observes.
     pub(in crate::service) fn step_waiting(
         &mut self,
         record: &RequestRecord,
@@ -492,12 +543,14 @@ impl Core {
         if let Some((job_id, expects, deadline)) = job {
             if expects != Some(state) {
                 self.system_in_flight.remove(&job_id);
+                self.end_observe_outside(&request_id, Some(state));
             } else if now > deadline {
+                // The watchdog: undecided with the cause an agent proof's watchdog gives.
                 self.system_in_flight.remove(&job_id);
                 self.observe_tries.remove(&request_id);
                 let meta = self.meta("system.proof", Actor::broker(), Some(&request_id), None);
                 self.commit(meta, |tx, cx| {
-                    does_not_permit(tx, cx, &request_id, UndecidedCause::ObservationFailed)
+                    does_not_permit(tx, cx, &request_id, UndecidedCause::DeadlinePassed)
                 })?;
                 return Ok(true);
             } else {
@@ -513,6 +566,7 @@ impl Core {
         if let Some((order_id, expects, deadline)) = order {
             if expects != state {
                 self.orders.remove(&order_id);
+                self.end_observe_outside(&request_id, Some(state));
             } else if order_overdue(deadline, u64::try_from(now).unwrap_or(0)) {
                 // The watchdog: a late answer is then ignored by its order id.
                 let order = self
@@ -543,6 +597,23 @@ impl Core {
             .values()
             .any(|j| j.serves.as_ref() == Some(request_id));
         if !proving {
+            self.observe_tries.remove(request_id);
+        }
+    }
+
+    /// Forgets the observe tries of the request when `state`, its state now (`None` when it is
+    /// gone), is not one that observes (`validating` or `proving_fresh_permit`): the need the
+    /// tries counted is over. A request in one of those states keeps the tries of its need.
+    pub(in crate::service) fn end_observe_outside(
+        &mut self,
+        request_id: &Id,
+        state: Option<RequestState>,
+    ) {
+        let observing = matches!(
+            state,
+            Some(RequestState::Validating | RequestState::ProvingFreshPermit)
+        );
+        if !observing {
             self.observe_tries.remove(request_id);
         }
     }

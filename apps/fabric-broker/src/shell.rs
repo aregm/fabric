@@ -434,11 +434,11 @@ impl<W: Write> Shell<W> {
             let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
             match &self.provider {
                 // The worker lives as long as the shell; a send fails only after it
-                // panicked. Nothing then ends the order's request.
+                // panicked. The core's watchdog then ends the order's request (D.5).
                 Some(provider) => {
                     let _ = provider.send(ProviderJob { order, until });
                 }
-                // Nothing ends the request of an order dropped here.
+                // The core's watchdog ends the request of an order dropped here (D.5).
                 None => {
                     let line = order.unattached();
                     eprintln!("{line}");
@@ -1819,6 +1819,10 @@ mod tests {
                 [map::system_answer(job.job_id, map::NOT_RUNNING)]
             );
             assert_eq!(shell.pending_system_results[0].proof_id, None);
+            assert_eq!(
+                shell.pending_system_results[0].cause,
+                Some(fabric_broker_core::ports::ProverCause::NotRunning)
+            );
             assert!(shell.pending_results.is_empty());
             assert_eq!(shell.pending_health, None);
             assert!(!shell.prover_lost && shell.handed.is_empty());
@@ -1887,6 +1891,10 @@ mod tests {
             shell.pending_system_results,
             [map::system_answer(6, map::NOT_RUNNING)]
         );
+        assert_eq!(
+            shell.pending_system_results[0].cause,
+            Some(fabric_broker_core::ports::ProverCause::NotRunning)
+        );
         assert!(shell.prover_lost && shell.handed.is_empty());
 
         let mut later =
@@ -1950,6 +1958,10 @@ mod tests {
             fabric_desktop_contracts::owner::ProofOutcome::Undecided
         );
         assert_eq!(done.action_digest, None);
+        assert_eq!(
+            done.cause,
+            Some(fabric_broker_core::ports::ProverCause::JobRefused)
+        );
         assert!(shell.stop(&events));
     }
 

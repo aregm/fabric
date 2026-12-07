@@ -1680,8 +1680,9 @@ fn quit_stops_isabelle_within_the_relay_drain() {
 /// (the prover stays ready). Isabelle ends the check at its first look, so
 /// the whole check takes under 500 ms (a full check takes about a second), not only its idle
 /// time. The delete that follows names an event, so its system proof comes first; Isabelle
-/// leaves it undecided too, the event is not observed, and the delete ends `undecided` with the
-/// reason `provider_unreachable` and no proof of its own.
+/// leaves it undecided at the same limit, the event is not observed, and the delete ends
+/// `undecided` with the same reason as the create, `out_of_time`, and no proof of its own
+/// (R5-36).
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn a_check_over_budget_is_undecided() {
@@ -1727,8 +1728,8 @@ fn a_check_over_budget_is_undecided() {
         let request = live.last_of(&id).expect("a request");
         assert_eq!(request.status.state(), RequestState::Undecided, "{id}");
         let details = live.details(&id);
+        assert_eq!(details["undecided_reason"], "out_of_time", "{details}");
         if request.tool.as_str() == "fabric_calendar_propose_create" {
-            assert_eq!(details["undecided_reason"], "out_of_time", "{id}");
             continue;
         }
         // The delete: its system proof is undecided, which no observe follows.
@@ -1736,10 +1737,6 @@ fn a_check_over_budget_is_undecided() {
             request.tool.as_str(),
             "fabric_calendar_propose_delete",
             "{id}"
-        );
-        assert_eq!(
-            details["undecided_reason"], "provider_unreachable",
-            "{details}"
         );
         assert_eq!(details["proof_ids"], json!([]), "{details}");
         let proofs = system_proofs_of(&mut live, &id);

@@ -69,7 +69,7 @@ fn read_snapshot(
         health,
         profiles: r.profiles()?,
         accounts: any_list(r.accounts()?)?,
-        // The broker keeps nothing of an account's connection beyond its state yet.
+        // The broker keeps nothing of an account's connection beyond its state.
         provider_accounts: any_list(Vec::new())?,
         agents: any_list(agents)?,
         recipient_sets: any_list(r.recipient_sets()?)?,

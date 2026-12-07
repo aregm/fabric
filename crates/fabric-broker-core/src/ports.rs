@@ -199,8 +199,8 @@ pub struct ProofJob {
     pub purpose: ProofPurpose,
     /// What is proved.
     pub action: ProofAction,
-    /// Contract form "sha256:<64 hex>"; the W03 adapter strips the prefix. For a release (later), the digest of the
-    /// action whose result is released.
+    /// The digest of the action, in contract form "sha256:<64 hex>"; the W03 adapter strips the
+    /// prefix.
     pub action_digest: Digest,
     /// The facts.
     pub facts: TrustedFacts,
@@ -282,6 +282,9 @@ pub struct SystemProofDone {
     pub undecided_reason: Option<String>,
     /// The theory text of the check. Stored only in the encrypted store.
     pub check_theory_text: Option<String>,
+    /// Why nothing was decided: required with no report and with an undecided verdict, `None`
+    /// otherwise. The core stores `not_stated` for a result with no report and no cause.
+    pub cause: Option<ProverCause>,
 }
 
 /// Runs on a worker thread owned by the composition.

@@ -435,6 +435,7 @@ fn system_permit(job: &SystemProofJob) -> SystemProofDone {
         failing_rule: None,
         undecided_reason: None,
         check_theory_text: None,
+        cause: None,
     }
 }
 
@@ -1831,6 +1832,84 @@ fn quit_forgets_the_orders_in_flight() {
     run.verify();
 }
 
+/// R5-46: quit forgets every in-memory map of the run's work: the system jobs in flight, the
+/// system re-proof counts, the observe tries and the orders. A system proof's result and an
+/// observe answer that arrive after it change nothing.
+#[test]
+fn quit_forgets_the_system_jobs_the_observes_and_their_tries() {
+    let mut run = Run::new();
+    run.setup();
+    // A system job in flight, started again after a changed fence.
+    let (proving, out) = propose_update(&mut run);
+    let first = system_jobs(&out).remove(0);
+    commit_now(&mut run, "owner.revoke_grant", |tx| {
+        super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch).map(|_| ())
+    });
+    let out = run.prove_system(system_permit(&first));
+    let system = system_jobs(&out).remove(0);
+    // An observe in flight, with its tries.
+    let (observing, out) = propose_update(&mut run);
+    let permitted = run.prove_system(system_permit(&system_jobs(&out).remove(0)));
+    let order = observes(&permitted).remove(0);
+    {
+        let core = run.core();
+        assert!(!core.system_in_flight.is_empty() && !core.system_reproofs.is_empty());
+        assert!(!core.observe_tries.is_empty() && !core.orders.is_empty());
+    }
+    run.core().quit().unwrap();
+    let core = run.core();
+    assert!(core.in_flight.is_empty() && core.system_in_flight.is_empty());
+    assert!(core.system_reproofs.is_empty() && core.observe_tries.is_empty());
+    assert!(core.orders.is_empty());
+
+    let head = run.ledger_head();
+    run.core()
+        .system_proof_done(system_permit(&system))
+        .unwrap();
+    let answer = ObserveDone {
+        order_id: order.order_id,
+        answer: found(NAMED),
+        finished_at_ms: run.now,
+        account_signal: None,
+    };
+    run.core().observed(answer).unwrap();
+    assert_eq!(run.ledger_head(), head, "an answer after quit was stored");
+    assert_eq!(run.state(&proving), RequestState::Validating);
+    assert_eq!(run.state(&observing), RequestState::Validating);
+    assert!(run.core().take_outbox().jobs.is_empty());
+    run.verify();
+}
+
+/// R5-26, R5-46: an observe's tries are dropped when its need ends. After a failed try, the
+/// next system proof is permitted after a pause changed the fence: the gate then proves at once
+/// (the agent is paused), the request leaves `validating`, and its tries are gone.
+#[test]
+fn the_tries_of_an_observe_end_when_a_changed_fence_proves_at_once() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let permitted = run.prove_system(system_permit(&system_jobs(&out).remove(0)));
+    let order = observes(&permitted).remove(0);
+    let _ = run.observed(&order, transient());
+    assert_eq!(run.core().observe_tries[&request_id].failed, 1);
+    run.now += 2_000;
+    let out = run.tick();
+    let system = system_jobs(&out).remove(0);
+    commit_now(&mut run, "owner.pause_agent", |tx| {
+        let _ = super::epochs::raise(tx, fabric_storage::Counter::PauseEpoch)?;
+        let mut agent = tx.read().agent(&id(AGENT))?.expect("the agent");
+        agent.paused = true;
+        agent.revision += 1;
+        tx.apply(Mutation::AgentPut { agent })
+    });
+    let out = run.prove_system(system_permit(&system));
+    assert!(system_jobs(&out).is_empty() && observes(&out).is_empty());
+    let _ = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
+    assert!(!run.core().observe_tries.contains_key(&request_id));
+    run.verify();
+}
+
 /// B.13 and R5-18: the boundary of the order watchdog: an order is overdue from its deadline
 /// plus the margin on, and never before.
 #[test]
@@ -1909,11 +1988,12 @@ fn a_request_due_while_its_system_proof_or_observe_runs_waits_for_it() {
     run.verify();
 }
 
-/// R5-14: a system proof with no result is ended by its watchdog after its deadline, not at it,
-/// in one `system.proof` row: the request passes its argument checks and ends `undecided` with
-/// the cause `observation_failed`. The late result is then ignored.
+/// R5-14, R5-36: a system proof with no result is ended by its watchdog after its deadline, not
+/// at it, in one `system.proof` row: the request passes its argument checks and ends `undecided`
+/// with the cause an agent proof's watchdog gives, `deadline_passed`. The late result is then
+/// ignored.
 #[test]
-fn a_system_proof_past_its_deadline_ends_observation_failed() {
+fn a_system_proof_past_its_deadline_ends_deadline_passed() {
     let mut run = Run::new();
     run.setup();
     let (request_id, out) = propose_update(&mut run);
@@ -1936,7 +2016,7 @@ fn a_system_proof_past_its_deadline_ends_observation_failed() {
         .core()
         .read(|r| r.undecided_cause_of(&request_id))
         .unwrap();
-    assert_eq!(cause, Some(UndecidedCause::ObservationFailed));
+    assert_eq!(cause, Some(UndecidedCause::DeadlinePassed));
     assert!(run.core().system_in_flight.is_empty());
 
     let out = run.prove_system(system_permit(&system));
@@ -2003,49 +2083,54 @@ fn a_transient_observe_is_observed_again_until_the_retries_are_spent() {
     run.verify();
 }
 
-/// D.6.3, R5-13 (2): a retry of a failed observe goes through the gate alone. When the account
-/// was disconnected after the first try, no system proof starts and the classification starts
-/// at once with no event; the argument checks are not run again.
+/// D.6.3, R5-13 (2): a retry of a failed observe goes through the gate alone. When, after the
+/// first try, the account was disconnected, or the account stays connected and the calendar is
+/// no longer selected, no system proof and no observe start, the classification starts at once
+/// with no event, and the observe tries are dropped; the argument checks are not run again.
 #[test]
 fn a_retry_after_a_disconnect_starts_the_classification_at_once() {
-    let mut run = Run::new();
-    run.setup();
-    let (request_id, out) = propose_update(&mut run);
-    let system = system_jobs(&out).remove(0);
-    let permitted = run.prove_system(system_permit(&system));
-    let order = observes(&permitted).remove(0);
-    let _ = run.observed(
-        &order,
-        ObserveAnswer::Failed(ReadFailure::Transient {
-            retry_after_ms: None,
-        }),
-    );
-    assert_eq!(run.state(&request_id), RequestState::Validating);
-    let mut disconnected = account(ACCOUNT, "disconnected", &[(CALENDAR, true)]);
-    disconnected.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
-    commit_now(&mut run, "owner.disconnect_google", |tx| {
-        let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
-        tx.apply(Mutation::AccountPut {
-            account: disconnected,
-        })
-    });
-    run.now += 2_000;
-    let out = run.tick();
-    assert!(system_jobs(&out).is_empty() && observes(&out).is_empty());
-    let jobs: Vec<ProofJob> = out
-        .jobs
-        .iter()
-        .filter_map(|j| match j {
-            Job::Prove(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].purpose, ProofPurpose::Classification);
-    assert_eq!(jobs[0].facts.event, None);
-    assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
-    assert!(!run.core().observe_tries.contains_key(&request_id));
-    run.verify();
+    for (state, selected) in [("disconnected", true), ("connected", false)] {
+        let mut run = Run::new();
+        run.setup();
+        let (request_id, out) = propose_update(&mut run);
+        let system = system_jobs(&out).remove(0);
+        let permitted = run.prove_system(system_permit(&system));
+        let order = observes(&permitted).remove(0);
+        let _ = run.observed(
+            &order,
+            ObserveAnswer::Failed(ReadFailure::Transient {
+                retry_after_ms: None,
+            }),
+        );
+        assert_eq!(run.state(&request_id), RequestState::Validating);
+        assert!(run.core().observe_tries.contains_key(&request_id));
+        let mut changed = account(ACCOUNT, state, &[(CALENDAR, selected)]);
+        changed.revision = fabric_desktop_contracts::scalar::PositiveCount::new(2).unwrap();
+        commit_now(&mut run, "owner.disconnect_google", |tx| {
+            let _ = super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch)?;
+            tx.apply(Mutation::AccountPut { account: changed })
+        });
+        run.now += 2_000;
+        let out = run.tick();
+        assert!(
+            system_jobs(&out).is_empty() && observes(&out).is_empty(),
+            "{state} {selected}"
+        );
+        let jobs: Vec<ProofJob> = out
+            .jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Prove(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jobs.len(), 1, "{state} {selected}");
+        assert_eq!(jobs[0].purpose, ProofPurpose::Classification);
+        assert_eq!(jobs[0].facts.event, None);
+        assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
+        assert!(!run.core().observe_tries.contains_key(&request_id));
+        run.verify();
+    }
 }
 
 /// D.6.1 and D.6.3: a fresh-permit proof discarded because a second observation stored another
@@ -2165,4 +2250,81 @@ fn the_tries_of_a_fresh_permit_start_afresh_at_a_discard() {
     assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
     assert_eq!(run.core().observe_tries[&request_id].failed, 1);
     run.verify();
+}
+
+/// D.6.3, R5-26: the fresh permit's observe need starts afresh when the handoff of a queued
+/// update finds its authorization voided (the agent paused) or missing (no issued one): failures
+/// counted before do not count.
+#[test]
+fn the_tries_of_a_fresh_permit_start_afresh_at_a_void_or_missing_handoff() {
+    for missing in [false, true] {
+        let mut run = Run::new();
+        run.setup();
+        let (request_id, out) = propose_update(&mut run);
+        let out = observe_update(&mut run, &out, NAMED);
+        let classification = job(&out, &request_id, ProofPurpose::Classification);
+        let _ = run.prove(done(&classification, "need_approval", &[]));
+        let (grant, out) = run.approve_out(&request_id, DurationKind::OneRequest);
+        let out = observe_update(&mut run, &out, NAMED);
+        let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+        let _ = run.core().proof_done(done(&fresh, "permit", &[&grant]));
+        let _ = run.core().take_outbox();
+        assert_eq!(run.state(&request_id), RequestState::Queued);
+        if missing {
+            let authorization = run
+                .core()
+                .read(|r| r.latest_authorization_of(&request_id))
+                .unwrap()
+                .expect("an authorization");
+            let at_ms = i64::try_from(run.now).unwrap();
+            commit_as(
+                &mut run,
+                "request.advance",
+                Actor::broker(),
+                Some(&request_id),
+                |tx| {
+                    tx.apply(Mutation::AuthorizationVoided {
+                        authorization_id: authorization.authorization.authorization_id,
+                        at_ms,
+                        reason: VoidReason::AgentPaused,
+                    })
+                },
+            );
+        } else {
+            commit_now(&mut run, "owner.pause_agent", |tx| {
+                let mut agent = tx.read().agent(&id(AGENT))?.expect("the agent");
+                agent.paused = true;
+                agent.revision += 1;
+                tx.apply(Mutation::AgentPut { agent })
+            });
+        }
+        let now = i64::try_from(run.now).unwrap();
+        run.core().observe_tries.insert(
+            request_id.clone(),
+            ObserveTries {
+                failed: 2,
+                first_ms: now,
+            },
+        );
+        let out = run.tick();
+        assert!(orders(&out).is_empty(), "missing {missing}");
+        assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+        assert!(
+            !run.core().observe_tries.contains_key(&request_id),
+            "missing {missing}"
+        );
+        if missing {
+            // The fresh permit observes its event again, as a new need.
+            let system = system_jobs(&out).remove(0);
+            let permitted = run.prove_system(system_permit(&system));
+            let order = observes(&permitted).remove(0);
+            let _ = run.observed(&order, transient());
+            assert_eq!(run.core().observe_tries[&request_id].failed, 1);
+        } else {
+            // The paused agent's fresh permit is proved at once, with no observe.
+            assert!(system_jobs(&out).is_empty());
+            let _ = job(&out, &request_id, ProofPurpose::FreshPermit);
+        }
+        run.verify();
+    }
 }

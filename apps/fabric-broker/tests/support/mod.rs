@@ -361,6 +361,7 @@ impl Core {
             failing_rule: None,
             undecided_reason: None,
             check_theory_text: None,
+            cause: None,
         };
         let permitted = self.handle(Input::SystemProofDone(permit));
         let orders: Vec<_> = permitted

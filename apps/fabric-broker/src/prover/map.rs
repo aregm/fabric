@@ -82,7 +82,7 @@ pub const UNKNOWN_ACTION: Refusal = Refusal {
 };
 /// A system job's facts name an agent, a session or a grant.
 pub const NOT_SYSTEM: Refusal = Refusal {
-    text: "the system proof's facts name an agent",
+    text: "the system proof's facts name an agent, a session or a grant",
     cause: ProverCause::JobRefused,
 };
 /// The check ran on another rule theory than the one this broker was built with.
@@ -313,7 +313,7 @@ pub fn system_done_of(
         Ok(check) => check,
         Err((refusal, fate)) => return (system_answer(job.job_id, refusal), fate),
     };
-    match system_report_of(job.job_id, check) {
+    match system_report_of(job.job_id, check, lateness) {
         Ok(done) => (done, GateFate::Keep),
         Err(_) => (system_answer(job.job_id, NOT_FIT), GateFate::Keep),
     }
@@ -371,9 +371,9 @@ pub fn answer(job_id: u64, request_id: &Id, purpose: ProofPurpose, refusal: Refu
     }
 }
 
-/// A system job's result with no report: no proof id, `Undecided`, no action digest, and the
-/// refusal's text as the reason. The prover answers so a job it cannot check, and the shell a
-/// job it cannot hand over or that a lost worker held.
+/// A system job's result with no report: no proof id, `Undecided`, no action digest, the
+/// refusal's text as the reason and its cause. The prover answers so a job it cannot check, and
+/// the shell a job it cannot hand over or that a lost worker held.
 #[must_use]
 pub fn system_answer(job_id: u64, refusal: Refusal) -> SystemProofDone {
     SystemProofDone {
@@ -384,11 +384,18 @@ pub fn system_answer(job_id: u64, refusal: Refusal) -> SystemProofDone {
         failing_rule: None,
         undecided_reason: Some(refusal.text.to_owned()),
         check_theory_text: None,
+        cause: Some(refusal.cause),
     }
 }
 
-/// The report of a check that ran on the built theory for exactly this system job.
-fn system_report_of(job_id: u64, check: Check) -> Result<SystemProofDone, ScalarError> {
+/// The report of a check that ran on the built theory for exactly this system job. An
+/// undecided verdict states its cause by `lateness`, as an agent job's does; a decided one
+/// states none.
+fn system_report_of(
+    job_id: u64,
+    check: Check,
+    lateness: Lateness,
+) -> Result<SystemProofDone, ScalarError> {
     let (outcome, undecided_reason) = match check.verdict {
         Verdict::Decided {
             outcome: Outcome::Permit,
@@ -401,6 +408,7 @@ fn system_report_of(job_id: u64, check: Check) -> Result<SystemProofDone, Scalar
         } => (ProofOutcome::Block, None),
         Verdict::Undecided { reason } => (ProofOutcome::Undecided, Some(reason)),
     };
+    let cause = (outcome == ProofOutcome::Undecided).then(|| lateness.undecided_cause());
     Ok(SystemProofDone {
         job_id,
         proof_id: Some(Id::new(check.proof_id.as_str())?),
@@ -409,6 +417,7 @@ fn system_report_of(job_id: u64, check: Check) -> Result<SystemProofDone, Scalar
         failing_rule: check.failing_rule.map(|rule| rule.name().to_owned()),
         undecided_reason,
         check_theory_text: Some(check.theory_text),
+        cause,
     })
 }
 
@@ -1621,6 +1630,7 @@ pub(crate) mod tests {
                 failing_rule: None,
                 undecided_reason: Some(NOT_RUNNING.text.to_owned()),
                 check_theory_text: None,
+                cause: Some(ProverCause::NotRunning),
             }
         );
         let job = system_job_of(refresh());
@@ -1632,12 +1642,51 @@ pub(crate) mod tests {
             Err(PolicyError::Io(std::io::Error::other("socket"))),
             Lateness::InTime,
         );
+        assert_eq!(done.cause, Some(ProverCause::CheckNotDecided));
         assert_eq!((done, fate), (system_answer(11, FAILED), GateFate::Restart));
         let check = check_of(&context, decided(Outcome::Permit), None, &[]);
         let (done, fate) = system_done_of(&job, &context, "ab", Ok(check), Lateness::InTime);
+        assert_eq!(done.cause, Some(ProverCause::ReportUnusable));
         assert_eq!(
             (done, fate),
             (system_answer(11, OTHER_THEORY), GateFate::Restart)
         );
+        // A late failure states the cause of its lateness.
+        let (done, _) = system_done_of(
+            &job,
+            &context,
+            built_theory_sha256(),
+            Err(PolicyError::Io(std::io::Error::other("socket"))),
+            Lateness::AtLimit,
+        );
+        assert_eq!(done.cause, Some(ProverCause::CheckLimitReached));
+    }
+
+    /// R5-36: a system check's undecided verdict states its cause by the lateness, as an agent
+    /// check's does; a decided one states none.
+    #[test]
+    fn a_system_result_states_the_cause_of_an_undecided_verdict() {
+        let job = system_job_of(refresh());
+        let context = system_context_of(&job).unwrap().0;
+        for (lateness, cause) in [
+            (Lateness::InTime, ProverCause::CheckNotDecided),
+            (Lateness::AtLimit, ProverCause::CheckLimitReached),
+            (Lateness::PastDeadline, ProverCause::DeadlinePassed),
+        ] {
+            let verdict = Verdict::Undecided {
+                reason: "the check timed out".to_owned(),
+            };
+            let check = check_of(&context, verdict, None, &[]);
+            let (done, fate) =
+                system_done_of(&job, &context, built_theory_sha256(), Ok(check), lateness);
+            assert_eq!(fate, GateFate::Keep);
+            assert!(done.proof_id.is_some(), "{lateness:?}");
+            assert_eq!(done.outcome, ProofOutcome::Undecided);
+            assert_eq!(done.cause, Some(cause), "{lateness:?}");
+            let check = check_of(&context, decided(Outcome::Block), None, &[]);
+            let (done, _) =
+                system_done_of(&job, &context, built_theory_sha256(), Ok(check), lateness);
+            assert_eq!(done.cause, None, "{lateness:?}");
+        }
     }
 }

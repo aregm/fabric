@@ -8,8 +8,8 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{
-    AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ReadAnswer, ReadBack,
-    ReadDone, ReconcileDone, SystemAction, SystemProofDone, system_action_digest,
+    AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ProverCause, ReadAnswer,
+    ReadBack, ReadDone, ReconcileDone, SystemAction, SystemProofDone, system_action_digest,
 };
 use fabric_broker_core::{Input, Job, ORDER_WATCHDOG_MARGIN_MS, Output, RetryPolicy};
 use fabric_desktop_contracts::Limits;
@@ -326,7 +326,7 @@ fn a_provider_answer_no_order_asked_for_changes_nothing() {
     assert!(!h.broker().store_ready());
 }
 
-/// A system proof's result for a job no code made: a permit with its report, or no report.
+/// A system proof's result for job id 1: a permit with its report, or no report.
 fn system_answer(permit: bool) -> Input {
     let action = SystemAction::Refresh {
         calendar: CalendarRef {
@@ -346,13 +346,14 @@ fn system_answer(permit: bool) -> Input {
         failing_rule: None,
         undecided_reason: None,
         check_theory_text: None,
+        cause: (!permit).then_some(ProverCause::NotRunning),
     })
 }
 
-/// The core makes no system job, so it ignores a system proof's result, with a report or
-/// without. With a retry due, the input runs the due work a `Tick` at the same time runs and
-/// nothing more. While the store is unavailable it answers what a `Tick` answers and stores
-/// nothing.
+/// A system proof's result whose job id is in no system job in flight is ignored, with a report
+/// or without: here job id 1 is an agent proof job. With a retry due, the input runs the due
+/// work a `Tick` at the same time runs and nothing more. While the store is unavailable it
+/// answers what a `Tick` answers and stores nothing.
 #[test]
 fn a_system_proof_result_no_job_asked_for_changes_nothing() {
     let run = |permit: Option<bool>| {

@@ -30,10 +30,11 @@ pub const ORDER_WATCHDOG_MARGIN_MS: u64 = 5_000;
 /// `MAX_EVIDENCE_BYTES`, is not stored, and the owner is shown no view larger than it.
 pub const MAX_BEFORE_VIEW_BYTES: usize = 393_216;
 /// The most bytes the before-view and the after-view of one request's details may take
-/// together in canonical form. When the two pass it, the details send no after-view and keep the
-/// before-view; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So the largest
-/// details answer fits one frame.
-pub const MAX_DETAIL_VIEWS_BYTES: usize = 524_288;
+/// together in canonical form (448 KiB). When the two pass it, the details send no after-view
+/// and keep the before-view; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an
+/// event of up to 224 KiB can show both views, and the largest details answer, with every value
+/// from outside the broker at its longest canonical form, fits one frame.
+pub const MAX_DETAIL_VIEWS_BYTES: usize = 458_752;
 /// An event Fabric created whose create reached `applied` or `reconciled` less than this long
 /// ago may still be missing from the provider's answers: an observe that finds it absent is
 /// tried again as for a transient failure before the request ends.
@@ -122,7 +123,8 @@ pub struct SeedAgent {
     pub destination: Destination,
 }
 
-/// Records created if absent (synthetic agent and tests now; CD-W06 enrollment later). Debug builds only (D11, D26).
+/// Records created if absent, for the synthetic agent and the tests. Debug builds only (D11,
+/// D26).
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {

@@ -1004,6 +1004,7 @@ mod tests {
     use super::*;
     use crate::config::{Installation, IsabelleSettings};
     use crate::prover::map::tests::{create, job_of, refresh, system_job_of};
+    use fabric_broker_core::ports::ProverCause;
     use fabric_broker_policy::Actor;
 
     /// How long a test waits for an event that must come.
@@ -1366,10 +1367,9 @@ mod tests {
         let (prover, events) = spawn(options(data.path(), &[], starter));
         let system = system_job();
         assert!(prover.prove_system(system.clone()));
-        assert_eq!(
-            system_done(&events),
-            map::system_answer(system.job_id, map::STARTING)
-        );
+        let starting = system_done(&events);
+        assert_eq!(starting.cause, Some(ProverCause::Starting));
+        assert_eq!(starting, map::system_answer(system.job_id, map::STARTING));
         latch.open();
         assert_eq!(status(&events), ProverStatus::Ready);
 
@@ -1392,17 +1392,15 @@ mod tests {
         let mut late = system.clone();
         late.deadline_ms = now_ms();
         assert!(prover.prove_system(late));
-        assert_eq!(
-            system_done(&events),
-            map::system_answer(system.job_id, map::PAST_DEADLINE)
-        );
+        let late = system_done(&events);
+        assert_eq!(late.cause, Some(ProverCause::DeadlinePassed));
+        assert_eq!(late, map::system_answer(system.job_id, map::PAST_DEADLINE));
         let mut unbound = system.clone();
         unbound.action_digest = job().action_digest;
         assert!(prover.prove_system(unbound));
-        assert_eq!(
-            system_done(&events),
-            map::system_answer(system.job_id, map::UNBOUND)
-        );
+        let unbound = system_done(&events);
+        assert_eq!(unbound.cause, Some(ProverCause::ReportUnusable));
+        assert_eq!(unbound, map::system_answer(system.job_id, map::UNBOUND));
         quiet(&events);
         assert!(stop(prover));
     }

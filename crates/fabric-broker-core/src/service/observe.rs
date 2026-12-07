@@ -508,8 +508,9 @@ fn settle(
 impl Core {
     /// A provider's answer to an observe order (D.5, D.6.2): matched by its order id among the
     /// observes in flight, and the matched order leaves them; an answer that matches none, or
-    /// whose request is no longer in the state the order expects, is ignored and not recorded.
-    /// The account signal is not read.
+    /// whose request is no longer in the state the order expects, is ignored and not recorded;
+    /// the request's observe tries are then forgotten when it no longer observes. The account
+    /// signal is not read.
     pub(crate) fn observed(&mut self, done: ObserveDone) -> Result<(), StoreFault> {
         let matched = self
             .orders
@@ -522,7 +523,9 @@ impl Core {
             return Ok(());
         };
         let record = self.store.read(|r| r.request(&order.request_id))?;
-        let Some(record) = record.filter(|r| r.row.request.status.state() == order.expects) else {
+        let state = record.as_ref().map(|r| r.row.request.status.state());
+        let Some(record) = record.filter(|_| state == Some(order.expects)) else {
+            self.end_observe_outside(&order.request_id, state);
             return Ok(());
         };
         self.settle_observe(&order, record, done.answer)
