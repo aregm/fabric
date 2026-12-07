@@ -49,8 +49,8 @@ pub enum SideResult {
     AccessChanged,
 }
 
-/// The first member of the event Google returned that is not what was approved (6.12; 18.7
-/// point 2). A fixed label; it carries no content.
+/// A member of the event Google returned that is not what was approved (6.12; 18.7 point 2;
+/// phase 2 design W5-12). A fixed label; it carries no content.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Differs {
     /// The title (`summary`).
@@ -73,16 +73,19 @@ pub enum Differs {
     OtherAttendee,
     /// The original start of an occurrence (CD-Q05b).
     OriginalStart,
-    /// The event Google returned is cancelled and its revision can be held, so the event is
-    /// named (18.7 point 2).
+    /// The event Google returned is cancelled (18.7 point 2), whether or not its revision can
+    /// be held; a cancelled event whose revision cannot be held answers this and
+    /// [`Differs::Event`] (W5-12).
     Status,
-    /// The event Google returned, or its revision, cannot be read or held (18.7 point 2). The
-    /// only label when no event is named after a create, an update, an invitation or a response.
+    /// The event Google returned, or its revision, cannot be read or held (18.7 point 2). Always
+    /// among the labels when no event is named after a create, an update, an invitation or a
+    /// response, beside every other member that differs (W5-12); the only label when the body
+    /// cannot be read as an event.
     Event,
 }
 
 impl Differs {
-    /// Every member, for the tests.
+    /// Every member, in the order a list of labels keeps (W5-12).
     pub const ALL: [Differs; 12] = [
         Differs::Title,
         Differs::Start,
@@ -118,6 +121,15 @@ impl Differs {
     }
 }
 
+/// `labels` in the order of [`Differs::ALL`], each at most once (6.12; W5-12).
+pub(crate) fn in_order(labels: impl IntoIterator<Item = Differs>) -> Vec<Differs> {
+    let labels: Vec<Differs> = labels.into_iter().collect();
+    Differs::ALL
+        .into_iter()
+        .filter(|member| labels.contains(member))
+        .collect()
+}
+
 /// Prints the label only.
 impl fmt::Debug for Differs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,17 +152,22 @@ pub enum ChangeOutcome {
     Applied {
         /// The event as Google now has it: its id and new revision. `None` after a deletion. For
         /// a create, an update, an invitation or a response, `None` only when no revision could
-        /// be held; then `confirmed` is false and `differs` is `event` (18.7 point 2).
+        /// be held; then `confirmed` is false and `event` is among `differs` (18.7 point 2).
         event: Option<EventRef>,
         /// Whether Google's answer equals what was approved (6.12). For a deletion, whether
         /// the read after it found the event gone (18.7 point 1).
         confirmed: bool,
-        /// The first member that is not what was approved. For a create, an update, an
-        /// invitation or a response, `None` exactly when `confirmed` is true; always `None`
-        /// for a deletion (18.7 point 2).
-        differs: Option<Differs>,
+        /// Every member that is not what was approved, each at most once, in the order of
+        /// [`Differs::ALL`] (W5-12). For a create, an update, an invitation or a response,
+        /// empty exactly when `confirmed` is true; always empty for a deletion (18.7 point 2).
+        differs: Vec<Differs>,
         /// Whether the people of the event were told.
         notification: Notification,
+        /// The body of Google's 2xx answer exactly as received, uncut, under the large read
+        /// bound (W5-16, W5-13): for a create, an update, an invitation or a response that is
+        /// not confirmed, also when no event is named. `None` when confirmed and for a
+        /// deletion.
+        returned: Option<Vec<u8>>,
     },
     /// It certainly did not happen: nothing was sent, or Google refused before acting. The
     /// core may retry by 6.11.
@@ -170,7 +187,8 @@ pub enum ChangeOutcome {
     NoAnswer,
 }
 
-/// Prints the class and fixed parts only; never an event id or revision (PD27, g16).
+/// Prints the class and fixed parts only; never an event id, a revision or the returned body,
+/// of which it prints the length (PD27, g16).
 impl fmt::Debug for ChangeOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -179,12 +197,14 @@ impl fmt::Debug for ChangeOutcome {
                 confirmed,
                 differs,
                 notification,
+                returned,
             } => f
                 .debug_struct("Applied")
                 .field("event", &event.as_ref().map(|_| "present"))
                 .field("confirmed", confirmed)
                 .field("differs", differs)
                 .field("notification", notification)
+                .field("returned_bytes", &returned.as_ref().map(Vec::len))
                 .finish(),
             ChangeOutcome::Transient { retry_after_ms } => f
                 .debug_struct("Transient")
@@ -337,9 +357,6 @@ pub enum Sentence {
     FreeBusyIncomplete,
     /// A read past its bounds, or with a cut attendee list (6.4, PD23).
     WindowTooLarge,
-    /// A calendar list past 250 calendars or past 20 pages (6.2, PD23; 18.6). One sentence, true
-    /// for both.
-    TooManyCalendars,
     /// An answer without an own entry (6.1, 6.7).
     NotInvited,
     /// A cut attendee list at an observation or at the read before a change (6.5, 6.7).
@@ -357,6 +374,9 @@ pub enum Sentence {
     /// An order whose action does not change a calendar, or names another account or calendar
     /// than its target.
     OrderMismatch,
+    /// An order of the broker core's port whose proof does not hold: of the wrong kind, for
+    /// another request or action, or not consumed (phase 2 design D.4, E.1.4 row C2).
+    OrderProof,
     /// An order with no calendar, or more than 50, for a read (6.3).
     CalendarCount,
     /// An event that Google gave in a form the adapter cannot read: well-formed JSON that is
@@ -399,7 +419,6 @@ impl Sentence {
         Sentence::CalendarUnknown,
         Sentence::FreeBusyIncomplete,
         Sentence::WindowTooLarge,
-        Sentence::TooManyCalendars,
         Sentence::NotInvited,
         Sentence::AttendeesCut,
         Sentence::TooManyAttendees,
@@ -408,6 +427,7 @@ impl Sentence {
         Sentence::ReservedIdForm,
         Sentence::RevisionForm,
         Sentence::OrderMismatch,
+        Sentence::OrderProof,
         Sentence::CalendarCount,
         Sentence::EventUnreadable,
         Sentence::TimeUnreadable,
@@ -447,7 +467,6 @@ impl Sentence {
             Sentence::WindowTooLarge => {
                 "The window holds more events than one answer can carry. Ask for a shorter window."
             }
-            Sentence::TooManyCalendars => "This account has more calendars than Fabric can list.",
             Sentence::NotInvited => "This account is not invited to this event on this calendar.",
             Sentence::AttendeesCut => "Google sent only part of the attendee list.",
             Sentence::TooManyAttendees => "The event has more attendees than Fabric can hold.",
@@ -458,6 +477,7 @@ impl Sentence {
             Sentence::ReservedIdForm => "The reserved event id is not of the form Google accepts.",
             Sentence::RevisionForm => "The revision is not one entity tag.",
             Sentence::OrderMismatch => "The order does not fit its calendar.",
+            Sentence::OrderProof => "The order does not match its proof.",
             Sentence::CalendarCount => "A read names 1 to 50 calendars.",
             Sentence::EventUnreadable => "Google gave the event in a form Fabric cannot read.",
             Sentence::TimeUnreadable => "The time in the request cannot be read.",
@@ -1245,12 +1265,56 @@ mod tests {
                     .expect("valid"),
             }),
             confirmed: true,
-            differs: None,
+            differs: Vec::new(),
             notification: Notification::Sent,
+            returned: None,
         };
         let text = format!("{outcome:?}");
         assert!(!text.contains("secretevent"), "{text}");
         assert!(text.contains("present"), "{text}");
+    }
+
+    /// W5-16: the returned body is printed as its length only.
+    #[test]
+    fn debug_of_an_applied_outcome_prints_the_returned_body_as_its_length() {
+        let outcome = ChangeOutcome::Applied {
+            event: None,
+            confirmed: false,
+            differs: vec![Differs::Description, Differs::Event],
+            notification: Notification::NotRequested,
+            returned: Some(br#"{"id":"secretevent","description":"Agenda"}"#.to_vec()),
+        };
+        let text = format!("{outcome:?}");
+        assert!(
+            !text.contains("secretevent") && !text.contains("Agenda"),
+            "{text}"
+        );
+        assert!(text.contains("returned_bytes: Some(43)"), "{text}");
+    }
+
+    /// W5-12: the labels keep the order of `Differs::ALL`, each at most once.
+    #[test]
+    fn labels_are_kept_in_the_order_of_all_and_never_twice() {
+        assert_eq!(in_order([]), Vec::<Differs>::new());
+        assert_eq!(
+            in_order([
+                Differs::Event,
+                Differs::Zone,
+                Differs::Title,
+                Differs::Zone,
+                Differs::Status,
+                Differs::Event,
+            ]),
+            vec![
+                Differs::Title,
+                Differs::Zone,
+                Differs::Status,
+                Differs::Event
+            ]
+        );
+        let mut all = Differs::ALL.to_vec();
+        all.reverse();
+        assert_eq!(in_order(all), Differs::ALL.to_vec());
     }
 
     #[test]
@@ -1266,12 +1330,14 @@ mod tests {
             assert_eq!(format!("{member:?}"), label);
             assert_eq!(member.to_string(), label);
         }
+        // No event named: not confirmed, and `event` among the labels (W5-12).
         let outcome = ChangeOutcome::Applied {
             event: None,
             confirmed: false,
-            differs: Some(Differs::Description),
+            differs: vec![Differs::Description, Differs::Event],
             notification: Notification::NotRequested,
+            returned: Some(b"{}".to_vec()),
         };
-        assert!(format!("{outcome:?}").contains("Some(description)"));
+        assert!(format!("{outcome:?}").contains("[description, event]"));
     }
 }

@@ -1,6 +1,6 @@
 //! Changing events (6.6 to 6.8) and the reconciliation of an unknown outcome (section 7):
-//! g28 to g36, with the read after a delete (18.7 point 1) and the member that differs in a
-//! yes with another content (18.7 point 2).
+//! g28 to g36, with the read after a delete (18.7 point 1), and every member that differs and
+//! the body kept in a yes with another content (18.7 point 2; W5-12, W5-13, W5-16).
 
 // The loopback endpoints and `ManualClock` exist only in debug builds (PD2).
 #![cfg(debug_assertions)]
@@ -8,8 +8,8 @@
 mod calendar_common;
 
 use calendar_common::{
-    Person, World, ZONE, at, create, delete, event_ref, invitation, no_changes, occurrence, put,
-    reserved, response, response_to, timed, update,
+    Person, World, ZONE, at, create, create_with, delete, event_ref, invitation, no_changes,
+    occurrence, put, reserved, response, response_to, timed, update,
 };
 use fabric_desktop_contracts::agent::{Action, ProposedResponse};
 use fabric_desktop_contracts::common::{FailureCode, SendUpdates};
@@ -79,11 +79,14 @@ fn a_create_sends_exactly_6_6_and_is_applied_with_id_revision_and_confirmed() {
         confirmed,
         differs,
         notification,
+        returned,
     } = &report.outcome
     else {
         panic!("applied, not {report:?}");
     };
-    assert_eq!(*differs, None);
+    assert_eq!(*differs, Vec::new());
+    // W5-16: a confirmed change keeps no body.
+    assert_eq!(*returned, None);
     let event = event.as_ref().expect("an event");
     assert_eq!(event.event_id.as_str(), id);
     assert_eq!(
@@ -184,7 +187,10 @@ fn a_create_whose_answer_is_lost_is_no_answer_and_reconciliation_finds_it_applie
     assert_eq!(changes(&world).len(), 1, "no second POST");
     let effect = Effect::new(create(&p), Some(id.clone()));
     let back = reconcile(&mut world, &alice, &p, &effect);
-    let ReadBack::Found { revision, matches } = &back else {
+    let ReadBack::Found {
+        revision, matches, ..
+    } = &back
+    else {
         panic!("found, not {back:?}");
     };
     assert!(*matches);
@@ -293,12 +299,14 @@ fn an_update_patches_only_the_set_members_under_if_match() {
         confirmed,
         differs,
         notification,
+        returned,
     } = &report.outcome
     else {
         panic!("applied, not {report:?}");
     };
     assert!(*confirmed);
-    assert_eq!(*differs, None);
+    assert_eq!(*differs, Vec::new());
+    assert_eq!(*returned, None);
     assert_eq!(*notification, Notification::Sent);
     let event = event.as_ref().expect("an event");
     assert_eq!(event.event_id.as_str(), id);
@@ -863,8 +871,9 @@ fn a_delete_carries_if_match_and_send_updates_and_a_changed_or_gone_event_is_a_c
         ChangeOutcome::Applied {
             event: None,
             confirmed: true,
-            differs: None,
-            notification: Notification::Sent
+            differs: Vec::new(),
+            notification: Notification::Sent,
+            returned: None,
         }
     );
     let sent = changes(&world);
@@ -1356,8 +1365,9 @@ fn applied_delete(confirmed: bool) -> ChangeOutcome {
     ChangeOutcome::Applied {
         event: None,
         confirmed,
-        differs: None,
+        differs: Vec::new(),
         notification: Notification::NotRequested,
+        returned: None,
     }
 }
 
@@ -1612,19 +1622,39 @@ fn create_in(target: &CalendarTarget, zone: &str, description: &str) -> Action {
     Action::ProposeCreate(a)
 }
 
-fn applied_with(report: &ChangeReport) -> (bool, Option<Differs>) {
+/// `confirmed` and the labels of an Applied outcome that names its event; the body is kept
+/// exactly when it is not confirmed (W5-16).
+fn applied_with(report: &ChangeReport) -> (bool, Vec<Differs>) {
     let ChangeOutcome::Applied {
         event,
         confirmed,
         differs,
+        returned,
         ..
     } = &report.outcome
     else {
         panic!("applied, not {report:?}");
     };
     assert!(event.is_some());
-    assert_eq!(*confirmed, differs.is_none());
-    (*confirmed, *differs)
+    assert_eq!(*confirmed, differs.is_empty());
+    assert_eq!(*confirmed, returned.is_none());
+    (*confirmed, differs.clone())
+}
+
+/// The body of the fake's answer to the last changing request.
+fn last_answer_body(world: &World) -> Vec<u8> {
+    changes(world)
+        .last()
+        .and_then(|r| r.answer_body.clone())
+        .expect("an answer")
+}
+
+/// The body kept in an Applied outcome.
+fn returned_of(report: &ChangeReport) -> Option<Vec<u8>> {
+    let ChangeOutcome::Applied { returned, .. } = &report.outcome else {
+        panic!("applied, not {report:?}");
+    };
+    returned.clone()
 }
 
 /// 18.7 point 2: an update whose description ends in spaces, answered with the description
@@ -1645,7 +1675,7 @@ fn an_update_answered_with_a_trimmed_description_is_applied_and_names_the_descri
         FaultAction::RewriteDescriptionTrimmed,
     ));
     let report = run(&mut world, &alice, &p, action.clone(), None);
-    assert_eq!(applied_with(&report), (false, Some(Differs::Description)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Description]));
     assert_eq!(stored(&world, &p, &id)["description"], json!("Agenda"));
     assert!(matches!(
         reconcile(&mut world, &alice, &p, &Effect::new(action, None)),
@@ -1660,12 +1690,113 @@ fn an_update_answered_with_a_trimmed_description_is_applied_and_names_the_descri
         .to_owned();
     let action = update(&p, event_ref(&id, &etag), c, SendUpdates::None);
     let report = run(&mut world, &alice, &p, action.clone(), None);
-    assert_eq!(applied_with(&report), (true, None));
+    assert_eq!(applied_with(&report), (true, Vec::new()));
     assert_eq!(stored(&world, &p, &id)["description"], json!("Agenda  "));
     assert!(matches!(
         reconcile(&mut world, &alice, &p, &Effect::new(action, None)),
         ReadBack::Found { matches: true, .. }
     ));
+    world.check_log();
+}
+
+/// W5-12, W5-16: a create whose description ends in spaces, answered with it trimmed (FAKE's
+/// fault), is Applied and not confirmed, names the description only, and keeps the exact
+/// bytes the fake sent.
+#[test]
+fn a_create_answered_with_a_trimmed_description_keeps_the_answer_as_received() {
+    let (mut world, alice) = World::with_alice();
+    let p = alice.primary.clone();
+    world.fake.arm(Fault::on(
+        "POST",
+        "/calendar/v3/calendars/",
+        FaultAction::RewriteDescriptionTrimmed,
+    ));
+    let id = reserved(33);
+    let action = create_with(&p, "Planning", Some("Agenda  "), Some("Room 1"));
+    let report = run(&mut world, &alice, &p, action, Some(id.clone()));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Description]));
+    let sent = last_answer_body(&world);
+    assert_eq!(returned_of(&report), Some(sent.clone()));
+    let answered: Value = serde_json::from_slice(&sent).expect("JSON");
+    assert_eq!(answered["id"], json!(id));
+    assert_eq!(answered["description"], json!("Agenda"));
+    // The outcome's `Debug` prints the length of the body, never its content.
+    let text = format!("{report:?}");
+    assert!(!text.contains("Agenda") && !text.contains(&id), "{text}");
+    assert!(
+        text.contains(&format!("returned_bytes: Some({})", sent.len())),
+        "{text}"
+    );
+    assert_eq!(changes(&world).len(), 1, "never sent again");
+    world.check_log();
+}
+
+/// W5-12: a cancelled event in the answer whose revision cannot be held names no event; the
+/// labels hold the status and the event, and the body is kept.
+#[test]
+fn a_cancelled_answer_whose_revision_cannot_be_held_names_the_status_and_the_event() {
+    let (mut world, alice) = World::with_alice();
+    let p = alice.primary.clone();
+    let (id, etag) = meeting(&world, &p);
+    let mut body = stored(&world, &p, &id);
+    body["status"] = json!("cancelled");
+    body["etag"] = json!("two words");
+    world.fake.arm(Fault::on(
+        "PATCH",
+        "/calendar/v3/calendars/",
+        FaultAction::Json(200, body),
+    ));
+    let mut c = no_changes();
+    c.title = Some(EventTitle::new("Weekly").expect("valid"));
+    let report = run(
+        &mut world,
+        &alice,
+        &p,
+        update(&p, event_ref(&id, &etag), c, SendUpdates::None),
+        None,
+    );
+    let (event, confirmed, differs) = applied_parts(&report);
+    assert_eq!(event, None);
+    assert!(!confirmed);
+    assert_eq!(differs, vec![Differs::Status, Differs::Event]);
+    assert_eq!(returned_of(&report), Some(last_answer_body(&world)));
+    world.check_log();
+}
+
+/// W5-13: a reconcile read carries the body of its GET exactly as the fake sent it; `decide`
+/// does not read it.
+#[test]
+fn a_reconcile_read_carries_the_raw_event_as_evidence() {
+    let (mut world, alice) = World::with_alice();
+    let p = alice.primary.clone();
+    world.fake.arm(Fault::on(
+        "POST",
+        "/calendar/v3/calendars/",
+        FaultAction::ApplyThenClose,
+    ));
+    let id = reserved(34);
+    let report = run(&mut world, &alice, &p, create(&p), Some(id.clone()));
+    assert_eq!(report.outcome, ChangeOutcome::NoAnswer);
+    let start = world.fake.log().len();
+    let back = reconcile(&mut world, &alice, &p, &Effect::new(create(&p), Some(id)));
+    let gets = world.log_since(start);
+    assert_eq!(gets.len(), 1);
+    assert_eq!(gets[0].method, "GET");
+    let ReadBack::Found {
+        matches, evidence, ..
+    } = &back
+    else {
+        panic!("found, not {back:?}");
+    };
+    assert!(*matches);
+    assert_eq!(Some(evidence.clone()), gets[0].answer_body.clone());
+    assert!(!evidence.is_empty());
+    let text = format!("{back:?}");
+    assert!(!text.contains("Planning"), "{text}");
+    assert!(
+        text.contains(&format!("evidence_bytes: {}", evidence.len())),
+        "{text}"
+    );
     world.check_log();
 }
 
@@ -1688,7 +1819,7 @@ fn a_create_and_an_update_answered_with_a_zone_alias_are_applied_and_name_the_zo
         .arm(Fault::on("POST", "/calendar/v3/calendars/", alias()));
     let id = reserved(31);
     let report = run(&mut world, &alice, &p, action.clone(), Some(id.clone()));
-    assert_eq!(applied_with(&report), (false, Some(Differs::Zone)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Zone]));
     let after = stored(&world, &p, &id);
     assert_eq!(after["start"]["timeZone"], json!("Asia/Calcutta"));
     assert_eq!(after["end"]["timeZone"], json!("Asia/Calcutta"));
@@ -1704,7 +1835,7 @@ fn a_create_and_an_update_answered_with_a_zone_alias_are_applied_and_name_the_zo
         create_in(&p, "Asia/Kolkata", "Agenda"),
         Some(id),
     );
-    assert_eq!(applied_with(&report), (true, None));
+    assert_eq!(applied_with(&report), (true, Vec::new()));
 
     // Update.
     let (id, etag) = meeting(&world, &p);
@@ -1716,7 +1847,7 @@ fn a_create_and_an_update_answered_with_a_zone_alias_are_applied_and_name_the_zo
         .fake
         .arm(Fault::on("PATCH", "/calendar/v3/calendars/", alias()));
     let report = run(&mut world, &alice, &p, action.clone(), None);
-    assert_eq!(applied_with(&report), (false, Some(Differs::Zone)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Zone]));
     assert_eq!(
         stored(&world, &p, &id)["start"]["timeZone"],
         json!("Asia/Calcutta")
@@ -1736,13 +1867,13 @@ fn a_create_and_an_update_answered_with_a_zone_alias_are_applied_and_name_the_zo
         update(&p, event_ref(&id, &etag), c, SendUpdates::None),
         None,
     );
-    assert_eq!(applied_with(&report), (true, None));
+    assert_eq!(applied_with(&report), (true, Vec::new()));
     world.check_log();
 }
 
 /// 18.7 point 2: a 200 whose event has the right id is Applied for a create, an update, an
-/// invitation and a response whatever it holds, with `differs` naming the first member that
-/// is not what was approved; it is never NoAnswer and the change is never sent again.
+/// invitation and a response whatever it holds, with `differs` naming every member that is
+/// not what was approved (W5-12); it is never NoAnswer and the change is never sent again.
 #[test]
 fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
     let (mut world, alice) = World::with_alice();
@@ -1766,7 +1897,14 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
         ),
     ));
     let report = run(&mut world, &alice, &p, create(&p), Some(id));
-    assert_eq!(applied_with(&report), (false, Some(Differs::Title)));
+    // W5-12: every member that differs; the answer holds no description and no place.
+    assert_eq!(
+        applied_with(&report),
+        (
+            false,
+            vec![Differs::Title, Differs::Description, Differs::Location]
+        )
+    );
 
     // Update: the target's id, another place.
     let (id, etag) = meeting(&world, &p);
@@ -1782,7 +1920,7 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
         update(&p, event_ref(&id, &etag), c, SendUpdates::None),
         None,
     );
-    assert_eq!(applied_with(&report), (false, Some(Differs::Location)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Location]));
 
     // Invitation: the list as it was.
     let (id, etag) = invited_event(&world, &p, "alice@example.com");
@@ -1801,7 +1939,7 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
         ),
         None,
     );
-    assert_eq!(applied_with(&report), (false, Some(Differs::Attendees)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::Attendees]));
 
     // Response: the own answer unchanged, then another attendee's entry changed.
     answer_patch(&world, body.clone());
@@ -1812,62 +1950,82 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
         SendUpdates::None,
     );
     let report = run(&mut world, &alice, &p, answer.clone(), None);
-    assert_eq!(applied_with(&report), (false, Some(Differs::OwnResponse)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::OwnResponse]));
     let mut other = body;
     other["attendees"][0]["responseStatus"] = json!("accepted");
     other["attendees"][3]["responseStatus"] = json!("declined");
     answer_patch(&world, other);
     let report = run(&mut world, &alice, &p, answer, None);
-    assert_eq!(applied_with(&report), (false, Some(Differs::OtherAttendee)));
+    assert_eq!(applied_with(&report), (false, vec![Differs::OtherAttendee]));
     assert_eq!(changes(&world).len(), 5, "one changing request per order");
 
-    // A 200 with the right id is Applied whatever else the body holds: a cancelled event
-    // names the status only when its revision can be held; a body or a revision that cannot
-    // be read names the event, which is given only when its revision fits the contract.
-    let odd = |id: &str| -> Vec<(Value, Option<&'static str>, Differs)> {
+    // A 200 with the right id is Applied whatever else the body holds (W5-12). A body that
+    // cannot be read as an event names the event only. A readable one names what the
+    // comparison found, the status of a cancelled event, and the event when its revision
+    // cannot be held. The event is given only when its revision fits the contract. The create
+    // approved "Planning" at 10:00 with a description and a place; the update approved the
+    // title "Weekly".
+    use Differs::{Description, End, Event, Location, Start, Status, Title};
+    let absent = [Title, Start, End, Description, Location];
+    let with =
+        |extra: &[Differs]| -> Vec<Differs> { absent.iter().chain(extra).copied().collect() };
+    type Odd = (Value, Option<&'static str>, Vec<Differs>, Vec<Differs>);
+    let odd = |id: &str| -> Vec<Odd> {
         vec![
             (
                 json!({"id": id, "etag": "\"90\"", "status": "cancelled"}),
                 Some("\"90\""),
-                Differs::Status,
+                with(&[Status]),
+                vec![Title, Status],
             ),
             (
                 json!({"id": id, "etag": "\"91\"", "summary": 5}),
                 Some("\"91\""),
-                Differs::Event,
+                vec![Event],
+                vec![Event],
             ),
             (
                 json!({"id": id, "etag": "\"92\"", "recurrence": "x"}),
                 Some("\"92\""),
-                Differs::Event,
+                vec![Event],
+                vec![Event],
             ),
             (
                 json!({"id": id, "etag": "\"93\"", "attendees": [5]}),
                 Some("\"93\""),
-                Differs::Event,
+                vec![Event],
+                vec![Event],
             ),
-            (json!({"id": id, "summary": "Weekly"}), None, Differs::Event),
+            (
+                json!({"id": id, "summary": "Weekly"}),
+                None,
+                vec![Event],
+                vec![Event],
+            ),
             (
                 json!({"id": id, "etag": "two words", "summary": "Weekly"}),
                 None,
-                Differs::Event,
+                vec![Title, Start, End, Description, Location, Event],
+                vec![Event],
             ),
-            (json!({"id": id, "etag": 7}), None, Differs::Event),
+            (json!({"id": id, "etag": 7}), None, vec![Event], vec![Event]),
             (
                 json!({"id": id, "status": "cancelled"}),
                 None,
-                Differs::Event,
+                with(&[Status, Event]),
+                vec![Title, Status, Event],
             ),
             (
                 json!({"id": id, "etag": "two words", "status": "cancelled"}),
                 None,
-                Differs::Event,
+                with(&[Status, Event]),
+                vec![Title, Status, Event],
             ),
         ]
     };
     let (id, etag) = meeting(&world, &p);
     let mut sent = changes(&world).len();
-    for (n, (body, revision, member)) in (50..).zip(odd("")) {
+    for (n, (body, revision, create_labels, update_labels)) in (50..).zip(odd("")) {
         // Create: the reserved id.
         let reserved_id = reserved(n);
         let mut body = body;
@@ -1889,8 +2047,14 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
             (
                 revision.map(|r| (reserved_id.clone(), r.to_owned())),
                 false,
-                Some(member)
+                create_labels
             ),
+            "create {body}"
+        );
+        // W5-16: the body as received, also when no event is named.
+        assert_eq!(
+            returned_of(&report),
+            Some(last_answer_body(&world)),
             "create {body}"
         );
         no_event_means_event_differs(&report, &body);
@@ -1911,8 +2075,13 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
             (
                 revision.map(|r| (id.clone(), r.to_owned())),
                 false,
-                Some(member)
+                update_labels
             ),
+            "update {body}"
+        );
+        assert_eq!(
+            returned_of(&report),
+            Some(last_answer_body(&world)),
             "update {body}"
         );
         no_event_means_event_differs(&report, &body);
@@ -1951,22 +2120,19 @@ fn a_yes_with_the_right_id_and_another_content_is_applied_for_every_tool() {
 }
 
 /// The invariant the core checks, apart from any table: after a create or a PATCH, an Applied
-/// outcome that names no event is not confirmed and names the event as what differs (18.7
-/// point 2).
+/// outcome that names no event is not confirmed and has the event among the labels (18.7
+/// point 2; W5-12).
 fn no_event_means_event_differs(report: &ChangeReport, body: &Value) {
     let (event, confirmed, differs) = applied_parts(report);
     if event.is_none() {
-        assert_eq!(
-            (confirmed, differs),
-            (false, Some(Differs::Event)),
-            "{body}"
-        );
+        assert!(!confirmed, "{body}");
+        assert!(differs.contains(&Differs::Event), "{body}");
     }
 }
 
 /// The parts of an Applied outcome: the event's id and revision when given, `confirmed` and
 /// `differs`.
-fn applied_parts(report: &ChangeReport) -> (Option<(String, String)>, bool, Option<Differs>) {
+fn applied_parts(report: &ChangeReport) -> (Option<(String, String)>, bool, Vec<Differs>) {
     let ChangeOutcome::Applied {
         event,
         confirmed,
@@ -1984,7 +2150,7 @@ fn applied_parts(report: &ChangeReport) -> (Option<(String, String)>, bool, Opti
             )
         }),
         *confirmed,
-        *differs,
+        differs.clone(),
     )
 }
 
@@ -2015,7 +2181,7 @@ fn an_update_answered_with_the_approved_instant_in_another_offset_is_confirmed()
         update(&p, event_ref(&id, &etag), c, SendUpdates::None),
         None,
     );
-    assert_eq!(applied_with(&report), (true, None));
+    assert_eq!(applied_with(&report), (true, Vec::new()));
     assert_eq!(changes(&world).len(), 1);
     world.check_log();
 }

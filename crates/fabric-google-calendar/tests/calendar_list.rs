@@ -8,7 +8,16 @@ mod calendar_common;
 use calendar_common::{CLIENT, World, ZONE};
 use fabric_desktop_contracts::common::{CalendarAccess, FailureCode};
 use fabric_google_calendar::outcome::ReadFailure;
+use fabric_google_calendar::{CalendarListEntry, CalendarListing};
 use fabric_google_fake::CalendarEntry;
+
+/// The entries of a listing that is not past the bound.
+fn listed(listing: CalendarListing) -> Vec<CalendarListEntry> {
+    match listing {
+        CalendarListing::Listed(entries) => entries,
+        CalendarListing::TooMany => panic!("listed, not too many"),
+    }
+}
 
 /// g18: pages (the fake fills each with two entries, fewer than asked), the roles of 6.2,
 /// names, hidden entries listed, an unknown role, an unusable id and the id `primary` left out
@@ -55,9 +64,11 @@ fn the_calendar_list_reads_every_page_maps_the_roles_lists_hidden_entries_and_le
         .fake
         .with_state(|s| s.set_calendar_list_page_size(Some(2)));
     let deadline = world.deadline();
-    let list = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect("a list");
+    let list = listed(
+        world
+            .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
+            .expect("a list"),
+    );
 
     let requests = world.fake.log();
     assert_eq!(requests.len(), 6, "six pages");
@@ -94,7 +105,8 @@ fn the_calendar_list_reads_every_page_maps_the_roles_lists_hidden_entries_and_le
         [
             CalendarAccess::Owner,
             CalendarAccess::Writer,
-            CalendarAccess::Reader,
+            // W5-18: the fifth role, read only under OD27.
+            CalendarAccess::WriterWithoutPrivateAccess,
             CalendarAccess::Reader,
             CalendarAccess::FreeBusyReader,
             CalendarAccess::Reader,
@@ -116,9 +128,10 @@ fn the_calendar_list_reads_every_page_maps_the_roles_lists_hidden_entries_and_le
     world.check_log();
 }
 
-/// g18: more than 250 calendars in all fails the listing; exactly 250 does not.
+/// g18: more than 250 calendars in all is `TooMany`, with no entry (W5-17); exactly 250 are
+/// listed.
 #[test]
-fn a_calendar_list_past_250_calendars_fails_and_250_is_listed() {
+fn a_calendar_list_past_250_calendars_is_too_many_and_250_is_listed() {
     let (mut world, alice) = World::with_alice();
     for n in 1..250 {
         world.fake.add_calendar(
@@ -127,36 +140,26 @@ fn a_calendar_list_past_250_calendars_fails_and_250_is_listed() {
         );
     }
     let deadline = world.deadline();
-    let list = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect("250 are listed");
+    let list = listed(
+        world
+            .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
+            .expect("250 are listed"),
+    );
     assert_eq!(list.len(), 250);
     world.fake.add_calendar(
         &alice.subject,
         CalendarEntry::new("c250@group.example.com", "reader"),
     );
-    let failure = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect_err("251 fail");
-    let ReadFailure::Rejected {
-        code, explanation, ..
-    } = failure
-    else {
-        panic!("rejected");
-    };
-    assert_eq!(code, FailureCode::ProviderRejected);
-    assert_eq!(
-        explanation.as_str(),
-        "This account has more calendars than Fabric can list."
-    );
+    let listing = world.as_account(&alice, |g| g.list_calendars(&alice.id, deadline));
+    assert_eq!(listing, Ok(CalendarListing::TooMany), "251 are too many");
     world.check_log();
 }
 
-/// 6.2, 18.6: a listing that needs more than 20 pages fails as a whole, with the failure of a
-/// list past 250 calendars, and returns nothing; 20 pages are listed. The 21st page is never
+/// 6.2, 18.6: a listing that needs more than 20 pages is `TooMany` as a whole, as a list past
+/// 250 calendars is, and returns no entry (W5-17); 20 pages are listed. The 21st page is never
 /// asked for.
 #[test]
-fn a_calendar_list_of_20_pages_is_listed_and_one_of_21_pages_fails() {
+fn a_calendar_list_of_20_pages_is_listed_and_one_of_21_pages_is_too_many() {
     use fabric_google_calendar::calendar::MAX_LIST_PAGES;
     assert_eq!(MAX_LIST_PAGES, 20);
     let (mut world, alice) = World::with_alice();
@@ -171,9 +174,11 @@ fn a_calendar_list_of_20_pages_is_listed_and_one_of_21_pages_fails() {
         .fake
         .with_state(|s| s.set_calendar_list_page_size(Some(1)));
     let deadline = world.deadline();
-    let list = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect("20 pages are listed");
+    let list = listed(
+        world
+            .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
+            .expect("20 pages are listed"),
+    );
     assert_eq!(list.len(), 20);
     assert_eq!(world.fake.log().len(), 20);
     world.fake.add_calendar(
@@ -181,20 +186,11 @@ fn a_calendar_list_of_20_pages_is_listed_and_one_of_21_pages_fails() {
         CalendarEntry::new("c20@group.example.com", "reader"),
     );
     let before = world.fake.log().len();
-    let failure = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect_err("21 pages fail");
+    let listing = world.as_account(&alice, |g| g.list_calendars(&alice.id, deadline));
     assert_eq!(
-        failure,
-        ReadFailure::rejected(
-            FailureCode::ProviderRejected,
-            fabric_google_calendar::outcome::Sentence::TooManyCalendars
-        )
-    );
-    // One sentence, true for both bounds: it names no count.
-    assert_eq!(
-        fabric_google_calendar::outcome::Sentence::TooManyCalendars.text(),
-        "This account has more calendars than Fabric can list."
+        listing,
+        Ok(CalendarListing::TooMany),
+        "21 pages are too many"
     );
     assert_eq!(
         world.fake.log().len() - before,
@@ -215,12 +211,16 @@ fn two_accounts_each_use_their_own_token_and_one_cannot_reach_the_others_calenda
         CalendarEntry::new("bob-team@group.example.com", "owner").time_zone(ZONE),
     );
     let deadline = world.deadline();
-    let a = world
-        .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
-        .expect("a list");
-    let b = world
-        .as_account(&bob, |g| g.list_calendars(&bob.id, deadline))
-        .expect("a list");
+    let a = listed(
+        world
+            .as_account(&alice, |g| g.list_calendars(&alice.id, deadline))
+            .expect("a list"),
+    );
+    let b = listed(
+        world
+            .as_account(&bob, |g| g.list_calendars(&bob.id, deadline))
+            .expect("a list"),
+    );
     assert_eq!(a.len(), 1);
     assert_eq!(b.len(), 2);
     let window = calendar_common::window();

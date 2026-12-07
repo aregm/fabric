@@ -7,7 +7,7 @@
 
 use fabric_desktop_contracts::scalar::Id;
 
-use crate::http::{BodyBound, Exchange, Method, Request, Target, Transport};
+use crate::http::{BodyBound, Deadline, Exchange, Method, Request, Target, Transport};
 use crate::tokens::TokenStore;
 
 use super::exchange::{OAuthError, oauth_error};
@@ -22,13 +22,14 @@ pub enum Revocation {
     NotConfirmed,
 }
 
-/// Revokes the account's stored refresh token: one attempt with the deadline `deadline_ms`
-/// (cut to 30 s by the transport). Does not delete it.
+/// Revokes the account's stored refresh token: one attempt inside `deadline`, Unix ms on the
+/// transport's clock or an [`std::time::Instant`] (cut to 30 s by the transport). Does not
+/// delete it.
 pub fn revoke(
     transport: &Transport,
     store: &dyn TokenStore,
     account: &Id,
-    deadline_ms: u64,
+    deadline: impl Into<Deadline>,
 ) -> Revocation {
     let Ok(Some(token)) = store.read(account) else {
         return Revocation::NotConfirmed;
@@ -38,7 +39,7 @@ pub fn revoke(
     else {
         return Revocation::NotConfirmed;
     };
-    match transport.send(request, deadline_ms) {
+    match transport.send(request, deadline) {
         Exchange::Answer(answer) if answer.status() == 200 => Revocation::Revoked,
         Exchange::Answer(answer)
             if answer.status() == 400 && oauth_error(&answer) == OAuthError::InvalidToken =>

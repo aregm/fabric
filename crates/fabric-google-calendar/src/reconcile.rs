@@ -2,9 +2,9 @@
 //!
 //! A change whose outcome is unknown is never sent again. The broker reads the event
 //! ([`crate::calendar::Google::reconcile_read`], which answers a [`ReadBack`] that names
-//! nothing of Google's shape) and decides with [`decide`], the table of section 7 as plain
-//! code. The lead's answer of 2026-11-17 is that the core owns this table (18.5); this copy is
-//! for the core to take over, with its tests.
+//! nothing of Google's shape beside the raw event kept as evidence) and decides. The broker
+//! core decides after a read-back (phase 2 design D.7.3); [`decide`], the table of section 7
+//! as plain code, is the oracle the tests compare with (W5-3).
 
 use std::fmt;
 
@@ -112,6 +112,23 @@ impl Effect {
         send != SendUpdates::None
     }
 
+    /// The event the action names, as its text: the approved event, or for an answer to one
+    /// occurrence its instance; `None` for a create, whose event is the reserved id, and for an
+    /// action that changes no calendar. The provider compares it with a reconcile order's event
+    /// (phase 2 design D.4).
+    pub(crate) fn event_reference(&self) -> Option<&ProviderRef> {
+        match &self.action {
+            Action::ProposeUpdate(a) => Some(&a.event.event_id),
+            Action::ProposeInvitation(a) => Some(&a.event.event_id),
+            Action::ProposeDelete(a) => Some(&a.event.event_id),
+            Action::ProposeResponse(a) => Some(match &a.target {
+                ResponseTarget::Event(event) => &event.event_id,
+                ResponseTarget::Occurrence(occurrence) => &occurrence.instance_id,
+            }),
+            _ => None,
+        }
+    }
+
     /// The broker's account and calendar the action names; `None` for an action that changes
     /// no calendar.
     #[must_use]
@@ -202,7 +219,8 @@ impl fmt::Debug for Effect {
     }
 }
 
-/// What Google holds under the effect's event, and nothing of Google's shape (section 7, PO4).
+/// What Google holds under the effect's event, and nothing of Google's shape (section 7, PO4)
+/// beside the raw event kept as evidence (W5-13).
 #[derive(Clone, PartialEq, Eq)]
 pub enum ReadBack {
     /// An event that is not cancelled.
@@ -211,6 +229,9 @@ pub enum ReadBack {
         revision: ProviderRef,
         /// Whether it equals what was approved (6.12).
         matches: bool,
+        /// The body of the GET exactly as received, uncut, under the large read bound
+        /// (18.7 point 3; W5-13). [`decide`] does not read it.
+        evidence: Vec<u8>,
     },
     /// The event exists with `status: cancelled`.
     Cancelled,
@@ -218,13 +239,17 @@ pub enum ReadBack {
     NotFound,
 }
 
-/// Prints the case and `matches`; never the revision.
+/// Prints the case, `matches` and the length of the evidence; never the revision or the event.
 impl fmt::Debug for ReadBack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReadBack::Found { matches, .. } => {
-                f.debug_struct("Found").field("matches", matches).finish()
-            }
+            ReadBack::Found {
+                matches, evidence, ..
+            } => f
+                .debug_struct("Found")
+                .field("matches", matches)
+                .field("evidence_bytes", &evidence.len())
+                .finish_non_exhaustive(),
             ReadBack::Cancelled => f.write_str("Cancelled"),
             ReadBack::NotFound => f.write_str("NotFound"),
         }
@@ -310,7 +335,11 @@ impl fmt::Debug for Verdict {
     }
 }
 
-/// The table of section 7. `approved_revision` is the revision the approval names (`None` for
+/// The table of section 7. The broker core decides after a read-back (phase 2 design D.7.3);
+/// this function is the oracle the tests compare with (W5-3). It does not read the evidence of
+/// [`ReadBack::Found`].
+///
+/// `approved_revision` is the revision the approval names (`None` for
 /// a create); `may_notify` is [`Effect::may_notify`]; `earlier_not_yet_at_ms` is the time of
 /// the earlier reconcile read of this effect that also found the change not there, if there
 /// was one (a failed read is no such read); `read_back` is what this read found, at
@@ -345,7 +374,12 @@ pub fn decide(
     };
     let same_revision = |found: &ProviderRef| approved_revision == Some(found);
     match (tool, read_back) {
-        (ChangeTool::Create, ReadBack::Found { revision, matches }) => {
+        (
+            ChangeTool::Create,
+            ReadBack::Found {
+                revision, matches, ..
+            },
+        ) => {
             if *matches {
                 Verdict::Applied {
                     revision: Some(revision.clone()),
@@ -362,7 +396,9 @@ pub fn decide(
         (ChangeTool::Create, ReadBack::NotFound) => not_yet(),
         (
             ChangeTool::Update | ChangeTool::Invitation | ChangeTool::Response,
-            ReadBack::Found { revision, matches },
+            ReadBack::Found {
+                revision, matches, ..
+            },
         ) => {
             if *matches {
                 Verdict::Applied {
@@ -416,6 +452,7 @@ mod tests {
         ReadBack::Found {
             revision: rev(n),
             matches,
+            evidence: Vec::new(),
         }
     }
 
@@ -657,6 +694,23 @@ mod tests {
         let texts: std::collections::HashSet<_> =
             reasons.iter().map(|r| r.sentence().text()).collect();
         assert_eq!(texts.len(), 4);
+    }
+
+    /// W5-13: the evidence is printed as its length only, and `decide` does not read it.
+    #[test]
+    fn the_evidence_is_printed_as_its_length_and_does_not_change_the_decision() {
+        let with = ReadBack::Found {
+            revision: rev(3),
+            matches: true,
+            evidence: br#"{"summary":"Secret plan"}"#.to_vec(),
+        };
+        let text = format!("{with:?}");
+        assert!(!text.contains("Secret"), "{text}");
+        assert!(text.contains("evidence_bytes: 25"), "{text}");
+        assert_eq!(
+            decide(ChangeTool::Create, None, false, None, &with, T),
+            decide(ChangeTool::Create, None, false, None, &found(3, true), T)
+        );
     }
 
     #[test]

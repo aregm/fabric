@@ -13,7 +13,8 @@
 //! A delete that Google answered 200 or 204 is followed by one read of the same event, which
 //! sets only `confirmed` (18.7 point 1). A create, an update, an invitation and a response
 //! answered 200 with the right id are `Applied` whatever the event holds; when it is not what
-//! was approved, `differs` names the first member that is not (18.7 point 2; 6.12).
+//! was approved, `differs` names every member that is not (18.7 point 2; 6.12; W5-12) and
+//! `returned` keeps Google's body as received (W5-16).
 
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{EventRef, FailureCode, SendUpdates};
@@ -23,10 +24,10 @@ use serde_json::Value;
 use super::events::EventRead;
 use super::{CalendarTarget, ChangeOrder, Google, check_effect};
 use crate::http::ids::{EventId, Revision};
-use crate::http::{Answer, BodyBound, Exchange, Method, Request, Target};
+use crate::http::{Answer, BodyBound, Deadline, Exchange, Method, Request, Target};
 use crate::outcome::{
     ChangeKind, ChangeOutcome, ChangeReport, Differs, Notification, ReadFailure, Refusal, Sentence,
-    change_access_failure, change_refusal,
+    change_access_failure, change_refusal, in_order,
 };
 use crate::secret::Secret;
 use crate::translate::{
@@ -91,9 +92,9 @@ impl Google {
         account: &Id,
         target: &CalendarTarget,
         order: &ChangeOrder,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> ChangeReport {
-        match self.change_inner(account, target, order, deadline_ms) {
+        match self.change_inner(account, target, order, deadline.into()) {
             Ok(report) | Err(report) => report,
         }
     }
@@ -103,7 +104,7 @@ impl Google {
         account: &Id,
         target: &CalendarTarget,
         order: &ChangeOrder,
-        deadline_ms: u64,
+        deadline: Deadline,
     ) -> Result<ChangeReport, ChangeReport> {
         let action = &order.effect.action;
         // The checks of 5.3 and of the order's fit to its target, before any request (the same
@@ -123,7 +124,7 @@ impl Google {
 
         let token = self
             .tokens
-            .access_token(account, deadline_ms)
+            .access_token(account, deadline)
             .map_err(change_access_failure)?;
 
         // The request, and for an invitation and a response the event as read before it.
@@ -143,7 +144,7 @@ impl Google {
                 (request, ChangeKind::Patch, None, a.send_updates)
             }
             (Action::ProposeInvitation(a), Some(rev)) => {
-                let read = self.read_before(account, &token, target, id, rev, None, deadline_ms)?;
+                let read = self.read_before(account, &token, target, id, rev, None, deadline)?;
                 let own = own_entry(&read, target);
                 let request = patch(&calendar, id, rev, a.send_updates)
                     .and_then(|r| r.json(&invitation_body(&read, &a.attendees, own)));
@@ -157,7 +158,7 @@ impl Google {
                     id,
                     rev,
                     ids.original_start_ms,
-                    deadline_ms,
+                    deadline,
                 )?;
                 // An answer needs an own entry (6.1, 6.7): another person's invitation on a
                 // calendar that person shared is never answered.
@@ -191,12 +192,16 @@ impl Google {
             .map_err(|_| ChangeReport::plain(ChangeOutcome::transient()))?;
 
         // 6.10: fewer than 10 s left when the changing request is due: Transient, nothing sent.
-        if deadline_ms.saturating_sub(self.now_ms()) < MIN_CHANGE_TIME_MS {
+        // What is left is read now, on the deadline's own clock (phase 2 design B.13).
+        if deadline
+            .remaining_ms(self.now_ms())
+            .is_none_or(|left| left < MIN_CHANGE_TIME_MS)
+        {
             return Err(ChangeReport::plain(ChangeOutcome::transient()));
         }
 
         // The one changing request of this order (PD13).
-        let answer = match self.transport.send(request, deadline_ms) {
+        let answer = match self.transport.send(request, deadline) {
             Exchange::NothingSent(_) => return Ok(ChangeOutcome::transient().into()),
             Exchange::SentUnanswered(_) => return Ok(ChangeOutcome::NoAnswer.into()),
             Exchange::Answer(answer) => answer,
@@ -217,12 +222,13 @@ impl Google {
             if !matches!(answer.status(), 200 | 204) {
                 return Ok(ChangeOutcome::NoAnswer.into());
             }
-            let confirmed = self.delete_read_back(&token, target, id, deadline_ms);
+            let confirmed = self.delete_read_back(&token, target, id, deadline);
             return Ok(ChangeOutcome::Applied {
                 event: None,
                 confirmed,
-                differs: None,
+                differs: Vec::new(),
                 notification,
+                returned: None,
             }
             .into());
         }
@@ -236,50 +242,43 @@ impl Google {
         else {
             return Ok(ChangeOutcome::NoAnswer.into());
         };
-        let read_event = GoogleEvent::read(&body).ok();
-        let fitting = read_event
-            .as_ref()
-            .filter(|event| !event.cancelled)
-            .and_then(|event| {
-                let event_ref = event_ref(&event.id, &event.etag)?;
-                Some((event, event_ref))
-            });
-        let Some((after, event)) = fitting else {
-            // A cancelled event, or a body or revision that cannot be read: Applied, not what
-            // was approved. The event is named only when its revision fits the contract. No
-            // event named always gives `event`; `status` needs a named, cancelled event.
-            let event = body
-                .get("etag")
-                .and_then(Value::as_str)
-                .and_then(|etag| event_ref(expected_id, etag));
-            let cancelled = read_event.is_some_and(|event| event.cancelled);
-            let differs = if cancelled && event.is_some() {
-                Differs::Status
-            } else {
-                Differs::Event
-            };
-            return Ok(ChangeOutcome::Applied {
-                event,
-                confirmed: false,
-                differs: Some(differs),
-                notification,
+        // The event is named when its id and revision fit the contract, whatever else the body
+        // holds (18.7 point 2).
+        let event = body
+            .get("etag")
+            .and_then(Value::as_str)
+            .and_then(|etag| event_ref(expected_id, etag));
+        // 6.12; 18.7 point 2; W5-12: every member that is not what was approved. A body that
+        // cannot be read as an event names the event only; a readable one names what the
+        // comparison found, the original start of an occurrence, the status of a cancelled
+        // event, and the event when no revision can be held.
+        let labels = match GoogleEvent::read(&body) {
+            Err(_) => vec![Differs::Event],
+            Ok(after) => {
+                let compared = match (action, &read) {
+                    (Action::ProposeResponse(_), Some(read)) => {
+                        response_differs(action, read, &after, target)
+                    }
+                    _ => differs(action, &after, target),
+                };
+                in_order(
+                    compared
+                        .into_iter()
+                        .chain(occurrence_differs(&after, ids.original_start_ms))
+                        .chain(after.cancelled.then_some(Differs::Status))
+                        .chain(event.is_none().then_some(Differs::Event)),
+                )
             }
-            .into());
         };
-        // 6.12; 18.7 point 2: the comparison says whether the event is what was approved and,
-        // if not, names the first member that is not.
-        let differs = match (action, &read) {
-            (Action::ProposeResponse(_), Some(read)) => {
-                response_differs(action, read, after, target)
-            }
-            _ => differs(action, after, target),
-        }
-        .or_else(|| occurrence_differs(after, ids.original_start_ms));
+        let confirmed = labels.is_empty();
+        // W5-16: an answer that is not what was approved is kept as received, uncut.
+        let returned = (!confirmed).then(|| answer.body().to_vec());
         Ok(ChangeOutcome::Applied {
-            event: Some(event),
-            confirmed: differs.is_none(),
-            differs,
+            event,
+            confirmed,
+            differs: labels,
             notification,
+            returned,
         }
         .into())
     }
@@ -298,9 +297,9 @@ impl Google {
         token: &Secret,
         target: &CalendarTarget,
         id: &EventId,
-        deadline_ms: u64,
+        deadline: Deadline,
     ) -> bool {
-        if !read_back_due(self.now_ms(), deadline_ms) {
+        if !read_back_due(self.now_ms(), deadline) {
             return false;
         }
         let request = Request::new(
@@ -313,7 +312,7 @@ impl Google {
         let Ok(request) = request else {
             return false;
         };
-        let Exchange::Answer(answer) = self.transport.send(request, deadline_ms) else {
+        let Exchange::Answer(answer) = self.transport.send(request, deadline) else {
             return false;
         };
         delete_confirmed(&answer, id)
@@ -332,19 +331,20 @@ impl Google {
         id: &EventId,
         revision: &Revision,
         original_start_ms: Option<i64>,
-        deadline_ms: u64,
+        deadline: Deadline,
     ) -> Result<GoogleEvent, ChangeReport> {
+        // The read before a change keeps no bytes (W5-13).
         let event = match self
-            .get_event(account, token, target, id, deadline_ms)
+            .get_event(account, token, target, id, deadline, false)
             .map_err(from_read)?
         {
             EventRead::Absent => {
                 return Err(rejected(FailureCode::RevisionConflict, Sentence::EventGone));
             }
-            EventRead::Event(event) if event.cancelled => {
+            EventRead::Event(event, _) if event.cancelled => {
                 return Err(rejected(FailureCode::RevisionConflict, Sentence::EventGone));
             }
-            EventRead::Event(event) => *event,
+            EventRead::Event(event, _) => *event,
         };
         if event.etag != revision.as_str() {
             return Err(rejected(
@@ -368,9 +368,10 @@ impl Google {
 }
 
 /// Whether the read after a delete is still due (18.7 point 1): some of the order's deadline
-/// is left. At the deadline itself nothing is sent; one millisecond before, the read is sent.
-const fn read_back_due(now_ms: u64, deadline_ms: u64) -> bool {
-    now_ms < deadline_ms
+/// is left, read now ([`Deadline::remaining_ms`]). At the deadline itself nothing is sent; one
+/// millisecond before, the read is sent.
+fn read_back_due(now_ms: u64, deadline: Deadline) -> bool {
+    deadline.remaining_ms(now_ms).is_some()
 }
 
 /// Whether the answer to the read after a delete shows the deletion in effect (6.8; 18.7
@@ -424,8 +425,19 @@ mod tests {
     /// not at the deadline or after it.
     #[test]
     fn the_read_after_a_delete_is_due_one_millisecond_before_the_deadline_and_not_at_it() {
-        assert!(read_back_due(29_999, 30_000));
-        assert!(!read_back_due(30_000, 30_000));
-        assert!(!read_back_due(30_001, 30_000));
+        assert!(read_back_due(29_999, Deadline::At(30_000)));
+        assert!(!read_back_due(30_000, Deadline::At(30_000)));
+        assert!(!read_back_due(30_001, Deadline::At(30_000)));
+    }
+
+    /// The same rule on the monotonic bound of an order (phase 2 design B.13).
+    #[test]
+    fn the_read_after_a_delete_is_due_while_a_monotonic_bound_has_time_left() {
+        use std::time::{Duration, Instant};
+        assert!(!read_back_due(0, Deadline::Until(Instant::now())));
+        assert!(read_back_due(
+            u64::MAX,
+            Deadline::Until(Instant::now() + Duration::from_secs(60))
+        ));
     }
 }

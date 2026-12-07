@@ -4,7 +4,8 @@
 //! call gets the token of its own account. Its only clock is the transport's (6.10). Its
 //! operations:
 //!
-//! - [`Google::list_calendars`] (6.2), every page, at most 250 calendars and 20 pages.
+//! - [`Google::list_calendars`] (6.2), every page, at most 250 calendars and 20 pages; past
+//!   either it is [`CalendarListing::TooMany`] (W5-17).
 //! - [`Google::free_busy`] (6.3).
 //! - [`Google::read_events`] (6.4): every page of every calendar in one order, asking
 //!   `still_allowed` before each page (PD35), with one [`Span`] per event beside the result
@@ -38,7 +39,7 @@ use fabric_desktop_contracts::scalar::{Date, Email, IanaZone, Id, Label, Provide
 use serde_json::Value;
 
 use crate::http::ids::CalendarId;
-use crate::http::{Answer, Exchange, Request, Transport};
+use crate::http::{Answer, Deadline, Exchange, Request, Transport};
 use crate::outcome::{
     ReadFailure, ReadKind, ReadRefusal, Refusal, Sentence, read_access_failure, read_refusal,
 };
@@ -101,6 +102,28 @@ impl fmt::Debug for CalendarListEntry {
             .field("access", &self.access)
             .field("primary", &self.primary)
             .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a calendar list (6.2; W5-17).
+#[derive(Clone, PartialEq, Eq)]
+pub enum CalendarListing {
+    /// Every usable entry of the account's list.
+    Listed(Vec<CalendarListEntry>),
+    /// More than 250 calendars or more than 20 pages: no entry is given, since a cut list
+    /// would look like lost calendars (PD23, 18.6, CO7).
+    TooMany,
+}
+
+/// Prints the case and the number of entries; never an id or a name (PD27).
+impl fmt::Debug for CalendarListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CalendarListing::Listed(entries) => {
+                f.debug_tuple("Listed").field(&entries.len()).finish()
+            }
+            CalendarListing::TooMany => f.write_str("TooMany"),
+        }
     }
 }
 
@@ -187,8 +210,8 @@ impl fmt::Debug for EventsRead {
     }
 }
 
-/// The observation of one event (6.5). It mirrors `ObservedEvent` of the broker core's ports,
-/// which this crate does not depend on (PD1).
+/// The observation of one event (6.5). It mirrors `ObservedEvent` of the broker core's port, to
+/// which the provider maps it member by member (phase 2 design D.2).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObservedEvent {
     /// The event's calendar (the broker's reference).
@@ -238,18 +261,26 @@ pub enum Observed {
         observation: ObservedEvent,
         /// The before-image (`private.before`), boxed: it is large beside `Absent`.
         before: Box<EventView>,
+        /// The body of the GET exactly as received, uncut, under the large read bound: the
+        /// raw event as evidence (18.7 point 3; W5-13).
+        evidence: Vec<u8>,
     },
     /// 404, 410, or `status: cancelled`.
     Absent,
 }
 
-/// Prints the case and the observation's flags; never content.
+/// Prints the case, the observation's flags and the length of the evidence; never content.
 impl fmt::Debug for Observed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Observed::Found { observation, .. } => f
+            Observed::Found {
+                observation,
+                evidence,
+                ..
+            } => f
                 .debug_struct("Found")
                 .field("observation", observation)
+                .field("evidence_bytes", &evidence.len())
                 .finish_non_exhaustive(),
             Observed::Absent => f.write_str("Absent"),
         }
@@ -325,10 +356,10 @@ impl Google {
     pub(crate) fn read_token(
         &mut self,
         account: &Id,
-        deadline_ms: u64,
+        deadline: Deadline,
     ) -> Result<Secret, ReadFailure> {
         self.tokens
-            .access_token(account, deadline_ms)
+            .access_token(account, deadline)
             .map_err(read_access_failure)
     }
 
@@ -339,19 +370,37 @@ impl Google {
         account: &Id,
         token: &Secret,
         request: Request,
-        deadline_ms: u64,
+        deadline: Deadline,
         kind: ReadKind,
     ) -> Result<ReadAnswer, ReadFailure> {
+        self.send_read_keeping(account, token, request, deadline, kind, false)
+            .map(|(answer, _)| answer)
+    }
+
+    /// [`Google::send_read`], and with `keep_raw` a copy of the body of a 2xx answer exactly
+    /// as received (W5-13). Only the single-event reads that give evidence keep it: a list page
+    /// may be 4 MiB and is never copied.
+    pub(crate) fn send_read_keeping(
+        &mut self,
+        account: &Id,
+        token: &Secret,
+        request: Request,
+        deadline: Deadline,
+        kind: ReadKind,
+        keep_raw: bool,
+    ) -> Result<(ReadAnswer, Option<Vec<u8>>), ReadFailure> {
         let Ok(request) = request.bearer(token) else {
             return Err(ReadFailure::transient());
         };
-        let answer = match self.transport.send(request, deadline_ms) {
+        let answer = match self.transport.send(request, deadline) {
             Exchange::NothingSent(_) | Exchange::SentUnanswered(_) => {
                 return Err(ReadFailure::transient());
             }
             Exchange::Answer(answer) => answer,
         };
-        self.read_answer(account, &answer, kind)
+        let read = self.read_answer(account, &answer, kind)?;
+        let raw = (keep_raw && matches!(read, ReadAnswer::Body(_))).then(|| answer.body().to_vec());
+        Ok((read, raw))
     }
 
     fn read_answer(
@@ -407,5 +456,25 @@ pub(crate) fn check_targets(account: &Id, targets: &[&CalendarTarget]) -> Result
             FailureCode::InvalidArguments,
             Sentence::OrderMismatch,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PD27: a listing prints its case and the number of entries only.
+    #[test]
+    fn debug_of_a_listing_prints_no_id_or_name() {
+        let entry = CalendarListEntry {
+            provider_id: CalendarId::new("secret@example.com").expect("valid"),
+            name: Label::new("Secret team").expect("valid"),
+            primary: true,
+            time_zone: IanaZone::new("Europe/Berlin").expect("valid"),
+            access: CalendarAccess::Owner,
+        };
+        let text = format!("{:?}", CalendarListing::Listed(vec![entry]));
+        assert_eq!(text, "Listed(1)");
+        assert_eq!(format!("{:?}", CalendarListing::TooMany), "TooMany");
     }
 }

@@ -119,7 +119,7 @@ fn g16_no_secret_of_a_sign_in_appears_in_any_debug_display_or_error_text() {
         Fault::token(FaultAction::Token(TokenFault::RotateRefreshToken))
             .grant_type("refresh_token"),
     );
-    let token = access.access_token(&account(4), rig.deadline());
+    let token = access.access_token(&account(4), rig.deadline().into());
     texts.push(format!(
         "{token:?} {access:?} {:?} {:?}",
         rig.cache, rig.store
@@ -127,7 +127,7 @@ fn g16_no_secret_of_a_sign_in_appears_in_any_debug_display_or_error_text() {
     rig.cache.drop_account(&account(4));
     rig.fake
         .arm(Fault::token(FaultAction::invalid_grant()).grant_type("refresh_token"));
-    let lost = access.access_token(&account(4), rig.deadline());
+    let lost = access.access_token(&account(4), rig.deadline().into());
     texts.push(format!("{lost:?}"));
     let revoked = revoke(&rig.transport, &rig.store, &account(3), rig.deadline());
     texts.push(format!("{revoked:?} {:?}", Revocation::NotConfirmed));

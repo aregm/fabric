@@ -10,7 +10,7 @@ use super::{
     check_targets,
 };
 use crate::http::ids::EventId;
-use crate::http::{BodyBound, Method, Request, Target};
+use crate::http::{BodyBound, Deadline, Method, Request, Target};
 use crate::outcome::{ReadFailure, ReadKind, Sentence};
 use crate::reconcile::{Effect, ReadBack};
 use crate::secret::Secret;
@@ -43,8 +43,9 @@ fn unreadable() -> ReadFailure {
 
 /// One event read with `GET /calendars/<id>/events/<event id>?timeZone=<zone>`.
 pub(crate) enum EventRead {
-    /// The event as Google gave it, perhaps cancelled.
-    Event(Box<GoogleEvent>),
+    /// The event as Google gave it, perhaps cancelled, and, when the read was asked to keep
+    /// it, the body exactly as received (W5-13).
+    Event(Box<GoogleEvent>, Option<Vec<u8>>),
     /// 404 or 410.
     Absent,
 }
@@ -55,14 +56,16 @@ impl Google {
     /// is not the one asked for, is no usable answer: Transient. A JSON object that is not a
     /// usable event (a member of the wrong type, an unknown `responseStatus`, start and end of
     /// different kinds) is Rejected `invalid_arguments` with the "event cannot be read"
-    /// sentence.
+    /// sentence. With `keep_raw` the event comes with its body as received (W5-13); only
+    /// `observe` and `reconcile_read` keep it.
     pub(crate) fn get_event(
         &mut self,
         account: &Id,
         token: &Secret,
         target: &CalendarTarget,
         event_id: &EventId,
-        deadline_ms: u64,
+        deadline: Deadline,
+        keep_raw: bool,
     ) -> Result<EventRead, ReadFailure> {
         let request = Request::new(
             Method::Get,
@@ -70,9 +73,16 @@ impl Google {
             BodyBound::Large,
         )
         .query("timeZone", target.time_zone.as_str());
-        let body = match self.send_read(account, token, request, deadline_ms, ReadKind::Event)? {
-            ReadAnswer::Absent => return Ok(EventRead::Absent),
-            ReadAnswer::Body(body) => body,
+        let (body, raw) = match self.send_read_keeping(
+            account,
+            token,
+            request,
+            deadline,
+            ReadKind::Event,
+            keep_raw,
+        )? {
+            (ReadAnswer::Absent, _) => return Ok(EventRead::Absent),
+            (ReadAnswer::Body(body), raw) => (body, raw),
         };
         // Another event than the one asked for is no answer to this read.
         if body.get("id").and_then(Value::as_str) != Some(event_id.as_str()) {
@@ -84,7 +94,7 @@ impl Google {
         {
             return Err(unreadable());
         }
-        Ok(EventRead::Event(Box::new(event)))
+        Ok(EventRead::Event(Box::new(event), raw))
     }
 
     /// Reads every page of every calendar of `query` in one order, inside one deadline (6.4,
@@ -106,9 +116,10 @@ impl Google {
         &mut self,
         account: &Id,
         query: &EventsQuery,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
         still_allowed: &dyn Fn() -> bool,
     ) -> Result<EventsRead, ReadFailure> {
+        let deadline = deadline.into();
         if query.targets.is_empty()
             || query.targets.len() > super::freebusy::MAX_FREE_BUSY_CALENDARS
         {
@@ -120,7 +131,7 @@ impl Google {
         check_targets(account, &query.targets.iter().collect::<Vec<_>>())?;
         let granted = Granted::of(&query.fields);
         let fields = granted.fields_param();
-        let token = self.read_token(account, deadline_ms)?;
+        let token = self.read_token(account, deadline)?;
         let mut events = Vec::new();
         let mut spans = Vec::new();
         let mut bytes = 0usize;
@@ -147,7 +158,7 @@ impl Google {
                     request = request.query("pageToken", next);
                 }
                 let ReadAnswer::Body(body) =
-                    self.send_read(account, &token, request, deadline_ms, ReadKind::Calendar)?
+                    self.send_read(account, &token, request, deadline, ReadKind::Calendar)?
                 else {
                     return Err(ReadFailure::transient());
                 };
@@ -212,28 +223,31 @@ impl Google {
     /// `cancelled`). A cut attendee list, more attendees than the contract holds, or an
     /// attendee address the contract cannot hold fails it with `invalid_arguments`: the check
     /// of who is notified must see everyone (PD25). An event id of another form than 5.3
-    /// allows makes no request.
+    /// allows makes no request. `Found` carries the body of the GET as received (W5-13).
     pub fn observe(
         &mut self,
         account: &Id,
         target: &CalendarTarget,
         event_id: &str,
         fabric_created: bool,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<Observed, ReadFailure> {
+        let deadline = deadline.into();
         check_targets(account, &[target])?;
         let event_id = EventId::new(event_id).map_err(|_| event_id_form())?;
-        let token = self.read_token(account, deadline_ms)?;
-        let event = match self.get_event(account, &token, target, &event_id, deadline_ms)? {
-            EventRead::Absent => return Ok(Observed::Absent),
-            EventRead::Event(event) if event.cancelled => return Ok(Observed::Absent),
-            EventRead::Event(event) => *event,
-        };
+        let token = self.read_token(account, deadline)?;
+        let (event, evidence) =
+            match self.get_event(account, &token, target, &event_id, deadline, true)? {
+                EventRead::Absent => return Ok(Observed::Absent),
+                EventRead::Event(event, _) if event.cancelled => return Ok(Observed::Absent),
+                EventRead::Event(event, raw) => (*event, raw.unwrap_or_default()),
+            };
         let failed = |sentence| ReadFailure::rejected(FailureCode::InvalidArguments, sentence);
         match observation(&event, target, fabric_created) {
             Ok((observation, before)) => Ok(Observed::Found {
                 observation,
                 before: Box::new(before),
+                evidence,
             }),
             Err(ObserveError::Cut) => Err(failed(Sentence::AttendeesCut)),
             Err(ObserveError::TooMany) => Err(failed(Sentence::TooManyAttendees)),
@@ -248,26 +262,29 @@ impl Google {
     /// approved event (or occurrence instance) otherwise. An effect that names another account
     /// or calendar than the target, or ids of another form than 5.3 allows, makes no request
     /// (the check [`Google::change`] makes too). For an answer to one occurrence, an instance
-    /// whose original start is not the approved instant does not match (CD-Q05b).
+    /// whose original start is not the approved instant does not match (CD-Q05b). `Found`
+    /// carries the body of the GET as received (W5-13).
     pub fn reconcile_read(
         &mut self,
         account: &Id,
         target: &CalendarTarget,
         effect: &Effect,
-        deadline_ms: u64,
+        deadline: impl Into<Deadline>,
     ) -> Result<ReadBack, ReadFailure> {
+        let deadline = deadline.into();
         let ids = check_effect(account, target, effect)
             .map_err(|sentence| ReadFailure::rejected(FailureCode::InvalidArguments, sentence))?;
-        let token = self.read_token(account, deadline_ms)?;
-        match self.get_event(account, &token, target, &ids.event_id, deadline_ms)? {
+        let token = self.read_token(account, deadline)?;
+        match self.get_event(account, &token, target, &ids.event_id, deadline, true)? {
             EventRead::Absent => Ok(ReadBack::NotFound),
-            EventRead::Event(event) if event.cancelled => Ok(ReadBack::Cancelled),
-            EventRead::Event(event) => {
+            EventRead::Event(event, _) if event.cancelled => Ok(ReadBack::Cancelled),
+            EventRead::Event(event, raw) => {
                 let revision = ProviderRef::new(event.etag.as_str()).map_err(|_| unreadable())?;
                 let same_occurrence = occurrence_differs(&event, ids.original_start_ms).is_none();
                 Ok(ReadBack::Found {
                     revision,
                     matches: same_occurrence && matches(&effect.action, &event, target),
+                    evidence: raw.unwrap_or_default(),
                 })
             }
         }

@@ -863,6 +863,7 @@ fn an_observation_gives_each_member_of_6_5_and_absent_for_a_gone_event() {
         Observed::Found {
             observation,
             before,
+            ..
         } => (observation, before),
         Observed::Absent => panic!("found"),
     };
@@ -942,6 +943,46 @@ fn an_observation_gives_each_member_of_6_5_and_absent_for_a_gone_event() {
             FailureCode::InvalidArguments,
             Sentence::AttendeeAddress.text().to_owned()
         )
+    );
+    world.check_log();
+}
+
+/// W5-13: an observation carries the body of its GET exactly as the fake sent it; its `Debug`
+/// prints the length only.
+#[test]
+fn an_observation_carries_the_raw_event_as_evidence() {
+    let (mut world, alice) = World::with_alice();
+    let p = alice.primary.clone();
+    let deadline = world.deadline();
+    put(
+        &world,
+        &p,
+        json!({"id": "plain", "summary": "Secret plan", "description": "Agenda  ",
+        "start": {"dateTime": "2026-11-20T09:00:00+01:00"}, "end": {"dateTime": "2026-11-20T10:00:00+01:00"}}),
+    );
+    let start = world.fake.log().len();
+    let observed = world
+        .as_account(&alice, |g| {
+            g.observe(&alice.id, &p, "plain", false, deadline)
+        })
+        .expect("observed");
+    let Observed::Found { evidence, .. } = &observed else {
+        panic!("found, not {observed:?}");
+    };
+    let gets = world.log_since(start);
+    assert_eq!(gets.len(), 1);
+    assert_eq!(gets[0].method, "GET");
+    let sent = gets[0].answer_body.clone().expect("an answer");
+    assert_eq!(*evidence, sent);
+    assert!(!evidence.is_empty());
+    let text = format!("{observed:?}");
+    assert!(
+        !text.contains("Secret") && !text.contains("plain"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("evidence_bytes: {}", sent.len())),
+        "{text}"
     );
     world.check_log();
 }

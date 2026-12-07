@@ -190,12 +190,43 @@ impl fmt::Display for BrowserNotOpened {
 
 impl std::error::Error for BrowserNotOpened {}
 
-/// Opens the authorization address in the system browser (3.2.1, PD7). The real
-/// `SystemBrowser` (`/usr/bin/open`) is phase 2; tests use `RecordingBrowser`, which exists
-/// only in a debug build (PD2).
+/// Opens the authorization address in the system browser (3.2.1, PD7). On macOS the broker
+/// uses `SystemBrowser` (`/usr/bin/open`); tests use `RecordingBrowser`, which exists only in
+/// a debug build (PD2).
 pub trait BrowserOpener {
     /// Opens `address`. An implementation must not log or keep it longer than it needs to.
     fn open(&mut self, address: &Secret) -> Result<(), BrowserNotOpened>;
+}
+
+/// The system browser of macOS (3.2.1, PD7): `/usr/bin/open` with the address as its one
+/// argument, no shell, stdin, stdout and stderr null (`open` names the address on stderr when
+/// it fails), waited for. A failure to start it or a non-zero exit is [`BrowserNotOpened`].
+/// The address is a secret (PD27): it is neither logged nor kept.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemBrowser;
+
+#[cfg(target_os = "macos")]
+impl BrowserOpener for SystemBrowser {
+    fn open(&mut self, address: &Secret) -> Result<(), BrowserNotOpened> {
+        match open_command(address.expose()).status() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err(BrowserNotOpened),
+        }
+    }
+}
+
+/// The command [`SystemBrowser`] runs for `address`.
+#[cfg(target_os = "macos")]
+fn open_command(address: &str) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("/usr/bin/open");
+    command
+        .arg(address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 /// A test double that opens nothing: it keeps each address for the test to take, or refuses
@@ -787,23 +818,28 @@ fn finish(
     }
     // The last check and the write under the turn's lock, which `Flow::start` takes too: a
     // newer start either comes first and this flow writes nothing, or comes after the write
-    // and the newer flow owns the account from then on (PD5, 3.3).
+    // and the newer flow owns the account from then on (PD5, 3.3). The store's write and the
+    // new access token go in one section under the cache's lock, which raises the account's
+    // generation: a refresh of the old refresh token under way on the provider worker keeps
+    // nothing, writes no rotated token over the new one and forgets nothing (section 4,
+    // `AccessCache::sign_in_with`). Lock order: the turn's, then the cache's, then the store,
+    // as the forget of `wait`.
     let now = {
         let mut turn = lock(&flow.turn);
         if ours.superseded(&turn) {
             return Cancelled(CancelReason::Superseded);
         }
-        if let Err(error) = store.write(&job.account, refresh_token) {
+        let now = flow.clock.now_ms();
+        if let Err(error) = cache.sign_in_with(
+            &job.account,
+            Secret::from(answer.access_token.expose()),
+            now.saturating_add(answer.expires_in_s.saturating_mul(1000)),
+            || store.write(&job.account, refresh_token),
+        ) {
             return Cancelled(CancelReason::TokenStore(error));
         }
         // Ended: a supersede from now on finds nothing to supersede (18.7 point 5(a)).
         turn.ended = true;
-        let now = flow.clock.now_ms();
-        cache.put(
-            &job.account,
-            Secret::from(answer.access_token.expose()),
-            now.saturating_add(answer.expires_in_s.saturating_mul(1000)),
-        );
         drop(turn);
         now
     };
@@ -856,6 +892,20 @@ mod tests {
             CancelReason::IdentityCheckFailed(IdentityProblem::Nonce).to_string(),
             "the identity token was refused: the identity token's nonce is not this sign-in's"
         );
+    }
+
+    /// The command is built and never run here.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_system_browser_runs_open_with_the_address_as_its_one_argument() {
+        let address = "https://accounts.google.com/o/oauth2/v2/auth?state=a b;c";
+        let command = open_command(address);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, vec![address]);
+        assert_eq!(command.get_envs().count(), 0);
+        assert_eq!(command.get_current_dir(), None);
+        assert_eq!(format!("{SystemBrowser:?}"), "SystemBrowser");
     }
 
     #[test]
