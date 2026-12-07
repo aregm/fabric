@@ -10,7 +10,7 @@ import { ReviewModel, requestTitle } from "./review.ts";
 import type { DetailsParts } from "./review.ts";
 import {
   AGENTS_LINK_LINE, ALLOWED_HEADING, DURATION_ONLY, DURATION_TEXT, ENDED_REQUESTS_NOTE, PAUSE_NOTE, RELEASES_HEADING, RESOLVE_BACK, RESOLVE_CONFIRM,
-  RETURNED_HEADING, SESSION_NOTE, SESSION_UNAVAILABLE, SYSTEM_PROOFS_HEADING, cardFacts, durationNote, stateText,
+  RETURNED_HEADING, SESSION_NOTE, SESSION_UNAVAILABLE, SYSTEM_PROOFS_HEADING, durationNote, stateText,
 } from "./text.ts";
 import type { Fact } from "./text.ts";
 
@@ -308,7 +308,7 @@ export class ReviewView {
     show(dom.card, status.kind !== "none", dom.heading);
     if (status.kind === "none" || e.details === null || e.details.card === null) return;
     const card = e.details.card;
-    setFacts(dom.facts, cardFacts(e.details, m.names));
+    setFacts(dom.facts, this.review.cardFacts(e));
     setFacts(dom.why, this.review.whyFacts(e));
     this.updateProof(dom.whyProof, `${e.request.request_id}:why`, card.insufficiency.proof_id, dom.heading);
     const open = status.kind !== "closed";
