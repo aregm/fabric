@@ -186,8 +186,9 @@ impl AccessCache {
 
     /// Forgets the account in the cache: drops its access token, raises its generation and
     /// marks it forgotten, so that a refresh under way for it stores nothing when it returns
-    /// (section 4). The refresh uses it when no refresh token is stored; [`forget`] uses
-    /// `AccessCache::forget_with`.
+    /// (section 4). It deletes nothing from the store; [`forget`] uses
+    /// `AccessCache::forget_with`, and a refresh that finds no stored token
+    /// `AccessCache::forget_if_current`.
     pub fn drop_account(&self, account: &Id) {
         lock(&self.inner).forget(account);
     }
@@ -219,7 +220,7 @@ impl AccessCache {
 
     /// Forgets the account as [`AccessCache::forget_with`] does, but only when its generation
     /// is still `generation`, in one section under the cache's lock: a refresh answered
-    /// `invalid_grant` forgets the account only when no forget and no sign-in came while it was
+    /// `invalid_grant`, or one that finds no stored token, forgets the account only when no forget and no sign-in came while it was
     /// under way (section 4). Gives `None`, and runs nothing, when the generation is another;
     /// otherwise `delete`'s answer. `delete` must not call the cache: its lock is not
     /// re-entrant.

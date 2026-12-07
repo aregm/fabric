@@ -127,14 +127,23 @@ impl<S: TokenStore> AccessTokens for GoogleAccess<S> {
         {
             return Ok(token);
         }
-        // Read before the refresh token: a forget after this point makes the refresh store
-        // nothing (section 4).
+        // Read before the refresh token: a forget or a sign-in's write after this point makes
+        // the refresh store nothing (section 4). It matters for a store that holds no token
+        // too: a sign-in that writes between this read and the store's read raises the
+        // generation, so the forget below finds another generation and drops nothing.
         let generation = self.cache.generation(account);
         let refresh_token = match self.store.read(account) {
             Ok(Some(token)) => token,
             Ok(None) => {
-                self.cache.drop_account(account);
-                return Err(AccessFailure::AuthLost(AuthLostCause::GrantEnded));
+                // Forgets in the cache only at this refresh's own generation, in one section
+                // under the cache's lock; there is nothing to delete from the store.
+                let lost = AccessFailure::AuthLost(AuthLostCause::GrantEnded);
+                return Err(
+                    match self.cache.forget_if_current(account, generation, || Ok(())) {
+                        Some(_) => lost,
+                        None => self.stale(account, lost),
+                    },
+                );
             }
             Err(error) => return Err(Self::store_failure(error)),
         };
@@ -239,8 +248,8 @@ mod tests {
         Id::new(format!("account-{:032x}", 1)).expect("an id")
     }
 
-    /// A memory store whose first `read` gives the stored (old) refresh token and, before it
-    /// returns, stores the sign-in's refresh token and caches its access token through
+    /// A memory store whose first `read` gives what the store held (the old refresh token, or
+    /// none) and, before it returns, stores the sign-in's refresh token and caches its access token through
     /// `sign_in_with`, as the sign-in worker's `finish` does.
     struct SignInDuringRead {
         inner: MemoryTokenStore,
@@ -274,10 +283,12 @@ mod tests {
         }
     }
 
-    /// The fake with the client and one account whose old refresh token is stored, a cache
-    /// with no access token, and the access part over a store that signs in during the read.
+    /// The fake with the client and one account, a cache with no access token, and the access
+    /// part over a store that signs in during the read. With a fault, the account's old
+    /// refresh token is stored and the fault is armed on its refresh; with none, the store
+    /// holds no token and the old token is empty.
     fn rig(
-        fault: FaultAction,
+        fault: Option<FaultAction>,
     ) -> (
         FakeGoogle,
         MemoryTokenStore,
@@ -288,12 +299,18 @@ mod tests {
         let fake = FakeGoogle::start();
         fake.add_client(Client::new(CLIENT_ID, CLIENT_SECRET));
         fake.add_account(Account::new(SUBJECT, "ann@example.com"));
-        let old = fake.issue_refresh_token(SUBJECT, CLIENT_ID, &ASKED_SCOPES);
-        fake.arm(Fault::token(fault).grant_type("refresh_token"));
         let mut store = MemoryTokenStore::new();
-        store
-            .write(&account(), &Secret::from(old.as_str()))
-            .expect("write");
+        let old = match fault {
+            Some(fault) => {
+                let old = fake.issue_refresh_token(SUBJECT, CLIENT_ID, &ASKED_SCOPES);
+                fake.arm(Fault::token(fault).grant_type("refresh_token"));
+                store
+                    .write(&account(), &Secret::from(old.as_str()))
+                    .expect("write");
+                old
+            }
+            None => String::new(),
+        };
         let cache = AccessCache::new();
         let clock: SharedClock = Arc::new(SystemClock);
         let transport = Arc::new(
@@ -352,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_refresh_of_the_old_token_refused_after_a_sign_in_is_transient_and_forgets_nothing() {
-        let (fake, store, cache, mut access, old) = rig(FaultAction::invalid_grant());
+        let (fake, store, cache, mut access, old) = rig(Some(FaultAction::invalid_grant()));
         assert_eq!(
             access.access_token(&account(), in_time()).err(),
             Some(AccessFailure::Transient)
@@ -363,11 +380,34 @@ mod tests {
     #[test]
     fn a_rotating_refresh_of_the_old_token_after_a_sign_in_is_transient_and_keeps_nothing() {
         let (fake, store, cache, mut access, old) =
-            rig(FaultAction::Token(TokenFault::RotateRefreshToken));
+            rig(Some(FaultAction::Token(TokenFault::RotateRefreshToken)));
         assert_eq!(
             access.access_token(&account(), in_time()).err(),
             Some(AccessFailure::Transient)
         );
         assert_the_sign_in_holds(&fake, &store, &cache, &old);
+    }
+
+    #[test]
+    fn a_refresh_that_finds_no_token_before_a_sign_in_is_transient_and_drops_nothing() {
+        let (fake, store, cache, mut access, _) = rig(None);
+        assert_eq!(
+            access.access_token(&account(), in_time()).err(),
+            Some(AccessFailure::Transient)
+        );
+        assert_eq!(
+            cache.get_valid(&account(), 0, 0).expect("cached").expose(),
+            SIGN_IN_ACCESS
+        );
+        assert!(!cache.is_forgotten(&account()));
+        assert_eq!(
+            store
+                .read(&account())
+                .expect("read")
+                .expect("stored")
+                .expose(),
+            SIGN_IN_REFRESH
+        );
+        assert!(fake.log().is_empty(), "the fake logged no request");
     }
 }
