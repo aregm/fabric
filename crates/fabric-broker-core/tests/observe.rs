@@ -66,8 +66,7 @@ fn params(tool: &str, event_id: &str, revision: &str) -> Value {
 /// One call of `tool` with `params`; returns the request id and the output.
 fn call(h: &mut Harness, tool: &str, params: Value) -> (String, Output) {
     let call_id = format!("call-{}", NEXT_CALL.fetch_add(1, Ordering::Relaxed));
-    let (reply, output) = h.call(1, &call_id, tool, params);
-    (request_id_of(&reply), output)
+    h.propose_call(1, &call_id, tool, params)
 }
 
 /// An update of `EVENT` at `NAMED`; returns the request id and the output.

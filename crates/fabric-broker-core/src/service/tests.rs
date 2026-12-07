@@ -93,7 +93,8 @@ impl Run {
         Outbox::default()
     }
 
-    /// One step as the broker runs it: the clock, due work, `f`, due work again.
+    /// One step as the broker runs it: the clock, due work, `f`, due work again, the end of
+    /// the step.
     fn step(&mut self, f: impl FnOnce(&mut Core)) -> Outbox {
         let now = self.now;
         let core = self.core();
@@ -101,6 +102,7 @@ impl Run {
         core.pump().unwrap();
         f(core);
         core.pump().unwrap();
+        core.wake_held().unwrap();
         core.take_outbox()
     }
 
@@ -182,11 +184,7 @@ impl Run {
                              "description": null, "location": null},
                    "task": "Plan the week."}),
         );
-        let reply = out.agent.last().expect("a reply").frame.to_value();
-        let request_id = reply["result"]["request"]["request_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no request: {reply}"));
-        (id(request_id), out)
+        (request_of(&out, &call_id), out)
     }
 
     fn propose(&mut self) -> (Id, Outbox) {
@@ -358,6 +356,40 @@ fn orders(out: &Outbox) -> Vec<DispatchOrder> {
             | Job::List(_) => None,
         })
         .collect()
+}
+
+/// The reply to `call_id` in an outbox, if it left in that step.
+fn reply_to(out: &Outbox, call_id: &str) -> Option<Value> {
+    out.agent
+        .iter()
+        .map(|r| r.frame.to_value())
+        .find(|r| r["id"] == json!(call_id))
+}
+
+/// The request a proposal `call_id` made, from its own step's outbox: the reply when it left
+/// at once, otherwise the request of the one classification job or the one system proof job
+/// the step started.
+fn request_of(out: &Outbox, call_id: &str) -> Id {
+    if let Some(reply) = reply_to(out, call_id) {
+        let request_id = reply["result"]["request"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no request: {reply}"));
+        return id(request_id);
+    }
+    let mut found: Vec<Id> = jobs(out)
+        .into_iter()
+        .filter(|j| j.purpose == ProofPurpose::Classification)
+        .map(|j| j.request_id)
+        .collect();
+    if found.is_empty() {
+        found = system_jobs(out)
+            .into_iter()
+            .filter_map(|j| j.serves)
+            .collect();
+    }
+    found.dedup();
+    assert_eq!(found.len(), 1, "expected the one request {call_id} made");
+    found.remove(0)
 }
 
 fn job(out: &Outbox, request_id: &Id, purpose: ProofPurpose) -> ProofJob {
@@ -740,7 +772,7 @@ fn a_repeated_call_returns_its_request_and_writes_nothing() {
                "task": "Plan."})
     };
     let out = run.call(1, "call-1", "fabric_calendar_propose_create", params("A"));
-    let first = out.agent[0].frame.to_value()["result"]["request"]["request_id"].clone();
+    let first = json!(request_of(&out, "call-1"));
     let head = run.ledger_head();
     let out = run.call(1, "call-1", "fabric_calendar_propose_create", params("A"));
     assert_eq!(
@@ -1260,11 +1292,7 @@ fn propose_update(run: &mut Run) -> (Id, Outbox) {
                            "description": null, "location": null},
                "send_updates": "none", "task": "Rename the event."}),
     );
-    let reply = out.agent.last().expect("a reply").frame.to_value();
-    let request_id = reply["result"]["request"]["request_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no request: {reply}"));
-    (id(request_id), out)
+    (request_of(&out, &call_id), out)
 }
 
 /// The facts of `EVENT` observed at `revision`.
@@ -2897,4 +2925,56 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
             OwnerMethod::SelectCalendars,
         ]
     );
+}
+
+/// B.8.1: a held entry whose connection is still open is valid only while that connection is
+/// bound to the session it was held for and that session is the agent's live one. Each case
+/// changes memory by hand: the broker's disconnect, stale and quit paths drop the entries
+/// first, so this check is reached here directly. An entry whose session differs, or whose
+/// session is no longer live, is dropped by the end of a step with no reply and is not
+/// answered by quit.
+#[test]
+fn a_held_entry_whose_session_differs_or_is_not_live_is_dropped_with_no_reply() {
+    let mut run = Run::new();
+    run.setup();
+    let session = run.core().connections[&ConnectionId(1)].session_id.clone();
+    let rebind = |run: &mut Run, session: &Id| {
+        let connection = run.core().connections.get_mut(&ConnectionId(1)).unwrap();
+        connection.session_id = session.clone();
+    };
+    let other = id("session-other");
+
+    // The session differs: quit answers nothing.
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    rebind(&mut run, &other);
+    assert!(run.core().take_held_for_quit().unwrap().is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session differs: the end of a step drops the entry with no reply.
+    rebind(&mut run, &session);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    rebind(&mut run, &other);
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session is no longer live: the end of a step drops the entry with no reply.
+    rebind(&mut run, &session);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    let live = run.core().activity.sessions.remove(&id(AGENT)).unwrap();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session is no longer live: quit answers nothing.
+    let _ = run.core().activity.sessions.insert(id(AGENT), live);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    let live = run.core().activity.sessions.remove(&id(AGENT)).unwrap();
+    assert!(run.core().take_held_for_quit().unwrap().is_empty());
+    assert!(run.core().held.is_empty());
+    let _ = run.core().activity.sessions.insert(id(AGENT), live);
 }

@@ -75,8 +75,7 @@ fn decide_params(h: &mut Harness, request_id: &str, decision: &str, duration: Va
 /// One agent call of `tool` that is asked of the owner: the request waits in
 /// `pending_approval` with a card.
 fn pending_call(h: &mut Harness, call_id: &str, tool: &str, params: Value) -> String {
-    let (reply, output) = h.call(1, call_id, tool, params);
-    let request_id = request_id_of(&reply);
+    let (request_id, output) = h.propose_call(1, call_id, tool, params);
     // An action that names an event is observed first; `event()` is found at its revision.
     let output = if system_jobs(&output).is_empty() {
         output

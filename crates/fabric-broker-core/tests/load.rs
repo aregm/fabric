@@ -51,14 +51,14 @@ fn one_writer_under_load_every_record_verifies() {
             h.advance(61_000);
         }
         let connection = (n % AGENTS) as u64 + 1;
-        let (reply, output) = h.call(
+        let (request_id, output) = h.propose_call(
             connection,
             &format!("call-{n}"),
             CREATE,
             create_params(ACCOUNT, CALENDAR, &format!("event {n}")),
         );
         record(&output, &mut sequences);
-        requests.push(request_id_of(&reply));
+        requests.push(request_id);
 
         if n % 10 == 9 {
             let (response, output) = match groups.pop() {

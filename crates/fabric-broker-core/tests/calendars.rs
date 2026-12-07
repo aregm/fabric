@@ -125,7 +125,7 @@ fn selection(account: &Value) -> Vec<(String, bool, bool)> {
 
 /// A read of `calendars` asked to the owner: it waits in `pending_approval`.
 fn pending_read(h: &mut Harness, call_id: &str, calendars: &[&str]) -> String {
-    let (reply, output) = h.call(
+    let (request_id, output) = h.propose_call(
         1,
         call_id,
         "fabric_calendar_read",
@@ -133,7 +133,6 @@ fn pending_read(h: &mut Harness, call_id: &str, calendars: &[&str]) -> String {
                "window": {"start": "2026-11-27T06:00:00.000Z", "end": "2026-11-28T06:00:00.000Z"},
                "fields": ["time", "title"], "task": "See what is on Friday."}),
     );
-    let request_id = request_id_of(&reply);
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
     assert_eq!(h.state(&request_id), "pending_approval");
@@ -202,13 +201,12 @@ fn select_calendars_ends_grants_stales_cards_and_raises_the_epoch_once() {
     assert_eq!(account_of(&mut h, ACCOUNT), answer["account"]);
 
     // A later proposal on the calendar taken out is refused before any proof.
-    let (reply, _) = h.call(
+    let (request_id, _) = h.propose_call(
         1,
         "call-5",
         CREATE,
         create_params(ACCOUNT, CALENDAR, "Later"),
     );
-    let request_id = request_id_of(&reply);
     assert_eq!(h.state(&request_id), "terminal_failure");
     h.verify();
 }

@@ -21,6 +21,7 @@ use fabric_storage::{
 use crate::broker::{Attachments, Job, Opener, Settings};
 use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
+use crate::service::held::Held;
 use crate::service::limits::BusyWindows;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
 
@@ -167,6 +168,8 @@ pub(crate) struct Core {
     /// The provider orders handed out and not answered, by order id (B.13, D.5).
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
+    /// The answers held for their requests to settle (B.8).
+    pub(in crate::service) held: Held,
     pub(in crate::service) busy: BusyWindows,
     pub(in crate::service) outbox: Outbox,
 }
@@ -214,6 +217,7 @@ impl Core {
             next_order_id: 0,
             orders: BTreeMap::new(),
             connections: HashMap::new(),
+            held: Held::default(),
             busy: BusyWindows::default(),
             outbox: Outbox::default(),
         };
@@ -315,14 +319,16 @@ impl Core {
         now
     }
 
-    /// What the store's due requests, the live sessions' idle deadlines and the open `busy`
-    /// windows next need, on the raw wall clock; `None` when nothing waits.
+    /// What the store's due requests, the live sessions' idle deadlines, the open `busy`
+    /// windows and the held answers' deadlines next need, on the raw wall clock; `None` when
+    /// nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let stored = self.store.read(|r| r.next_due_ms()).ok().flatten();
         [
             stored,
             self.activity.next_idle_ms(),
             self.busy.next_end_ms(),
+            self.held.next_deadline_ms(),
         ]
         .into_iter()
         .flatten()
@@ -376,10 +382,10 @@ impl Core {
     }
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, then the work of the ended requests, then the jobs, each proof and
-    /// system proof numbered and kept in flight, and each dispatch, observe and reconcile
-    /// numbered and kept in flight with the state its commit handed over. The first observe of
-    /// a need starts its tries.
+    /// without a session, whose held answers are dropped with no reply, then the work of the
+    /// ended requests, then the jobs, each proof and system proof numbered and kept in flight,
+    /// and each dispatch, observe and reconcile numbered and kept in flight with the state its
+    /// commit handed over. The first observe of a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -404,6 +410,7 @@ impl Core {
             .map(|(connection, _)| *connection)
             .collect();
         for connection in stale {
+            let _ = self.held.forget_connection(connection);
             self.connections.remove(&connection);
             self.outbox.close.push(connection);
         }

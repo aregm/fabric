@@ -86,8 +86,7 @@ fn dispatched_with(
     params: Value,
     call_id: &str,
 ) -> (String, DispatchOrder) {
-    let (reply, output) = h.call(1, call_id, tool, params);
-    let request_id = request_id_of(&reply);
+    let (request_id, output) = h.propose_call(1, call_id, tool, params);
     let output = h.observe(&output, NAMED);
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
@@ -1079,8 +1078,7 @@ fn a_reconcile_answer_that_names_an_order_of_another_kind_changes_nothing() {
     assert_eq!(h.state(&create), "reconciled");
 
     // An observe order in flight, on the system proof of an event-naming call.
-    let (reply, output) = h.call(1, "call-2", UPDATE, params(UPDATE));
-    let update = request_id_of(&reply);
+    let (update, output) = h.propose_call(1, "call-2", UPDATE, params(UPDATE));
     let jobs = system_jobs(&output);
     assert_eq!(jobs.len(), 1, "expected one system job");
     let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));
@@ -2110,8 +2108,7 @@ fn an_observe_row_between_two_equal_reconcile_rows_costs_a_new_evidence_row() {
     // A second call names the same event; its observe finds it at `NAMED` with the same raw
     // text, after the first reconcile row.
     h.advance(1_000);
-    let (reply, output) = h.call(1, "call-2", UPDATE, params(UPDATE));
-    let other = request_id_of(&reply);
+    let (other, output) = h.propose_call(1, "call-2", UPDATE, params(UPDATE));
     let jobs = system_jobs(&output);
     assert_eq!(jobs.len(), 1, "expected the observe's system job");
     let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));
@@ -2281,8 +2278,7 @@ fn a_disconnect_moves_its_unknown_outcomes_to_the_owner_and_drops_their_reconcil
     assert_eq!(h.state(&ordered), "reconciling");
     h.advance(1_000);
     let (unknown, _) = lost_create(&mut h, "call-3");
-    let (reply, output) = h.call(1, "call-4", UPDATE, params(UPDATE));
-    let observing = request_id_of(&reply);
+    let (observing, output) = h.propose_call(1, "call-4", UPDATE, params(UPDATE));
     let jobs = system_jobs(&output);
     assert_eq!(jobs.len(), 1);
     let permitted = h.prove_system(system_done(&jobs[0], Outcome::Permit));

@@ -9,7 +9,10 @@
 //! fresh-permit job from the output. A call that names an event is observed before its
 //! classification and again before its fresh permit, so the driver plays that too, by hand: an
 //! Isabelle `Permit` for the system proof, bound to its digest, and a provider that found the
-//! event at the revision the call names.
+//! event at the revision the call names. The answer to a call that inserts a request is held
+//! until the request settles, so the driver learns the request's id from the call's own output:
+//! the reply when it left in that step, otherwise the request of the classification job or the
+//! request the system proof job serves; `reply_to` finds a later reply in any output.
 //! Seeding is for debug builds only (`fabric_broker_core::Seed`), so every user of this driver
 //! is too.
 
@@ -311,16 +314,7 @@ impl Core {
             connection: ConnectionId(CONNECTION),
             request,
         }));
-        let reply = output
-            .agent
-            .iter()
-            .map(|r| r.frame.to_value())
-            .find(|r| r["id"] == json!(call_id))
-            .unwrap_or_else(|| panic!("no reply to the {tool} call"));
-        let request_id = reply["result"]["request"]["request_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("the reply names no request: {reply}"))
-            .to_owned();
+        let request_id = request_made(&output, &call_id);
         let observed = output.jobs.iter().any(|j| matches!(j, Job::ProveSystem(_)));
         if let Some(revision) = named_revision(&params) {
             self.revisions
@@ -455,6 +449,55 @@ impl Core {
             job_for(&output, request_id, ProofPurpose::FreshPermit),
         )
     }
+}
+
+/// The reply to `call_id` in `output`, if it left in that step.
+#[must_use]
+pub fn reply_to(output: &Output, call_id: &str) -> Option<Value> {
+    output
+        .agent
+        .iter()
+        .map(|r| r.frame.to_value())
+        .find(|r| r["id"] == json!(call_id))
+}
+
+/// The request the call `call_id` made, from the call's own output: the reply when it left in
+/// that step, otherwise the request of the one classification job, or the request the one
+/// system proof job serves.
+fn request_made(output: &Output, call_id: &str) -> String {
+    if let Some(reply) = reply_to(output, call_id) {
+        return reply["result"]["request"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the reply names no request: {reply}"))
+            .to_owned();
+    }
+    let mut found: Vec<String> = output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Prove(p) if p.purpose == ProofPurpose::Classification => {
+                Some(p.request_id.as_str().to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    if found.is_empty() {
+        found = output
+            .jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::ProveSystem(s) => s.serves.as_ref().map(|r| r.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+    }
+    found.dedup();
+    assert_eq!(
+        found.len(),
+        1,
+        "the output of {call_id} names no single request: {found:?}"
+    );
+    found.remove(0)
 }
 
 /// The one proof job of `request_id` for `purpose` in `output`.

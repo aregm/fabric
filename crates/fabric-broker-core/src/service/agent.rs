@@ -3,14 +3,14 @@
 //! The adapter authenticates an agent and hands its frames over as [`AgentInput`]s (CD-W06).
 //! A connect of an enrolled agent opens a session (5.5); a call on a connection whose session
 //! is the agent's live one is activity (D35); a proposal inserts a request in the only
-//! transaction with `agent_call` idempotency, after the limits (5.9); a repeated call returns
-//! its request and writes nothing (D25).
+//! transaction with `agent_call` idempotency, after the limits (5.9), and its answer is held
+//! until the request settles or the hold passes (B.8); a repeated call returns its request at
+//! once and writes nothing (D25).
 
 use fabric_desktop_contracts::Frame;
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::{
     Action, AgentCall, AgentDenial, AgentLifecycleStatus, AgentRequest, AgentResponse,
-    RequestStatus, ToolOutcome,
 };
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::error::{AgentError, AgentFault, InvalidParams};
@@ -20,8 +20,10 @@ use fabric_storage::{
     Actor, AuditEntry, IdempotencyScope, Mutation, RequestRow, StoreFault, TxError,
 };
 
+use crate::broker::AGENT_ANSWER_HOLD_MS;
 use crate::ports::{AgentInput, AgentReply, ConnectionId};
 use crate::service::core::{Connection, Core};
+use crate::service::held::{HeldAnswer, answer_reply};
 use crate::service::limits::{Load, busy};
 use crate::service::requests::{record_of, request_digest_of, scope_of};
 use crate::service::sessions::{end_session, start_session};
@@ -50,7 +52,7 @@ pub(crate) fn agent_status(status: &LifecycleStatus) -> AgentLifecycleStatus {
     }
 }
 
-/// The answer to a call: the request's status and no result (W04 holds no results, D33).
+/// The answer to a call that carries the request's status and no result.
 #[must_use]
 pub(crate) fn status_reply(
     connection: ConnectionId,
@@ -58,21 +60,7 @@ pub(crate) fn status_reply(
     tool: ToolName,
     request: &Request,
 ) -> AgentReply {
-    AgentReply {
-        connection,
-        frame: Frame::AgentResponse(AgentResponse::Result {
-            id: call_id,
-            method: tool,
-            result: ToolOutcome {
-                request: RequestStatus {
-                    request_id: request.request_id.clone(),
-                    updated_at: request.updated_at.clone(),
-                    status: agent_status(&request.status),
-                },
-                result: None,
-            },
-        }),
-    }
+    answer_reply(connection, call_id, tool, request, None)
 }
 
 /// A refusal of a call.
@@ -139,9 +127,10 @@ impl Core {
         Ok(())
     }
 
-    /// A disconnect ends the connection's session when it is the agent's live one
-    /// (`agent.disconnect`).
+    /// A disconnect drops the connection's held answers with no reply, then ends its session
+    /// when it is the agent's live one (`agent.disconnect`).
     fn disconnect(&mut self, connection: ConnectionId) -> Result<(), StoreFault> {
+        let _ = self.held.forget_connection(connection);
         let Some(bound) = self.connections.remove(&connection) else {
             return Ok(());
         };
@@ -240,7 +229,10 @@ impl Core {
         }
     }
 
-    /// A proposal (5.7 `(new) -> received`, 5.9, D25).
+    /// A proposal (5.7 `(new) -> received`, 5.9, D25). The answer to an inserted request is
+    /// held until the request settles or `AGENT_ANSWER_HOLD_MS` passes; when the connection
+    /// holds the most answers it may, it is answered at once with its status (B.8.2). A repeated
+    /// call id and every refusal are answered at once.
     fn propose(
         &mut self,
         connection: ConnectionId,
@@ -318,9 +310,23 @@ impl Core {
         match written {
             Ok(committed) => {
                 self.outbox.notices.extend(committed.notices);
-                self.outbox
-                    .agent
-                    .push(status_reply(connection, call_id, tool, &committed.value));
+                let held = self.held.hold(HeldAnswer {
+                    seq: 0,
+                    connection,
+                    session_id: bound.session_id.clone(),
+                    call_id: call_id.clone(),
+                    tool,
+                    request_id,
+                    deadline_ms: now.saturating_add(AGENT_ANSWER_HOLD_MS),
+                });
+                if !held {
+                    self.outbox.agent.push(status_reply(
+                        connection,
+                        call_id,
+                        tool,
+                        &committed.value,
+                    ));
+                }
                 Ok(())
             }
             Err(TxError::Refused(refusal)) => {

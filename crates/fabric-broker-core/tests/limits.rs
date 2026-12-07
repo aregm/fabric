@@ -66,13 +66,12 @@ fn busy_limits_create_no_request() {
     let mut h = Harness::new("c20a-rate", no_prover());
     h.setup();
     for n in 0..15 {
-        let (reply, _) = h.call(
+        let _ = h.propose_call(
             1,
             &format!("call-{n}"),
             CREATE,
             create_params(ACCOUNT, CALENDAR, "x"),
         );
-        let _ = request_id_of(&reply);
     }
     h.advance(1_000);
     let head = h.ledger_head();

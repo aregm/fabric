@@ -1,0 +1,302 @@
+//! Held answers (B.8): the answer to a call that inserted a request waits in memory until the
+//! request settles or its hold passes, then leaves at the end of a step.
+//!
+//! An entry is valid only while its connection is still bound to the session it was held for
+//! and that session is the agent's live one. A step ends with [`Core::wake_held`]: every valid
+//! entry whose request settled or whose deadline passed is answered, and every invalid entry is
+//! dropped with no reply. Every path that removes a connection drops its entries first, with no
+//! reply. Nothing here is stored: a restart forgets every entry with its connection.
+
+use std::collections::{BTreeMap, HashMap};
+
+use fabric_desktop_contracts::Frame;
+use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::agent::{AgentResponse, RequestStatus, ToolOutcome, ToolResult};
+use fabric_desktop_contracts::common::ToolName;
+use fabric_desktop_contracts::owner::Request;
+use fabric_desktop_contracts::scalar::Id;
+use fabric_storage::StoreFault;
+
+use crate::ports::{AgentReply, ConnectionId};
+use crate::service::Activity;
+use crate::service::agent::agent_status;
+use crate::service::core::{Connection, Core};
+use crate::service::invariant;
+
+/// The most answers held on one connection; past it a call is answered at once.
+pub(crate) const MAX_HELD_PER_CONNECTION: usize = 16;
+
+/// The answer to one call, held until its request settles or its deadline passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldAnswer {
+    /// The order of holding; [`Held::hold`] sets it.
+    pub(crate) seq: u64,
+    /// The connection the call came on.
+    pub(crate) connection: ConnectionId,
+    /// The session the connection was bound to: the entry is valid only while it still is.
+    pub(crate) session_id: Id,
+    /// The call's id, which the answer repeats.
+    pub(crate) call_id: Id,
+    /// The call's tool.
+    pub(crate) tool: ToolName,
+    /// The request the call inserted.
+    pub(crate) request_id: Id,
+    /// When the answer leaves at the latest, on the core clock.
+    pub(crate) deadline_ms: i64,
+}
+
+impl HeldAnswer {
+    /// True while the entry's connection is bound to the session it was held for and that
+    /// session is the agent's live one (B.8.1).
+    fn valid(&self, connections: &HashMap<ConnectionId, Connection>, activity: &Activity) -> bool {
+        connections.get(&self.connection).is_some_and(|c| {
+            c.session_id == self.session_id
+                && activity
+                    .sessions
+                    .get(&c.agent_id)
+                    .is_some_and(|live| live.session_id == self.session_id)
+        })
+    }
+}
+
+/// The held answers of this run, in memory only.
+#[derive(Default)]
+pub(crate) struct Held {
+    /// By `seq`.
+    answers: BTreeMap<u64, HeldAnswer>,
+    next_seq: u64,
+}
+
+impl Held {
+    /// Holds `answer` and numbers it. False, holding nothing, when its connection already holds
+    /// [`MAX_HELD_PER_CONNECTION`] answers.
+    pub(crate) fn hold(&mut self, mut answer: HeldAnswer) -> bool {
+        let on_connection = self
+            .answers
+            .values()
+            .filter(|a| a.connection == answer.connection)
+            .count();
+        if on_connection >= MAX_HELD_PER_CONNECTION {
+            return false;
+        }
+        self.next_seq += 1;
+        answer.seq = self.next_seq;
+        self.answers.insert(answer.seq, answer);
+        true
+    }
+
+    /// Drops every entry of `connection` with no reply and returns them.
+    pub(crate) fn forget_connection(&mut self, connection: ConnectionId) -> Vec<HeldAnswer> {
+        let (gone, kept) = std::mem::take(&mut self.answers)
+            .into_iter()
+            .partition(|(_, a)| a.connection == connection);
+        self.answers = kept;
+        gone.into_values().collect()
+    }
+
+    /// The earliest deadline of an entry, on the core clock.
+    pub(crate) fn next_deadline_ms(&self) -> Option<i64> {
+        self.answers.values().map(|a| a.deadline_ms).min()
+    }
+
+    /// Takes every entry, in `seq` order (quit).
+    pub(crate) fn take_all(&mut self) -> Vec<HeldAnswer> {
+        std::mem::take(&mut self.answers).into_values().collect()
+    }
+
+    /// True when no answer is held.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.answers.is_empty()
+    }
+}
+
+/// True when a request in `state` settled for its caller: terminal, waiting for the owner's
+/// decision or resolution, applied, or with an unknown outcome. A held answer leaves as soon as
+/// its request is in one of these states.
+#[must_use]
+pub(crate) fn settled(state: RequestState) -> bool {
+    state.is_terminal()
+        || matches!(
+            state,
+            RequestState::PendingApproval
+                | RequestState::Applied
+                | RequestState::OutcomeUnknown
+                | RequestState::NeedsOwnerResolution
+        )
+}
+
+/// The answer to a call: the request's status and `result`. Every answer the broker sends for
+/// a request is built here.
+#[must_use]
+pub(crate) fn answer_reply(
+    connection: ConnectionId,
+    call_id: Id,
+    tool: ToolName,
+    request: &Request,
+    result: Option<ToolResult>,
+) -> AgentReply {
+    AgentReply {
+        connection,
+        frame: Frame::AgentResponse(AgentResponse::Result {
+            id: call_id,
+            method: tool,
+            result: ToolOutcome {
+                request: RequestStatus {
+                    request_id: request.request_id.clone(),
+                    updated_at: request.updated_at.clone(),
+                    status: agent_status(&request.status),
+                },
+                result,
+            },
+        }),
+    }
+}
+
+impl Core {
+    /// Reads the requests of `entries` in one store read, by request id.
+    fn held_requests(&self, entries: &[HeldAnswer]) -> Result<HashMap<Id, Request>, StoreFault> {
+        self.store.read(|r| {
+            let mut requests = HashMap::new();
+            for entry in entries {
+                let record = r
+                    .request(&entry.request_id)?
+                    .ok_or(invariant("a held answer's request exists"))?;
+                requests.insert(entry.request_id.clone(), record.row.request);
+            }
+            Ok(requests)
+        })
+    }
+
+    /// The end of a step (B.8.3): reads every held request in one store read; in `seq` order,
+    /// each valid entry whose request settled or whose deadline passed is answered with its
+    /// status and removed, and each invalid entry is removed with no reply. Runs after every
+    /// lifecycle move of the step.
+    pub(crate) fn wake_held(&mut self) -> Result<(), StoreFault> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let entries = self.held.take_all();
+        let requests = self.held_requests(&entries)?;
+        let now = self.now;
+        for entry in entries {
+            if !entry.valid(&self.connections, &self.activity) {
+                continue;
+            }
+            let request = requests
+                .get(&entry.request_id)
+                .ok_or(invariant("a held answer's request was read"))?;
+            if settled(request.status.state()) || now >= entry.deadline_ms {
+                self.outbox.agent.push(answer_reply(
+                    entry.connection,
+                    entry.call_id,
+                    entry.tool,
+                    request,
+                    None,
+                ));
+            } else {
+                self.held.answers.insert(entry.seq, entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes every held answer still valid, with its request as it is now (quit, B.8.4). The
+    /// caller answers them after the quit commit returned, so a fault of that commit answers
+    /// nothing.
+    pub(crate) fn take_held_for_quit(&mut self) -> Result<Vec<AgentReply>, StoreFault> {
+        let entries = self.held.take_all();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requests = self.held_requests(&entries)?;
+        let mut replies = Vec::new();
+        for entry in entries {
+            if !entry.valid(&self.connections, &self.activity) {
+                continue;
+            }
+            let request = requests
+                .get(&entry.request_id)
+                .ok_or(invariant("a held answer's request was read"))?;
+            replies.push(answer_reply(
+                entry.connection,
+                entry.call_id,
+                entry.tool,
+                request,
+                None,
+            ));
+        }
+        Ok(replies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(connection: u64, deadline_ms: i64) -> HeldAnswer {
+        HeldAnswer {
+            seq: 0,
+            connection: ConnectionId(connection),
+            session_id: Id::new("session-1").unwrap(),
+            call_id: Id::new("call-1").unwrap(),
+            tool: ToolName::ProposeCreate,
+            request_id: Id::new("request-1").unwrap(),
+            deadline_ms,
+        }
+    }
+
+    /// B.8.5: a connection holds at most 16 answers; another connection is not counted.
+    #[test]
+    fn a_connection_holds_at_most_sixteen_answers() {
+        let mut held = Held::default();
+        for _ in 0..MAX_HELD_PER_CONNECTION {
+            assert!(held.hold(answer(1, 10)));
+        }
+        assert!(!held.hold(answer(1, 10)));
+        assert!(held.hold(answer(2, 10)));
+        assert_eq!(held.forget_connection(ConnectionId(1)).len(), 16);
+        assert!(held.hold(answer(1, 10)));
+    }
+
+    /// B.8.3: the earliest deadline of the entries; none when nothing is held.
+    #[test]
+    fn the_next_deadline_is_the_earliest() {
+        let mut held = Held::default();
+        assert_eq!(held.next_deadline_ms(), None);
+        assert!(held.hold(answer(1, 30)));
+        assert!(held.hold(answer(2, 20)));
+        assert_eq!(held.next_deadline_ms(), Some(20));
+        let _ = held.forget_connection(ConnectionId(2));
+        assert_eq!(held.next_deadline_ms(), Some(30));
+        let taken = held.take_all();
+        assert_eq!(taken.len(), 1);
+        assert!(held.is_empty());
+    }
+
+    /// 0.5.1: settled holds the terminal states, `pending_approval`, `applied`,
+    /// `outcome_unknown` and `needs_owner_resolution`, and no other. The set is written out.
+    #[test]
+    fn settled_states() {
+        let settled_set = [
+            RequestState::Blocked,
+            RequestState::Undecided,
+            RequestState::Denied,
+            RequestState::Expired,
+            RequestState::Cancelled,
+            RequestState::Stale,
+            RequestState::Reconciled,
+            RequestState::TerminalFailure,
+            RequestState::AbsenceConfirmed,
+            RequestState::ResolvedAsApplied,
+            RequestState::ResolvedAsAbsent,
+            RequestState::Completed,
+            RequestState::PendingApproval,
+            RequestState::Applied,
+            RequestState::OutcomeUnknown,
+            RequestState::NeedsOwnerResolution,
+        ];
+        for state in RequestState::ALL {
+            assert_eq!(settled(state), settled_set.contains(&state), "{state:?}");
+        }
+    }
+}
