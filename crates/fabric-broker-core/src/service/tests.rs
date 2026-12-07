@@ -992,14 +992,26 @@ fn handoff_at(run: &mut Run, request_id: &Id, raw_now: u64) -> Option<VoidReason
     }
 }
 
-/// One commit of `operation_type`, with no pump around it.
+/// One commit of `operation_type` by the owner, with no pump around it.
 fn commit_now(
     run: &mut Run,
     operation_type: &'static str,
     f: impl FnOnce(&mut fabric_storage::WriteTx<'_>) -> Result<(), fabric_storage::StoreFault>,
 ) {
+    commit_as(run, operation_type, Actor::owner(), None, f);
+}
+
+/// One commit of `operation_type` by `actor`, correlated with `request_id` when one is given,
+/// with no pump around it.
+fn commit_as(
+    run: &mut Run,
+    operation_type: &'static str,
+    actor: Actor,
+    request_id: Option<&Id>,
+    f: impl FnOnce(&mut fabric_storage::WriteTx<'_>) -> Result<(), fabric_storage::StoreFault>,
+) {
     let core = run.core();
-    let meta = core.meta(operation_type, Actor::owner(), None, None);
+    let meta = core.meta(operation_type, actor, request_id, None);
     core.commit(meta, |tx, _| f(tx)).unwrap();
 }
 
@@ -1108,6 +1120,193 @@ fn an_agent_paused_while_queued_voids_the_authorization() {
         Some(VoidReason::AgentPaused)
     );
     assert_voided_on_the_next_step(&mut run, &request_id);
+}
+
+/// The event an update names in the tests of the fence.
+const EVENT: &str = "evt-fabric-0042";
+
+/// A `propose_update` of `EVENT` on the test calendar; returns the request id and the output.
+fn propose_update(run: &mut Run) -> (Id, Outbox) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_calendar_propose_update",
+        json!({"account_id": ACCOUNT, "calendar_id": CALENDAR,
+               "event": {"event_id": EVENT, "revision": "3181161799000000"},
+               "changes": {"title": "Design review", "start": null, "end": null,
+                           "description": null, "location": null},
+               "send_updates": "none", "task": "Rename the event."}),
+    );
+    let reply = out.agent.last().expect("a reply").frame.to_value();
+    let request_id = reply["result"]["request"]["request_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no request: {reply}"));
+    (id(request_id), out)
+}
+
+/// The facts of `EVENT` observed at `revision`.
+fn observed_event(revision: &str) -> fabric_storage::ObservedEvent {
+    fabric_storage::ObservedEvent {
+        calendar: CalendarRef {
+            account_id: id(ACCOUNT),
+            calendar_id: id(CALENDAR),
+        },
+        event_id: EVENT.to_owned(),
+        revision: revision.to_owned(),
+        fabric_created: false,
+        recurring: false,
+        default_type: true,
+        timed: true,
+        invitation: false,
+        attendees: Vec::new(),
+        occurrence_start_ms: None,
+    }
+}
+
+/// Stores an observation of `request_id` that found `EVENT` at `revision`, in one commit with
+/// no pump around it. The store takes an observation only on a stored permit of the Isabelle
+/// prover that serves the request, so the commit records that system proof first.
+fn store_observation(run: &mut Run, request_id: &Id, n: u64, revision: &str) {
+    let now = i64::try_from(run.now).unwrap();
+    commit_as(
+        run,
+        "provider.observation",
+        Actor::broker(),
+        Some(request_id),
+        |tx| {
+            let counters = tx.read().counters()?;
+            let action = fabric_storage::SystemAction::Refresh {
+                calendar: CalendarRef {
+                    account_id: id(ACCOUNT),
+                    calendar_id: id(CALENDAR),
+                },
+            };
+            let proof_id = id(&format!("sysproof-{n:032x}"));
+            tx.apply(Mutation::SystemProofRecorded {
+                proof: fabric_storage::SystemProofRow {
+                    proof_id: proof_id.clone(),
+                    action_kind: action.kind(),
+                    account_id: id(ACCOUNT),
+                    serves_request_id: Some(request_id.clone()),
+                    action_digest: crate::ports::system_action_digest(&action),
+                    prover_kind: ProverKind::Isabelle,
+                    record: fabric_storage::SystemProofRecord {
+                        action,
+                        outcome: fabric_desktop_contracts::owner::ProofOutcome::Permit,
+                        failing_rule: None,
+                        fence: super::epochs::fence_now(counters, None),
+                        undecided_reason: None,
+                        check_theory_text: None,
+                    },
+                    recorded_at_ms: now,
+                },
+            })?;
+            tx.apply(Mutation::ObservationRecorded {
+                observation: fabric_storage::ObservationRow {
+                    observation_id: id(&format!("obs-{n:032x}")),
+                    request_id: request_id.clone(),
+                    purpose: fabric_storage::ObservationPurpose::Observe,
+                    proof_id,
+                    account_id: id(ACCOUNT),
+                    calendar_id: id(CALENDAR),
+                    event_id: EVENT.to_owned(),
+                    outcome: fabric_storage::ObservationOutcome::Found,
+                    revision: Some(revision.to_owned()),
+                    facts: Some(observed_event(revision)),
+                    matches_approved: None,
+                    evidence_id: None,
+                    observed_at_ms: now,
+                },
+            })
+        },
+    );
+}
+
+/// f01. B.12, D.10 and R5-6 to R5-8: a proof carries the event and the event revision of the
+/// request's latest found observation, read once. `judge` and the handoff compare with the
+/// stored revision now: a proof or an authorization holds while that revision is unchanged
+/// and is discarded, or voided `fence_changed`, after another revision is stored.
+#[test]
+fn an_observed_proof_holds_while_the_stored_revision_is_unchanged() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = propose_update(&mut run);
+    let first = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(first.facts.event, None);
+    assert_eq!(first.fence.event_revision, None);
+
+    // An observation stored while the first proof runs: its result is discarded and the
+    // re-proof carries the stored event and revision.
+    store_observation(&mut run, &request_id, 1, "rev-1");
+    let out = run.prove(done(&first, "need_approval", &[]));
+    assert_eq!(run.state(&request_id), RequestState::ProvingClassification);
+    let second = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(second.facts.event, Some(observed_event("rev-1")));
+    assert_eq!(second.fence.event_revision.as_deref(), Some("rev-1"));
+
+    // Judge: accepted while the stored revision is unchanged.
+    let _ = run.prove(done(&second, "need_approval", &[]));
+    assert_eq!(run.state(&request_id), RequestState::PendingApproval);
+
+    // Judge: discarded after another revision is stored.
+    let (grant, fresh) = run.approve(&request_id, DurationKind::OneRequest);
+    assert_eq!(fresh.facts.event, Some(observed_event("rev-1")));
+    assert_eq!(fresh.fence.event_revision.as_deref(), Some("rev-1"));
+    store_observation(&mut run, &request_id, 2, "rev-2");
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert!(orders(&out).is_empty(), "a discarded proof was dispatched");
+    assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    let again = job(&out, &request_id, ProofPurpose::FreshPermit);
+    assert_eq!(again.facts.event, Some(observed_event("rev-2")));
+    assert_eq!(again.fence.event_revision.as_deref(), Some("rev-2"));
+
+    // The handoff: the authorization of the re-proof holds while the stored revision is
+    // unchanged.
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.proof_done(done(&again, "permit", &[&grant])).unwrap();
+    let _ = core.take_outbox();
+    assert_eq!(run.state(&request_id), RequestState::Queued);
+    let authorization = run
+        .core()
+        .read(|r| r.latest_authorization_of(&request_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(authorization.fence.event_revision.as_deref(), Some("rev-2"));
+    assert_eq!(handoff_at(&mut run, &request_id, now), None);
+
+    // The handoff: voided `fence_changed` after another revision is stored.
+    store_observation(&mut run, &request_id, 3, "rev-3");
+    assert_eq!(
+        handoff_at(&mut run, &request_id, now),
+        Some(VoidReason::FenceChanged)
+    );
+    let out = run.tick();
+    assert!(
+        orders(&out).is_empty(),
+        "a voided authorization was handed off"
+    );
+    assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    let voided = run
+        .core()
+        .read(|r| r.latest_authorization_of(&request_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(voided.state, AuthorizationState::Voided);
+    let last = job(&out, &request_id, ProofPurpose::FreshPermit);
+    assert_eq!(last.fence.event_revision.as_deref(), Some("rev-3"));
+
+    // The step path: the authorization of the last re-proof holds while the stored revision is
+    // unchanged, and its order leaves.
+    let out = run.prove(done(&last, "permit", &[&grant]));
+    let sent = orders(&out);
+    assert_eq!(sent.len(), 1, "a holding authorization was not handed off");
+    assert_eq!(sent[0].request_id, request_id);
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    run.verify();
 }
 
 /// D.5 and R4-12: order ids come from one counter of the run, start at 1 and have no gap. A

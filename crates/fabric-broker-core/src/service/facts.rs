@@ -136,8 +136,10 @@ pub(crate) fn selected_calendars(
     Ok((connected, calendars))
 }
 
-/// The proof job of `request` for `purpose`, its facts read in one transaction (`r`). The job id
-/// is 0; the core numbers the job when it hands it out, after commit.
+/// The proof job of `request` for `purpose`, its facts read in one transaction (`r`). The event
+/// and the fence's event revision come from one read of the request's latest observation that
+/// found the event (both `None` when it has none). The job id is 0; the core numbers the job
+/// when it hands it out, after commit.
 pub(crate) fn proof_job(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -159,6 +161,10 @@ pub(crate) fn proof_job(
     let recipient_sets = named_sets(r, &grants)?;
     let (connected, calendars) = selected_calendars(r)?;
     let counters = r.counters()?;
+    let (event, event_revision) = match r.latest_observation(request_id)? {
+        Some(observation) => (observation.facts, observation.revision),
+        None => (None, None),
+    };
     let facts = TrustedFacts {
         actor: FactActor::Agent(agent_id.clone()),
         paused: agent.paused,
@@ -173,7 +179,7 @@ pub(crate) fn proof_job(
         warning_calendars: r.preferences()?.settings.warning_calendars.to_vec(),
         grants,
         recipient_sets,
-        event: None,
+        event,
         relied,
         result_held: false,
         pending_effects: pending_effects(r.open_effects()?),
@@ -188,7 +194,7 @@ pub(crate) fn proof_job(
         action: ProofAction::Agent(request.row.action.clone()),
         action_digest: request.row.action.digest(),
         facts,
-        fence: epochs::fence(counters),
+        fence: epochs::fence_now(counters, event_revision),
         started_at_ms,
         deadline_ms: started_at_ms + PROOF_WATCHDOG_MS,
     })

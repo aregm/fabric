@@ -313,7 +313,11 @@ fn judge(
     let Some(report) = &done.report else {
         return Ok(Some((Judgement::NoReport, false)));
     };
-    if !epochs::fence_holds(&job.fence, &epochs::fence(r.counters()?)) {
+    let now = epochs::fence_now(
+        r.counters()?,
+        epochs::observed_revision(r, &job.request_id)?,
+    );
+    if !epochs::fence_holds(&job.fence, &now) {
         return Ok(Some((Judgement::Discard, false)));
     }
     if job.purpose == ProofPurpose::FreshPermit && report.outcome == ProofOutcome::Permit {
@@ -556,7 +560,11 @@ pub(in crate::service) fn handoff(
     if expires.is_none_or(|expires| now_ms >= expires) {
         return void(VoidReason::Expired);
     }
-    if !epochs::fence_holds(&authorization.fence, &epochs::fence(r.counters()?)) {
+    let now = epochs::fence_now(
+        r.counters()?,
+        epochs::observed_revision(r, &request.row.request.request_id)?,
+    );
+    if !epochs::fence_holds(&authorization.fence, &now) {
         return void(VoidReason::FenceChanged);
     }
     for grant_id in &authorization.grant_ids {
