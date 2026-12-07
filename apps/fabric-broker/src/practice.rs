@@ -7,8 +7,7 @@
 //! configuration checks; the scratch data directory is the host's and the harness's rule, not
 //! the broker's. It changes the calendar only on a dispatch order. It answers the provider's
 //! orders: a dispatch or a read, which rests on a consumed authorization, and an observe, a
-//! reconcile or a list, which rests on a system proof; it checks the proof of each. The
-//! shell's observation hook also reads it through [`PracticeCalendar::observation`]. Its
+//! reconcile or a list, which rests on a system proof; it checks the proof of each. Its
 //! state lives in memory and is never written to a file. No event title reaches stderr or
 //! its `Debug` form.
 //!
@@ -27,7 +26,7 @@ use fabric_broker_core::ports::{
     ReconcileDone, ReconcileOrder, ReturnedEvent, SystemAction, system_action_digest,
 };
 use fabric_desktop_contracts::agent::{
-    self, Action, AttendeeList, BusyInterval, CalendarAvailabilityArguments, CalendarReadArguments,
+    Action, AttendeeList, BusyInterval, CalendarAvailabilityArguments, CalendarReadArguments,
     EventSpan, EventView, ToolResult,
 };
 use fabric_desktop_contracts::canonical;
@@ -309,9 +308,8 @@ impl State {
     }
 }
 
-/// The practice calendar: shared state behind a mutex, cloned into the provider worker, the
-/// shell's observation hook and the synthetic agent. `Debug` because `SyntheticAgent` derives
-/// it and holds one.
+/// The practice calendar: shared state behind a mutex, cloned into the provider worker and the
+/// synthetic agent. `Debug` because `SyntheticAgent` derives it and holds one.
 #[derive(Clone, Debug)]
 pub struct PracticeCalendar {
     /// The events, the faults and the counters.
@@ -350,28 +348,6 @@ impl PracticeCalendar {
         PracticeProvider {
             calendar: self.clone(),
         }
-    }
-
-    /// The observed event of an update or delete of a live practice event; `None` otherwise.
-    #[must_use]
-    pub fn observation(&self, action: &agent::Action) -> Option<ObservedEvent> {
-        let (account_id, calendar_id, event) = match action {
-            Action::ProposeUpdate(a) => (&a.account_id, &a.calendar_id, &a.event),
-            Action::ProposeDelete(a) => (&a.account_id, &a.calendar_id, &a.event),
-            _ => return None,
-        };
-        if !is_synthetic(account_id, calendar_id) {
-            return None;
-        }
-        let state = self.lock()?;
-        let stored = state.find(event.event_id.as_str())?;
-        if stored.deleted {
-            return None;
-        }
-        Some(stored.observed(CalendarRef {
-            account_id: account_id.clone(),
-            calendar_id: calendar_id.clone(),
-        }))
     }
 
     /// The event with `event_id`, deleted or not.
@@ -1587,52 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn the_observation_names_live_update_and_delete_targets_only() {
-        let calendar = with_created();
-        let observed = calendar
-            .observation(&update(RESERVED, "1"))
-            .expect("a live practice event");
-        assert_eq!(
-            observed,
-            ObservedEvent {
-                calendar: CalendarRef {
-                    account_id: id(ACCOUNT_ID),
-                    calendar_id: id(CALENDAR_ID),
-                },
-                event_id: RESERVED.to_owned(),
-                revision: "1".to_owned(),
-                fabric_created: true,
-                recurring: false,
-                default_type: true,
-                timed: true,
-                invitation: false,
-                attendees: Vec::new(),
-                occurrence_start_ms: None,
-            }
-        );
-        // The observation names the current revision, whatever the action was written against.
-        let foreign = calendar
-            .observation(&delete(FOREIGN_EVENT_ID, "7"))
-            .expect("the foreign event");
-        assert_eq!(foreign.revision, "1");
-        assert!(!foreign.fabric_created);
-
-        assert_eq!(calendar.observation(&create()), None);
-        assert_eq!(calendar.observation(&update("no-such-event", "1")), None);
-        let mut other = update(RESERVED, "1");
-        if let Action::ProposeUpdate(a) = &mut other {
-            a.calendar_id = id("other");
-        }
-        assert_eq!(calendar.observation(&other), None);
-
-        let delete_order = order("request-d", "effect-d", delete(RESERVED, "1"));
-        assert_eq!(dispatch(&calendar, &delete_order), deleted());
-        assert_eq!(calendar.observation(&delete(RESERVED, "2")), None);
-        assert_eq!(calendar.observation(&update(RESERVED, "2")), None);
-    }
-
-    #[test]
-    fn a_poisoned_calendar_answers_nothing_and_observes_nothing() {
+    fn a_poisoned_calendar_answers_nothing() {
         let calendar = with_created();
         assert_eq!(raw_counters(&calendar), (1, 1));
         let held = calendar.clone();
@@ -1648,7 +1579,6 @@ mod tests {
             ),
             AttemptReport::NoAnswer
         );
-        assert_eq!(calendar.observation(&update(RESERVED, "1")), None);
         assert_eq!(calendar.event(RESERVED), None);
         // The poisoned call counted nothing.
         assert_eq!(raw_counters(&calendar), (1, 1));

@@ -832,6 +832,17 @@ the frames, prints one stderr line, exits 75. The next start runs every check (3
 - `Fence { pause_epoch, revocation_epoch, event_revision }` is read with the facts of each proof (one read
   transaction) and stored with the proof and the authorization. A proof result is accepted only when the current
   fence equals it (PLAN 8 step 5); otherwise it is recorded, discarded and the proof re-run (5.7, D16).
+
+  Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
+  `event_revision` is now the revision of the request's latest `observations` row with purpose `observe` and
+  outcome `found`, `None` when it has none (phase 2 design `docs/plans/calendar-desktop-phase2-design.md` B.12 and
+  D.10, rulings R5-6 to R5-8). `proof_job` reads that row once, in the facts' transaction, for both the event of the
+  facts and the fence of the job. The current fence is `fence_now(counters, observed_revision)`, read from the store
+  with the same reader: `judge` compares with it at acceptance and the handoff at dispatch. So a proof or an
+  authorization holds only while the stored revision is unchanged; after another revision is stored for the request
+  a result is discarded and an authorization voided `fence_changed`. A system proof's fence names no event revision,
+  and its acceptance compares with `fence_now(counters, None)`.
+
 - At dispatch (PLAN 8 step 7) the authorization must be `issued`, of the current run and unexpired at the current
   clock (PLAN 8 para 1), the current fence must equal the authorization's, every grant in the authorization's
   `grant_ids` must be valid (L6: a request whose relied grant is no longer live never dispatches, even if another
@@ -921,6 +932,42 @@ Handling a result, in order:
 | retry_wait -> proving_fresh_permit | pump at `due`; fresh proof (relied list kept) and a new authorization |
 | outcome_unknown -> reconciling -> ...; applied -> reconciled | CD-W05; in W04 these stay open and visible |
 | any -> cancelled | not driven (no cancel message in v1) |
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). A request
+whose action names an event (an update, an invitation, a response or a delete) observes the event before its
+classification and before every fresh permit, the re-proof after a discarded fresh permit included (phase 2 design
+D.6, rulings R5-13 and R5-22). After its world checks pass it stays in `validating`; before a fresh permit it stays in
+`proving_fresh_permit`. A gate decides, in this order: the agent is not paused, the profile does not block the
+action's row, the named calendar's access is `owner` or `writer`, the account is connected and the calendar selected,
+the run can carry out an order on the account, and an Isabelle prover is attached. When one of these fails, no system
+proof and no observe start, and the request's own proof starts at once. When the Isabelle prover's status is not
+`Ready`, the request goes `undecided` with the cause an agent proof gets for that status (from `validating` through
+`proving_classification`, in one commit). Otherwise a system proof on `Refresh { calendar }` starts (10.3) and the
+request is due at its deadline plus 1. A system proof's report bound to the job's digest is recorded in
+`system_proofs`; an accepted one (an Isabelle `Permit` with its fence unchanged) sends the observe order in the same
+`system.proof` commit. A system proof with no report, undecided or past its watchdog ends the request `undecided`
+with the cause an agent proof gets for the same event; a `Block` or `NeedApproval` of Isabelle, a permit whose fence
+changed after the re-proofs of ruling R5-12 are spent, or a result of another prover kind ends it `undecided` with
+`observation_failed` (ruling R5-36). The answer to the observe is handled in one `provider.observation` commit by
+the table of that design's D.6.3. An answer that finds the event at the revision the action names is stored as an
+`observations` row with its evidence, and the request's proof starts in the same commit with that observation as
+`TrustedFacts.event`. When the agent is paused or the row blocked at that commit, nothing is stored and the proof
+starts at once (ruling R5-24). A classification proved again in `proving_classification` proves from the stored
+observation with no new observe.
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Every
+dispatch and observe order is now kept in flight, in memory only, by its order id, with its kind, its request, the
+state the request was in when it was sent, its account, its `deadline_ms` (the sending commit's time plus
+`PROVIDER_CALL_MS`) and, for an observe, the system proof that sent it (phase 2 design B.13 and D.5, rulings R5-17
+and R5-37). One counter numbers dispatch and observe orders, after commit. The sending commit makes the request due
+at the order's watchdog, `deadline_ms` plus `ORDER_WATCHDOG_MARGIN_MS` (5 000 ms). An answer is matched by its order
+id and kind, and its request must still be in the state the order expects; otherwise it is ignored and nothing is
+stored. Either way the order leaves the map. A matched dispatch answer is still checked against the open attempt
+(ruling R5-19). The dispatch watchdog ends as `NoAnswer` does: the open attempt finishes `outcome_unknown` and the
+request moves `dispatching -> outcome_unknown` with no due time, in a commit `request.attempt`; a due `dispatching`
+request with no order in flight ends the same way (ruling R5-20). The observe watchdog is handled as a transient
+failure of the observe. Quit clears the map; after a restart no order is in flight, and recovery handles
+`dispatching` as 5.8 says.
 
 Undecided and its cause. Only `pipeline::undecide(tx, cx, request_id, cause)` moves a request to `undecided`, and it
 stores the cause on that move (`RequestMoved.undecided_cause`, 4), in the commit that sends the request notice:
@@ -1035,6 +1082,14 @@ synthetic"`. Its reports are stored but `get_proof` answers `not_found` for them
 | `get_proof` | the newest `proof_reports` row with that id; `not_found` when there is none or when its `prover_kind` is `synthetic` (CC `owner.rs`: a proof report is one live Isabelle check; L2; CCR-10) |
 | `subscribe` | 5.4 |
 | `disconnect_google` | `not_found`/`conflict`; its live grants end `account_disconnected` (grant notices); its `pending_approval` requests -> `stale` (request notices); account -> `disconnected`, revision + 1, account notice last (`commit_sequence`); `revocation_epoch` + 1; `ended_grant_ids`. An already disconnected account still succeeds (revision + 1). `revoke_provider_token: true` revokes nothing (no token exists before CD-W05) |
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
+`get_request_details` now fills `system_proofs` with the newest 20 system proofs that serve the request
+(`MAX_DETAIL_SYSTEM_PROOFS`); it reads one more and sets `more_system_proofs` when older ones exist. A `full` answer
+fills `private.before` with the member `before` of the evidence of the request's latest observation that found the
+event (phase 2 design B.11.4 and D.6.2, rulings R5-31, R5-34 and R5-44). It is null when the request has no such
+observation, no evidence, a view past `MAX_BEFORE_VIEW_BYTES` or a view that does not decode. It shows the event as
+the broker last saw it for the request, whatever the request's end (ruling R5-47). `private.after` stays null.
 
 The budget of D38 is 720 KiB of canonical JSON over the recipient sets, the custom profiles and the live grants;
 one recipient set at the schema maximum (about 660 KB) fits. Accounts (CD-W05) and agents are not budgeted, and the
@@ -1648,6 +1703,20 @@ connection to the store, except the tests' second connection for fault injection
   `Input::ProverHealth` carries the same type. With no prover attached the core's status is
   `Unavailable(Some(NotConfigured))`. `Core::health()` is the only place that builds the contract's `Health`, and the
   core sends a health notice for every change of the whole status, a change of the problem alone included (c32).
+
+  Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
+  Since step P5a the trait `Prover` also has `prove_system(&SystemProofJob) -> SystemProofDone`, the broker's own
+  proof of a `SystemAction` (phase 2 design `docs/plans/calendar-desktop-phase2-design.md` 0.5.1 and B.11, rulings
+  R5-9, R5-10 and R5-36). A `SystemProofJob` carries the job id (one counter numbers agent and system jobs), the
+  action, its `system_action_digest`, the facts of B.11.2 (the actor `System`, no session, no grant and no event),
+  the fence with no event revision, the request it serves, that request's state when the job started (`expects`),
+  the start and the deadline (start + 35 s). A `SystemProofDone` carries the job id, an optional `proof_id`, the
+  outcome, the action digest the check bound, the failing rule, `undecided_reason`, `check_theory_text` and `cause`,
+  a `ProverCause` as on `ProofDone`: required with no report and with an undecided verdict, `None` otherwise. It has
+  a report exactly when `proof_id` is `Some`; a result with no report has the outcome `Undecided` and no action
+  digest, and nothing is recorded for it. The Isabelle adapter computes the digest itself and answers a job whose
+  digest differs with no report. In this step the core starts system proofs on `Refresh` only.
+
 - Provider: `Provider::dispatch(&DispatchOrder) -> AttemptDone` runs on a worker thread. A `DispatchOrder` carries the
   consumed `Authorization`, the action, account, calendar, attempt number, the provider event id reserved for a
   create, and the deadline (start + 30 s). `AttemptReport` is `Applied`, `Transient { retry_after_ms }`,
@@ -1686,6 +1755,12 @@ field):
 | pending effects (account, calendar, event) | `pending_effects` | `ReadTx::open_effects`: effects whose request is `dispatching`, `outcome_unknown` or `reconciling`; the event is the reserved id for a create and the action's target (`EventRef.event_id`, or `OccurrenceRef.instance_id` for a response to one occurrence) for every other tool |
 | pause and revocation epochs | `pause_epoch`, `revocation_epoch` | `counters` |
 
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). The row
+`actor` is `System` in a system proof (10.3 above). The row `event` is now read from the store: `proof_job` builds it
+from the facts of the request's latest `observations` row with purpose `observe` and outcome `found`, read once with
+the fence's `event_revision`, and it is `None` only when the request has no such row (phase 2 design D.6.2, ruling
+R5-7).
+
 ### 10.4 Broker API (`crates/fabric-broker-core/src/broker.rs`)
 
 `Broker::start(opener, settings, attachments, now_ms)` runs `Core::open` and returns the broker with its first
@@ -1706,6 +1781,13 @@ P4 of phase 2, `Job` also has `Observe`, `Read`, `Reconcile` and `List`, and `In
 `ReadDone`, `Reconciled` and `Listed` (`docs/plans/calendar-desktop-phase2-design.md` 0.5.4, its ruling R4-1). The
 core makes no such job and ignores such an input, until the step that first sends one. `Attachments` now holds
 `provider: Option<ProviderKind>` in place of `provider_present` (that design's 0.5.3).
+
+Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). `Job`
+also has `ProveSystem` and `Input` also has `SystemProofDone` (phase 2 design 0.5.1, ruling R5-9). The core now makes
+`Job::Observe` and handles `Input::Observed` (that design's D.6, ruling R5-22); it still makes no `Read`, `Reconcile`
+or `List` job and ignores `ReadDone`, `Reconciled` and `Listed`. The constants also include
+`ORDER_WATCHDOG_MARGIN_MS` (5 000), `MAX_BEFORE_VIEW_BYTES` (393 216), `MAX_DETAIL_VIEWS_BYTES` (458 752) and
+`FRESH_CREATE_ABSENT_MS` (300 000) (rulings R5-18, R5-24, R5-48 and R5-27).
 
 ### 10.5 Service and owner channel (crate-private)
 

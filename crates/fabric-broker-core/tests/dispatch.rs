@@ -8,12 +8,13 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{
-    AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ReadAnswer, ReadBack,
-    ReadDone, ReconcileDone,
+    AttemptReport, ListAnswer, ListDone, ObserveAnswer, ObserveDone, ProverCause, ReadAnswer,
+    ReadBack, ReadDone, ReconcileDone, SystemAction, SystemProofDone, system_action_digest,
 };
-use fabric_broker_core::{Input, Job, Output, RetryPolicy};
+use fabric_broker_core::{Input, Job, ORDER_WATCHDOG_MARGIN_MS, Output, RetryPolicy};
 use fabric_desktop_contracts::Limits;
-use fabric_desktop_contracts::owner::ProofPurpose;
+use fabric_desktop_contracts::common::CalendarRef;
+use fabric_desktop_contracts::owner::{ProofOutcome, ProofPurpose};
 use fabric_storage::{AuthorizationState, SCHEMA_VERSION};
 use serde_json::json;
 
@@ -256,6 +257,7 @@ fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, 
         .iter()
         .map(|job| match job {
             Job::Prove(p) => format!("prove {:?}", p.purpose),
+            Job::ProveSystem(p) => format!("prove system {}", p.action.kind().name()),
             Job::Dispatch(d) => format!("dispatch {} {}", d.order_id, d.attempt),
             Job::Observe(_) => "observe".to_owned(),
             Job::Read(_) => "read".to_owned(),
@@ -322,4 +324,149 @@ fn a_provider_answer_no_order_asked_for_changes_nothing() {
         assert_eq!(h.ledger_head(), head, "answer {which} stored something");
     }
     assert!(!h.broker().store_ready());
+}
+
+/// A system proof's result for job id 1: a permit with its report, or no report.
+fn system_answer(permit: bool) -> Input {
+    let action = SystemAction::Refresh {
+        calendar: CalendarRef {
+            account_id: id(ACCOUNT),
+            calendar_id: id(CALENDAR),
+        },
+    };
+    Input::SystemProofDone(SystemProofDone {
+        job_id: 1,
+        proof_id: permit.then(|| id("proof-system-1")),
+        outcome: if permit {
+            ProofOutcome::Permit
+        } else {
+            ProofOutcome::Undecided
+        },
+        action_digest: permit.then(|| system_action_digest(&action)),
+        failing_rule: None,
+        undecided_reason: None,
+        check_theory_text: None,
+        cause: (!permit).then_some(ProverCause::NotRunning),
+    })
+}
+
+/// A system proof's result whose job id is in no system job in flight is ignored, with a report
+/// or without: here job id 1 is an agent proof job. With a retry due, the input runs the due
+/// work a `Tick` at the same time runs and nothing more. While the store is unavailable it
+/// answers what a `Tick` answers and stores nothing.
+#[test]
+fn a_system_proof_result_no_job_asked_for_changes_nothing() {
+    let run = |permit: Option<bool>| {
+        let mut h = Harness::new("system-result", isabelle());
+        h.setup();
+        let (request_id, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+        let order = h.dispatch(&fresh, &[&grant]);
+        let _ = h.attempt(
+            &order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert_eq!(h.state(&request_id), "retry_wait");
+        h.advance(RetryPolicy::PLAN.backoff_ms[0]);
+        let input = permit.map_or(Input::Tick, system_answer);
+        let output = h.handle(input);
+        let _ = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+        let state = h.state(&request_id);
+        h.kill();
+        (h.ledger_head(), shape(&output), state)
+    };
+    let tick = run(None);
+    for permit in [true, false] {
+        assert_eq!(run(Some(permit)), tick, "permit {permit}");
+    }
+
+    let mut h = Harness::new("system-result-unavailable", no_prover());
+    let _ = h.quit();
+    h.raw()
+        .execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+        .expect("mark the store as written by a newer build");
+    h.advance(1_000);
+    let _ = h.start();
+    assert!(!h.broker().store_ready());
+    let head = h.ledger_head();
+    let tick = shape(&h.tick());
+    for permit in [true, false] {
+        assert_eq!(
+            shape(&h.handle(system_answer(permit))),
+            tick,
+            "permit {permit}"
+        );
+        assert_eq!(h.ledger_head(), head, "permit {permit} stored something");
+    }
+    assert!(!h.broker().store_ready());
+}
+
+/// o01, R5-18 and R5-19 through the broker. An observe answer that carries a dispatch's order id
+/// is of another kind: it changes nothing a `Tick` at the same time does not, and the dispatch
+/// stays in flight, so its own answer still finishes its attempt. A dispatch whose answer is
+/// withheld ends at its watchdog in one `request.attempt` row correlated with its request.
+#[test]
+fn a_dispatch_is_matched_by_its_kind_and_its_watchdog_commits_request_attempt() {
+    // Another kind under the dispatch's order id.
+    let run = |observe: bool| {
+        let mut h = Harness::new("o01-kind", isabelle());
+        h.setup();
+        let (request_id, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+        let order = h.dispatch(&fresh, &[&grant]);
+        let input = if observe {
+            Input::Observed(ObserveDone {
+                order_id: order.order_id,
+                answer: ObserveAnswer::Absent,
+                finished_at_ms: h.now,
+                account_signal: None,
+            })
+        } else {
+            Input::Tick
+        };
+        let output = h.handle(input);
+        let seen = (h.ledger_head(), shape(&output), h.state(&request_id));
+        let _ = h.attempt(
+            &order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert_eq!(
+            h.state(&request_id),
+            "retry_wait",
+            "the dispatch left flight"
+        );
+        h.verify();
+        seen
+    };
+    assert_eq!(run(true), run(false));
+
+    // The watchdog.
+    let mut h = Harness::new("o01-watchdog", isabelle());
+    h.setup();
+    let (request_id, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+    let order = h.dispatch(&fresh, &[&grant]);
+    h.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS - 1;
+    let _ = h.tick();
+    assert_eq!(h.state(&request_id), "dispatching");
+    let head = h.ledger_head();
+    h.now += 1;
+    let output = h.tick();
+    assert!(
+        dispatches(&output).is_empty(),
+        "the watchdog sent the change again"
+    );
+    assert_eq!(h.state(&request_id), "outcome_unknown");
+    let rows: Vec<LedgerRow> = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row.seq > head)
+        .collect();
+    assert_eq!(rows.len(), 1, "one watchdog writes one row: {rows:?}");
+    assert_eq!(rows[0].operation_type, "request.attempt");
+    assert_eq!(rows[0].correlation_id.as_deref(), Some(request_id.as_str()));
+    let _ = h.attempt(&order, AttemptReport::NoAnswer);
+    assert_eq!(h.ledger().len(), usize::try_from(head).unwrap() + 1);
+    h.verify();
 }

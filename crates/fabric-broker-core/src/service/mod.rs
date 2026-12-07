@@ -19,6 +19,7 @@ pub(crate) mod epochs;
 pub(crate) mod facts;
 pub(crate) mod grants;
 pub(crate) mod limits;
+pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
 pub(crate) mod recovery;
@@ -26,6 +27,7 @@ pub(crate) mod reducer;
 pub(crate) mod relied;
 pub(crate) mod requests;
 pub(crate) mod sessions;
+pub(crate) mod system;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 
@@ -58,11 +60,36 @@ pub(crate) enum SessionChange {
     Ended { agent_id: Id },
 }
 
+/// A job a commit hands out, with the state its request is in at that commit.
+pub(crate) struct Handed {
+    /// The job.
+    pub(crate) job: crate::broker::Job,
+    /// The state an answer must still find the request in: set for a provider order by the
+    /// commit that sends it, `None` for a proof job. An order handed out with no expected state
+    /// is not kept in flight, so its request's watchdog ends it.
+    pub(crate) expects: Option<RequestState>,
+}
+
 /// What a step hands on once its transaction commits.
 #[derive(Default)]
 pub(crate) struct AfterCommit {
-    pub(crate) jobs: Vec<crate::broker::Job>,
+    pub(crate) jobs: Vec<Handed>,
     pub(crate) sessions: Vec<SessionChange>,
+}
+
+impl AfterCommit {
+    /// Hands out a job whose answer is matched by its job id alone.
+    pub(crate) fn job(&mut self, job: crate::broker::Job) {
+        self.jobs.push(Handed { job, expects: None });
+    }
+
+    /// Hands out a provider order whose answer must find its request still in `expects`.
+    pub(crate) fn order(&mut self, job: crate::broker::Job, expects: RequestState) {
+        self.jobs.push(Handed {
+            job,
+            expects: Some(expects),
+        });
+    }
 }
 
 /// Per-step context.

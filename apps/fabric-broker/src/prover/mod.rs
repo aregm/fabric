@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fabric_broker_core::ports::{ProofDone, ProofJob, ProverIdentity, ProverKind, ProverStatus};
+use fabric_broker_core::ports::{
+    ProofDone, ProofJob, ProverIdentity, ProverKind, ProverStatus, SystemProofDone, SystemProofJob,
+};
 use fabric_broker_policy::report::sha256_hex;
 use fabric_broker_policy::theory::SESSION_ROOT;
 use fabric_broker_policy::{
@@ -192,10 +194,70 @@ impl ProverOptions {
     }
 }
 
+/// A job for the prover: an agent's proof or a proof of an action the broker takes itself. Both
+/// kinds run on the same worker, in the order they were handed over.
+pub enum ProverJob {
+    /// An agent's proof.
+    Agent(Box<ProofJob>),
+    /// A system proof.
+    System(Box<SystemProofJob>),
+}
+
+impl ProverJob {
+    /// The job's deadline.
+    fn deadline_ms(&self) -> u64 {
+        match self {
+            ProverJob::Agent(job) => job.deadline_ms,
+            ProverJob::System(job) => job.deadline_ms,
+        }
+    }
+
+    /// The job's result with no report, for `refusal`.
+    fn refused(&self, refusal: Refusal) -> ProverEvent {
+        match self {
+            ProverJob::Agent(job) => ProverEvent::Done(Box::new(map::no_report(job, refusal))),
+            ProverJob::System(job) => {
+                ProverEvent::SystemDone(Box::new(map::system_answer(job.job_id, refusal)))
+            }
+        }
+    }
+
+    /// The gate's context and action of the job.
+    fn context(&self) -> Result<(Context, Action), JobRefused> {
+        match self {
+            ProverJob::Agent(job) => map::context_of(job),
+            ProverJob::System(job) => map::system_context_of(job),
+        }
+    }
+
+    /// The job's result for a gate's result, and what happens to the gate.
+    fn done(
+        &self,
+        context: &Context,
+        result: Result<Check, PolicyError>,
+        lateness: Lateness,
+    ) -> (ProverEvent, GateFate) {
+        match self {
+            ProverJob::Agent(job) => {
+                let (done, fate) =
+                    map::done_of(job, context, built_theory_sha256(), result, lateness);
+                (ProverEvent::Done(Box::new(done)), fate)
+            }
+            ProverJob::System(job) => {
+                let (done, fate) =
+                    map::system_done_of(job, context, built_theory_sha256(), result, lateness);
+                (ProverEvent::SystemDone(Box::new(done)), fate)
+            }
+        }
+    }
+}
+
 /// What the worker hands to the main loop.
 pub enum ProverEvent {
     /// The result of one job, boxed so health events do not carry its size.
     Done(Box<ProofDone>),
+    /// The result of one system job, boxed as `Done`.
+    SystemDone(Box<SystemProofDone>),
     /// The prover's status changed: its health and, while unavailable, why.
     Health(ProverStatus),
 }
@@ -222,7 +284,7 @@ const START_PANICKED: &str = "the gate's start panicked";
 /// What reaches the worker thread.
 enum Msg {
     /// A proof job from the shell.
-    Job(Box<ProofJob>),
+    Job(ProverJob),
     /// The starter thread's result.
     Started(Result<Box<dyn Gate>, PolicyError>),
     /// Stop now, then acknowledge.
@@ -327,7 +389,17 @@ impl IsabelleProver {
 
     /// Hands one job to the worker. Never blocks; false when the worker is gone.
     pub fn prove(&self, job: ProofJob) -> bool {
-        self.sender.send(Msg::Job(Box::new(job))).is_ok()
+        self.sender
+            .send(Msg::Job(ProverJob::Agent(Box::new(job))))
+            .is_ok()
+    }
+
+    /// Hands one system job to the worker, on the queue of [`prove`](Self::prove). Never
+    /// blocks; false when the worker is gone.
+    pub fn prove_system(&self, job: SystemProofJob) -> bool {
+        self.sender
+            .send(Msg::Job(ProverJob::System(Box::new(job))))
+            .is_ok()
     }
 
     /// The deadline of the running check while no overrun was reported for it.
@@ -468,7 +540,7 @@ enum Failure {
 
 /// The result of one job in `Ready`.
 struct Checked {
-    done: ProofDone,
+    done: ProverEvent,
     fate: GateFate,
     /// The overrun poll reported this check past its deadline.
     overrun: bool,
@@ -477,9 +549,9 @@ struct Checked {
 }
 
 impl Checked {
-    fn refused(job: &ProofJob, refusal: Refusal) -> Checked {
+    fn refused(job: &ProverJob, refusal: Refusal) -> Checked {
         Checked {
-            done: map::no_report(job, refusal),
+            done: job.refused(refusal),
             fate: GateFate::Keep,
             overrun: false,
             category: "",
@@ -663,7 +735,7 @@ impl Worker {
         }
     }
 
-    fn job(&mut self, job: &ProofJob) {
+    fn job(&mut self, job: &ProverJob) {
         // Read before the match: `check_job` locks the record again.
         let stop_sent = lock(&self.shared).stop_by.is_some();
         let checked = match &mut self.state {
@@ -678,7 +750,7 @@ impl Worker {
                 job,
             ),
         };
-        self.send(ProverEvent::Done(Box::new(checked.done)));
+        self.send(checked.done);
         match checked.fate {
             GateFate::Restart => {
                 let broken = std::mem::replace(&mut self.state, State::Down { retry_at: None });
@@ -803,15 +875,16 @@ fn check_job(
     gate: &mut dyn Gate,
     shared: &Mutex<Shared>,
     check_timeout: Duration,
-    job: &ProofJob,
+    job: &ProverJob,
 ) -> Checked {
+    let deadline_ms = job.deadline_ms();
     // One clock read for the refusal and the limit: the time left before the job's deadline.
-    let left = job.deadline_ms.saturating_sub(now_ms());
+    let left = deadline_ms.saturating_sub(now_ms());
     if left == 0 {
         return Checked::refused(job, map::PAST_DEADLINE);
     }
     let limit = Duration::from_millis(left).min(check_timeout);
-    let (context, action) = match map::context_of(job) {
+    let (context, action) = match job.context() {
         Ok(checkable) => checkable,
         Err(JobRefused(reason)) => return Checked::refused(job, reason),
     };
@@ -824,13 +897,13 @@ fn check_job(
         if shared.stop_by.is_some() {
             return Checked::refused(job, map::NOT_RUNNING);
         }
-        shared.running = Some(job.deadline_ms);
+        shared.running = Some(deadline_ms);
         shared.overrun = false;
     }
     let began = Instant::now();
     let result = gate.check_within(&context, &action, limit);
     let took = began.elapsed();
-    let lateness = if now_ms() >= job.deadline_ms {
+    let lateness = if now_ms() >= deadline_ms {
         Lateness::PastDeadline
     } else if took >= limit {
         Lateness::AtLimit
@@ -850,7 +923,7 @@ fn check_job(
         Ok(_) if broken => "connection",
         Ok(_) => "Isabelle",
     };
-    let (done, fate) = map::done_of(job, &context, built_theory_sha256(), result, lateness);
+    let (done, fate) = job.done(&context, result, lateness);
     let fate = if broken { GateFate::Restart } else { fate };
     Checked {
         done,
@@ -930,7 +1003,9 @@ mod tests {
 
     use super::*;
     use crate::config::{Installation, IsabelleSettings};
-    use crate::prover::map::tests::{create, job_of};
+    use crate::prover::map::tests::{create, job_of, refresh, system_job_of};
+    use fabric_broker_core::ports::ProverCause;
+    use fabric_broker_policy::Actor;
 
     /// How long a test waits for an event that must come.
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -1004,6 +1079,8 @@ mod tests {
         stops: Arc<AtomicUsize>,
         /// The limit of each check.
         limits: Arc<Mutex<Vec<Duration>>>,
+        /// The actor and the action of each check.
+        seen: Arc<Mutex<Vec<(Actor, Action)>>>,
         /// The bound of each stop.
         stop_bounds: Arc<Mutex<Vec<Duration>>>,
         /// The kill handle of the start that gave this gate, set by a starter that hands it
@@ -1029,6 +1106,7 @@ mod tests {
                 checks: Arc::default(),
                 stops: Arc::default(),
                 limits: Arc::default(),
+                seen: Arc::default(),
                 stop_bounds: Arc::default(),
                 kill: None,
                 stop_overrun: None,
@@ -1039,11 +1117,15 @@ mod tests {
     impl Gate for Double {
         fn check_within(
             &mut self,
-            _: &Context,
-            _: &Action,
+            context: &Context,
+            action: &Action,
             limit: Duration,
         ) -> Result<Check, PolicyError> {
             self.limits.lock().unwrap().push(limit);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((context.actor.clone(), action.clone()));
             self.checks.fetch_add(1, Ordering::SeqCst);
             if let Some(file) = &self.check_file {
                 fs::write(file, "calendar data").unwrap();
@@ -1140,12 +1222,14 @@ mod tests {
         match events.recv_timeout(PATIENCE).expect("a health event") {
             ProverEvent::Health(status) => status,
             ProverEvent::Done(done) => panic!("a result, not health: {done:?}"),
+            ProverEvent::SystemDone(done) => panic!("a result, not health: {done:?}"),
         }
     }
 
     fn done(events: &Receiver<ProverEvent>) -> ProofDone {
         match events.recv_timeout(PATIENCE).expect("a result") {
             ProverEvent::Done(done) => *done,
+            ProverEvent::SystemDone(done) => panic!("a system result, not an agent's: {done:?}"),
             ProverEvent::Health(health) => panic!("health {health:?}, not a result"),
         }
     }
@@ -1155,8 +1239,24 @@ mod tests {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(ProverEvent::Health(health)) => panic!("unexpected health {health:?}"),
             Ok(ProverEvent::Done(done)) => panic!("unexpected result {done:?}"),
+            Ok(ProverEvent::SystemDone(done)) => panic!("unexpected result {done:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("the worker is gone"),
         }
+    }
+
+    fn system_done(events: &Receiver<ProverEvent>) -> SystemProofDone {
+        match events.recv_timeout(PATIENCE).expect("a result") {
+            ProverEvent::SystemDone(done) => *done,
+            ProverEvent::Done(done) => panic!("an agent's result, not a system one: {done:?}"),
+            ProverEvent::Health(health) => panic!("health {health:?}, not a result"),
+        }
+    }
+
+    /// A system job whose deadline is a minute away.
+    fn system_job() -> SystemProofJob {
+        let mut job = system_job_of(refresh());
+        job.deadline_ms = now_ms() + 60_000;
+        job
     }
 
     /// A job whose deadline is a minute away.
@@ -1246,6 +1346,62 @@ mod tests {
         assert!(times[2] - times[1] >= waits[1]);
         assert!(prover.prove(job()));
         assert_eq!(refusal(&done(&events)), map::NOT_RUNNING);
+        assert!(stop(prover));
+    }
+
+    /// R5-15, R5-16: a system job runs on the worker and its queue like an agent job, checked
+    /// with the actor `System` and the system action. Every result without a report is a system
+    /// result with no report: while starting, past its deadline, bound to another digest, and a
+    /// failed check.
+    #[test]
+    fn a_system_job_runs_on_the_worker_of_agent_jobs() {
+        let data = TempDir::new("system");
+        let latch = Latch::default();
+        let waiting = latch.clone();
+        let gate = Double::new(render);
+        let seen = Arc::clone(&gate.seen);
+        let starter: Starter = Arc::new(move |_: &GateConfig, _: &KillHandle| {
+            waiting.wait();
+            Ok(Box::new(gate.clone()) as Box<dyn Gate>)
+        });
+        let (prover, events) = spawn(options(data.path(), &[], starter));
+        let system = system_job();
+        assert!(prover.prove_system(system.clone()));
+        let starting = system_done(&events);
+        assert_eq!(starting.cause, Some(ProverCause::Starting));
+        assert_eq!(starting, map::system_answer(system.job_id, map::STARTING));
+        latch.open();
+        assert_eq!(status(&events), ProverStatus::Ready);
+
+        assert!(prover.prove(job()));
+        assert!(prover.prove_system(system.clone()));
+        assert_eq!(refusal(&done(&events)), map::RENDER);
+        assert_eq!(
+            system_done(&events),
+            map::system_answer(system.job_id, map::RENDER)
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, Actor::Agent("synthetic-agent".to_owned()));
+        assert_eq!(
+            seen[1],
+            (Actor::System, map::system_context_of(&system).unwrap().1)
+        );
+        assert!(matches!(seen[1].1, Action::SystemRefresh { .. }));
+
+        let mut late = system.clone();
+        late.deadline_ms = now_ms();
+        assert!(prover.prove_system(late));
+        let late = system_done(&events);
+        assert_eq!(late.cause, Some(ProverCause::DeadlinePassed));
+        assert_eq!(late, map::system_answer(system.job_id, map::PAST_DEADLINE));
+        let mut unbound = system.clone();
+        unbound.action_digest = job().action_digest;
+        assert!(prover.prove_system(unbound));
+        let unbound = system_done(&events);
+        assert_eq!(unbound.cause, Some(ProverCause::ReportUnusable));
+        assert_eq!(unbound, map::system_answer(system.job_id, map::UNBOUND));
+        quiet(&events);
         assert!(stop(prover));
     }
 
@@ -2155,7 +2311,7 @@ mod tests {
             .try_iter()
             .filter_map(|event| match event {
                 ProverEvent::Health(status) => Some(status),
-                ProverEvent::Done(_) => None,
+                ProverEvent::Done(_) | ProverEvent::SystemDone(_) => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -2226,8 +2382,12 @@ mod tests {
         let State::Ready(gate) = &mut worker.state else {
             unreachable!("the worker was built ready");
         };
-        let checked = check_job(gate.as_mut(), &worker.shared, CHECK_TIMEOUT, &job());
-        assert_eq!(refusal(&checked.done), map::NOT_RUNNING);
+        let job = ProverJob::Agent(Box::new(job()));
+        let checked = check_job(gate.as_mut(), &worker.shared, CHECK_TIMEOUT, &job);
+        let ProverEvent::Done(done) = checked.done else {
+            panic!("an agent job's result");
+        };
+        assert_eq!(refusal(&done), map::NOT_RUNNING);
         assert_eq!(checks.load(Ordering::SeqCst), 0);
         assert!(lock(&worker.shared).running.is_none());
     }

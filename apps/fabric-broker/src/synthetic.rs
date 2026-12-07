@@ -20,7 +20,8 @@
 //!   and a delete (D) of A's event, four proposals at most.
 
 use fabric_broker_core::ports::{
-    AgentInput, ConnectionId, ProofDone, ProofJob, Prover, ProverIdentity, ProverKind, ProverStatus,
+    AgentInput, ConnectionId, ProofDone, ProofJob, Prover, ProverIdentity, ProverKind,
+    ProverStatus, SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{Broker, Input, Output, Seed, SeedAgent, format_timestamp, ids};
 use fabric_desktop_contracts::agent::{AgentRequest, AgentResponse};
@@ -60,6 +61,11 @@ const PROVER_VERSION: &str = "synthetic (no prover)";
 const RULE_EXPLANATION: &str = "Synthetic: this test build runs no rule prover, so no grant can be shown to cover the request. A real broker states here why the current grants are not enough.";
 const UNDECIDED_REASON: &str =
     "The synthetic classifier never permits; this test build runs no rule prover.";
+/// Why the synthetic classifier gives a system job no report.
+const SYSTEM_REFUSAL: crate::prover::map::Refusal = crate::prover::map::Refusal {
+    text: "the synthetic classifier proves no system action; this test build runs no rule prover",
+    cause: fabric_broker_core::ports::ProverCause::JobRefused,
+};
 const TASK: &str = "Please hold an hour to plan next week. (Synthetic: the test build's synthetic agent wrote this, not a real agent.)";
 const MOVE_TASK: &str = "Please move the planning block half an hour later. (Synthetic: the test build's synthetic agent wrote this, not a real agent.)";
 const DELETE_TASK: &str = "Please remove this event. (Synthetic: the test build's synthetic agent wrote this, not a real agent.)";
@@ -154,6 +160,11 @@ impl Prover for SyntheticClassifier {
             // its kind decides (`no_prover`, 5.10).
             cause: None,
         }
+    }
+
+    /// A result with no report: the classifier proves no action the broker takes itself.
+    fn prove_system(&mut self, job: &SystemProofJob) -> SystemProofDone {
+        crate::prover::map::system_answer(job.job_id, SYSTEM_REFUSAL)
     }
 }
 
@@ -758,6 +769,23 @@ mod tests {
             SyntheticClassifier::verdict(ProofPurpose::FreshPermit),
             SyntheticVerdict::Undecided
         );
+    }
+
+    /// R5-10, R5-16: the classifier answers a system job with no report.
+    #[test]
+    fn the_classifier_gives_a_system_job_no_report() {
+        let job = crate::prover::map::tests::system_job_of(crate::prover::map::tests::refresh());
+        let done = SyntheticClassifier.prove_system(&job);
+        assert_eq!(done.job_id, job.job_id);
+        assert_eq!(done.proof_id, None);
+        assert_eq!(
+            done.outcome,
+            fabric_desktop_contracts::owner::ProofOutcome::Undecided
+        );
+        assert_eq!(done.action_digest, None);
+        assert_eq!(done.failing_rule, None);
+        assert_eq!(done.check_theory_text, None);
+        assert_eq!(done.undecided_reason.as_deref(), Some(SYSTEM_REFUSAL.text));
     }
 
     #[test]

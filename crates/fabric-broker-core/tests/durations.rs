@@ -77,6 +77,12 @@ fn decide_params(h: &mut Harness, request_id: &str, decision: &str, duration: Va
 fn pending_call(h: &mut Harness, call_id: &str, tool: &str, params: Value) -> String {
     let (reply, output) = h.call(1, call_id, tool, params);
     let request_id = request_id_of(&reply);
+    // An action that names an event is observed first; `event()` is found at its revision.
+    let output = if system_jobs(&output).is_empty() {
+        output
+    } else {
+        h.observe(&output, REVISION)
+    };
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
     assert_eq!(h.state(&request_id), "pending_approval", "{tool}");
@@ -132,8 +138,11 @@ fn window() -> Value {
     json!({"start": "2026-11-27T06:00:00.000Z", "end": "2026-11-28T06:00:00.000Z"})
 }
 
+/// The revision `event()` names.
+const REVISION: &str = "3181161799000000";
+
 fn event() -> Value {
-    json!({"event_id": "evt-fabric-0042", "revision": "3181161799000000"})
+    json!({"event_id": "evt-fabric-0042", "revision": REVISION})
 }
 
 /// c38 (PR 28 and PR 24). A Careful create in an existing calendar proposes one_request, and

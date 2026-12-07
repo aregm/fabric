@@ -9,12 +9,12 @@ use fabric_desktop_contracts::owner::{
     AccountState, Grant, GrantTerm, ProofPurpose, RecipientRule, RecipientSet,
 };
 use fabric_desktop_contracts::scalar::Id;
-use fabric_storage::{OpenEffect, ReadTx, RequestRecord, StoreFault};
+use fabric_storage::{OpenEffect, ReadTx, RequestRecord, StoreFault, SystemAction};
 
 use crate::broker::PROOF_WATCHDOG_MS;
 use crate::ports::{
     CalendarFact, FactActor, GrantFact, PendingEffect, ProofAction, ProofJob, SessionFact,
-    TrustedFacts,
+    SystemProofJob, TrustedFacts, system_action_digest,
 };
 use crate::service::grants::grant_is_valid;
 use crate::service::{Activity, epochs};
@@ -136,8 +136,10 @@ pub(crate) fn selected_calendars(
     Ok((connected, calendars))
 }
 
-/// The proof job of `request` for `purpose`, its facts read in one transaction (`r`). The job id
-/// is 0; the core numbers the job when it hands it out, after commit.
+/// The proof job of `request` for `purpose`, its facts read in one transaction (`r`). The event
+/// and the fence's event revision come from one read of the request's latest observation that
+/// found the event (both `None` when it has none). The job id is 0; the core numbers the job
+/// when it hands it out, after commit.
 pub(crate) fn proof_job(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -159,6 +161,10 @@ pub(crate) fn proof_job(
     let recipient_sets = named_sets(r, &grants)?;
     let (connected, calendars) = selected_calendars(r)?;
     let counters = r.counters()?;
+    let (event, event_revision) = match r.latest_observation(request_id)? {
+        Some(observation) => (observation.facts, observation.revision),
+        None => (None, None),
+    };
     let facts = TrustedFacts {
         actor: FactActor::Agent(agent_id.clone()),
         paused: agent.paused,
@@ -173,7 +179,7 @@ pub(crate) fn proof_job(
         warning_calendars: r.preferences()?.settings.warning_calendars.to_vec(),
         grants,
         recipient_sets,
-        event: None,
+        event,
         relied,
         result_held: false,
         pending_effects: pending_effects(r.open_effects()?),
@@ -188,7 +194,54 @@ pub(crate) fn proof_job(
         action: ProofAction::Agent(request.row.action.clone()),
         action_digest: request.row.action.digest(),
         facts,
-        fence: epochs::fence(counters),
+        fence: epochs::fence_now(counters, event_revision),
+        started_at_ms,
+        deadline_ms: started_at_ms + PROOF_WATCHDOG_MS,
+    })
+}
+
+/// The system proof job of `action` (B.11.2), its facts read in one transaction (`r`): the
+/// actor `System`, not paused, no session, no grant, no recipient set, no relied grant, no held
+/// result and no event; the connected accounts, the selected calendars, the warning calendars,
+/// the profile in force, the open effects and both epochs as an agent proof reads them. The
+/// fence names no event revision. The job id is 0; the core numbers the job when it hands it
+/// out, after commit.
+pub(crate) fn system_proof_job(
+    r: &ReadTx<'_>,
+    now_ms: i64,
+    action: SystemAction,
+    serves: Option<Id>,
+    expects: Option<RequestState>,
+) -> Result<SystemProofJob, StoreFault> {
+    let (connected, calendars) = selected_calendars(r)?;
+    let counters = r.counters()?;
+    let facts = TrustedFacts {
+        actor: FactActor::System,
+        paused: false,
+        now_ms,
+        session: None,
+        profile: r.active_profile()?.2,
+        connected,
+        calendars,
+        warning_calendars: r.preferences()?.settings.warning_calendars.to_vec(),
+        grants: Vec::new(),
+        recipient_sets: Vec::new(),
+        event: None,
+        relied: Vec::new(),
+        result_held: false,
+        pending_effects: pending_effects(r.open_effects()?),
+        pause_epoch: counters.pause_epoch,
+        revocation_epoch: counters.revocation_epoch,
+    };
+    let started_at_ms = u64::try_from(now_ms).unwrap_or(0);
+    Ok(SystemProofJob {
+        job_id: 0,
+        action_digest: system_action_digest(&action),
+        action,
+        facts,
+        fence: epochs::fence_now(counters, None),
+        serves,
+        expects,
         started_at_ms,
         deadline_ms: started_at_ms + PROOF_WATCHDOG_MS,
     })

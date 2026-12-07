@@ -5,23 +5,24 @@
 //! is applied only after it returned. Notices, jobs, agent replies and stderr lines of the
 //! service's own steps collect in an outbox the broker drains after each call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 
+use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::{
     AgentChannelHealth, Change, Health, OwnerNotice, ProofPurpose, ProverProblem, StoreHealth,
 };
 use fabric_desktop_contracts::scalar::{Digest, Id};
 use fabric_storage::{
-    Actor, AuditEntry, Committed, Fence, OpMeta, ProverKind, ReadTx, Store, StoreFault, TxError,
-    WriteTx,
+    Actor, AuditEntry, Committed, Fence, OpMeta, ProverKind, ReadTx, Store, StoreFault,
+    SystemAction, TxError, WriteTx,
 };
 
 use crate::broker::{Attachments, Job, Opener, Settings};
-use crate::ports::{AgentReply, ConnectionId, ProverStatus};
+use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
 use crate::service::limits::BusyWindows;
-use crate::service::{Activity, AfterCommit, Cx};
+use crate::service::{Activity, AfterCommit, Cx, Handed};
 
 /// The most steps one pump takes; each step commits, so this only bounds a fault of the pump.
 const PUMP_STEPS: usize = 10_000;
@@ -53,6 +54,63 @@ pub(crate) struct InFlight {
     pub(crate) grant_ids: Vec<Id>,
 }
 
+/// A system proof job handed out and not answered (memory only, B.11.3). After a restart none
+/// is in flight.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemInFlight {
+    /// The request the proof serves, if any.
+    pub(crate) serves: Option<Id>,
+    /// The state of `serves` when the job started: a result that finds it in another state is
+    /// ignored.
+    pub(crate) expects: Option<RequestState>,
+    /// The action proved.
+    pub(crate) action: SystemAction,
+    /// Its digest: a result must name it.
+    pub(crate) action_digest: Digest,
+    /// The versions the job's facts depended on.
+    pub(crate) fence: Fence,
+    /// The job's deadline on the core clock: the start plus `PROOF_WATCHDOG_MS`.
+    pub(crate) deadline_ms: i64,
+}
+
+/// The tries of one observe need of a request (memory only, D.6.3, R5-26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObserveTries {
+    /// The observes of this need that failed or found no answer.
+    pub(crate) failed: u32,
+    /// When the first observe of this need was sent, on the core clock.
+    pub(crate) first_ms: i64,
+}
+
+/// The kind of a provider order in flight: an answer is matched by its order id and its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderKind {
+    /// A dispatch of a change (`Job::Dispatch`).
+    Dispatch,
+    /// An observation of the event a request names (`Job::Observe`).
+    Observe,
+}
+
+/// A provider order handed out and not answered (memory only, B.13, D.5). After a restart
+/// none is in flight.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderInFlight {
+    /// The order's kind.
+    pub(crate) kind: OrderKind,
+    /// The request the order serves.
+    pub(crate) request_id: Id,
+    /// The state the request was in when the order was sent: an answer that finds it in
+    /// another state is ignored.
+    pub(crate) expects: RequestState,
+    /// The account the order acts on.
+    pub(crate) account_id: Id,
+    /// The sending commit's time plus `PROVIDER_CALL_MS`, on the core clock: the watchdog ends
+    /// the order at this plus `ORDER_WATCHDOG_MARGIN_MS`.
+    pub(crate) deadline_ms: u64,
+    /// The system proof that permits an observe; `None` for a dispatch.
+    pub(crate) proof_id: Option<Id>,
+}
+
 /// An agent connection of this run and the session it opened.
 #[derive(Clone, Debug)]
 pub(crate) struct Connection {
@@ -82,9 +140,18 @@ pub(crate) struct Core {
     pub(in crate::service) now: i64,
     pub(in crate::service) prover_health: ProverStatus,
     pub(in crate::service) in_flight: HashMap<u64, InFlight>,
+    /// The system proof jobs handed out and not answered, by job id (B.11.3).
+    pub(in crate::service) system_in_flight: HashMap<u64, SystemInFlight>,
+    /// The system proofs started again after a changed fence in this run, per served request
+    /// and action kind, the kind by its stored text (B.11.3, R5-12).
+    pub(in crate::service) system_reproofs: HashMap<(Id, &'static str), u32>,
+    /// The tries of each request's observe need (D.6.3, R5-26).
+    pub(in crate::service) observe_tries: HashMap<Id, ObserveTries>,
     pub(in crate::service) next_job_id: u64,
     /// The id of the last provider order of this run; ids start at 1 (D.5).
     pub(in crate::service) next_order_id: u64,
+    /// The provider orders handed out and not answered, by order id (B.13, D.5).
+    pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
     pub(in crate::service) busy: BusyWindows,
     pub(in crate::service) outbox: Outbox,
@@ -125,8 +192,12 @@ impl Core {
             now,
             prover_health,
             in_flight: HashMap::new(),
+            system_in_flight: HashMap::new(),
+            system_reproofs: HashMap::new(),
+            observe_tries: HashMap::new(),
             next_job_id: 0,
             next_order_id: 0,
+            orders: BTreeMap::new(),
             connections: HashMap::new(),
             busy: BusyWindows::default(),
             outbox: Outbox::default(),
@@ -290,8 +361,9 @@ impl Core {
     }
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, then the jobs, each proof numbered and kept in flight and each
-    /// provider order numbered.
+    /// without a session, then the jobs, each proof and system proof numbered and kept in
+    /// flight, and each dispatch and observe numbered and kept in flight with the state its
+    /// commit handed over. The first observe of a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -315,7 +387,7 @@ impl Core {
             self.connections.remove(&connection);
             self.outbox.close.push(connection);
         }
-        for job in jobs {
+        for Handed { job, expects } in jobs {
             match job {
                 Job::Prove(mut job) => {
                     self.next_job_id += 1;
@@ -339,13 +411,75 @@ impl Core {
                     );
                     self.outbox.jobs.push(Job::Prove(job));
                 }
+                // One counter numbers agent and system jobs.
+                Job::ProveSystem(mut job) => {
+                    self.next_job_id += 1;
+                    job.job_id = self.next_job_id;
+                    if job.serves.is_some() {
+                        self.system_in_flight.retain(|_, f| f.serves != job.serves);
+                    }
+                    self.system_in_flight.insert(
+                        job.job_id,
+                        SystemInFlight {
+                            serves: job.serves.clone(),
+                            expects: job.expects,
+                            action: job.action.clone(),
+                            action_digest: job.action_digest.clone(),
+                            fence: job.fence.clone(),
+                            deadline_ms: i64::try_from(job.deadline_ms).unwrap_or(i64::MAX),
+                        },
+                    );
+                    self.outbox.jobs.push(Job::ProveSystem(job));
+                }
                 Job::Dispatch(mut order) => {
                     self.next_order_id += 1;
                     order.order_id = self.next_order_id;
+                    if let Some(expects) = expects {
+                        self.orders.insert(
+                            order.order_id,
+                            OrderInFlight {
+                                kind: OrderKind::Dispatch,
+                                request_id: order.request_id.clone(),
+                                expects,
+                                account_id: order.target.calendar.account_id.clone(),
+                                deadline_ms: order.deadline_ms,
+                                proof_id: None,
+                            },
+                        );
+                    }
                     self.outbox.jobs.push(Job::Dispatch(order));
                 }
-                // No code makes these four kinds of order; one leaves as it is, unnumbered.
-                job @ (Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) | Job::List(_)) => {
+                Job::Observe(mut order) => {
+                    self.next_order_id += 1;
+                    order.order_id = self.next_order_id;
+                    if let Some(expects) = expects {
+                        let proof_id = match &order.proof {
+                            OrderProof::System { proof_id, .. } => Some(proof_id.clone()),
+                            OrderProof::Agent(_) => None,
+                        };
+                        self.orders.insert(
+                            order.order_id,
+                            OrderInFlight {
+                                kind: OrderKind::Observe,
+                                request_id: order.request_id.clone(),
+                                expects,
+                                account_id: order.target.calendar.account_id.clone(),
+                                deadline_ms: order.deadline_ms,
+                                proof_id,
+                            },
+                        );
+                        let now = self.now;
+                        self.observe_tries
+                            .entry(order.request_id.clone())
+                            .or_insert(ObserveTries {
+                                failed: 0,
+                                first_ms: now,
+                            });
+                    }
+                    self.outbox.jobs.push(Job::Observe(order));
+                }
+                // No code makes these three kinds of order; one leaves as it is, unnumbered.
+                job @ (Job::Read(_) | Job::Reconcile(_) | Job::List(_)) => {
                     self.outbox.jobs.push(job);
                 }
             }

@@ -20,9 +20,25 @@ pub const PROOF_WATCHDOG_MS: u64 = 35_000;
 /// Re-proofs per purpose over a request's life.
 pub const MAX_REPROOFS: u32 = 3;
 /// The bound of a provider call: an order's `deadline_ms` is the sending commit's time plus
-/// this, and the shell bounds a provider call by its stamp plus this. Nothing ends a request
-/// whose order gets no answer.
+/// this, and the shell bounds a provider call by its stamp plus this.
 pub const PROVIDER_CALL_MS: u64 = 30_000;
+/// How long past its `deadline_ms` the core waits for an order's answer before its watchdog
+/// ends the order.
+pub const ORDER_WATCHDOG_MARGIN_MS: u64 = 5_000;
+/// The most bytes an observed event's before-view may take in canonical form. An observe
+/// answer whose view passes it, or whose whole evidence passes the store's
+/// `MAX_EVIDENCE_BYTES`, is not stored, and the owner is shown no view larger than it.
+pub const MAX_BEFORE_VIEW_BYTES: usize = 393_216;
+/// The most bytes the before-view and the after-view of one request's details may take
+/// together in canonical form (448 KiB). When the two pass it, the details send no after-view
+/// and keep the before-view; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an
+/// event of up to 224 KiB can show both views, and the largest details answer, with every value
+/// from outside the broker at its longest canonical form, fits one frame.
+pub const MAX_DETAIL_VIEWS_BYTES: usize = 458_752;
+/// An event Fabric created whose create reached `applied` or `reconciled` less than this long
+/// ago may still be missing from the provider's answers: an observe that finds it absent is
+/// tried again as for a transient failure before the request ends.
+pub const FRESH_CREATE_ABSENT_MS: i64 = 300_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
@@ -107,7 +123,8 @@ pub struct SeedAgent {
     pub destination: Destination,
 }
 
-/// Records created if absent (synthetic agent and tests now; CD-W06 enrollment later). Debug builds only (D11, D26).
+/// Records created if absent, for the synthetic agent and the tests. Debug builds only (D11,
+/// D26).
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
@@ -131,13 +148,15 @@ pub enum Input {
     Agent(AgentInput),
     /// A prover worker's result.
     ProofDone(ProofDone),
+    /// A prover worker's result for a system job.
+    SystemProofDone(SystemProofDone),
     /// A provider worker's result.
     Attempt(AttemptDone),
     /// The prover's status changed: its health, or only the problem while unavailable.
     ProverHealth(ProverStatus),
     /// Due work only.
     Tick,
-    /// A provider worker's answer to an observe order; the core ignores it.
+    /// A provider worker's answer to an observe order.
     Observed(ObserveDone),
     /// A provider worker's answer to a read order; the core ignores it.
     ReadDone(ReadDone),
@@ -152,6 +171,8 @@ pub enum Input {
 pub enum Job {
     /// A proof for the prover worker.
     Prove(ProofJob),
+    /// A system proof for the prover worker.
+    ProveSystem(SystemProofJob),
     /// An attempt for the provider worker.
     Dispatch(DispatchOrder),
     /// An observation of one event for the provider worker.
@@ -274,12 +295,10 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done) => core.attempt_done(done)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
-        // No code makes an observe, read, reconcile or list order: an answer changes nothing.
-        Input::Observed(_)
-        | Input::ReadDone(_)
-        | Input::Reconciled(_)
-        | Input::Listed(_)
-        | Input::Tick => {}
+        Input::SystemProofDone(done) => core.system_proof_done(done)?,
+        Input::Observed(done) => core.observed(done)?,
+        // No code makes a read, reconcile or list order: an answer changes nothing.
+        Input::ReadDone(_) | Input::Reconciled(_) | Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -429,6 +448,7 @@ impl Broker {
             )),
             Input::Agent(AgentInput::Disconnect { .. })
             | Input::ProofDone(_)
+            | Input::SystemProofDone(_)
             | Input::Attempt(_)
             | Input::Observed(_)
             | Input::ReadDone(_)

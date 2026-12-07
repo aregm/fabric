@@ -51,12 +51,17 @@ pub(crate) enum Event {
     Fail,
     /// No answer, or a dispatch left open by a dead run.
     Unknown,
+    /// The observation before the classification shows the request cannot be carried out: the
+    /// event changed or is gone, or the calendar refused or failed to show it (D.6.3).
+    ObservedInvalid,
+    /// The observation before a fresh permit shows the event changed or is gone (D.6.3).
+    ObservedStale,
 }
 
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 19] = [
+    pub(crate) const ALL: [Event; 21] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -76,6 +81,8 @@ impl Event {
         Event::Retry,
         Event::Fail,
         Event::Unknown,
+        Event::ObservedInvalid,
+        Event::ObservedStale,
     ];
 }
 
@@ -93,7 +100,9 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
     let to = match (from, event) {
         (S::Received, Event::Advance) => S::Validating,
         (S::Validating, Event::Checked { valid: true }) => S::ProvingClassification,
-        (S::Validating, Event::Checked { valid: false }) => S::TerminalFailure,
+        (S::Validating, Event::Checked { valid: false } | Event::ObservedInvalid) => {
+            S::TerminalFailure
+        }
         (S::ProvingClassification, Event::Allow) => S::Allowed,
         (S::ProvingClassification | S::ProvingFreshPermit, Event::Ask) => S::PendingApproval,
         (S::ProvingClassification | S::ProvingFreshPermit, Event::Block) => S::Blocked,
@@ -106,7 +115,7 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
             S::ProvingFreshPermit
         }
         (S::ProvingFreshPermit, Event::Authorize) => S::Queued,
-        (S::ProvingFreshPermit, Event::Exhausted) => S::Stale,
+        (S::ProvingFreshPermit, Event::Exhausted | Event::ObservedStale) => S::Stale,
         (S::Queued, Event::Dispatch) => S::Dispatching,
         (S::Dispatching, Event::Applied) => S::Applied,
         (S::Dispatching, Event::Retry) => S::RetryWait,

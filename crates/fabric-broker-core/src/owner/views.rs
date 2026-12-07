@@ -4,26 +4,33 @@
 //! Each view is one read of the store. A full-detail read is answered only after its audit row
 //! committed (PLAN 11 para 5).
 
+use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::UndecidedReason;
 use fabric_desktop_contracts::error::OwnerFault;
 use fabric_desktop_contracts::owner::{
-    GetProofParams, GetRequestDetailsParams, OwnerMethod, OwnerResult, PrivateDetails, Redaction,
-    RequestDetails, Snapshot,
+    self, GetProofParams, GetRequestDetailsParams, OwnerMethod, OwnerResult, PrivateDetails,
+    Redaction, RequestDetails, Snapshot, SystemActionKind, SystemProofReport,
 };
 use fabric_desktop_contracts::scalar::{Count, Id, List};
 use fabric_desktop_contracts::{Frame, RequestState, canonical};
-use fabric_storage::{Actor, AuditEntry, ProverKind, ReadTx, StoreFault, UndecidedCause};
-use serde_json::json;
+use fabric_storage::{
+    Actor, AuditEntry, ProverKind, ReadTx, StoreFault, SystemAction, SystemProofRow, UndecidedCause,
+};
+use serde_json::{Value, json};
 
 use super::frames::{refuse, result_frame};
+use crate::broker::MAX_BEFORE_VIEW_BYTES;
 use crate::service::core::Core;
 use crate::service::sessions::agent_view;
-use crate::service::{Activity, invariant};
+use crate::service::{Activity, invariant, timestamp};
 
 /// The most proof ids a request's details list.
 const MAX_PROOF_IDS: usize = 200;
 /// The most attempts a request's details list.
 const MAX_ATTEMPTS: usize = 20;
+/// The most system proofs a request's details list: the newest ones. The schema allows 200;
+/// fewer are sent so that the largest answer fits one frame.
+pub(crate) const MAX_DETAIL_SYSTEM_PROOFS: usize = 20;
 /// The audit kind of a full-detail read.
 pub(crate) const FULL_DETAILS_AUDIT: &str = "request_details_full";
 /// The most bytes the owner's own records may take in a snapshot, in canonical form: the
@@ -62,7 +69,7 @@ fn read_snapshot(
         health,
         profiles: r.profiles()?,
         accounts: any_list(r.accounts()?)?,
-        // The broker keeps nothing of an account's connection beyond its state yet.
+        // The broker keeps nothing of an account's connection beyond its state.
         provider_accounts: any_list(Vec::new())?,
         agents: any_list(agents)?,
         recipient_sets: any_list(r.recipient_sets()?)?,
@@ -162,15 +169,25 @@ fn read_details(
         RequestState::PendingApproval | RequestState::Expired => None,
         _ => record.approval,
     };
+    // One more than the limit is read, to learn whether older ones were left out.
+    let mut system_proofs = r.system_proofs_of(&p.request_id, MAX_DETAIL_SYSTEM_PROOFS + 1)?;
+    let more_system_proofs = system_proofs.len() > MAX_DETAIL_SYSTEM_PROOFS;
+    system_proofs.truncate(MAX_DETAIL_SYSTEM_PROOFS);
+    let system_proofs = system_proofs.into_iter().map(system_proof_report).collect();
+    // The before-image is read only for a full answer, the only one that carries it.
+    let before = match p.redaction {
+        Redaction::Full => before_view(r, &p.request_id)?,
+        Redaction::Redacted => None,
+    };
     Ok(Some(RequestDetails {
         request: record.row.request,
         redaction: p.redaction,
         private: Some(PrivateDetails {
             action: record.row.action,
-            // W04 observes no event (CD-W05) and checks no warning (CD-W09).
-            before: None,
+            before,
             // This build compares no applied event with the approval.
             after: None,
+            // The broker checks no warning (CD-W09).
             warnings: List::new(Vec::new()).map_err(|_| invariant("no warnings"))?,
         }),
         card: record.card,
@@ -182,13 +199,75 @@ fn read_details(
         undecided_reason,
         // This build hands no request to the owner to resolve.
         owner_resolution_reason: None,
-        // The broker records no notification, no proof of its own actions and no release yet.
+        // The broker records no notification and no release.
         notification: None,
-        system_proofs: List::new(Vec::new()).map_err(|_| invariant("no system proofs"))?,
-        more_system_proofs: false,
+        system_proofs: List::new(system_proofs)
+            .map_err(|_| invariant("at most 200 system proofs"))?,
+        more_system_proofs,
         releases: List::new(Vec::new()).map_err(|_| invariant("no releases"))?,
         more_releases: false,
     }))
+}
+
+/// The before-image of the request's event: the member `before` of the evidence of its latest
+/// observe that found the event. `None` when there is none, or when the view passes
+/// `MAX_BEFORE_VIEW_BYTES` in canonical form.
+fn before_view(r: &ReadTx<'_>, request_id: &Id) -> Result<Option<EventView>, StoreFault> {
+    let Some(evidence_id) = r
+        .latest_observation(request_id)?
+        .and_then(|o| o.evidence_id)
+    else {
+        return Ok(None);
+    };
+    let Some(content) = r.evidence(&evidence_id)? else {
+        return Ok(None);
+    };
+    let Some(view) = serde_json::from_slice::<Value>(&content)
+        .ok()
+        .and_then(|mut evidence| evidence.get_mut("before").map(Value::take))
+        .filter(|view| !view.is_null())
+    else {
+        return Ok(None);
+    };
+    if canonical(&view).len() > MAX_BEFORE_VIEW_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(view).ok())
+}
+
+/// The contract's report of a stored system proof (0.5.2): the stored action, an enum tagged by
+/// its kind, as the contract's `{kind, account_id, calendar_id, event_id}`.
+fn system_proof_report(row: SystemProofRow) -> SystemProofReport {
+    let action = match row.record.action {
+        SystemAction::Refresh { calendar } => owner::SystemAction {
+            kind: SystemActionKind::Refresh,
+            account_id: calendar.account_id,
+            calendar_id: Some(calendar.calendar_id),
+            event_id: None,
+        },
+        SystemAction::Reconcile { calendar, event_id } => owner::SystemAction {
+            kind: SystemActionKind::Reconcile,
+            account_id: calendar.account_id,
+            calendar_id: Some(calendar.calendar_id),
+            event_id: Some(event_id),
+        },
+        SystemAction::ListCalendars { account_id } => owner::SystemAction {
+            kind: SystemActionKind::ListCalendars,
+            account_id,
+            calendar_id: None,
+            event_id: None,
+        },
+    };
+    SystemProofReport {
+        proof_id: row.proof_id,
+        action,
+        outcome: row.record.outcome,
+        prover_kind: match row.prover_kind {
+            ProverKind::Isabelle => owner::ProverKind::Isabelle,
+            ProverKind::Synthetic => owner::ProverKind::Synthetic,
+        },
+        recorded_at: timestamp(row.recorded_at_ms),
+    }
 }
 
 /// The contract's `undecided_reason` of a stored cause: `None` (null) for a proof that decided
