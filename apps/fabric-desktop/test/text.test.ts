@@ -22,7 +22,7 @@ import {
   PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
   ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
-  MORE_RELEASES, NO_RELEASE, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
+  MORE_RELEASES, NO_RELEASE, READ_GRANT_CONSUMED, READ_GRANT_HELD, READ_GRANT_TAKEN_BACK, READ_RESULT_KEPT, termValues, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
   RESOLVE_DONE, RESOLVE_NOTE, RESOLVE_NOT_KNOWN, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED, RESOLVE_STALE, RETURNED_HEADING,
   RETURNED_MISSING, RETURNED_TERMS, SEEN_TERMS, WHY_ASKED_TERM, ACCOUNTS_LINK_LINE, NO_WRITE_LINE, accessLine, accountTitle, calendarsFact, listCardLines, releaseLine, resolveAnswer,
   MORE_SYSTEM_PROOFS, NOTIFICATION_TERM, SYSTEM_PROOFS_HEADING, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, systemProofLine,
@@ -107,6 +107,23 @@ test("each grant term in words", () => {
   assert.equal(termText({ kind: "one_request", action_digest: digest }, "Claude Code"), "Only the one request it was given for");
   assert.equal(termText({ kind: "session", session_id: "s" }, "Claude Code"), "Until Claude Code's session ends");
   assert.equal(termText({ kind: "until_revoked", expires_at: null }, "Claude Code"), "Until you take it back. It has no end date.");
+});
+
+test("how long a permission lasts: a read's one-request permission in force says how its result keeps it; any other one only its term", () => {
+  const rich: Snapshot = message("accept-owner-response-get-snapshot-rich.json").result;
+  const base = rich.grants[0] as Grant;
+  const one = { kind: "one_request", action_digest: `sha256:${"a".repeat(64)}` } as const;
+  const ended = { at: "2026-11-20T16:00:00.000Z", reason: "consumed" } as const;
+  for (const tool of ["fabric_calendar_availability", "fabric_calendar_read"] as const) {
+    const g: Grant = { ...base, tools: [tool], term: one, ended: null };
+    assert.deepEqual(termValues(g, "Claude Code"), [termText(one, "Claude Code"), READ_GRANT_HELD, READ_GRANT_TAKEN_BACK], tool);
+    assert.deepEqual(termValues({ ...g, ended }, "Claude Code"), [termText(one, "Claude Code")], tool);
+  }
+  for (const tool of TOOL_NAMES.filter((t) => t !== "fabric_calendar_availability" && t !== "fabric_calendar_read")) {
+    assert.deepEqual(termValues({ ...base, tools: [tool], term: one, ended: null }, "Claude Code"), [termText(one, "Claude Code")], tool);
+  }
+  const session = { kind: "session", session_id: "s" } as const;
+  assert.deepEqual(termValues({ ...base, tools: ["fabric_calendar_read"], term: session, ended: null }, "Claude Code"), ["Until Claude Code's session ends"]);
 });
 
 test("a scope in words: calendars by name, dates, fields, groups by name, who is notified", () => {
@@ -305,7 +322,9 @@ test("no text that a practice run can show names Google", () => {
     WHY_ASKED_TERM, OWNER_RESOLUTION_REASON_UNKNOWN, ALLOWED_HEADING, RETURNED_HEADING, RETURNED_MISSING, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED,
     RESOLVE_QUESTION, RESOLVE_CONFIRM, RESOLVE_BACK, RESOLVE_DONE, RESOLVE_STALE, RESOLVE_NOT_KNOWN, RESOLVE_REFUSED,
     ...Object.values(RESOLUTION_TEXT).flatMap((w) => Object.values(w).map(resolveAnswer)),
-    RELEASES_HEADING, NO_RELEASE, MORE_RELEASES,
+    RELEASES_HEADING, NO_RELEASE, MORE_RELEASES, READ_RESULT_KEPT,
+    // A read's one-request permission.
+    READ_GRANT_HELD, READ_GRANT_TAKEN_BACK, READ_GRANT_CONSUMED,
     ...(["calendars", "availability", "events", "effect"] as const).map((kind) => releaseLine({
       release_id: "release-1", request_id: "request-1", kind, proof_id: "proof-1", grant_ids: [], released_at: "2026-11-20T16:00:00.000Z",
     }, "America/Chicago")),
@@ -366,6 +385,7 @@ test("a state in words by tool: the tool's own words where the state needs them,
     "reconciled fabric_calendar_read": read,
     "cancelled fabric_calendar_list": "Ended without releasing the list of your calendars to the agent",
     "cancelled fabric_request_result": "Ended without releasing the result to the agent",
+    "undecided fabric_request_result": "Not done: the result was not released to the agent",
   };
   let found = 0;
   for (const state of REQUEST_STATES) {
@@ -375,7 +395,7 @@ test("a state in words by tool: the tool's own words where the state needs them,
       assert.equal(stateText(state, tool), words ?? STATE_TEXT[state], `${state} ${tool}`);
     }
   }
-  assert.equal(found, 8);
+  assert.equal(found, 9);
 });
 
 test("the activity line of a request says its state by its tool", () => {

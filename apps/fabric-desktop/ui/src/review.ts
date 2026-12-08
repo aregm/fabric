@@ -8,7 +8,7 @@ import type { CommandState } from "./commands.ts";
 import type { Entry, Model } from "./model.ts";
 import {
   MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
-  OWNER_RESOLUTION_REASON_UNKNOWN, RESOLUTION_TEXT, RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED,
+  OWNER_RESOLUTION_REASON_UNKNOWN, READ_RESULT_KEPT, RESOLUTION_TEXT, RESOLVE_DONE, RESOLVE_NOT_KNOWN, RESOLVE_NOTE, RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RESOLVE_REFUSED,
   RESOLVE_STALE, RETURNED_MISSING, TERMINAL, UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN, WHY_ASKED_TERM, approvalFacts, approvalHolds, askedFacts,
   attemptFacts, authorizationFacts, cardFacts, comparisonFacts, formatInstant, isChangeTool, proofFacts, releaseLine, requestTitle as titleOf, resolveAnswer,
   systemProofLine,
@@ -207,7 +207,8 @@ export class ReviewModel {
       },
       releases: !released ? null : {
         lines: d.releases.map((x) => releaseLine(x, z)),
-        empty: d.releases.length === 0 ? NO_RELEASE : null,
+        // A read's result is held for the agent until it is released, for at most 24 hours.
+        empty: d.releases.length > 0 ? null : RELEASED_RESULTS.has(r.tool) ? `${NO_RELEASE} ${READ_RESULT_KEPT}` : NO_RELEASE,
         more: d.more_releases ? MORE_RELEASES : null,
       },
     };
