@@ -67,6 +67,8 @@ struct Run {
     core: Option<Core>,
     now: u64,
     calls: u64,
+    /// Every agent frame and every owner notice the steps of this run returned, as JSON.
+    said: Vec<Value>,
 }
 
 impl Run {
@@ -78,6 +80,7 @@ impl Run {
             core: Some(core),
             now: T0,
             calls: 0,
+            said: Vec::new(),
         }
     }
 
@@ -103,7 +106,20 @@ impl Run {
         f(core);
         core.pump().unwrap();
         core.wake_held().unwrap();
-        core.take_outbox()
+        let out = core.take_outbox();
+        self.hear(&out);
+        out
+    }
+
+    /// Keeps the agent frames and the owner notices of `out` in `said`.
+    fn hear(&mut self, out: &Outbox) {
+        self.said
+            .extend(out.agent.iter().map(|r| r.frame.to_value()));
+        self.said.extend(
+            out.notices
+                .iter()
+                .map(|n| serde_json::to_value(n).expect("a notice is JSON")),
+        );
     }
 
     /// Stops the core and checks the ledger chain and the replay of everything it wrote.
@@ -4024,4 +4040,275 @@ fn a_held_payload_of_another_kind_is_not_held() {
         Value::Null
     );
     run.verify();
+}
+
+/// How the session of Q4 ends.
+#[derive(Clone, Copy, Debug)]
+enum SessionEnd {
+    /// The agent's connection closes.
+    Disconnect,
+    /// The session is idle for `SESSION_IDLE_MS`: a tick one millisecond earlier ends nothing.
+    IdleTimeout,
+    /// The broker quits and starts again.
+    QuitAndRestart,
+}
+
+/// Q4 of B.16.1 in the three ways its row names, `end` each time. No command makes a session
+/// grant for a read: a read's card proposes `one_request` and `decide_request` refuses a longer
+/// duration (R5-157). A grant written with the broker stopped can never be valid either: a
+/// session id is made only by a connect in a running broker, and every start ends every live
+/// session and its grants. So this test writes the grant in one commit of its own in a running
+/// core, naming the live session (R5-187). The scan of the whole store for the other rows of
+/// B.16.1 is in `tests/q10.rs`.
+///
+/// The read of a random title rests on the session grant, its proofs answered as the theory
+/// would with that grant as the authorizing grant, until it is `reconciled` with its result
+/// held. Then the session ends, which ends the grant with the session's reason. On a new
+/// session the result request's classification is offered no live grant, so the theory needs
+/// approval and the request ends `undecided` with no card, and a status call on it carries a
+/// null result. No `releases` row names the read, the held result is kept with its payload, and
+/// no agent frame or owner notice of any step carries a result or the title.
+fn q04_session_ended(end: SessionEnd) {
+    let title = crate::ids::new_id("q04").as_str().to_owned();
+    let mut run = Run::new();
+    run.setup();
+    let origin = run.pending();
+    let session = run
+        .core()
+        .read(|r| r.live_session(&id(AGENT)))
+        .unwrap()
+        .expect("the agent's live session")
+        .session_id;
+    let epoch = run.core().read(|r| r.counters()).unwrap().revocation_epoch;
+    let now = i64::try_from(run.now).unwrap();
+    let grant_id = id("grant-session");
+    let grant = record(&json!({
+        "grant_id": grant_id, "revision": 1, "agent_id": AGENT,
+        "purpose": "See what is on Friday.",
+        "tools": ["fabric_calendar_read"],
+        "scope": {"calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
+                  "window": null, "fields": ["title"], "recipients": null, "send_updates": null},
+        "term": {"kind": "session", "session_id": session},
+        "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
+        "policy": {"profile_id": "careful", "version": 1},
+        "revocation_epoch": epoch,
+        "created_at": timestamp(now),
+        "ended": null
+    }));
+    let head = run.ledger_head();
+    commit_now(&mut run, "owner.decide_request", |tx| {
+        tx.apply(Mutation::GrantInserted { grant })
+    });
+    assert_eq!(
+        ledger_row(&run, head + 1),
+        (
+            "owner.decide_request".to_owned(),
+            vec!["grant_inserted".to_owned()]
+        )
+    );
+
+    // The read rests on the session grant.
+    let out = run.call(
+        1,
+        "call-read",
+        "fabric_calendar_read",
+        json!({"account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+               "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+               "fields": ["title"], "task": "See what is on Friday."}),
+    );
+    let read_id = request_of(&out, "call-read");
+    let classification = job(&out, &read_id, ProofPurpose::Classification);
+    assert!(offered(&classification).contains(&(grant_id.as_str().to_owned(), false)));
+    let out = run.prove(done(&classification, "permit", &[&grant_id]));
+    let fresh = job(&out, &read_id, ProofPurpose::FreshPermit);
+    assert!(offered(&fresh).contains(&(grant_id.as_str().to_owned(), false)));
+    let out = run.prove(done(&fresh, "permit", &[&grant_id]));
+    let order = read_orders(&out).remove(0);
+    let events = record(&json!({
+        "kind": "events", "observed_at": "2026-11-27T00:00:00.000Z",
+        "events": [{
+            "event_id": "event-q04", "revision": "1", "calendar_id": CALENDAR,
+            "fabric_created": false, "occurrence": null, "time": null, "title": title,
+            "location": null, "description": null, "attendees": null, "organizer": null,
+            "own_response": null
+        }]
+    }));
+    let nine = 1_795_770_000_000;
+    let answer = crate::ports::ReadAnswer::Done {
+        result: events,
+        spans: vec![crate::ports::ReadSpan::Timed {
+            start_ms: nine,
+            end_ms: nine + 3_600_000,
+        }],
+    };
+    let _ = read_answer(&mut run, &order, answer);
+    assert_eq!(run.state(&read_id), RequestState::Reconciled);
+    let held = run
+        .core()
+        .read(|r| r.held_result_of(&read_id))
+        .unwrap()
+        .expect("the read holds its result");
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&held.row.held_result_id))
+        .unwrap()
+        .expect("the held payload");
+    assert!(String::from_utf8_lossy(&payload).contains(&title));
+
+    // The session ends.
+    let reason = match end {
+        SessionEnd::Disconnect => {
+            let input = AgentInput::Disconnect {
+                connection: ConnectionId(1),
+            };
+            let _ = run.step(|core| core.agent(input).unwrap());
+            GrantEndReason::SessionDisconnected
+        }
+        SessionEnd::IdleTimeout => {
+            // The agent's last call was at the current clock. One millisecond short of the
+            // idle time the session and its grant stay; at the idle time one tick ends both.
+            let idle = crate::broker::SESSION_IDLE_MS.unsigned_abs();
+            run.now += idle - 1;
+            let _ = run.tick();
+            assert_eq!(
+                run.core()
+                    .read(|r| r.grant(&grant_id))
+                    .unwrap()
+                    .unwrap()
+                    .ended,
+                None
+            );
+            assert_eq!(run.core().read(|r| r.live_sessions()).unwrap().len(), 1);
+            run.now += 1;
+            let _ = run.tick();
+            GrantEndReason::SessionIdleTimeout
+        }
+        SessionEnd::QuitAndRestart => {
+            run.core().quit().unwrap();
+            let out = run.core().take_outbox();
+            run.hear(&out);
+            run.core = None;
+            let (core, opened) = Core::open(
+                &mut testing::opener(&run.dir),
+                crate::broker::Settings::cd_w04("test".to_owned()),
+                testing::isabelle(),
+                run.now,
+            )
+            .unwrap_or_else(|_| panic!("the core opens again"));
+            run.core = Some(core);
+            let out = Outbox {
+                notices: opened.notices,
+                ..Outbox::default()
+            };
+            run.hear(&out);
+            GrantEndReason::AppQuit
+        }
+    };
+    let ended = run
+        .core()
+        .read(|r| r.grant(&grant_id))
+        .unwrap()
+        .unwrap()
+        .ended;
+    assert_eq!(ended.map(|e| e.reason), Some(reason), "{end:?}");
+    assert!(run.core().read(|r| r.live_sessions()).unwrap().is_empty());
+
+    // A new session asks for the result.
+    let _ = run.connect(2, AGENT);
+    let out = run.call(
+        2,
+        "call-result",
+        "fabric_request_result",
+        json!({"request_id": read_id}),
+    );
+    let release = request_of(&out, "call-result");
+    let classification = job(&out, &release, ProofPurpose::Classification);
+    // No block rule fires, so need_approval is what the theory answers.
+    assert!(classification.facts.result_held, "{end:?}");
+    assert!(!classification.facts.paused, "{end:?}");
+    assert!(
+        classification.facts.connected.contains(&id(ACCOUNT)),
+        "{end:?}"
+    );
+    assert!(
+        offered(&classification).iter().all(|(_, ended)| *ended),
+        "{end:?}: a live grant was offered: {:?}",
+        offered(&classification)
+    );
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    assert_eq!(run.state(&release), RequestState::Undecided, "{end:?}");
+    let card = run
+        .core()
+        .read(|r| r.request(&release))
+        .unwrap()
+        .expect("the result request")
+        .card;
+    assert!(card.is_none(), "{end:?}: the result request has a card");
+    let out = run.call(
+        2,
+        "status-after",
+        "fabric_request_status",
+        json!({"request_id": release}),
+    );
+    assert_eq!(out.agent.len(), 1, "{end:?}");
+    let status = out.agent[0].frame.to_value();
+    assert_eq!(
+        status["result"]["request"]["status"]["state"],
+        json!("undecided"),
+        "{end:?}"
+    );
+    assert!(
+        status["result"]
+            .as_object()
+            .is_some_and(|answer| answer.get("result") == Some(&Value::Null)),
+        "{end:?}: the status answer carries a result: {status}"
+    );
+    let releases: i64 = raw_connection(&run)
+        .query_row(
+            "SELECT COUNT(*) FROM releases WHERE subject_request_id = ?1",
+            [read_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(releases, 0, "{end:?}");
+    let kept = run
+        .core()
+        .read(|r| r.held_result_of(&read_id))
+        .unwrap()
+        .expect("the held result");
+    assert!(kept.purged.is_none(), "{end:?}");
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&kept.row.held_result_id))
+        .unwrap();
+    assert!(payload.is_some(), "{end:?}");
+    assert!(
+        run.said.iter().any(|f| f["id"] == json!("call-result")),
+        "{end:?}: the result call was answered"
+    );
+    for frame in &run.said {
+        assert!(
+            frame["result"].get("result").is_none_or(Value::is_null),
+            "{end:?}: a frame carries a result: {frame}"
+        );
+        assert!(
+            !frame.to_string().contains(&title),
+            "{end:?}: a frame holds the title: {frame}"
+        );
+    }
+    run.verify();
+}
+
+/// Q4 of B.16.1, a read under a session grant: once the session ended by a disconnect, by the
+/// idle timeout, or by a quit and a restart, the result request releases nothing
+/// (`q04_session_ended`).
+#[test]
+fn q04_a_read_under_a_session_grant_releases_nothing_once_the_session_ended() {
+    for end in [
+        SessionEnd::Disconnect,
+        SessionEnd::IdleTimeout,
+        SessionEnd::QuitAndRestart,
+    ] {
+        q04_session_ended(end);
+    }
 }

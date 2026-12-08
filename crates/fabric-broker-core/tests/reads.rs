@@ -1,7 +1,7 @@
 //! An agent's read through the broker (design B.3.3, B.3.4, B.7, B.13, B.15, D.3 to D.5): a
 //! read's fresh Permit authorizes it, its handoff hands out a read order, and the order's answer
 //! is checked and stored as a held result in one `request.read` commit, or the read retries or
-//! fails as BD8 says. The tests r21 to r23, the read parts of o01 and c04, and the commit shapes
+//! fails as BD8 says. The tests r21 to r24, the read parts of o01 and c04, and the commit shapes
 //! of a read; the purges of a held result by the timer, at a start and at a disconnect, the WAL
 //! checkpoint after a purge and the close of the store. The release of a held result by a
 //! result request is tested in `results.rs`.
@@ -1668,5 +1668,55 @@ fn a_revoked_grant_or_an_unticked_calendar_purges_no_held_result() {
     );
     assert!(purged(&h, &revoked));
     assert!(purged(&h, &unticked));
+    h.verify();
+}
+
+/// r24 (DD17): an event planted at a random second of the window's day, never on a whole
+/// minute, is read with `fields` naming `title` only. The provider's answer carries its span,
+/// which the core checks against the window; the read is stored. The scan of B.16.1 then looks
+/// for the RFC 3339 text and the millisecond value of the event's start and end: no frame, no
+/// stderr line, no details answer, no ledger payload, no audit row, no table and no held
+/// payload holds either.
+#[test]
+fn a_read_without_time_puts_no_instant_of_an_event_anywhere() {
+    let mut h = Harness::new("r24", isabelle());
+    h.setup();
+    let _ = h.subscribe();
+    let random = fabric_broker_core::ids::new_id("r24");
+    let random = u64::from_str_radix(&random.as_str()["r24-".len().."r24-".len() + 12], 16)
+        .expect("hex digits");
+    let mut second = 3_600 + random % 72_000;
+    if second.is_multiple_of(60) {
+        second += 7;
+    }
+    let start = WINDOW_START_MS + i64::try_from(second).expect("a second") * 1_000;
+    let end = start + 1_000 * (1_801 + i64::try_from((random >> 24) % 997).expect("seconds"));
+    let answer = events_answer(
+        vec![event_view(
+            CALENDAR,
+            "event-1",
+            &[("title", json!("Lunch"))],
+        )],
+        vec![timed_span(start, end)],
+    );
+    let (request_id, _, _, _) = h.read_held(1, "call-1", READ, title_read(), answer);
+    let payload = h
+        .held_payload(&request_id)
+        .expect("the read holds its result");
+    assert!(payload.contains("Lunch"), "{payload}");
+
+    let texts: Vec<String> = [start, end]
+        .iter()
+        .flat_map(|&ms| {
+            let text = instant(ms);
+            [
+                text[..text.len() - ".000Z".len()].to_owned(),
+                ms.to_string(),
+            ]
+        })
+        .collect();
+    let needles: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let found = assert_marker_only_where_allowed(&mut h, &needles, &[], None);
+    assert!(found.is_empty());
     h.verify();
 }

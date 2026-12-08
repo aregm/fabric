@@ -1059,6 +1059,245 @@ pub struct AuditRow {
     pub detail: Value,
 }
 
+/// One entry of a harness's transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// A frame sent to an agent connection, as the line the shell writes.
+    Agent { connection: u64, line: String },
+    /// A frame sent on the owner channel, as the line the shell writes.
+    Owner(String),
+    /// A line for stderr.
+    Stderr(String),
+}
+
+/// A place the scan of B.16.1 looks in.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// The agent frame at this index of the transcript.
+    AgentFrame(usize),
+    /// The owner frame at this index of the transcript.
+    OwnerFrame(usize),
+    /// The stderr line at this index of the transcript.
+    Stderr(usize),
+    /// The answer to `get_request_details` for the request, with the redaction named.
+    Details(String, String),
+    /// The payload of the ledger row with this sequence.
+    Ledger(i64),
+    /// The audit row with this id.
+    Audit(i64),
+    /// A projection table of the store, dumped as text.
+    Table(String),
+    /// The table `held_result_payloads`.
+    HeldPayloads,
+    /// A file of a backup.
+    Backup(PathBuf),
+}
+
+/// The tables the scan reports under a place of their own.
+const SCANNED_APART: [&str; 3] = ["ledger", "audit", "held_result_payloads"];
+
+/// The text of one stored value: text and blobs as UTF-8 (lossy), numbers in decimal.
+fn value_text(value: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(x) => x.to_string(),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+}
+
+/// Every row of `table` in `connection`, each as its first column's text and the text of all
+/// its columns.
+fn dump_rows(connection: &rusqlite::Connection, table: &str) -> Vec<(String, String)> {
+    let mut statement = connection
+        .prepare(&format!("SELECT * FROM \"{table}\""))
+        .unwrap_or_else(|e| panic!("read {table}: {e}"));
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query([])
+        .unwrap_or_else(|e| panic!("query {table}: {e}"));
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .unwrap_or_else(|e| panic!("a row of {table}: {e}"))
+    {
+        let cells: Vec<String> = (0..columns)
+            .map(|i| value_text(row.get_ref(i).expect("a column")))
+            .collect();
+        out.push((cells[0].clone(), cells.join("\u{1f}")));
+    }
+    out
+}
+
+/// The names of the tables of `connection`, SQLite's own left out.
+fn table_names(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+         ORDER BY name",
+    )?;
+    let names = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(names)
+}
+
+/// True when `file` is a database file of a backup: its name ends in `.db`, or it starts with
+/// SQLite's header (a plain database; on macOS a keyed one shows no header).
+fn looks_like_database(file: &Path, bytes: &[u8]) -> bool {
+    file.extension().is_some_and(|e| e == "db") || bytes.starts_with(b"SQLite format 3\0")
+}
+
+/// Every file under `dir`, recursively, in name order.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    let mut files = Vec::new();
+    for entry in entries {
+        if entry.is_dir() {
+            files.extend(files_under(&entry));
+        } else {
+            files.push(entry);
+        }
+    }
+    files
+}
+
+/// True when `text` holds one of `needles`.
+fn holds(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| text.contains(n))
+}
+
+/// The scan of B.16.1: every place that holds one of `needles`, in order. It looks at the
+/// transcript (every agent frame, owner frame and stderr line), at the answers to
+/// `get_request_details` for every stored request, redacted and full (while the broker runs;
+/// those answers are added to the transcript after it was scanned), at every ledger row's
+/// payload, every audit row, every other table of the store dumped as text,
+/// `held_result_payloads`, and, when `backup` names a directory, every file under it: its bytes,
+/// and the tables of each database file, opened with the test key. A database file of a backup
+/// whose tables cannot be read fails the scan.
+pub fn scan(h: &mut Harness, needles: &[&str], backup: Option<&Path>) -> Vec<Place> {
+    let mut found = Vec::new();
+    for (i, said) in h.transcript.iter().enumerate() {
+        match said {
+            Said::Agent { line, .. } if holds(line, needles) => found.push(Place::AgentFrame(i)),
+            Said::Owner(line) if holds(line, needles) => found.push(Place::OwnerFrame(i)),
+            Said::Stderr(line) if holds(line, needles) => found.push(Place::Stderr(i)),
+            _ => {}
+        }
+    }
+    let connection = h.raw();
+    if h.running() {
+        let requests: Vec<String> = dump_rows(&connection, "requests")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for request_id in requests {
+            for redaction in ["redacted", "full"] {
+                let answer = h.ok(
+                    "get_request_details",
+                    json!({"request_id": request_id, "redaction": redaction}),
+                );
+                if holds(&answer.to_string(), needles) {
+                    found.push(Place::Details(request_id.clone(), redaction.to_owned()));
+                }
+            }
+        }
+    }
+    let ledger: Vec<(i64, String)> = {
+        let mut statement = connection
+            .prepare("SELECT seq, payload FROM ledger ORDER BY seq")
+            .expect("read the ledger");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query the ledger")
+            .collect::<Result<_, _>>()
+            .expect("read the ledger payloads")
+    };
+    for (seq, payload) in ledger {
+        if holds(&payload, needles) {
+            found.push(Place::Ledger(seq));
+        }
+    }
+    for (audit_id, row) in dump_rows(&connection, "audit") {
+        if holds(&row, needles) {
+            found.push(Place::Audit(audit_id.parse().expect("an audit id")));
+        }
+    }
+    for table in table_names(&connection).expect("read the tables of the store") {
+        if SCANNED_APART.contains(&table.as_str()) {
+            continue;
+        }
+        if dump_rows(&connection, &table)
+            .iter()
+            .any(|(_, row)| holds(row, needles))
+        {
+            found.push(Place::Table(table));
+        }
+    }
+    if dump_rows(&connection, "held_result_payloads")
+        .iter()
+        .any(|(_, row)| holds(row, needles))
+    {
+        found.push(Place::HeldPayloads);
+    }
+    if let Some(dir) = backup {
+        for file in files_under(dir) {
+            let bytes =
+                std::fs::read(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            let mut seen = holds(&String::from_utf8_lossy(&bytes), needles);
+            if looks_like_database(&file, &bytes) {
+                let copy = open_keyed(&file);
+                let tables = table_names(&copy)
+                    .unwrap_or_else(|e| panic!("read the tables of {}: {e}", file.display()));
+                assert!(!tables.is_empty(), "no table in {}", file.display());
+                seen = seen
+                    || tables.iter().any(|t| {
+                        dump_rows(&copy, t)
+                            .iter()
+                            .any(|(_, row)| holds(row, needles))
+                    });
+            }
+            if seen {
+                found.push(Place::Backup(file));
+            }
+        }
+    }
+    found
+}
+
+/// `file` opened read only as a database keyed with the test key on macOS.
+fn open_keyed(file: &Path) -> rusqlite::Connection {
+    let connection =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|e| panic!("open {}: {e}", file.display()));
+    key_with_test_key(&connection);
+    connection
+}
+
+/// `assert_marker_only_where_allowed` of B.16.1: scans as `scan` does and asserts that every
+/// place holding one of `needles` is in `allowed`. Returns the places found, so a case can also
+/// assert where the marker must be.
+pub fn assert_marker_only_where_allowed(
+    h: &mut Harness,
+    needles: &[&str],
+    allowed: &[Place],
+    backup: Option<&Path>,
+) -> Vec<Place> {
+    let found = scan(h, needles, backup);
+    let outside: Vec<&Place> = found.iter().filter(|p| !allowed.contains(p)).collect();
+    assert!(
+        outside.is_empty(),
+        "the marker is where it may not be: {outside:?} (allowed: {allowed:?})"
+    );
+    found
+}
+
 /// One broker in one data directory, with a clock the test moves.
 pub struct Harness {
     tmp: TempDir,
@@ -1070,6 +1309,9 @@ pub struct Harness {
     /// The raw wall clock passed to the broker.
     pub now: u64,
     counter: u64,
+    /// Every agent frame, owner frame and stderr line that `start`, `handle`, `seed` and `quit`
+    /// returned, in order (R5-176).
+    pub transcript: Vec<Said>,
 }
 
 impl Harness {
@@ -1093,6 +1335,7 @@ impl Harness {
             broker: None,
             now: T0,
             counter: 0,
+            transcript: Vec::new(),
         };
         let _ = h.start();
         h
@@ -1120,6 +1363,7 @@ impl Harness {
             broker: None,
             now,
             counter: 0,
+            transcript: Vec::new(),
         };
         let output = h.start();
         (h, output)
@@ -1142,6 +1386,7 @@ impl Harness {
         )
         .unwrap_or_else(|e| panic!("the broker does not start: {e}"));
         self.broker = Some(broker);
+        self.keep(&output);
         output
     }
 
@@ -1161,6 +1406,7 @@ impl Harness {
         let now = self.now;
         let output = self.broker_mut().quit(now);
         self.broker = None;
+        self.keep(&output);
         output
     }
 
@@ -1201,7 +1447,25 @@ impl Harness {
 
     pub fn handle(&mut self, input: Input) -> Output {
         let now = self.now;
-        self.broker_mut().handle(input, now)
+        let output = self.broker_mut().handle(input, now);
+        self.keep(&output);
+        output
+    }
+
+    /// Adds the frames and stderr lines of `output` to the transcript.
+    fn keep(&mut self, output: &Output) {
+        for reply in &output.agent {
+            self.transcript.push(Said::Agent {
+                connection: reply.connection.0,
+                line: reply.frame.to_line(),
+            });
+        }
+        for frame in &output.owner {
+            self.transcript.push(Said::Owner(frame.to_line()));
+        }
+        for line in &output.stderr {
+            self.transcript.push(Said::Stderr(line.clone()));
+        }
     }
 
     pub fn tick(&mut self) -> Output {
@@ -1224,7 +1488,9 @@ impl Harness {
             accounts,
         };
         let now = self.now;
-        self.broker_mut().seed(&seed, now)
+        let output = self.broker_mut().seed(&seed, now);
+        self.keep(&output);
+        output
     }
 
     /// Seeds `AGENT` and `ACCOUNT` with `CALENDAR` and the Agent Drafts calendar `DRAFTS`, and
