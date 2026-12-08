@@ -17,6 +17,8 @@ section, `PW X8` or `PW P1` a decision of section 0, `PW c40`, `PW sh01`, `PW p4
 in the same crates cites W4D (`docs/plans/calendar-desktop-w04-design.md`), as before; in particular the live tests
 `PW L1` to `PW L22` are not W4D's package decisions L1 to L7. A file that cites both says so in its module
 documentation. Since 2026-11-22 `PW I1` to `PW I12` are the decisions of section 10.
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+The live tests now run to `PW L25`; they too are not W4D's package decisions.
 
 **Who decides.** Every question of section 9.3 is the owner's; the code runs on the default named there. The
 Calendar Desktop plan and the contract (`contracts/desktop/v1`) win wherever they differ from this document. The
@@ -76,6 +78,17 @@ design, D.7.2).
 Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A list's
 fresh permit is the one exception to "no provider": a list reads only the broker's own records, so the core
 releases it under an authorizing grant with no provider attached (phase 2 design, B.6.1; ruling R5-116).
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+core also sends the practice calendar a read order for an agent's availability or event read. It exists only after a
+consumed authorization resting on an accepted Isabelle permit, and it changes nothing (phase 2 design, B.3.3 and
+B.3.4). The core holds the read's result; the read's own answer and a status answer on it carry a null result. The
+result leaves only through a second call, `fabric_request_result`, which is a request of its own: it is classified
+and then proved afresh by Isabelle on `ProofAction::Disclose` of its target (2.4). The core releases a read's result
+only on an accepted fresh Permit that names an authorizing grant, and only while the result is held (phase 2 design,
+B.4 and B.5). A held result is purged at its release, after 24 hours (by the timer, or at a start once that time has
+passed) and at `disconnect_google` (phase 2 design, B.9). A release, like a list, needs no provider. The release of a
+change's outcome rests on no grant: its fresh Permit is accepted only when it names none (ruling R5-168).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -447,6 +460,18 @@ Action: `ProofAction::Agent(a)` to `Action::from_tool_call(a)`, `Err` is NO_ACTI
 `#[non_exhaustive]`) is UNKNOWN_ACTION. Identifiers outside the theory's charset are not pre-checked: `check_within`
 returns `Err(Render)`, so no report, and the gate is kept (`Fault::Request`).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+`context_of` has a second arm. A release job, `ProofAction::Disclose(call)` (phase 2 design, B.5.2), maps the target's
+call through `Action::from_tool_call` and wraps the action as `Action::Disclose` of it (`disclosed()`); `Err` is
+NO_ACTION, so a `Disclose` of a `fabric_request_result` is refused as a result request's own job is. The context is
+built from the job's facts as for an agent job. The core sets the job's `action_digest` to the target's digest, so the
+context's `digest`, the check and its report are bound to the target's action; `result_held` is copied as the job
+states it. Any other `ProofAction` is still UNKNOWN_ACTION, and `done_of` is unchanged. The map test m01
+(`a_disclose_job_maps_to_disclose_of_its_target_with_the_target_digest`) shows it: a create's release maps to
+`Disclose(CreateEvent)` with the create's digest and `result_held` true, the same context as the create's own job on
+the same facts; an availability read's release maps to the disclosed `ReadAvailability` with its window in
+milliseconds and the read's digest; a `Disclose` of a `fabric_request_result` is NO_ACTION.
+
 `done_of(job, context, expected_theory, result, lateness) -> (ProofDone, GateFate)`; the first matching row decides.
 `late(R)` is `R` for `InTime`, `CHECK_LIMIT` for `AtLimit` and `CHECK_LATE` for `PastDeadline` (2.3):
 
@@ -510,6 +535,13 @@ refusal's cause (rulings R5-10, R5-15 and R5-36).
 
 Every exit path of main after the shell exists (end of input, read failure, halt, stdout failure) ends with
 `shell.stop(&events)`, after the last frames are written. Configuration and argument errors happen before any thread.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Each
+such path then calls `broker.close()`, which closes the store (phase 2 design, B.9; ruling R5-160). `Broker::close`
+runs one WAL checkpoint when a purge committed and no checkpoint followed it, then closes the store's connection and
+releases its lock; a broker whose store is unavailable closes nothing. A fault of the close writes one stderr line,
+`fabric-broker: the store did not close cleanly: <fault>`, and leaves the exit code as it is. So the store's lock
+still covers the stop of the Isabelle worker (P1 c).
 
 `Shell::stop` drops the provider's channel and its own sender of the event channel, then calls
 `IsabelleProver::stop(QUIT_BOUND, drain)`, where `drain` empties the main event channel, so a worker blocked on the
@@ -831,6 +863,14 @@ the action names; for a create an event under the order's event id must be one t
 under that id answers `NotFound`. A mismatch answers `Failed(ReadFailure::Rejected { code: ProviderRejected })` (rulings
 R5-75 and R5-91).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+core now also makes a read order for an agent's `fabric_calendar_availability` or `fabric_calendar_read` once its
+fresh Permit is accepted and its authorization consumed, and acts on its answer (phase 2 design, B.3.3 and B.3.4;
+ruling R5-151). A `Done` answer that fits its order, under authority that still holds, is stored as the read's held
+result, and the read ends `reconciled`; a refusal, or an answer that does not fit, ends it `terminal_failure`;
+`Stopped` (the order's `still_allowed` went false), a transient failure and a failed authority check go through BD8.
+The sentence of the amendment above, "The core still makes no read or list order", now holds for a list order only.
+
 ### 4.4 Observation hook (X6)
 
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Removed in
@@ -898,6 +938,11 @@ attempt's commit (phase 2 design, B.14). C and D run only when A ended `reconcil
 there (ruling R5-77); otherwise the stderr line above names the state A ended in. The last sentence above becomes:
 "Practice changes end `reconciled` once applied (phase 2, V7), so they no longer stay open." The count of about eight
 runs per scratch directory before `busy` no longer holds.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+reason "(W4D D33: no read results yet)" above no longer holds: an agent's read result now reaches it through
+`fabric_request_result` (phase 2 design, B.5). The script makes no read and no result request (ruling R5-180), so no
+read result tells it the event ids; they stay test-build knowledge (W4D D33).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1163,6 +1208,9 @@ whole mode took about seven minutes on one Mac: the corpus about 210 s, the live
 | L20 | `quit_kills_a_server_that_does_not_answer` | the built broker, its server's processes stopped with SIGSTOP once it is ready; end of input: the broker exits within the relay's drain, no server is left 500 ms later, and `prover/` is gone; it prints the quit time; a drop guard made right after the SIGSTOP kills the stopped processes, so a failure leaves nothing stopped | X9, K1 |
 | L21 | `quit_during_a_gate_start_leaves_no_server` | the built broker; once a process names its server and a snapshot still reports the prover `starting` with no problem, end of input: the broker exits within the relay's drain, no server is left 500 ms later, and `prover/` is gone; it prints the quit time; a prover already `ready` at the snapshot fails the test, since no quit during a start was tried; a drop guard declared before the broker kills any server still listed when the test ends | X9, K1 |
 | L22 | `quit_during_a_check_kills_its_server` | in process, as L2: once ready and A's classification check has ended, the server's processes are stopped with SIGSTOP and A is approved; a check theory in the work directory, still there just before the stop, shows the fresh permit's check running; the stop is acknowledged within `QUIT_BOUND` and not before 1.2 s (`GATE_STOP_BOUND`), no server is left 500 ms later, and the work directory is gone; it prints the stop time; a drop guard made right after the SIGSTOP kills the stopped processes | X9, K1 |
+| L23 | `q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calendar` | question 10's Q2 on the practice calendar (phase 2 design, B.16.1; ruling R5-178): the built-in agent reads the titles and times of the day of the seeded event; Isabelle answers the read's classification `NeedApproval`, the owner approves the card for one request, and Isabelle permits the fresh proof on the new grant; the practice provider carries out the read, whose answer holds the seeded event's title, and the read ends `reconciled`. The owner revokes the read's grant; a status call on the read carries `reconciled` and a null result. `fabric_request_result` on the read is offered no live grant of the read; Isabelle answers its classification `NeedApproval`, and the request ends `undecided` with no card and no fresh proof; its answer (bytes checked) and a status call on it carry a null result; the read's details list no release; a second result request on the read is classified with `result_held` true, so the result is still held. The practice provider got one call and made no dispatch. No agent frame, owner frame or stderr line the core wrote holds the title, and every owner line keeps the two rules of p48 | S3, R08 |
+| L24 | `q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practice_calendar` | question 10's Q8 on the practice calendar (phase 2 design, B.16.1; rulings R5-178 and R5-188): the read of L23 is held under its one-request grant; `fabric_request_result` on it is offered that live grant, and Isabelle permits its classification. The owner revokes the grant before that Permit reaches the core, which discards it (the fence) and proves the classification again with no live grant of the read: Isabelle answers `NeedApproval`, and the end is L23's: `undecided` with no card, null results, no release, the result still held, one provider call and no dispatch, the title in no frame or stderr line, and the rules of p48 | S3, R08 |
+| L25 | `bop3_a_read_in_flight_restarts_when_an_unrelated_grant_ends` | the measurement of the phase 2 design's OP4 (ruling R5-179): the built-in agent holds three grants unrelated to the read measured, its seed's list grant and the one-request grants of two earlier reads whose results are held. While the read's order is in flight one of them is revoked: the order's `still_allowed` goes false, the practice provider answers `Stopped`, the read waits in `retry_wait`, and no proof starts at once. One millisecond before the retry's due time (2, 4 and 8 s, `RetryPolicy::PLAN`) no proof starts; at it exactly one fresh proof starts, offered the read's own grant only, and Isabelle permits it; a new order goes out. This is done once per grant, which spends the three retries; the fourth order is carried out and the read ends `reconciled` within the retry budget. The four orders are distinct, each rests on its own fresh proof on the read's grant, and the read's details list each proof; the provider got six calls and made no dispatch. Each read's classification is `NeedApproval` and each fresh proof a `Permit` by Isabelle. It prints one line starting `BOP3:` with, for each restart, the attempts, the fresh proofs and that fresh proof's time. That a further attempt is refused is the core's r22 | phase 2 design OP4, V6 and BD8; K28 |
 
 Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request). Rows L1 and
 L5 changed. L1 read "three `applied`"; L5 read "the request ends `outcome_unknown`", with "(no reconciliation yet)"
@@ -1171,6 +1219,26 @@ and a change whose outcome is unknown is read back (D.7.2). The tests of L6, L14
 `reconciled` where they waited for `applied`, and those of L7 and L15 assert that the request is neither `applied`
 nor `reconciled`; their rows stay true. The settle check of the live tests counts `outcome_unknown` and `reconciling`
 as unsettled (ruling R5-77).
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Rows
+L23 to L25 are added, for the reads and releases of the phase 2 design's B.3 to B.5. These three tests run in
+process, but not through `Shell`: they drive the core through `tests/support` (`Core::practice`) on a clock the test
+moves, ask each proof of a `BrokerGate` of their own through `map::context_of` and `map::done_of` (`Lateness::InTime`,
+the built theory's hash), and carry out each read on the practice provider. The scan of ruling R5-178 reads every
+agent frame, owner frame and stderr line from the core's own output. So the sentence above that the in-process tests
+run the same code as `main.rs` does not hold for them. They assert Isabelle verdicts that no CI run checks: a read of
+titles and times under Careful with no grant needs approval; its fresh proof on its one-request grant is a Permit; a
+release's classification offered the read's live grant is a Permit, and offered no live grant of the read it needs
+approval (ruling R5-173).
+
+On 2026-12-08, on the built tree, every live test passed: L11 alone, the rule corpus (3 tests) and the live binary's
+23 tests, L23 to L25 among them. The practice script's seven checks had a mean of 1231 ms and 1273 ms in two tests.
+L25 printed: a restarted read's fresh proof, offered one grant, took 1481 ms, 1474 ms and 1566 ms; the waits were
+2000, 4000 and 8000 ms; the read reconciled at its fourth attempt, 14000 ms after its first on the test's clock,
+against a budget of 120000 ms. No bound and no test was changed (ruling R5-192). The measurement prices one restart:
+one fresh proof, offered one grant. It cannot say how often restarts happen, because the practice provider answers at
+once; that rate is measured against Google in step P7b (ruling R5-179). One of the three fresh proofs was over 1.5 s
+(K28).
 
 S5 (audit failure, a locked database) does not depend on the prover and is left to the W04 core tests (which of them
 cover it was not checked).
@@ -1236,6 +1304,9 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   loop over `shell::next_event` (`None` is `Input::Tick`), its handling of `Event::End` (`shell.quit`, exit 0) and
   `Event::Failed` (stderr, exit 74) before `shell::input_of`, then `shell.turn`; the exit codes; and `shell.stop` on
   every exit path.
+- Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+  After `shell.stop`, on every exit path after the shell exists, `main.rs` calls `broker.close()`, which closes the
+  store; a fault of the close writes one stderr line and leaves the exit code (2.5; ruling R5-160).
 - Relay (`apps/fabric-desktop/relay`): `BROKER_ISABELLE_HOME`, `BROKER_ISABELLE_USER_HOME`, `BROKER_RULES_DIR`,
   re-exported from the crate root; `ENVIRONMENT_ALLOWLIST` with six names (and `SystemRoot` on Windows; eight since
   2026-11-22, with `BROKER_APP_RESOURCES_DIR` and `BROKER_APP_SUPPORT_DIR`, 10.2); `BrokerConfig::command` adds the
@@ -1363,7 +1434,12 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   would let a lasting grant serve, and what lifts each:
   - availability under allow, and reading event details under allow and under ask (CD-M02): a fresh permit of a read
     ends `undecided` in this build, so a lasting grant would outlive a request that is never done. Lifted when a
-    read's result is held and released (CD-W05, CD-W06);
+    read's result is held and released (CD-W05, CD-W06).
+    Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+    That lift has come: a read is carried out, its result is held, and it is released through
+    `fabric_request_result` (phase 2 design, B.3.3 and B.5). The read cells still propose `one_request` (ruling
+    R5-157): a lasting grant for a read would add a grant to every later proof of the agent, and each grant offered
+    to a check adds to its time (K28). Whether a read may get a lasting grant is put to the owner;
   - updates of an event with no attendees (CD-M05, CD-M06) and responses under allow: the core holds no observed
     event, so it cannot tell the rows apart nor see the attendees. Lifted when CD-W05 puts the observed event in the
     core's facts and the theory states when a lasting grant serves, so that the core asks it instead of growing its
@@ -1462,6 +1538,13 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   A list's fresh Permit under an authorizing grant is now acted on: the list is released (phase 2 design, B.4). Of
   the tools that change no calendar only a read is still not acted on (`read_tool`). A list with no authorizing
   grant ends `undecided` with `release_not_authorizable`, which reads `failed` (ruling R5-116).
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+  A read's fresh Permit is now acted on too: under an authorizing grant, with the agent not paused, a provider that
+  can carry out the read and Isabelle, the read is authorized and its order sent; the core no longer produces
+  `read_tool`, which the store's enum keeps (ruling R5-151). A read with no such provider ends `undecided` with
+  `no_provider`, which still reads null. A result request's fresh Permit releases the read's held result or the
+  change's outcome; one whose grants do not fit ends `undecided` with `release_not_authorizable`, which reads `failed`
+  (phase 2 design, B.4 and B.6.1; ruling R5-168).
 - K26 A result the worker sent before its loss but that is still queued in the event channel when the shell notices the
   loss is superseded: the shell answers its job `NOT_RUNNING` first, the request ends `undecided` with
   `prover_not_running`, and the core ignores the real result by job id. Only the result that is the turn's own input is
@@ -1480,6 +1563,10 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   1.62 s to 2.19 s with two. So an agent that holds lasting permissions for changes has checks over PLAN 5's mean of
   1.5 s already. PLAN says W03 reopens the proof timeout in that case (L14); that question is open for the owner
   (ruling R5-145).
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+  A further measurement on 2026-12-08, on the built tree (L25, 7.3): a restarted read's fresh proof, offered one
+  grant, took 1481 ms, 1474 ms and 1566 ms, so one of the three was over 1.5 s (ruling R5-192). No bound changed. The
+  owner's question stays open (ruling R5-145).
 
 ### 9.2 Requests to other owners
 
