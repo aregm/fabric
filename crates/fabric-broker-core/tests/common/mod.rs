@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, Notification,
-    ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofAction, ProofDone,
-    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadAnswer, ReadBack,
-    ReadDone, ReadOrder, ReadSpan, ReconcileDone, ReconcileOrder, ReturnedEvent, SystemProofDone,
-    SystemProofJob,
+    AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, HandshakeFailure,
+    Notification, ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofAction,
+    ProofDone, ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadAnswer,
+    ReadBack, ReadDone, ReadOrder, ReadSpan, ReconcileDone, ReconcileOrder, ReturnedEvent,
+    SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
@@ -446,6 +446,25 @@ pub fn agent_request(call_id: &str, method: &str, params: Value) -> AgentRequest
         Ok(Frame::AgentRequest(request)) => request,
         other => panic!("not an agent request: {other:?}"),
     }
+}
+
+/// One agent frame as the line a connection sends, without its line feed.
+#[must_use]
+pub fn agent_line(frame_id: &str, method: &str, params: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "protocol": "fabric-desktop/1",
+        "id": frame_id,
+        "method": method,
+        "params": params
+    }))
+    .expect("a JSON value serializes")
+}
+
+/// The params of an `agent_hello` at schema version `schema_version`.
+#[must_use]
+pub fn hello_params(schema_version: u64, enrollment_id: &str, public_key: &str) -> Value {
+    json!({"schema_version": schema_version, "enrollment_id": enrollment_id,
+           "public_key": public_key})
 }
 
 /// The request the call `call_id` made, from the call's own output: the reply when it left in
@@ -1685,6 +1704,64 @@ impl Harness {
             connection: ConnectionId(connection),
             agent_id: id(agent_id),
         }))
+    }
+
+    /// One raw line on `connection`, as the adapter passes it.
+    pub fn line(&mut self, connection: u64, line: &[u8]) -> Output {
+        self.handle(Input::Agent(AgentInput::Line {
+            connection: ConnectionId(connection),
+            line: line.to_vec(),
+        }))
+    }
+
+    /// One agent frame sent as a line on `connection`.
+    pub fn send_line(
+        &mut self,
+        connection: u64,
+        frame_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Output {
+        self.line(connection, &agent_line(frame_id, method, params))
+    }
+
+    /// An `agent_hello` at the contract's schema version on `connection`.
+    pub fn hello_on(&mut self, connection: u64, enrollment_id: &str, public_key: &str) -> Output {
+        self.send_line(
+            connection,
+            &format!("hello-{connection}"),
+            "agent_hello",
+            hello_params(3, enrollment_id, public_key),
+        )
+    }
+
+    /// A line over the frame bound on `connection`, as the adapter reports it.
+    pub fn oversized_on(&mut self, connection: u64) -> Output {
+        self.handle(Input::Agent(AgentInput::Oversized {
+            connection: ConnectionId(connection),
+        }))
+    }
+
+    /// `count` connections the adapter refused for `cause` before any frame of theirs.
+    pub fn refused_at_accept(&mut self, cause: HandshakeFailure, count: u32) -> Output {
+        self.handle(Input::Agent(AgentInput::Refused { cause, count }))
+    }
+
+    /// `add_agent` with `name` and `client`; returns the result (`commit_sequence`, `agent`).
+    pub fn add_agent(&mut self, name: &str, client: &str) -> Value {
+        self.ok(
+            "add_agent",
+            json!({"registered_name": name, "client": client}),
+        )
+    }
+
+    /// The audit rows of failed handshakes (C.6.5), in order.
+    #[must_use]
+    pub fn handshake_rows(&self) -> Vec<AuditRow> {
+        self.audit()
+            .into_iter()
+            .filter(|row| row.kind == "handshake_failed")
+            .collect()
     }
 
     pub fn disconnect(&mut self, connection: u64) -> Output {

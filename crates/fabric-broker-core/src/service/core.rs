@@ -5,7 +5,7 @@
 //! is applied only after it returned. Notices, jobs, agent replies and stderr lines of the
 //! service's own steps collect in an outbox the broker drains after each call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +23,9 @@ use fabric_storage::{
 use crate::broker::{Attachments, Job, Opener, Settings};
 use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
+use crate::service::handshake::Challenge;
 use crate::service::held::Held;
-use crate::service::limits::BusyWindows;
+use crate::service::limits::{BusyWindows, HandshakeWindows};
 use crate::service::purge::purge_held;
 use crate::service::requests::calendars_of;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
@@ -151,6 +152,8 @@ pub(crate) struct Outbox {
     pub(crate) jobs: Vec<Job>,
     pub(crate) agent: Vec<AgentReply>,
     pub(crate) close: Vec<ConnectionId>,
+    /// The connections whose handshake ended `approved` in these steps.
+    pub(crate) bound: Vec<ConnectionId>,
     pub(crate) stderr: Vec<String>,
 }
 
@@ -181,10 +184,21 @@ pub(crate) struct Core {
     pub(in crate::service) next_order_id: u64,
     /// The provider orders handed out and not answered, by order id (B.13, D.5).
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
+    /// The bound connections: each carries a session of its agent.
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
+    /// The connections that sent `agent_hello` and wait to prove it, at most `MAX_HANDSHAKES`.
+    pub(in crate::service) handshakes: HashMap<ConnectionId, Challenge>,
+    /// The connections the core closed whose `Disconnect` has not come (CD13): a line on one is
+    /// dropped.
+    pub(in crate::service) closing: HashSet<ConnectionId>,
+    /// Per agent, when a handshake started a session, within the last 60 s (CD10). No input of
+    /// this core starts a session through the handshake, so it stays empty.
+    pub(in crate::service) session_starts: HashMap<Id, VecDeque<i64>>,
     /// The answers held for their requests to settle (B.8).
     pub(in crate::service) held: Held,
     pub(in crate::service) busy: BusyWindows,
+    /// The open windows of failed handshakes (C.6.5).
+    pub(in crate::service) handshake_windows: HandshakeWindows,
     pub(in crate::service) outbox: Outbox,
 }
 
@@ -231,8 +245,12 @@ impl Core {
             next_order_id: 0,
             orders: BTreeMap::new(),
             connections: HashMap::new(),
+            handshakes: HashMap::new(),
+            closing: HashSet::new(),
+            session_starts: HashMap::new(),
             held: Held::default(),
             busy: BusyWindows::default(),
+            handshake_windows: HandshakeWindows::default(),
             outbox: Outbox::default(),
         };
         core.recover().map_err(CoreOpenError::Halt)?;
@@ -350,8 +368,8 @@ impl Core {
     }
 
     /// What the store's due requests and held results to purge, the live sessions' idle
-    /// deadlines, the open `busy` windows and the held answers' deadlines next need, on the raw
-    /// wall clock; `None` when nothing waits.
+    /// deadlines, the open `busy` and `handshake_failed` windows, the challenges' deadlines and
+    /// the held answers' deadlines next need, on the raw wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let (stored, purge) = self
             .store
@@ -362,6 +380,8 @@ impl Core {
             purge,
             self.activity.next_idle_ms(),
             self.busy.next_end_ms(),
+            self.handshake_windows.next_end_ms(),
+            self.handshakes.values().map(|c| c.deadline_ms).min(),
             self.held.next_deadline_ms(),
         ]
         .into_iter()
@@ -471,9 +491,8 @@ impl Core {
             .map(|(connection, _)| *connection)
             .collect();
         for connection in stale {
-            let _ = self.held.forget_connection(connection);
             self.connections.remove(&connection);
-            self.outbox.close.push(connection);
+            self.close_connection(connection);
         }
         for request_id in &ended {
             self.end_work_of(request_id);
@@ -652,11 +671,25 @@ impl Core {
         self.failed_reads.remove(request_id);
     }
 
-    /// Due work (5.7): idle sessions end, ended `busy` windows are written, the held results
-    /// past their time are purged, then every due request takes one step, one commit each.
+    /// Closes `connection` (C.6.1): its held answers are dropped with no reply, its challenge is
+    /// forgotten, it is kept as closing until its `Disconnect` comes, and its close goes out.
+    /// A connection already closing gets no second close. A bound connection stays bound, so
+    /// its `Disconnect` ends its session. Every close the core makes comes here.
+    pub(in crate::service) fn close_connection(&mut self, connection: ConnectionId) {
+        let _ = self.held.forget_connection(connection);
+        self.handshakes.remove(&connection);
+        if self.closing.insert(connection) {
+            self.outbox.close.push(connection);
+        }
+    }
+
+    /// Due work (5.7): idle sessions end, the challenges past their deadline are closed, ended
+    /// `busy` and `handshake_failed` windows are written, the held results past their time are
+    /// purged, then every due request takes one step, one commit each.
     pub(crate) fn pump(&mut self) -> Result<(), StoreFault> {
         self.end_idle_sessions()?;
-        self.flush_busy(false)?;
+        self.close_late_challenges();
+        self.flush_windows()?;
         self.purge_due_results()?;
         for _ in 0..PUMP_STEPS {
             let now = self.now;
@@ -715,13 +748,21 @@ impl Core {
         Ok(())
     }
 
-    /// Writes the `busy` windows that ended (every open one with `all`, at quit).
-    pub(in crate::service) fn flush_busy(&mut self, all: bool) -> Result<(), StoreFault> {
-        let entries = self.busy.take(self.now, all);
+    /// Writes the `busy` and `handshake_failed` windows that ended, in one audit write.
+    fn flush_windows(&mut self) -> Result<(), StoreFault> {
+        let entries = self.take_windows(false);
         if entries.is_empty() {
             return Ok(());
         }
         self.write_audit(entries)
+    }
+
+    /// The audit rows of the `busy` windows, then of the `handshake_failed` windows, that ended
+    /// (every open one with `all`, at quit), removed from memory.
+    pub(in crate::service) fn take_windows(&mut self, all: bool) -> Vec<AuditEntry> {
+        let mut entries = self.busy.take(self.now, all);
+        entries.extend(self.handshake_windows.take(self.now, all));
+        entries
     }
 
     /// The prover's status changed: a health notice. Only a repeat of the whole status is

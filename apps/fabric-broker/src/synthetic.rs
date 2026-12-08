@@ -640,6 +640,7 @@ fn merge(out: &mut Output, next: Output) {
     out.owner.extend(next.owner);
     out.agent.extend(next.agent);
     out.close.extend(next.close);
+    out.bound.extend(next.bound);
     out.jobs.extend(next.jobs);
     out.stderr.extend(next.stderr);
     if out.halt.is_none() {

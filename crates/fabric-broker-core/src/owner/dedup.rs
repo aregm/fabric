@@ -26,7 +26,7 @@ use fabric_storage::{
 use serde_json::json;
 
 use super::frames::{refusal_frame, refuse, result_frame};
-use super::{calendars, commands, groups, preferences, profiles};
+use super::{agents, calendars, commands, groups, preferences, profiles};
 use crate::service::core::Core;
 use crate::service::{Cx, OwnerRefusal, invariant};
 
@@ -45,6 +45,7 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
         OwnerMethod::SelectCalendars => "owner.select_calendars",
         OwnerMethod::ResolveOutcome => "owner.resolve_outcome",
+        OwnerMethod::AddAgent => "owner.add_agent",
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
         | OwnerMethod::ConnectGoogle
@@ -53,7 +54,6 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         | OwnerMethod::Subscribe
         // not implemented in this build (contract schema version 3)
         | OwnerMethod::RefreshCalendars
-        | OwnerMethod::AddAgent
         | OwnerMethod::ApproveAgent
         | OwnerMethod::RemoveAgent
         | OwnerMethod::GetAgentConfiguration
@@ -109,6 +109,7 @@ fn execute(
         OwnerCall::ResolveOutcome(p) => {
             OwnerResult::ResolveOutcome(commands::resolve_outcome(tx, cx, p)?)
         }
+        OwnerCall::AddAgent(p) => OwnerResult::AddAgent(agents::add_agent(tx, cx, p)?),
         OwnerCall::Hello(_)
         | OwnerCall::GetSnapshot(_)
         | OwnerCall::ConnectGoogle(_)
@@ -117,7 +118,6 @@ fn execute(
         | OwnerCall::Subscribe(_)
         // not implemented in this build (contract schema version 3): answered before dedup
         | OwnerCall::RefreshCalendars(_)
-        | OwnerCall::AddAgent(_)
         | OwnerCall::ApproveAgent(_)
         | OwnerCall::RemoveAgent(_)
         | OwnerCall::GetAgentConfiguration(_)

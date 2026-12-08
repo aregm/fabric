@@ -488,6 +488,7 @@ dependencies = [
 name = "fabric-broker-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "fabric-desktop-contracts",
  "fabric-storage",
  "getrandom 0.3.4",

@@ -66,6 +66,15 @@ pub const SESSION_IDLE_MS: i64 = 1_800_000;
 pub const AGENT_ANSWER_HOLD_MS: i64 = 20_000;
 /// The window of one `busy` audit row per agent.
 pub const BUSY_AUDIT_WINDOW_MS: i64 = 60_000;
+/// How long a connection has for its handshake: a challenge's deadline is its hello's time plus
+/// this, on the core clock.
+pub const HANDSHAKE_MS: i64 = 5_000;
+/// The most connections in a handshake at once: the core refuses one more hello `too_many`.
+pub const MAX_HANDSHAKES: usize = 8;
+/// The bytes of the nonce of a challenge.
+pub const NONCE_BYTES: usize = 32;
+/// The window of one `handshake_failed` audit row per cause and known agent id.
+pub const HANDSHAKE_AUDIT_WINDOW_MS: i64 = 60_000;
 
 /// How a transient provider failure is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +227,8 @@ pub struct Output {
     pub agent: Vec<AgentReply>,
     /// Agent connections to close.
     pub close: Vec<ConnectionId>,
+    /// The connections whose handshake this call ended `approved`: each now carries a session.
+    pub bound: Vec<ConnectionId>,
     /// Empty when `halt` is set: a halted step's jobs are dropped (D7).
     pub jobs: Vec<Job>,
     /// Fixed-text lines for stderr (the clock line of 5.1).
@@ -282,6 +293,7 @@ fn drain(core: &mut Core, owner: &mut OwnerChannel, out: &mut Output) {
     out.owner.extend(owner.publish(outbox.notices));
     out.agent.extend(outbox.agent);
     out.close.extend(outbox.close);
+    out.bound.extend(outbox.bound);
     out.jobs.extend(outbox.jobs);
     out.stderr.extend(outbox.stderr);
 }
@@ -422,7 +434,9 @@ impl Broker {
     /// One input while the store cannot be used (3.4, D8, D9): `hello` answers, every other
     /// method `store_unavailable`; an owner frame that needs the store first tries to reopen it
     /// when the reason may pass and 5 s went by since the last attempt. A reopen runs the whole
-    /// `Core::open`, recovery and first pump included, before the frame is answered.
+    /// `Core::open`, recovery and first pump included, before the frame is answered. An agent's
+    /// line or oversized line closes its connection with no answer; a count of refusals and a
+    /// disconnect are dropped.
     fn handle_unavailable(
         &mut self,
         input: Input,
@@ -466,7 +480,13 @@ impl Broker {
                     .extend(self.owner.answer_unavailable(reason, &line));
             }
             Input::OwnerOversized => out.owner.push(self.owner.oversized()),
+            // A connection is closed with no answer: no frame of it reaches a core.
+            Input::Agent(
+                AgentInput::Line { connection, .. } | AgentInput::Oversized { connection },
+            ) => out.close.push(connection),
+            #[cfg(debug_assertions)]
             Input::Agent(AgentInput::Connect { connection, .. }) => out.close.push(connection),
+            #[cfg(debug_assertions)]
             Input::Agent(AgentInput::Call {
                 connection,
                 request,
@@ -477,7 +497,7 @@ impl Broker {
                 fabric_desktop_contracts::error::AgentFault::Internal,
                 "The broker's store is unavailable; nothing was recorded.",
             )),
-            Input::Agent(AgentInput::Disconnect { .. })
+            Input::Agent(AgentInput::Disconnect { .. } | AgentInput::Refused { .. })
             | Input::ProofDone(_)
             | Input::SystemProofDone(_)
             | Input::Attempt(..)
@@ -506,7 +526,8 @@ impl Broker {
     }
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
-    /// deadlines, proof watchdogs, `busy` windows and held answers' deadlines.
+    /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
+    /// deadlines and held answers' deadlines.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {

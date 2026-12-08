@@ -36,6 +36,13 @@ pub(crate) fn raise_agent(
 
 /// Starts a session of the agent in this run, ending its live session first (`Replaced`), and
 /// raises the agent revision once with one agent notice (5.4, 5.5). Returns the new session.
+#[cfg_attr(
+    not(debug_assertions),
+    allow(
+        dead_code,
+        reason = "a release core starts a session only at a proved handshake, which it does not make"
+    )
+)]
 pub(crate) fn start_session(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -128,6 +135,7 @@ pub(crate) fn agent_not_approved(r: &ReadTx<'_>, agent_id: &Id) -> Result<bool, 
 }
 
 /// True for a seeded agent: an agents row and no enrollment (debug builds only make one).
+#[cfg(debug_assertions)]
 #[must_use]
 pub(crate) fn seeded(view: &AgentView) -> bool {
     view.enrollment.is_none() && view.agent.is_some()

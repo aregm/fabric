@@ -18,6 +18,7 @@ use fabric_storage::StoreFault;
 
 use crate::service::core::Core;
 
+pub(crate) mod agents;
 pub(crate) mod calendars;
 pub(crate) mod commands;
 pub(crate) mod dedup;
@@ -153,7 +154,6 @@ impl OwnerChannel {
             )),
             // not implemented in this build (contract schema version 3)
             OwnerCall::RefreshCalendars(_)
-            | OwnerCall::AddAgent(_)
             | OwnerCall::ApproveAgent(_)
             | OwnerCall::RemoveAgent(_)
             | OwnerCall::GetAgentConfiguration(_)
@@ -163,7 +163,8 @@ impl OwnerChannel {
                 OwnerFault::UnknownMethod,
                 frames::NOT_IN_THIS_BUILD_MESSAGE,
             )),
-            OwnerCall::SaveProfile(_)
+            OwnerCall::AddAgent(_)
+            | OwnerCall::SaveProfile(_)
             | OwnerCall::SavePreferences(_)
             | OwnerCall::SaveGroup(_)
             | OwnerCall::DecideRequest(_)
