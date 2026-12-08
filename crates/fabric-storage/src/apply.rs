@@ -5,7 +5,7 @@
 //! reads only the database it writes: never the clock, never memory.
 
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::ToolName;
+use fabric_desktop_contracts::common::{CalendarRef, ToolName};
 use fabric_desktop_contracts::lifecycle::RequestState;
 use fabric_desktop_contracts::owner::{
     BuiltInProfile, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm, ProofOutcome, ProofPurpose,
@@ -1339,6 +1339,91 @@ pub(crate) fn apply(connection: &Connection, mutation: &Mutation) -> Result<(), 
                 ],
             )
         }
+        Mutation::ProviderAccountPut { row } => {
+            since_version_3(&read)?;
+            // Checked before the insert, so the refusal is this rule and not the foreign key.
+            if !exists(
+                connection,
+                "read accounts",
+                "SELECT 1 FROM accounts WHERE account_id = ?1",
+                [row.account_id.as_str()],
+            )? {
+                return Err(invariant("a provider account belongs to an account"));
+            }
+            let old = read.provider_account(&row.account_id)?;
+            next_revision(
+                old.as_ref().map(|o| o.revision),
+                row.revision,
+                "a provider account's revision rises by one",
+            )?;
+            if let Some(subject) = old.as_ref().and_then(|o| o.subject.as_ref())
+                && row.subject.as_ref() != Some(subject)
+            {
+                return Err(invariant("a provider account's subject never changes"));
+            }
+            // The refusal names the rule only, never the refused text.
+            if row
+                .token_ref
+                .as_deref()
+                .is_some_and(|token_ref| !is_token_ref_of(token_ref, &row.account_id))
+            {
+                return Err(invariant("a token reference is the token's fixed name"));
+            }
+            // A subject another account holds is refused by the unique index (D.8.2: the core checks first).
+            write(
+                connection,
+                "put provider account",
+                "INSERT INTO provider_accounts (account_id, revision, subject, record) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (account_id) DO UPDATE SET \
+                 revision = excluded.revision, subject = excluded.subject, record = excluded.record",
+                params![
+                    row.account_id.as_str(),
+                    signed(row.revision)?,
+                    row.subject,
+                    to_text(row)
+                ],
+            )
+        }
+        Mutation::ProviderCalendarPut { row } => {
+            since_version_3(&read)?;
+            if read.provider_account(&row.account_id)?.is_none() {
+                return Err(invariant(
+                    "a provider calendar belongs to a provider account",
+                ));
+            }
+            let old = read.provider_calendar(&CalendarRef {
+                account_id: row.account_id.clone(),
+                calendar_id: row.calendar_id.clone(),
+            })?;
+            next_revision(
+                old.as_ref().map(|o| o.revision),
+                row.revision,
+                "a provider calendar's revision rises by one",
+            )?;
+            if old
+                .as_ref()
+                .is_some_and(|o| o.provider_calendar_id != row.provider_calendar_id)
+            {
+                return Err(invariant("a provider calendar keeps Google's id"));
+            }
+            // A second calendar id for one Google id in one account is refused by the unique index.
+            write(
+                connection,
+                "put provider calendar",
+                "INSERT INTO provider_calendars (account_id, calendar_id, provider_calendar_id, \
+                 revision, record) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (account_id, calendar_id) DO UPDATE SET \
+                 provider_calendar_id = excluded.provider_calendar_id, \
+                 revision = excluded.revision, record = excluded.record",
+                params![
+                    row.account_id.as_str(),
+                    row.calendar_id.as_str(),
+                    row.provider_calendar_id,
+                    signed(row.revision)?,
+                    to_text(row)
+                ],
+            )
+        }
     }
 }
 
@@ -1504,6 +1589,25 @@ fn since_version_2(read: &ReadTx<'_>) -> Result<(), StoreFault> {
     } else {
         Err(invariant("this change needs store version 2"))
     }
+}
+
+/// Refuses a mutation of store version 3 on an older store, so it never reaches a missing table.
+fn since_version_3(read: &ReadTx<'_>) -> Result<(), StoreFault> {
+    if read.schema_at_least(3)? {
+        Ok(())
+    } else {
+        Err(invariant("this change needs store version 3"))
+    }
+}
+
+/// The fixed name of an account's refresh token in the token store.
+const TOKEN_REF_PREFIX: &str = "refresh-token-v1.";
+
+/// Whether a token reference is `refresh-token-v1.` followed by the account id.
+fn is_token_ref_of(token_ref: &str, account_id: &Id) -> bool {
+    token_ref
+        .strip_prefix(TOKEN_REF_PREFIX)
+        .is_some_and(|rest| rest == account_id.as_str())
 }
 
 /// Whether, at store version 2, the agent has an enrollment that is not approved (G4, G5, G8).
@@ -1720,9 +1824,9 @@ mod tests {
     use fabric_desktop_contracts::common::{CalendarRef, EventRef};
 
     use crate::rows::{
-        EffectRow, HeldResultRow, Notification, ObservationRow, ObservedEvent, PurgeCause,
-        ReadAttemptRow, RequestRow, SessionRow, SystemAction, SystemActionKind, SystemProofRecord,
-        SystemProofRow,
+        EffectRow, HeldResultRow, Notification, ObservationRow, ObservedEvent, ProviderAccountRow,
+        ProviderCalendarRow, PurgeCause, ReadAttemptRow, RequestRow, SessionRow, SystemAction,
+        SystemActionKind, SystemProofRecord, SystemProofRow,
     };
     use crate::testing::{self, T0, TempDir, id, refused_with};
     use crate::tx::Committed;
@@ -2917,6 +3021,358 @@ mod tests {
                 Err("this change needs store version 2")
             );
         }
+    }
+
+    /// An account record of `account_id` at `revision` in `state`, with no calendars.
+    fn account_in(account_id: &str, revision: u64, state: &str) -> Mutation {
+        Mutation::AccountPut {
+            account: testing::from(serde_json::json!({
+                "account_id": account_id,
+                "revision": revision,
+                "state": state,
+                "email": null,
+                "calendars": [],
+            })),
+        }
+    }
+
+    /// A new provider account of `account_id` at `revision`: no subject, no token named.
+    fn provider_account(account_id: &str, revision: u64) -> ProviderAccountRow {
+        ProviderAccountRow {
+            account_id: id(account_id),
+            revision,
+            provider: "google".to_owned(),
+            subject: None,
+            granted_scopes: Vec::new(),
+            token_ref: None,
+            connect_generation: 1,
+            state_before_connect: None,
+            connected_at_ms: None,
+            refresh_token_ends_at_ms: None,
+            calendars_listed_at_ms: None,
+            last_connect_problem: None,
+            auth_lost: None,
+            revocation: None,
+            last_list_problem: None,
+            missing_scope: None,
+        }
+    }
+
+    /// A listed calendar `calendar_id` of `account_id` at `revision`, Google's id `google_id`.
+    fn provider_calendar(
+        account_id: &str,
+        calendar_id: &str,
+        google_id: &str,
+        revision: u64,
+    ) -> ProviderCalendarRow {
+        ProviderCalendarRow {
+            account_id: id(account_id),
+            calendar_id: id(calendar_id),
+            provider_calendar_id: google_id.to_owned(),
+            revision,
+            access_role: "owner".to_owned(),
+            is_primary: false,
+            time_zone: fabric_desktop_contracts::scalar::IanaZone::new("Europe/Berlin").unwrap(),
+            listed: true,
+            first_seen_ms: T0,
+            last_seen_ms: T0,
+        }
+    }
+
+    fn account_put(row: &ProviderAccountRow) -> Mutation {
+        Mutation::ProviderAccountPut { row: row.clone() }
+    }
+
+    fn calendar_put(row: &ProviderCalendarRow) -> Mutation {
+        Mutation::ProviderCalendarPut { row: row.clone() }
+    }
+
+    /// The test world with two more accounts, `account-g1` and `account-g2`, awaiting consent with no
+    /// calendars: a Google account in that state needs neither a subject nor a calendar row.
+    fn google_world(dir: &TempDir) -> Store {
+        let mut store = testing::world(dir);
+        apply(
+            &mut store,
+            vec![
+                account_in("account-g1", 1, "awaiting_consent"),
+                account_in("account-g2", 1, "awaiting_consent"),
+            ],
+        )
+        .unwrap();
+        store
+    }
+
+    fn head(store: &Store) -> u64 {
+        store.read(|r| r.meta()).unwrap().ledger_head_seq
+    }
+
+    /// One write that applies `refused`, which must fail with a fault that is not a guard's, then
+    /// `next` in the same write, which must fail with the same fault, and ends with that fault.
+    fn poisoned_by(
+        store: &mut Store,
+        refused: Mutation,
+        next: impl FnOnce() -> Mutation,
+    ) -> Result<Committed<()>, TxError<()>> {
+        store.write(testing::meta("request.advance", T0), |tx| {
+            let fault = tx.apply(refused).unwrap_err();
+            assert!(!matches!(fault, StoreFault::Invariant { .. }), "{fault}");
+            assert_eq!(tx.apply(next()), Err(fault.clone()));
+            Err(fault.into())
+        })
+    }
+
+    /// The changes of version 3 need store version 3; on an older store they never reach a missing table,
+    /// and the write commits nothing.
+    #[test]
+    fn a_change_of_version_3_is_refused_on_a_version_2_store() {
+        let dir = TempDir::new();
+        let mut store =
+            Store::open_with_migrations(testing::options(&dir, T0), &crate::MIGRATIONS[..2])
+                .unwrap();
+        apply(
+            &mut store,
+            vec![account_in("account-g1", 1, "awaiting_consent")],
+        )
+        .unwrap();
+        let before = head(&store);
+        for mutation in [
+            account_put(&provider_account("account-g1", 1)),
+            calendar_put(&provider_calendar("account-g1", "cal-1", "g-1", 1)),
+        ] {
+            assert_eq!(
+                apply(&mut store, vec![mutation]),
+                Err("this change needs store version 3")
+            );
+        }
+        assert_eq!(head(&store), before);
+    }
+
+    /// A.5, ruling R7-11: a provider account belongs to an account, its revision rises by one, its subject
+    /// once set never changes and is never taken away, and its token reference is the token's fixed name.
+    #[test]
+    fn a_provider_account_put_follows_its_guards() {
+        let dir = TempDir::new();
+        let mut store = google_world(&dir);
+        let before = head(&store);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![account_put(&provider_account("account-x", 1))]
+            ),
+            Err("a provider account belongs to an account")
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![account_put(&provider_account("account-g1", 2))]
+            ),
+            Err("a provider account's revision rises by one")
+        );
+        assert_eq!(head(&store), before);
+        let first = provider_account("account-g1", 1);
+        apply(&mut store, vec![account_put(&first)]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.provider_account(&id("account-g1")))
+                .unwrap(),
+            Some(first.clone())
+        );
+        let before = head(&store);
+        assert_eq!(
+            apply(&mut store, vec![account_put(&first)]),
+            Err("a provider account's revision rises by one")
+        );
+        assert_eq!(head(&store), before);
+        // A subject set on a later put, null before, commits.
+        let with_subject = ProviderAccountRow {
+            revision: 2,
+            subject: Some("sub-1".to_owned()),
+            ..first.clone()
+        };
+        apply(&mut store, vec![account_put(&with_subject)]).unwrap();
+        let before = head(&store);
+        for subject in [Some("sub-2".to_owned()), None] {
+            let changed = ProviderAccountRow {
+                revision: 3,
+                subject,
+                ..with_subject.clone()
+            };
+            assert_eq!(
+                apply(&mut store, vec![account_put(&changed)]),
+                Err("a provider account's subject never changes")
+            );
+        }
+        for token_ref in [
+            "refresh-token-v1.account-g2",
+            "refresh-token-v1.",
+            "refresh-token-v2.account-g1",
+            "refresh-token-v1.account-g1.MARKER",
+            "MARKER-TOKEN-TEXT",
+        ] {
+            let named = ProviderAccountRow {
+                revision: 3,
+                token_ref: Some(token_ref.to_owned()),
+                ..with_subject.clone()
+            };
+            let what = apply(&mut store, vec![account_put(&named)]).unwrap_err();
+            assert_eq!(what, "a token reference is the token's fixed name");
+            assert!(!what.contains("MARKER"), "{what}");
+        }
+        assert_eq!(head(&store), before);
+        let named = ProviderAccountRow {
+            revision: 3,
+            token_ref: Some("refresh-token-v1.account-g1".to_owned()),
+            ..with_subject.clone()
+        };
+        apply(&mut store, vec![account_put(&named)]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.provider_account(&id("account-g1")))
+                .unwrap(),
+            Some(named)
+        );
+        store.verify_replay().unwrap();
+    }
+
+    /// Ruling R7-11 and G-2: no guard stands before the unique index on `subject`, so a subject that another
+    /// provider account holds is refused by the index, as an SQL fault (a unique constraint, extended code
+    /// 2067), and the write commits nothing. The fault poisons the write: a later `apply` in the same write,
+    /// of a put that alone would commit, fails with the same fault.
+    #[test]
+    fn a_subject_another_provider_account_holds_is_refused_by_the_index() {
+        let dir = TempDir::new();
+        let mut store = google_world(&dir);
+        let held = ProviderAccountRow {
+            subject: Some("sub-1".to_owned()),
+            ..provider_account("account-g1", 1)
+        };
+        apply(&mut store, vec![account_put(&held)]).unwrap();
+        let before = head(&store);
+        let other = ProviderAccountRow {
+            subject: Some("sub-1".to_owned()),
+            ..provider_account("account-g2", 1)
+        };
+        let result = poisoned_by(&mut store, account_put(&other), || {
+            account_put(&provider_account("account-g2", 1))
+        });
+        assert!(
+            matches!(
+                result,
+                Err(TxError::Fault(StoreFault::Sql {
+                    op: "put provider account",
+                    code: 2067
+                }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(head(&store), before);
+        assert_eq!(
+            store
+                .read(|r| r.provider_account(&id("account-g2")))
+                .unwrap(),
+            None
+        );
+        // Without a subject the second account commits.
+        apply(
+            &mut store,
+            vec![account_put(&provider_account("account-g2", 1))],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+    }
+
+    /// A.5, ruling R7-12: a provider calendar belongs to a provider account, its revision rises by one and it
+    /// keeps Google's id. One Google id names one calendar of an account (the unique index), and may name a
+    /// calendar of each of two accounts. The index's fault poisons the write: a later `apply` in the same
+    /// write, of a put that alone would commit, fails with the same fault.
+    #[test]
+    fn a_provider_calendar_put_follows_its_guards() {
+        let dir = TempDir::new();
+        let mut store = google_world(&dir);
+        let first = provider_calendar("account-g1", "cal-a", "g-a", 1);
+        let before = head(&store);
+        assert_eq!(
+            apply(&mut store, vec![calendar_put(&first)]),
+            Err("a provider calendar belongs to a provider account")
+        );
+        assert_eq!(head(&store), before);
+        apply(
+            &mut store,
+            vec![
+                account_put(&provider_account("account-g1", 1)),
+                account_put(&provider_account("account-g2", 1)),
+            ],
+        )
+        .unwrap();
+        let before = head(&store);
+        assert_eq!(
+            apply(
+                &mut store,
+                vec![calendar_put(&provider_calendar(
+                    "account-g1",
+                    "cal-a",
+                    "g-a",
+                    2
+                ))]
+            ),
+            Err("a provider calendar's revision rises by one")
+        );
+        assert_eq!(head(&store), before);
+        apply(&mut store, vec![calendar_put(&first)]).unwrap();
+        let unlisted = ProviderCalendarRow {
+            revision: 2,
+            listed: false,
+            last_seen_ms: T0 + 1,
+            ..first.clone()
+        };
+        apply(&mut store, vec![calendar_put(&unlisted)]).unwrap();
+        let calendar = CalendarRef {
+            account_id: id("account-g1"),
+            calendar_id: id("cal-a"),
+        };
+        assert_eq!(
+            store.read(|r| r.provider_calendar(&calendar)).unwrap(),
+            Some(unlisted.clone())
+        );
+        let before = head(&store);
+        assert_eq!(
+            apply(&mut store, vec![calendar_put(&unlisted)]),
+            Err("a provider calendar's revision rises by one")
+        );
+        let moved = ProviderCalendarRow {
+            revision: 3,
+            provider_calendar_id: "g-b".to_owned(),
+            ..unlisted.clone()
+        };
+        assert_eq!(
+            apply(&mut store, vec![calendar_put(&moved)]),
+            Err("a provider calendar keeps Google's id")
+        );
+        assert_eq!(head(&store), before);
+        let twin = provider_calendar("account-g1", "cal-b", "g-a", 1);
+        let result = poisoned_by(&mut store, calendar_put(&twin), || {
+            calendar_put(&provider_calendar("account-g1", "cal-c", "g-c", 1))
+        });
+        assert!(
+            matches!(
+                result,
+                Err(TxError::Fault(StoreFault::Sql {
+                    op: "put provider calendar",
+                    code: 2067
+                }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(head(&store), before);
+        let elsewhere = provider_calendar("account-g2", "cal-a", "g-a", 1);
+        apply(&mut store, vec![calendar_put(&elsewhere)]).unwrap();
+        assert_eq!(
+            store
+                .read(|r| r.provider_calendars(&id("account-g2")))
+                .unwrap(),
+            vec![elsewhere]
+        );
+        store.verify_replay().unwrap();
     }
 
     const READ: &str = "fabric_calendar_read";
@@ -5482,7 +5938,7 @@ mod tests {
         assert_eq!(
             store.verify_replay(),
             Err(crate::StoreFault::Chain {
-                seq: 3,
+                seq: 4,
                 what: "replay differs in counters"
             })
         );
@@ -5510,6 +5966,63 @@ mod tests {
         );
         assert!(!fault.to_string().contains(marker));
         assert!(!format!("{fault:?}").contains(marker));
+    }
+
+    /// Each reader of store version 3 fails with the decode fault of its table and `record` on a
+    /// record that lacks a member. The store never writes such a record: the test reaches the state
+    /// by changing the rows with SQL after valid puts. It lives here, not beside the readers, because
+    /// only this module may write a projection table with SQL (`tests/fitness.rs`).
+    #[test]
+    fn the_provider_readers_fail_on_a_record_that_does_not_decode() {
+        let dir = TempDir::new();
+        let mut store = google_world(&dir);
+        apply(
+            &mut store,
+            vec![
+                account_put(&ProviderAccountRow {
+                    subject: Some("sub-1".to_owned()),
+                    ..provider_account("account-g1", 1)
+                }),
+                calendar_put(&provider_calendar("account-g1", "cal-a", "g-a", 1)),
+            ],
+        )
+        .unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "UPDATE provider_accounts SET record = json_remove(record, '$.provider');
+                 UPDATE provider_calendars SET record = json_remove(record, '$.access_role');",
+            )
+            .unwrap();
+        let accounts = StoreFault::Decode {
+            table: "provider_accounts",
+            column: "record",
+        };
+        let calendars = StoreFault::Decode {
+            table: "provider_calendars",
+            column: "record",
+        };
+        let calendar = CalendarRef {
+            account_id: id("account-g1"),
+            calendar_id: id("cal-a"),
+        };
+        assert_eq!(
+            store.read(|r| r.provider_account(&id("account-g1"))),
+            Err(accounts.clone())
+        );
+        assert_eq!(store.read(|r| r.provider_accounts()), Err(accounts.clone()));
+        assert_eq!(
+            store.read(|r| r.provider_account_by_subject("sub-1")),
+            Err(accounts)
+        );
+        assert_eq!(
+            store.read(|r| r.provider_calendars(&id("account-g1"))),
+            Err(calendars.clone())
+        );
+        assert_eq!(
+            store.read(|r| r.provider_calendar(&calendar)),
+            Err(calendars)
+        );
     }
 
     // Ruling R-16: the checks of `tx::check_commit` that keep the end of a write within the open
@@ -5803,5 +6316,305 @@ mod tests {
         store_read(&mut store, held_row()).unwrap();
         store.verify_replay().unwrap();
         reopens(&dir, store);
+    }
+
+    // Ruling R7-13: checks (f) and (g) of `tx::check_commit` keep the end of a write within I22 and
+    // I23 from store version 3. The writes of D.8.1, D.8.2 and D.9.2 commit in each order the guards
+    // allow.
+
+    const CALENDARS_WITH_ROWS: &str =
+        "a Google account's calendars commit with their provider rows";
+    const CONNECTED_WITH_SUBJECT: &str = "a connected Google account commits with its subject";
+
+    /// An account record of `account_id` at `revision` in `state` that names `calendars`.
+    fn account_with(account_id: &str, revision: u64, state: &str, calendars: &[&str]) -> Mutation {
+        let calendars: Vec<serde_json::Value> = calendars
+            .iter()
+            .map(|calendar_id| {
+                serde_json::json!({
+                    "calendar_id": calendar_id,
+                    "name": "Team",
+                    "access": "owner",
+                    "selected": false,
+                    "agent_drafts": false,
+                })
+            })
+            .collect();
+        Mutation::AccountPut {
+            account: testing::from(serde_json::json!({
+                "account_id": account_id,
+                "revision": revision,
+                "state": state,
+                "email": null,
+                "calendars": calendars,
+            })),
+        }
+    }
+
+    /// One write of `mutations` at `T0` under `operation_type`.
+    fn google_write(
+        store: &mut Store,
+        operation_type: &'static str,
+        mutations: Vec<Mutation>,
+    ) -> Result<(), &'static str> {
+        let result = store.write(testing::meta(operation_type, T0), |tx| {
+            for mutation in mutations {
+                tx.apply(mutation)?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(_) => Ok(()),
+            result => Err(refused_with(result)),
+        }
+    }
+
+    /// The provider account of `account-g1` once signed in, at `revision`: its subject and token named.
+    fn signed_in(revision: u64) -> ProviderAccountRow {
+        ProviderAccountRow {
+            revision,
+            subject: Some("sub-1".to_owned()),
+            token_ref: Some("refresh-token-v1.account-g1".to_owned()),
+            connected_at_ms: Some(T0),
+            ..provider_account("account-g1", 1)
+        }
+    }
+
+    /// The test world with `account-g1` made by `owner.connect_google` (D.8.1: `AccountPut` awaiting
+    /// consent with no calendars, then `ProviderAccountPut` with no subject, in one write).
+    fn new_google_account(dir: &TempDir) -> Store {
+        let mut store = testing::world(dir);
+        google_write(
+            &mut store,
+            "owner.connect_google",
+            vec![
+                account_in("account-g1", 1, "awaiting_consent"),
+                account_put(&provider_account("account-g1", 1)),
+            ],
+        )
+        .unwrap();
+        store
+    }
+
+    /// `new_google_account` signed in by `provider.connect` (D.8.2), the account put first or last.
+    fn connected_google_account(dir: &TempDir, account_first: bool) -> Store {
+        let mut store = new_google_account(dir);
+        let mut mutations = vec![
+            account_put(&signed_in(2)),
+            account_in("account-g1", 2, "connected"),
+        ];
+        if account_first {
+            mutations.reverse();
+        }
+        google_write(&mut store, "provider.connect", mutations).unwrap();
+        store
+    }
+
+    /// R7-13 (f), I22: an `AccountPut` that adds a calendar to a Google account's record with no
+    /// provider calendar row in the write or the store, and a first `ProviderAccountPut` of an account
+    /// whose record already names a calendar, are refused at the commit.
+    #[test]
+    fn a_google_accounts_calendars_commit_with_their_provider_rows() {
+        let dir = TempDir::new();
+        let store = connected_google_account(&dir, false);
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![account_with("account-g1", 3, "connected", &["cal-a"])]),
+            CALENDARS_WITH_ROWS,
+        );
+        // A calendar whose row the store holds passes; another calendar beside it does not.
+        let dir = TempDir::new();
+        let mut store = connected_google_account(&dir, false);
+        apply(
+            &mut store,
+            vec![calendar_put(&provider_calendar(
+                "account-g1",
+                "cal-a",
+                "g-a",
+                1,
+            ))],
+        )
+        .unwrap();
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![account_with(
+                "account-g1",
+                3,
+                "connected",
+                &["cal-a", "cal-b"],
+            )]),
+            CALENDARS_WITH_ROWS,
+        );
+        // The world's account, made to name a calendar, then a first provider account of it.
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        apply(
+            &mut store,
+            vec![account_with("account-1", 2, "connected", &["calendar-1"])],
+        )
+        .unwrap();
+        let first = ProviderAccountRow {
+            subject: Some("sub-1".to_owned()),
+            ..provider_account("account-1", 1)
+        };
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![account_put(&first)]),
+            CALENDARS_WITH_ROWS,
+        );
+    }
+
+    /// R7-13 (g), I23: an `AccountPut` to `connected` of a Google account whose subject is null, and a
+    /// `ProviderAccountPut` with a null subject of an account that is `connected`, are refused at the
+    /// commit.
+    #[test]
+    fn a_connected_google_account_commits_with_its_subject() {
+        let dir = TempDir::new();
+        let store = new_google_account(&dir);
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![account_in("account-g1", 2, "connected")]),
+            CONNECTED_WITH_SUBJECT,
+        );
+        // The world's account is connected and names no calendar.
+        let dir = TempDir::new();
+        let store = testing::world(&dir);
+        refused_at_commit(
+            &dir,
+            store,
+            write_of(vec![account_put(&provider_account("account-1", 1))]),
+            CONNECTED_WITH_SUBJECT,
+        );
+    }
+
+    /// D.8.1, D.8.2 and D.9.2 under R7-13: a new Google account (account put first; a provider account
+    /// put first is refused by its own guard, since its account does not exist yet), its first sign-in
+    /// in both orders, a calendar list with the account put first and last, and a list that loses a
+    /// calendar in both orders each commit in one write. The store then verifies its replay and opens
+    /// again.
+    #[test]
+    fn the_writes_of_a_google_account_commit_in_each_order() {
+        for account_first in [true, false] {
+            let dir = TempDir::new();
+            let mut store = connected_google_account(&dir, account_first);
+            assert_eq!(
+                store
+                    .read(|r| r.provider_account(&id("account-g1")))
+                    .unwrap(),
+                Some(signed_in(2))
+            );
+            let listed = ProviderAccountRow {
+                calendars_listed_at_ms: Some(T0),
+                ..signed_in(3)
+            };
+            let mut list = vec![
+                calendar_put(&provider_calendar("account-g1", "cal-a", "g-a", 1)),
+                calendar_put(&provider_calendar("account-g1", "cal-b", "g-b", 1)),
+                account_put(&listed),
+            ];
+            let record = account_with("account-g1", 3, "connected", &["cal-a", "cal-b"]);
+            if account_first {
+                list.insert(0, record);
+            } else {
+                list.push(record);
+            }
+            google_write(&mut store, "provider.calendars", list).unwrap();
+            let unlisted = ProviderCalendarRow {
+                revision: 2,
+                listed: false,
+                ..provider_calendar("account-g1", "cal-b", "g-b", 1)
+            };
+            let mut loss = vec![
+                calendar_put(&unlisted),
+                account_with("account-g1", 4, "connected", &["cal-a"]),
+            ];
+            if account_first {
+                loss.reverse();
+            }
+            google_write(&mut store, "provider.calendars", loss).unwrap();
+            assert_eq!(
+                store
+                    .read(|r| r.provider_calendars(&id("account-g1")))
+                    .unwrap()
+                    .len(),
+                2
+            );
+            // The key columns follow the record through every put: the sign-in sets a subject that
+            // was null, and later puts raise both tables' revisions. Readers decode `record` only,
+            // so a column an upsert left behind would show here alone.
+            for (table, differ) in [
+                (
+                    "provider_accounts",
+                    "SELECT count(*) FROM provider_accounts WHERE \
+                     account_id IS NOT json_extract(record, '$.account_id') \
+                     OR revision IS NOT json_extract(record, '$.revision') \
+                     OR subject IS NOT json_extract(record, '$.subject')",
+                ),
+                (
+                    "provider_calendars",
+                    "SELECT count(*) FROM provider_calendars WHERE \
+                     account_id IS NOT json_extract(record, '$.account_id') \
+                     OR calendar_id IS NOT json_extract(record, '$.calendar_id') \
+                     OR provider_calendar_id IS NOT json_extract(record, '$.provider_calendar_id') \
+                     OR revision IS NOT json_extract(record, '$.revision')",
+                ),
+            ] {
+                let rows: i64 = store
+                    .connection()
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert!(rows > 0, "{table} is empty");
+                let differing: i64 = store
+                    .connection()
+                    .query_row(differ, [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(
+                    differing, 0,
+                    "{table}: a key column differs from its record"
+                );
+            }
+            store.verify_replay().unwrap();
+            reopens(&dir, store);
+        }
+    }
+
+    /// R7-13: an account with no provider account (the practice account's shape), connected and
+    /// naming calendars, commits on a version 3 store, as an account does on a version 2 store, where
+    /// (f) and (g) do not run and their tables do not exist.
+    #[test]
+    fn an_account_without_a_provider_account_commits_its_calendars() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        apply(
+            &mut store,
+            vec![account_with("account-1", 2, "connected", &["calendar-1"])],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+        reopens(&dir, store);
+        let dir = TempDir::new();
+        let mut store =
+            Store::open_with_migrations(testing::options(&dir, T0), &crate::MIGRATIONS[..2])
+                .unwrap();
+        apply(
+            &mut store,
+            vec![
+                account_with("account-g1", 1, "connected", &["cal-a"]),
+                account_with("account-g1", 2, "connected", &["cal-a", "cal-b"]),
+            ],
+        )
+        .unwrap();
+        store.verify_replay().unwrap();
+        store.close().unwrap();
+        Store::open_with_migrations(testing::options(&dir, T0), &crate::MIGRATIONS[..2])
+            .expect("the version 2 store opens again")
+            .close()
+            .unwrap();
     }
 }

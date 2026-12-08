@@ -5,8 +5,13 @@
 
 mod common;
 
-use common::{T0, TempDir, options, raw};
-use fabric_storage::{MIGRATIONS, Migration, OpenError, Store, TestKey, Unavailable};
+use common::{T0, TempDir, apply_all, contract, id, meta, options, raw};
+use fabric_desktop_contracts::scalar::IanaZone;
+use fabric_storage::{
+    Actor, MIGRATIONS, Migration, Mutation, OpenError, ProviderAccountRow, ProviderCalendarRow,
+    Store, TestKey, Unavailable,
+};
+use serde_json::json;
 
 /// Run 1, agents `agent-1` and `agent-2`, account `account-1`, a create request of each agent
 /// (`request-1`, `request-2`) and an until-revoked grant of each (`grant-1`, `grant-2`), written
@@ -568,4 +573,159 @@ fn i28_an_owner_s_resolution_without_its_cause_fails_the_open() {
         create_effect(", resolution_cause", ", 'found_gone'")
     );
     assert_eq!(world_after(&sql), None);
+}
+
+/// An account record of `account_id` at `revision` in `state` that names `calendars`.
+fn account_put(account_id: &str, revision: u64, state: &str, calendars: &[&str]) -> Mutation {
+    let calendars: Vec<serde_json::Value> = calendars
+        .iter()
+        .map(|calendar_id| {
+            json!({
+                "calendar_id": calendar_id,
+                "name": "Team",
+                "access": "owner",
+                "selected": false,
+                "agent_drafts": false,
+            })
+        })
+        .collect();
+    Mutation::AccountPut {
+        account: contract(json!({
+            "account_id": account_id,
+            "revision": revision,
+            "state": state,
+            "email": null,
+            "calendars": calendars,
+        })),
+    }
+}
+
+/// The provider account of `account-g1` at `revision` with `subject`.
+fn provider_account(revision: u64, subject: Option<&str>) -> Mutation {
+    Mutation::ProviderAccountPut {
+        row: ProviderAccountRow {
+            account_id: id("account-g1"),
+            revision,
+            provider: "google".to_owned(),
+            subject: subject.map(str::to_owned),
+            granted_scopes: Vec::new(),
+            token_ref: None,
+            connect_generation: 1,
+            state_before_connect: None,
+            connected_at_ms: None,
+            refresh_token_ends_at_ms: None,
+            calendars_listed_at_ms: None,
+            last_connect_problem: None,
+            auth_lost: None,
+            revocation: None,
+            last_list_problem: None,
+            missing_scope: None,
+        },
+    }
+}
+
+/// Opens a new store at the current version and writes through its API either `account-g1`, a
+/// Google account connected with its subject that names `cal-a` and holds its provider calendar row,
+/// or, when `google` is false, `account-1`, a connected account with no provider account that names
+/// `cal-a`. Closes it, writes `sql` directly and opens it again: the check that fails, or `None`
+/// when it opens.
+fn open_after_account(google: bool, sql: &str) -> Option<&'static str> {
+    let dir = TempDir::new("invariants");
+    let data = dir.data_dir();
+    let open = || Store::open(options(&data, TestKey, T0));
+    let mut store = open().unwrap();
+    let write = |store: &mut Store, operation_type: &'static str, mutations: Vec<Mutation>| {
+        apply_all(store, meta(operation_type, Actor::owner(), T0), mutations).unwrap();
+    };
+    if google {
+        write(
+            &mut store,
+            "owner.connect_google",
+            vec![
+                account_put("account-g1", 1, "awaiting_consent", &[]),
+                provider_account(1, None),
+            ],
+        );
+        write(
+            &mut store,
+            "provider.connect",
+            vec![
+                provider_account(2, Some("sub-1")),
+                account_put("account-g1", 2, "connected", &[]),
+            ],
+        );
+        write(
+            &mut store,
+            "provider.calendars",
+            vec![
+                Mutation::ProviderCalendarPut {
+                    row: ProviderCalendarRow {
+                        account_id: id("account-g1"),
+                        calendar_id: id("cal-a"),
+                        provider_calendar_id: "g-a".to_owned(),
+                        revision: 1,
+                        access_role: "owner".to_owned(),
+                        is_primary: true,
+                        time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+                        listed: true,
+                        first_seen_ms: T0,
+                        last_seen_ms: T0,
+                    },
+                },
+                account_put("account-g1", 3, "connected", &["cal-a"]),
+            ],
+        );
+    } else {
+        write(
+            &mut store,
+            "broker.seed",
+            vec![account_put("account-1", 1, "connected", &["cal-a"])],
+        );
+    }
+    store.close().unwrap();
+    let raw = raw(&data);
+    raw.execute_batch(sql).unwrap();
+    drop(raw);
+    match open() {
+        Err(OpenError::Unavailable(Unavailable::Integrity { check })) => Some(check),
+        Err(other) => panic!("expected a failed check, got {other:?}"),
+        Ok(store) => {
+            store.close().unwrap();
+            None
+        }
+    }
+}
+
+/// I22: a calendar a Google account's record names, without its provider calendar row. The row is
+/// deleted with SQL on the file. The store never writes this state: the commit check refuses a write
+/// that leaves it, and no store path deletes a provider calendar row.
+#[test]
+fn i22_a_record_calendar_without_its_provider_calendar_fails_the_open() {
+    assert_eq!(open_after_account(true, ""), None);
+    let sql = "DELETE FROM provider_calendars WHERE account_id = 'account-g1'";
+    assert_eq!(
+        open_after_account(true, sql),
+        Some("provider calendar of a record")
+    );
+}
+
+/// I23: a connected Google account whose subject is null. The subject is taken away with SQL on the
+/// file. The store never writes this state: the guard of `ProviderAccountPut` keeps a stored
+/// subject, and the commit check refuses a write that leaves it.
+#[test]
+fn i23_a_connected_google_account_without_its_subject_fails_the_open() {
+    assert_eq!(open_after_account(true, ""), None);
+    let sql = "UPDATE provider_accounts SET subject = NULL, \
+               record = json_set(record, '$.subject', NULL) WHERE account_id = 'account-g1'";
+    assert_eq!(
+        open_after_account(true, sql),
+        Some("connected account without subject")
+    );
+}
+
+/// The only account has no provider account, is connected and names a calendar: it is not a Google
+/// account, neither I22 nor I23 looks at it, and the store opens.
+#[test]
+fn an_account_without_a_provider_account_passes_i22_and_i23() {
+    assert_eq!(open_after_account(false, ""), None);
 }

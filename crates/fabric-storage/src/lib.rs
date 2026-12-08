@@ -195,7 +195,7 @@ mod tests {
             .close()
             .unwrap();
         std::fs::write(dir.data().join(BACKUP_DIR), b"not a directory").unwrap();
-        static THREE: [Migration; 3] = [
+        static FOUR: [Migration; 4] = [
             Migration {
                 to: 1,
                 sql: include_str!("../migrations/0001_initial.sql"),
@@ -206,10 +206,14 @@ mod tests {
             },
             Migration {
                 to: 3,
+                sql: include_str!("../migrations/0003_google.sql"),
+            },
+            Migration {
+                to: 4,
                 sql: "CREATE TABLE extra (x INTEGER) STRICT;",
             },
         ];
-        let error = Store::open_with_migrations(crate::testing::options(&dir, T0), &THREE)
+        let error = Store::open_with_migrations(crate::testing::options(&dir, T0), &FOUR)
             .err()
             .unwrap();
         assert_eq!(

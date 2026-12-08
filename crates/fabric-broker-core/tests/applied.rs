@@ -14,7 +14,7 @@ use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::owner::{GrantEndReason, LifecycleStatus, ProofPurpose};
 use fabric_desktop_contracts::{RequestState, owner::AttemptOutcome};
-use fabric_storage::{MAX_EVIDENCE_BYTES, Mutation, ResolutionCause};
+use fabric_storage::{MAX_EVIDENCE_BYTES, MIGRATIONS, Mutation, ResolutionCause};
 use serde_json::{Value, json};
 
 /// The event the changes name.
@@ -1033,7 +1033,10 @@ fn no_applied_after_the_first_start(
         .filter(|row| row.seq > head)
         .map(|row| row.operation_type)
         .collect();
-    assert_eq!(written, ["schema.migrated", "broker.started"], "{fixture}");
+    // One migration row per migration after the first, then the start's own row.
+    let mut expected = vec!["schema.migrated"; MIGRATIONS.len() - 1];
+    expected.push("broker.started");
+    assert_eq!(written, expected, "{fixture}");
     h.kill();
     for request_id in FROZEN_APPLIED {
         let stored = stored(&mut h, request_id);

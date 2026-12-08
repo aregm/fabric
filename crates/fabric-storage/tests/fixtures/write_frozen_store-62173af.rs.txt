@@ -1,0 +1,2332 @@
+//! Writes a frozen version 2 store (phase 2 design A.8.1; ruling R7-17).
+//!
+//! An ignored test, run once at its commit and never again. It loads the frozen version 1 store
+//! `store-v1-20eb2d8.sql` and opens it with this build, which migrates it to version 2 (ledger
+//! row 131). Then it writes, through the public API, a fixed script that holds every mutation of
+//! store version 2 and both stores outside the ledger, so the ledger crosses the row of migration
+//! 2 in its middle, as an owner's store does. It checks that the store holds every kind of row it
+//! is meant to hold, closes it, and writes a text dump of it, `store-v2-<commit>.sql`, into the
+//! directory named by `FABRIC_FROZEN_STORE_DIR`. On macOS it also copies the closed SQLCipher
+//! file there as `store-v2-<commit>.macos.db`.
+//!
+//! The script is fixed: no seed, no random choice. The store id comes from the version 1 store;
+//! the ledger's operation ids are random, so a second run writes other ids and other hashes.
+//!
+//! Run, from the root of a worktree at the commit:
+//! `FABRIC_FROZEN_STORE_DIR=<dir> sh scripts/run.sh cargo test -p fabric-storage --locked
+//! --test write_frozen_store -- --ignored --exact write_frozen_store --nocapture`
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use common::{T0, TempDir, agent_row, contract, id, meta, raw, ts, verify};
+use fabric_desktop_contracts::agent::{Action, ToolResult};
+use fabric_desktop_contracts::common::{CalendarRef, EventRef, ToolName};
+use fabric_desktop_contracts::digest::sha256_hex;
+use fabric_desktop_contracts::owner::{
+    AgentClient, AttemptOutcome, GrantEnd, GrantEndReason, LifecycleStatus, ProofOutcome,
+};
+use fabric_desktop_contracts::scalar::{Digest, Label, PublicKey, Timestamp};
+use fabric_storage::{
+    Actor, AgentRow, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counter,
+    DATABASE_FILE, EffectRow, EnrollmentRow, EnrollmentState, Fence, HeldResultRow,
+    IdempotencyScope, KeyKind, Mutation, Notification, ObservationOutcome, ObservationPurpose,
+    ObservationRow, ObservedEvent, OpMeta, ProofRecord, ProverKind, PurgeCause, ReadAttemptRow,
+    ReadOutcome, ReleaseKind, ReleaseRow, RequestRow, ResolutionCause, SessionEndReason,
+    SessionRow, Store, SystemAction, SystemProofRecord, SystemProofRow, TxError, UndecidedCause,
+};
+use serde_json::{Value, json};
+
+/// The commit this generator was run at.
+const COMMIT: &str = "62173af";
+/// The day it was run.
+const MADE_ON: &str = "2026-12-08";
+/// The environment variable that names the output directory.
+const OUT_DIR: &str = "FABRIC_FROZEN_STORE_DIR";
+/// The frozen version 1 store the script starts from.
+const SOURCE: &str = "store-v1-20eb2d8.sql";
+/// The ledger head after the open that migrates the source: its 130 rows and `schema.migrated`.
+const MIGRATED_HEAD: u64 = 131;
+/// The time of that open. The source's last commit is at `T0 + 86_590_000`.
+const START: i64 = T0 + 2 * 86_400_000;
+/// The first number the script gives an id; the source's ids stop below it.
+const FIRST_ID: u64 = 100;
+
+/// The eleven mutation kinds that came with store version 2.
+const V2_MUTATION_KINDS: [&str; 11] = [
+    "enrollment_put",
+    "enrollment_grant_inserted",
+    "held_result_stored",
+    "held_result_purged",
+    "result_released",
+    "read_intent",
+    "read_finished",
+    "effect_event_recorded",
+    "system_proof_recorded",
+    "resolution_cause_recorded",
+    "observation_recorded",
+];
+
+/// The nine tables of migration 2.
+const V2_TABLES: [&str; 9] = [
+    "enrollments",
+    "enrollment_grants",
+    "held_results",
+    "held_result_payloads",
+    "releases",
+    "read_attempts",
+    "system_proofs",
+    "observations",
+    "observation_evidence",
+];
+
+/// The five columns migration 2 added to `effects`.
+const V2_EFFECTS_COLUMNS: [&str; 5] = [
+    "event_id_after",
+    "revision_after",
+    "notification",
+    "evidence_id_after",
+    "resolution_cause",
+];
+
+/// The request states that came with contract version 3, and `reconciling` and `reconciled`,
+/// which main's core did not reach at store version 1.
+const NEW_REQUEST_STATES: [&str; 6] = [
+    "completed",
+    "needs_owner_resolution",
+    "resolved_as_applied",
+    "resolved_as_absent",
+    "reconciling",
+    "reconciled",
+];
+
+/// Every enrollment state.
+const ENROLLMENT_STATES: [&str; 3] = ["pending", "approved", "removed"];
+
+/// Both ways an enrollment grant ends.
+const ENROLLMENT_GRANT_ENDS: [&str; 2] = ["revoked_by_owner", "agent_removed"];
+
+/// One column of invariant I27 and every value it lists.
+struct Stored {
+    table: &'static str,
+    column: &'static str,
+    values: &'static [&'static str],
+}
+
+/// Every value of every stored enum that invariant I27 lists.
+const I27: [Stored; 10] = [
+    Stored {
+        table: "held_results",
+        column: "kind",
+        values: &["availability", "events"],
+    },
+    Stored {
+        table: "held_results",
+        column: "purge_cause",
+        values: &[
+            "released",
+            "expired",
+            "account_disconnected",
+            "agent_removed",
+        ],
+    },
+    Stored {
+        table: "releases",
+        column: "kind",
+        values: &["calendars", "availability", "events", "effect"],
+    },
+    Stored {
+        table: "read_attempts",
+        column: "outcome",
+        values: &[
+            "held",
+            "stopped",
+            "stale",
+            "transient",
+            "rejected",
+            "no_answer_in_time",
+        ],
+    },
+    Stored {
+        table: "system_proofs",
+        column: "action_kind",
+        values: &["refresh", "reconcile", "list_calendars"],
+    },
+    Stored {
+        table: "system_proofs",
+        column: "prover_kind",
+        values: &["isabelle", "synthetic"],
+    },
+    Stored {
+        table: "observations",
+        column: "purpose",
+        values: &["observe", "reconcile"],
+    },
+    Stored {
+        table: "observations",
+        column: "outcome",
+        values: &["found", "cancelled", "absent"],
+    },
+    Stored {
+        table: "effects",
+        column: "notification",
+        values: &["sent", "not_requested", "unknown"],
+    },
+    Stored {
+        table: "effects",
+        column: "resolution_cause",
+        values: &[
+            "attempt_differs",
+            "created_found_differs",
+            "created_found_cancelled",
+            "found_changed",
+            "found_gone",
+            "reads_failed",
+            "account_disconnected",
+        ],
+    },
+];
+
+/// The seeded agents of the source, and the agents the script enrolls.
+const CODE: &str = "agent-claude-code";
+const DESKTOP: &str = "agent-claude-desktop";
+const CODEX: &str = "agent-codex-desktop";
+const READER: &str = "agent-enrolled-reader";
+const HELPER: &str = "agent-enrolled-helper";
+const PENDING: &str = "agent-enrolled-pending";
+
+/// The accounts of the source and their calendars.
+const ACCT_1: (&str, &str) = ("acct-1", "cal-primary");
+const ACCT_2: (&str, &str) = ("acct-2", "cal-work");
+
+fn digest_of(text: &str) -> Digest {
+    Digest::new(format!("sha256:{}", sha256_hex(text))).unwrap()
+}
+
+fn plain(state: &str) -> LifecycleStatus {
+    contract(json!({ "state": state }))
+}
+
+fn ruling(rule: &str, proof_id: &str) -> Value {
+    json!({ "rule": rule, "explanation": "The profile asks the owner.", "proof_id": proof_id })
+}
+
+fn scope(account_id: &str, calendar_id: &str) -> Value {
+    json!({
+        "calendars": [{ "account_id": account_id, "calendar_id": calendar_id }],
+        "window": null,
+        "fields": null,
+        "recipients": null,
+        "send_updates": null
+    })
+}
+
+fn calendar_ref(account_id: &str, calendar_id: &str) -> CalendarRef {
+    contract(json!({ "account_id": account_id, "calendar_id": calendar_id }))
+}
+
+fn create_action((account_id, calendar_id): (&str, &str)) -> Value {
+    json!({
+        "tool": "fabric_calendar_propose_create",
+        "arguments": {
+            "account_id": account_id,
+            "calendar_id": calendar_id,
+            "event": {
+                "title": "Planning",
+                "start": { "date_time": "2026-12-14T14:00:00-06:00", "zone": "America/Chicago" },
+                "end": { "date_time": "2026-12-14T15:00:00-06:00", "zone": "America/Chicago" },
+                "description": "",
+                "location": ""
+            },
+            "task": "Block time to plan next week."
+        }
+    })
+}
+
+fn update_action(
+    (account_id, calendar_id): (&str, &str),
+    event: &EventRef,
+    send_updates: &str,
+) -> Value {
+    json!({
+        "tool": "fabric_calendar_propose_update",
+        "arguments": {
+            "account_id": account_id,
+            "calendar_id": calendar_id,
+            "event": event,
+            "changes": {
+                "title": "Planning review",
+                "start": null,
+                "end": null,
+                "description": null,
+                "location": null
+            },
+            "send_updates": send_updates,
+            "task": "Rename the planning block."
+        }
+    })
+}
+
+fn availability_action((account_id, calendar_id): (&str, &str), now: i64) -> Value {
+    json!({
+        "tool": "fabric_calendar_availability",
+        "arguments": {
+            "account_id": account_id,
+            "calendar_ids": [calendar_id],
+            "window": { "start": ts(now), "end": ts(now + 86_400_000) },
+            "task": "Find a free hour."
+        }
+    })
+}
+
+fn read_action((account_id, calendar_id): (&str, &str), now: i64) -> Value {
+    json!({
+        "tool": "fabric_calendar_read",
+        "arguments": {
+            "account_id": account_id,
+            "calendar_ids": [calendar_id],
+            "window": { "start": ts(now), "end": ts(now + 86_400_000) },
+            "fields": ["time", "title"],
+            "task": "See the day."
+        }
+    })
+}
+
+fn list_action() -> Value {
+    json!({ "tool": "fabric_calendar_list", "arguments": {} })
+}
+
+fn result_action(subject: &str) -> Value {
+    json!({ "tool": "fabric_request_result", "arguments": { "request_id": subject } })
+}
+
+/// What a write puts outside the ledger right after the mutation at its index.
+enum Put {
+    Held(String, String),
+    Evidence(String, String),
+}
+
+/// A request as the script knows it.
+struct Req {
+    agent_id: String,
+    place: Option<(String, String)>,
+    revision: u64,
+    action: Action,
+    /// The grant its proofs name.
+    grant_id: Option<String>,
+    /// The one-request grant its approval made, ended at its terminal move or its purge.
+    own_grant: Option<String>,
+    authorizations: u32,
+    authorization_id: Option<String>,
+    fresh_proof_id: Option<String>,
+    effect_id: Option<String>,
+    /// The event a change targets.
+    event_id: Option<String>,
+    attempts: u32,
+    read_attempts: u32,
+    /// When its last read attempt started.
+    read_started_ms: i64,
+    /// The start of a read's window.
+    window_start_ms: i64,
+    held_id: Option<String>,
+    proofs: u32,
+}
+
+impl Req {
+    fn reads(&self) -> bool {
+        matches!(
+            self.action.tool(),
+            ToolName::CalendarAvailability | ToolName::CalendarRead
+        )
+    }
+
+    fn changes(&self) -> bool {
+        matches!(
+            self.action.tool(),
+            ToolName::ProposeCreate | ToolName::ProposeUpdate
+        )
+    }
+}
+
+/// The script's view of the store, so that each write is one the guards accept.
+struct World {
+    store: Store,
+    now: i64,
+    run: i64,
+    next: u64,
+    pause_epoch: u64,
+    revocation_epoch: u64,
+    agents: BTreeMap<String, AgentRow>,
+    accounts: BTreeMap<String, u64>,
+    /// The live session of each agent.
+    sessions: BTreeMap<String, String>,
+    requests: BTreeMap<String, Req>,
+}
+
+impl World {
+    /// Loads the source into `data` and opens it with this build, which migrates it.
+    fn open(data: &Path) -> World {
+        common::load_frozen(data, SOURCE);
+        let store = common::open(data, START);
+        let meta = store.read(|r| r.meta()).unwrap();
+        assert_eq!(meta.schema_version, 2, "the open did not migrate the store");
+        assert_eq!(meta.ledger_head_seq, MIGRATED_HEAD);
+        let counters = store.read(|r| r.counters()).unwrap();
+        let run = store.read(|r| r.current_run()).unwrap();
+        assert_eq!(run, Some(3));
+        let mut agents = BTreeMap::new();
+        for agent_id in [CODE, DESKTOP, CODEX] {
+            let agent = store.read(|r| r.agent(&id(agent_id))).unwrap().unwrap();
+            agents.insert(agent_id.to_owned(), agent);
+        }
+        let mut accounts = BTreeMap::new();
+        for (account_id, _) in [ACCT_1, ACCT_2] {
+            let account = store.read(|r| r.account(&id(account_id))).unwrap().unwrap();
+            accounts.insert(account_id.to_owned(), account.revision.get());
+        }
+        World {
+            store,
+            now: START,
+            run: 3,
+            next: FIRST_ID,
+            pause_epoch: counters.pause_epoch,
+            revocation_epoch: counters.revocation_epoch,
+            agents,
+            accounts,
+            sessions: BTreeMap::new(),
+            requests: BTreeMap::new(),
+        }
+    }
+
+    fn tick(&mut self) -> i64 {
+        self.now += 1_000;
+        self.now
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}-{}", self.next)
+    }
+
+    fn fence(&self) -> Fence {
+        Fence {
+            pause_epoch: self.pause_epoch,
+            revocation_epoch: self.revocation_epoch,
+            event_revision: None,
+        }
+    }
+
+    /// One write; each `Put` follows the mutation at its index.
+    fn write(
+        &mut self,
+        meta: OpMeta,
+        mutations: Vec<Mutation>,
+        puts: Vec<(usize, Put)>,
+        what: &str,
+    ) {
+        let ops: Vec<String> = mutations
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap()["op"].to_string())
+            .collect();
+        let result = self.store.write(meta, |tx| {
+            for (i, mutation) in mutations.into_iter().enumerate() {
+                tx.apply(mutation)?;
+                for (at, put) in &puts {
+                    if *at != i {
+                        continue;
+                    }
+                    match put {
+                        Put::Held(held_id, content) => {
+                            tx.put_held_payload(
+                                &id(held_id),
+                                &digest_of(content),
+                                content.as_bytes(),
+                            )?;
+                        }
+                        Put::Evidence(evidence_id, content) => {
+                            tx.put_evidence(
+                                &id(evidence_id),
+                                &digest_of(content),
+                                content.as_bytes(),
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok::<_, TxError<()>>(())
+        });
+        if let Err(e) = result {
+            panic!("the write `{what}` ({}) was refused: {e:?}", ops.join(", "));
+        }
+    }
+
+    fn commit(&mut self, meta: OpMeta, mutations: Vec<Mutation>, what: &str) {
+        self.write(meta, mutations, Vec::new(), what);
+    }
+
+    fn req(&mut self, request_id: &str) -> &mut Req {
+        self.requests.get_mut(request_id).unwrap()
+    }
+
+    /// The metadata of a pipeline write on a request.
+    fn request_meta(&self, operation_type: &'static str, request_id: &str) -> OpMeta {
+        let mut m = meta(operation_type, Actor::broker(), self.now);
+        m.correlation_id = Some(id(request_id));
+        m
+    }
+
+    /// An owner command's metadata, its stored answer and its id.
+    fn command(
+        &mut self,
+        operation_type: &'static str,
+        method: &str,
+        correlation: Option<&str>,
+    ) -> (OpMeta, Mutation, String) {
+        let command_id = self.fresh("command");
+        let mut m = meta(operation_type, Actor::owner(), self.now);
+        m.idempotency = Some((IdempotencyScope::OwnerCommand, command_id.clone()));
+        m.causation_id = Some(command_id.clone());
+        m.correlation_id = correlation.map(id);
+        let answer = fabric_desktop_contracts::canonical(&json!({
+            "id": command_id,
+            "method": method,
+            "protocol": "fabric-desktop/1",
+            "result": {}
+        }));
+        let row = CommandRow {
+            command_id: id(&command_id),
+            method: method.to_owned(),
+            digest: digest_of(&command_id),
+            answer,
+        };
+        (m, Mutation::CommandAnswered { row }, command_id)
+    }
+
+    fn raise(&mut self, counter: Counter) -> Mutation {
+        let to = match counter {
+            Counter::PauseEpoch => {
+                self.pause_epoch += 1;
+                self.pause_epoch
+            }
+            Counter::RevocationEpoch => {
+                self.revocation_epoch += 1;
+                self.revocation_epoch
+            }
+        };
+        Mutation::CounterRaised { counter, to }
+    }
+
+    /// The agent's next revision.
+    fn agent_put(&mut self, agent_id: &str) -> Mutation {
+        let agent = self.agents.get_mut(agent_id).unwrap();
+        agent.revision += 1;
+        Mutation::AgentPut {
+            agent: agent.clone(),
+        }
+    }
+
+    /// Ends a grant, and raises the revocation epoch as the core does.
+    fn end_grant(&mut self, grant_id: &str, reason: GrantEndReason) -> Vec<Mutation> {
+        vec![
+            Mutation::GrantEnded {
+                grant_id: id(grant_id),
+                revision: 2,
+                end: GrantEnd {
+                    at: ts(self.now),
+                    reason,
+                },
+            },
+            self.raise(Counter::RevocationEpoch),
+        ]
+    }
+
+    /// Ends the request's own one-request grant with `reason`, if it is live.
+    fn end_own(&mut self, request_id: &str, reason: GrantEndReason) -> Vec<Mutation> {
+        match self.req(request_id).own_grant.take() {
+            Some(grant_id) => self.end_grant(&grant_id, reason),
+            None => Vec::new(),
+        }
+    }
+
+    /// The move of a request to `status`.
+    fn moved(
+        &mut self,
+        request_id: &str,
+        status: LifecycleStatus,
+        due_at_ms: Option<i64>,
+    ) -> Mutation {
+        let now = self.now;
+        let r = self.req(request_id);
+        r.revision += 1;
+        Mutation::RequestMoved {
+            request_id: id(request_id),
+            revision: r.revision,
+            status,
+            at_ms: now,
+            due_at_ms,
+            undecided_cause: None,
+        }
+    }
+
+    fn proof(
+        &mut self,
+        request_id: &str,
+        purpose: &str,
+        outcome: &str,
+        grants: &[String],
+    ) -> (String, Mutation) {
+        let now = self.now;
+        let fence = self.fence();
+        let r = self.req(request_id);
+        r.proofs += 1;
+        let proof_id = format!("proof-{request_id}-{}", r.proofs);
+        let action_digest = r.action.digest();
+        let (failing_rule, ruling) = match outcome {
+            "need_approval" => (
+                json!("owner_approval_required"),
+                Some(contract(ruling("owner_approval_required", &proof_id))),
+            ),
+            _ => (Value::Null, None),
+        };
+        let proof = ProofRecord {
+            report: contract(json!({
+                "proof_id": proof_id,
+                "request_id": request_id,
+                "purpose": purpose,
+                "outcome": outcome,
+                "failing_rule": failing_rule,
+                "rule_verdicts": [],
+                "isabelle_version": "Isabelle2025",
+                "theory_hash": digest_of("theory"),
+                "context_digest": digest_of(&proof_id),
+                "action_digest": action_digest,
+                "started_at": ts(now - 400),
+                "elapsed_ms": 287
+            })),
+            prover: ProverKind::Isabelle,
+            ruling,
+            authorizing_grants: grants.iter().map(|g| id(g)).collect(),
+            undecided_reason: None,
+            fence,
+            check_theory_text: None,
+        };
+        (proof_id, Mutation::ProofRecorded { proof, at_ms: now })
+    }
+
+    /// `owner.add_agent`: a pending enrollment with no key.
+    fn add(&mut self, agent_id: &str, client: AgentClient) -> EnrollmentRow {
+        let now = self.tick();
+        let row = EnrollmentRow {
+            enrollment_id: id(agent_id),
+            revision: 1,
+            registered_name: Label::new("Enrolled agent").unwrap(),
+            destination: contract(json!({ "kind": "cloud", "processor": "Anthropic" })),
+            client,
+            state: EnrollmentState::Pending,
+            public_key: None,
+            added_at_ms: now,
+            key_proven_at_ms: None,
+            approved_at_ms: None,
+            removed_at_ms: None,
+        };
+        let (m, answered, _) = self.command("owner.add_agent", "add_agent", None);
+        self.commit(
+            m,
+            vec![
+                Mutation::EnrollmentPut {
+                    enrollment: row.clone(),
+                },
+                answered,
+            ],
+            "add agent",
+        );
+        row
+    }
+
+    /// `agent.prove_key`: the key made of `fill`.
+    fn prove_key(&mut self, row: &EnrollmentRow, fill: char) -> EnrollmentRow {
+        let now = self.tick();
+        let row = EnrollmentRow {
+            revision: row.revision + 1,
+            public_key: Some(
+                PublicKey::new(format!("ed25519:{}", fill.to_string().repeat(64))).unwrap(),
+            ),
+            key_proven_at_ms: Some(now),
+            ..row.clone()
+        };
+        self.commit(
+            meta(
+                "agent.prove_key",
+                Actor::agent(row.enrollment_id.clone()),
+                now,
+            ),
+            vec![Mutation::EnrollmentPut {
+                enrollment: row.clone(),
+            }],
+            "prove key",
+        );
+        row
+    }
+
+    /// `owner.approve_agent`: the agents row, the approval and the list grant.
+    fn approve(&mut self, row: &EnrollmentRow) -> EnrollmentRow {
+        let now = self.tick();
+        let row = EnrollmentRow {
+            revision: row.revision + 1,
+            state: EnrollmentState::Approved,
+            approved_at_ms: Some(now),
+            ..row.clone()
+        };
+        let agent_id = row.enrollment_id.as_str().to_owned();
+        let mut agent = agent_row(&agent_id, 1, "Enrolled agent");
+        agent.enrolled_at_ms = now;
+        self.agents.insert(agent_id.clone(), agent.clone());
+        let grant = contract(json!({
+            "grant_id": format!("list-{agent_id}"),
+            "revision": 1,
+            "agent_id": agent_id,
+            "purpose": "",
+            "tools": ["fabric_calendar_list"],
+            "scope": {
+                "calendars": [], "window": null, "fields": null, "recipients": null,
+                "send_updates": null
+            },
+            "term": { "kind": "until_revoked", "expires_at": null },
+            "origin": { "enrollment_id": agent_id },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": self.revocation_epoch,
+            "created_at": ts(now),
+            "ended": null
+        }));
+        let (m, answered, _) = self.command("owner.approve_agent", "approve_agent", None);
+        self.commit(
+            m,
+            vec![
+                Mutation::AgentPut { agent },
+                Mutation::EnrollmentPut {
+                    enrollment: row.clone(),
+                },
+                Mutation::EnrollmentGrantInserted { grant },
+                answered,
+            ],
+            "approve agent",
+        );
+        row
+    }
+
+    /// `owner.revoke_grant` of an agent's list grant.
+    fn revoke_list(&mut self, agent_id: &str) {
+        self.tick();
+        let (m, answered, _) = self.command("owner.revoke_grant", "revoke_grant", None);
+        let mut mutations =
+            self.end_grant(&format!("list-{agent_id}"), GrantEndReason::RevokedByOwner);
+        mutations.push(answered);
+        self.commit(m, mutations, "revoke list grant");
+    }
+
+    /// `agent.connect`.
+    fn connect(&mut self, agent_id: &str) {
+        let now = self.tick();
+        let session_id = self.fresh("session");
+        let mutations = vec![
+            Mutation::SessionStarted {
+                session: SessionRow {
+                    session_id: id(&session_id),
+                    agent_id: id(agent_id),
+                    run_id: self.run,
+                    started_at_ms: now,
+                    ended: None,
+                },
+            },
+            self.agent_put(agent_id),
+        ];
+        self.sessions.insert(agent_id.to_owned(), session_id);
+        self.commit(
+            meta("agent.connect", Actor::agent(id(agent_id)), now),
+            mutations,
+            "connect",
+        );
+    }
+
+    /// `agent.call`: a new request of `action`, on the account and calendar `place`.
+    fn insert(&mut self, agent_id: &str, action: Value, place: Option<(&str, &str)>) -> String {
+        let now = self.tick();
+        let request_id = self.fresh("request");
+        let call_id = self.fresh("call");
+        let window_start_ms = action["arguments"]["window"]["start"]
+            .as_str()
+            .map_or(0, |start| {
+                contract::<Timestamp>(json!(start)).unix_millis().unwrap()
+            });
+        let action: Action = contract(action);
+        let request = contract(json!({
+            "request_id": request_id,
+            "revision": 1,
+            "agent_id": agent_id,
+            "tool": action.tool(),
+            "account_id": place.map(|p| p.0),
+            "received_at": ts(now),
+            "updated_at": ts(now),
+            "request_digest": digest_of(&request_id),
+            "status": { "state": "received" }
+        }));
+        let row = RequestRow {
+            request,
+            action: action.clone(),
+            scope: place.map(|(a, c)| contract(scope(a, c))),
+            session_id: self.sessions.get(agent_id).map(|s| id(s)),
+            call_id: id(&call_id),
+        };
+        self.requests.insert(
+            request_id.clone(),
+            Req {
+                agent_id: agent_id.to_owned(),
+                place: place.map(|(a, c)| (a.to_owned(), c.to_owned())),
+                revision: 1,
+                action,
+                grant_id: None,
+                own_grant: None,
+                authorizations: 0,
+                authorization_id: None,
+                fresh_proof_id: None,
+                effect_id: None,
+                event_id: None,
+                attempts: 0,
+                read_attempts: 0,
+                read_started_ms: 0,
+                window_start_ms,
+                held_id: None,
+                proofs: 0,
+            },
+        );
+        let mut m = meta("agent.call", Actor::agent(id(agent_id)), now);
+        m.idempotency = Some((IdempotencyScope::AgentCall, format!("{agent_id}/{call_id}")));
+        m.correlation_id = Some(id(&request_id));
+        self.commit(
+            m,
+            vec![Mutation::RequestInserted {
+                row,
+                due_at_ms: Some(now),
+            }],
+            "insert request",
+        );
+        request_id
+    }
+
+    /// `received -> validating -> proving_classification`.
+    fn classify(&mut self, request_id: &str) {
+        self.tick();
+        let mutations = vec![
+            self.moved(request_id, plain("validating"), None),
+            self.moved(request_id, plain("proving_classification"), None),
+        ];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "classify");
+    }
+
+    /// The classification asks the owner: a card and `pending_approval`.
+    fn ask(&mut self, request_id: &str) {
+        let now = self.tick();
+        let (proof_id, proved) = self.proof(request_id, "classification", "need_approval", &[]);
+        let expires_ms = now + 86_400_000;
+        let (account_id, calendar_id) = self.requests[request_id].place.clone().unwrap();
+        let card = contract(json!({
+            "scope": scope(&account_id, &calendar_id),
+            "proposed_duration": { "kind": "one_request" },
+            "insufficiency": ruling("owner_approval_required", &proof_id),
+            "expires_at": ts(expires_ms)
+        }));
+        let pending = contract(json!({
+            "state": "pending_approval",
+            "approval_expires_at": ts(expires_ms)
+        }));
+        let mutations = vec![
+            proved,
+            Mutation::CardOpened {
+                request_id: id(request_id),
+                card,
+                opened_at_ms: now,
+            },
+            self.moved(request_id, pending, Some(expires_ms)),
+        ];
+        let mut m = self.request_meta("request.proof", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "ask");
+    }
+
+    /// The owner approves with `duration`; the grant gives `tools`. Returns the grant.
+    fn decide(&mut self, request_id: &str, duration: &str, tools: &[&str]) -> String {
+        let now = self.tick();
+        let (m, answered, command_id) =
+            self.command("owner.decide_request", "decide_request", Some(request_id));
+        let grant_id = self.fresh("grant");
+        let r = &self.requests[request_id];
+        let (account_id, calendar_id) = r.place.clone().unwrap();
+        let scope = scope(&account_id, &calendar_id);
+        let term = match duration {
+            "one_request" => json!({ "kind": "one_request", "action_digest": r.action.digest() }),
+            _ => json!({ "kind": "until_revoked", "expires_at": null }),
+        };
+        let approval = contract(json!({
+            "decision": "approve",
+            "command_id": command_id,
+            "decided_at": ts(now),
+            "approval_digest": digest_of(&command_id),
+            "scope": scope,
+            "duration": { "kind": duration },
+            "effective_request_digest": digest_of(request_id),
+            "grant_id": grant_id
+        }));
+        let grant = contract(json!({
+            "grant_id": grant_id,
+            "revision": 1,
+            "agent_id": r.agent_id,
+            "purpose": "Block time to plan next week.",
+            "tools": tools,
+            "scope": scope,
+            "term": term,
+            "origin": { "request_id": request_id, "approval_digest": digest_of(&command_id) },
+            "policy": { "profile_id": "careful", "version": 1 },
+            "revocation_epoch": self.revocation_epoch,
+            "created_at": ts(now),
+            "ended": null
+        }));
+        let r = self.req(request_id);
+        r.grant_id = Some(grant_id.clone());
+        if duration == "one_request" {
+            r.own_grant = Some(grant_id.clone());
+        }
+        let mutations = vec![
+            Mutation::ApprovalRecorded {
+                request_id: id(request_id),
+                approval,
+            },
+            Mutation::GrantInserted { grant },
+            Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: vec![id(&grant_id)],
+            },
+            self.moved(request_id, plain("approved"), Some(now)),
+            answered,
+        ];
+        self.commit(m, mutations, "approve");
+        grant_id
+    }
+
+    /// The classification permits on `grants`: `allowed`.
+    fn allow(&mut self, request_id: &str, grants: &[String]) {
+        let now = self.tick();
+        let (proof_id, proved) = self.proof(request_id, "classification", "permit", grants);
+        self.req(request_id).grant_id = grants.first().cloned();
+        let mut mutations = vec![proved];
+        if !grants.is_empty() {
+            mutations.push(Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: grants.iter().map(|g| id(g)).collect(),
+            });
+        }
+        mutations.push(self.moved(request_id, plain("allowed"), Some(now)));
+        let mut m = self.request_meta("request.proof", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "allow");
+    }
+
+    /// `allowed`, `approved` or `retry_wait` to `proving_fresh_permit`.
+    fn prove_fresh(&mut self, request_id: &str) {
+        let now = self.tick();
+        let mutations = vec![self.moved(
+            request_id,
+            plain("proving_fresh_permit"),
+            Some(now + 30_001),
+        )];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "prove fresh");
+    }
+
+    /// The fresh proof permits: the authorization, a change's effect the first time, `queued`.
+    fn authorize(&mut self, request_id: &str) {
+        let now = self.tick();
+        let grant_id = self.requests[request_id].grant_id.clone().unwrap();
+        let grants = vec![grant_id.clone()];
+        let (proof_id, proved) = self.proof(request_id, "fresh_permit", "permit", &grants);
+        let authorization_id = self.fresh("authorization");
+        let fence = self.fence();
+        let run = self.run;
+        let r = self.req(request_id);
+        r.authorizations += 1;
+        r.authorization_id = Some(authorization_id.clone());
+        r.fresh_proof_id = Some(proof_id.clone());
+        let record = AuthorizationRecord {
+            authorization: contract(json!({
+                "profile": "fabric-broker-authorization/1",
+                "authorization_id": authorization_id,
+                "request_id": request_id,
+                "agent_id": r.agent_id,
+                "action_digest": r.action.digest(),
+                "proof_id": proof_id,
+                "grant_id": grant_id,
+                "issued_at": ts(now),
+                "expires_at": ts(now + 60_000),
+                "lifetime_seconds": 60,
+                "consumed_at": null
+            })),
+            grant_ids: vec![id(&grant_id)],
+            attempt: r.authorizations,
+            run_id: run,
+            fence,
+            state: AuthorizationState::Issued,
+        };
+        let mut mutations = vec![
+            proved,
+            Mutation::ReliedGrantSet {
+                request_id: id(request_id),
+                grant_ids: vec![id(&grant_id)],
+            },
+            Mutation::AuthorizationIssued { record },
+        ];
+        let reserve =
+            self.requests[request_id].changes() && self.requests[request_id].effect_id.is_none();
+        if reserve {
+            let effect_id = self.fresh("effect");
+            let create = self.requests[request_id].action.tool() == ToolName::ProposeCreate;
+            let provider_event_id = create.then(|| format!("fabricevt{:04}", self.next));
+            let r = self.req(request_id);
+            r.effect_id = Some(effect_id.clone());
+            if let Some(event_id) = &provider_event_id {
+                r.event_id = Some(event_id.clone());
+            }
+            let (account_id, calendar_id) = r.place.clone().unwrap();
+            mutations.push(Mutation::EffectReserved {
+                effect: EffectRow {
+                    effect_id: id(&effect_id),
+                    request_id: id(request_id),
+                    tool: r.action.tool(),
+                    account_id: id(&account_id),
+                    calendar_id: id(&calendar_id),
+                    action_digest: r.action.digest(),
+                    provider_event_id,
+                    created_at_ms: now,
+                    attempts_started: 0,
+                    first_attempt_at_ms: None,
+                },
+            });
+        }
+        mutations.push(self.moved(request_id, plain("queued"), Some(now)));
+        let mut m = self.request_meta("request.authorize", request_id);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "authorize");
+    }
+
+    /// The handoff: the authorization consumed, the attempt or read attempt, `dispatching`.
+    fn dispatch(&mut self, request_id: &str) {
+        let now = self.tick();
+        let reads = self.requests[request_id].reads();
+        let r = self.req(request_id);
+        let authorization_id = r.authorization_id.clone().unwrap();
+        let started = if reads {
+            r.read_attempts += 1;
+            r.read_started_ms = now;
+            Mutation::ReadIntent {
+                attempt: ReadAttemptRow {
+                    request_id: id(request_id),
+                    number: r.read_attempts,
+                    authorization_id: id(&authorization_id),
+                    started_at_ms: now,
+                },
+            }
+        } else {
+            r.attempts += 1;
+            Mutation::DispatchIntent {
+                attempt: AttemptRow {
+                    effect_id: id(r.effect_id.as_deref().unwrap()),
+                    authorization_id: id(&authorization_id),
+                    attempt: contract(json!({
+                        "number": r.attempts,
+                        "proof_id": r.fresh_proof_id.clone().unwrap(),
+                        "started_at": ts(now),
+                        "finished_at": null,
+                        "outcome": null
+                    })),
+                },
+            }
+        };
+        let mutations = vec![
+            Mutation::AuthorizationConsumed {
+                authorization_id: id(&authorization_id),
+                at_ms: now,
+            },
+            started,
+            self.moved(request_id, plain("dispatching"), None),
+        ];
+        let m = self.request_meta("request.dispatch", request_id);
+        self.commit(m, mutations, "dispatch");
+    }
+
+    /// From the classification's end to `dispatching`.
+    fn drive_to_dispatching(&mut self, request_id: &str) {
+        self.prove_fresh(request_id);
+        self.authorize(request_id);
+        self.dispatch(request_id);
+    }
+
+    /// The answer to a read attempt: held (the held result, its content, `applied` and
+    /// `reconciled`), rejected (`terminal_failure`), or another outcome (`retry_wait`, due after
+    /// the backoff of the run's retry policy, 2, 4 and 8 seconds; the next write is at that time).
+    /// `no_answer_in_time` comes when the order's watchdog passed, 35 seconds after its start.
+    fn read_answer(&mut self, request_id: &str, outcome: ReadOutcome) {
+        if outcome == ReadOutcome::NoAnswerInTime {
+            let watchdog = self.requests[request_id].read_started_ms + 35_000;
+            self.now = self.now.max(watchdog - 1_000);
+        }
+        let now = self.tick();
+        let r = &self.requests[request_id];
+        let mut mutations = vec![Mutation::ReadFinished {
+            request_id: id(request_id),
+            number: r.read_attempts,
+            finished_at_ms: now,
+            outcome,
+        }];
+        let mut puts = Vec::new();
+        let mut retry_at = None;
+        match outcome {
+            ReadOutcome::Held => {
+                let held_id = self.fresh("held");
+                let content = self.held_content(request_id, now);
+                let r = &self.requests[request_id];
+                let kind = if r.action.tool() == ToolName::CalendarRead {
+                    ReleaseKind::Events
+                } else {
+                    ReleaseKind::Availability
+                };
+                mutations.push(Mutation::HeldResultStored {
+                    held: HeldResultRow {
+                        held_result_id: id(&held_id),
+                        request_id: id(request_id),
+                        agent_id: id(&r.agent_id),
+                        account_id: id(&r.place.clone().unwrap().0),
+                        kind,
+                        bytes: u64::try_from(content.len()).unwrap(),
+                        stored_at_ms: now,
+                        purge_due_at_ms: now + 86_400_000,
+                    },
+                });
+                puts.push((1, Put::Held(held_id.clone(), content)));
+                self.req(request_id).held_id = Some(held_id);
+                mutations.push(self.moved(request_id, plain("applied"), None));
+                mutations.push(self.moved(request_id, plain("reconciled"), None));
+            }
+            ReadOutcome::Rejected => {
+                mutations.extend(self.end_own(request_id, GrantEndReason::Consumed));
+                let failure = contract(json!({
+                    "state": "terminal_failure",
+                    "failure": {
+                        "code": "provider_rejected",
+                        "explanation": "Google refused the read."
+                    }
+                }));
+                mutations.push(self.moved(request_id, failure, None));
+            }
+            _ => {
+                let retries = self.requests[request_id].read_attempts - 1;
+                let backoff = [2_000, 4_000, 8_000][usize::try_from(retries).unwrap()];
+                mutations.push(self.moved(request_id, plain("retry_wait"), Some(now + backoff)));
+                retry_at = Some(now + backoff);
+            }
+        }
+        let m = self.request_meta("request.read", request_id);
+        self.write(m, mutations, puts, "read answer");
+        if let Some(due) = retry_at {
+            self.now = due - 1_000;
+        }
+    }
+
+    /// The content of a read's held result as main's core stores it (`service/reads.rs`,
+    /// `shape`): the contract's `ToolResult` of the read's kind, observed at `now`, in canonical
+    /// JSON. An availability result holds one busy interval, an events result one timed event
+    /// titled "Frozen test event", each an hour long, an hour after the start of the read's
+    /// window, in the read's calendar. The event shows only the time and the title, the fields
+    /// the read asks for.
+    fn held_content(&self, request_id: &str, now: i64) -> String {
+        let r = &self.requests[request_id];
+        let (_, calendar_id) = r.place.clone().unwrap();
+        let start = r.window_start_ms + 3_600_000;
+        let end = start + 3_600_000;
+        // America/Chicago is six hours behind UTC in November and December.
+        let chicago = |ms: i64| format!("{}-06:00", &ts(ms - 21_600_000).as_str()[..19]);
+        let value = if r.action.tool() == ToolName::CalendarRead {
+            json!({
+                "kind": "events",
+                "observed_at": ts(now),
+                "events": [{
+                    "event_id": format!("frozen-test-event-{request_id}"),
+                    "revision": format!("rev{now}"),
+                    "calendar_id": calendar_id,
+                    "fabric_created": false,
+                    "occurrence": null,
+                    "time": {
+                        "kind": "timed",
+                        "start": { "date_time": chicago(start), "zone": "America/Chicago" },
+                        "end": { "date_time": chicago(end), "zone": "America/Chicago" }
+                    },
+                    "title": "Frozen test event",
+                    "location": null,
+                    "description": null,
+                    "attendees": null,
+                    "organizer": null,
+                    "own_response": null
+                }]
+            })
+        } else {
+            json!({
+                "kind": "availability",
+                "observed_at": ts(now),
+                "busy": [{ "calendar_id": calendar_id, "start": ts(start), "end": ts(end) }]
+            })
+        };
+        let result: ToolResult = contract(value);
+        let content = fabric_desktop_contracts::canonical(&serde_json::to_value(&result).unwrap());
+        check_held_content(
+            content.as_bytes(),
+            if r.action.tool() == ToolName::CalendarRead {
+                "events"
+            } else {
+                "availability"
+            },
+        );
+        content
+    }
+
+    /// The event a change targets, at a revision of now.
+    fn event(&self, request_id: &str) -> EventRef {
+        contract(json!({
+            "event_id": self.requests[request_id].event_id.clone().unwrap(),
+            "revision": format!("rev{}", self.now)
+        }))
+    }
+
+    fn effect_id(&self, request_id: &str) -> fabric_desktop_contracts::scalar::Id {
+        id(self.requests[request_id].effect_id.as_deref().unwrap())
+    }
+
+    fn finished(&self, request_id: &str, outcome: AttemptOutcome) -> Mutation {
+        Mutation::AttemptFinished {
+            effect_id: self.effect_id(request_id),
+            number: self.requests[request_id].attempts,
+            finished_at_ms: self.now,
+            outcome,
+        }
+    }
+
+    /// Google applied the change and confirmed it: its event, no notification asked, `applied`
+    /// and, settled in the same commit, `reconciled`.
+    fn applied(&mut self, request_id: &str) {
+        self.tick();
+        let mutations = vec![
+            self.finished(request_id, AttemptOutcome::Applied),
+            Mutation::EffectEventRecorded {
+                effect_id: self.effect_id(request_id),
+                event: Some(self.event(request_id)),
+                notification: Notification::NotRequested,
+                evidence_id: None,
+                at_ms: self.now,
+            },
+            self.moved(request_id, plain("applied"), None),
+            self.moved(request_id, plain("reconciled"), None),
+        ];
+        let m = self.request_meta("request.attempt", request_id);
+        self.commit(m, mutations, "applied");
+    }
+
+    /// Google applied the change with content that differs from the approval (V23): its event,
+    /// or none when `named` is false (an answer that named no event), the notification sent, the
+    /// attempt's evidence, and `needs_owner_resolution`.
+    fn applied_differing(&mut self, request_id: &str, named: bool) {
+        self.tick();
+        let evidence_id = self.fresh("evidence");
+        let content = format!("frozen-evidence {evidence_id} of {request_id}");
+        let mut mutations = vec![
+            self.finished(request_id, AttemptOutcome::Applied),
+            Mutation::EffectEventRecorded {
+                effect_id: self.effect_id(request_id),
+                event: named.then(|| self.event(request_id)),
+                notification: Notification::Sent,
+                evidence_id: Some(id(&evidence_id)),
+                at_ms: self.now,
+            },
+        ];
+        mutations.extend(self.needs_resolution(request_id, ResolutionCause::AttemptDiffers));
+        let m = self.request_meta("request.attempt", request_id);
+        self.write(
+            m,
+            mutations,
+            vec![(1, Put::Evidence(evidence_id, content))],
+            "applied differing",
+        );
+    }
+
+    /// The attempt's outcome is unknown, then, when the first reconcile read is due 10 seconds
+    /// later, `reconciling`.
+    fn unknown(&mut self, request_id: &str) {
+        let now = self.tick();
+        let due = now + 10_000;
+        let mutations = vec![
+            self.finished(request_id, AttemptOutcome::OutcomeUnknown),
+            self.moved(request_id, plain("outcome_unknown"), Some(due)),
+        ];
+        let m = self.request_meta("request.attempt", request_id);
+        self.commit(m, mutations, "outcome unknown");
+        self.now = due - 1_000;
+        self.tick();
+        let mutations = vec![self.moved(request_id, plain("reconciling"), Some(self.now))];
+        let m = self.request_meta("request.advance", request_id);
+        self.commit(m, mutations, "reconciling");
+    }
+
+    /// The move to `needs_owner_resolution` with its cause.
+    fn needs_resolution(&mut self, request_id: &str, cause: ResolutionCause) -> Vec<Mutation> {
+        vec![
+            self.moved(request_id, plain("needs_owner_resolution"), None),
+            Mutation::ResolutionCauseRecorded {
+                effect_id: self.effect_id(request_id),
+                cause,
+            },
+        ]
+    }
+
+    /// A system proof, and `then` in its commit; returns its id. A `block` carries its failing
+    /// rule and the theory text of its check.
+    fn system_proof(
+        &mut self,
+        serves: Option<&str>,
+        account_id: &str,
+        action: SystemAction,
+        prover_kind: ProverKind,
+        outcome: ProofOutcome,
+        then: Vec<Mutation>,
+    ) -> String {
+        let now = self.tick();
+        let proof_id = self.fresh("system-proof");
+        let undecided = outcome == ProofOutcome::Undecided;
+        let blocked = outcome == ProofOutcome::Block;
+        let proof = SystemProofRow {
+            proof_id: id(&proof_id),
+            action_kind: action.kind(),
+            account_id: id(account_id),
+            serves_request_id: serves.map(id),
+            action_digest: digest_of(&proof_id),
+            prover_kind,
+            record: SystemProofRecord {
+                action,
+                outcome,
+                failing_rule: blocked.then(|| "recurring_mutation_unsupported".to_owned()),
+                fence: self.fence(),
+                undecided_reason: undecided
+                    .then(|| "The synthetic classifier never permits.".to_owned()),
+                check_theory_text: blocked
+                    .then(|| "frozen-check-theory: a test text, not a theory".to_owned()),
+            },
+            recorded_at_ms: now,
+        };
+        let mut m = meta("system.proof", Actor::broker(), now);
+        m.causation_id = Some(proof_id.clone());
+        m.correlation_id = serves.map(id);
+        let mut mutations = vec![Mutation::SystemProofRecorded { proof }];
+        mutations.extend(then);
+        self.commit(m, mutations, "system proof");
+        proof_id
+    }
+
+    /// The Isabelle permit to read a change's event back.
+    fn reconcile_proof(&mut self, request_id: &str) -> String {
+        let (account_id, calendar_id) = self.requests[request_id].place.clone().unwrap();
+        let event_id = self.requests[request_id].event_id.clone().unwrap();
+        self.system_proof(
+            Some(request_id),
+            &account_id,
+            SystemAction::Reconcile {
+                calendar: calendar_ref(&account_id, &calendar_id),
+                event_id: contract(json!(event_id)),
+            },
+            ProverKind::Isabelle,
+            ProofOutcome::Permit,
+            Vec::new(),
+        )
+    }
+
+    /// Read backs of a change in `reconciling` that fail: each under its own Isabelle permit,
+    /// the next due after the backoff of the run's retry policy, until the fourth, which leaves
+    /// the change to the owner with `reads_failed`.
+    fn reads_fail(&mut self, request_id: &str) {
+        for backoff in [Some(2_000), Some(4_000), Some(8_000), None] {
+            self.reconcile_proof(request_id);
+            let now = self.tick();
+            let mutations = match backoff {
+                Some(backoff) => {
+                    let reproofs = self
+                        .store
+                        .read(|r| r.request(&id(request_id)))
+                        .unwrap()
+                        .unwrap()
+                        .reproofs;
+                    vec![Mutation::RequestScheduled {
+                        request_id: id(request_id),
+                        due_at_ms: Some(now + backoff),
+                        reproofs,
+                    }]
+                }
+                None => self.needs_resolution(request_id, ResolutionCause::ReadsFailed),
+            };
+            let m = self.request_meta("request.reconcile", request_id);
+            self.commit(m, mutations, "read back failed");
+            if let Some(backoff) = backoff {
+                self.now = now + backoff - 1_000;
+            }
+        }
+    }
+
+    /// The move of a request to `undecided` with its cause.
+    fn undecided(&mut self, request_id: &str, cause: UndecidedCause) -> Mutation {
+        let now = self.now;
+        let r = self.req(request_id);
+        r.revision += 1;
+        Mutation::RequestMoved {
+            request_id: id(request_id),
+            revision: r.revision,
+            status: plain("undecided"),
+            at_ms: now,
+            due_at_ms: None,
+            undecided_cause: Some(cause),
+        }
+    }
+
+    /// An observation of a request's event; with `evidence`, its evidence row too.
+    fn observation(
+        &mut self,
+        request_id: &str,
+        purpose: ObservationPurpose,
+        proof_id: &str,
+        outcome: ObservationOutcome,
+        matches_approved: Option<bool>,
+        evidence: bool,
+    ) -> (Mutation, Option<Put>) {
+        let observation_id = self.fresh("observation");
+        let evidence_id = evidence.then(|| self.fresh("evidence"));
+        let r = &self.requests[request_id];
+        let (account_id, calendar_id) = r.place.clone().unwrap();
+        let event_id = r.event_id.clone().unwrap();
+        let found = outcome == ObservationOutcome::Found;
+        let revision = found.then(|| format!("rev{}", self.now));
+        let facts = (found && purpose == ObservationPurpose::Observe).then(|| ObservedEvent {
+            calendar: calendar_ref(&account_id, &calendar_id),
+            event_id: event_id.clone(),
+            revision: revision.clone().unwrap(),
+            fabric_created: true,
+            recurring: false,
+            default_type: true,
+            timed: true,
+            invitation: false,
+            attendees: Vec::new(),
+            occurrence_start_ms: None,
+        });
+        let observation = ObservationRow {
+            observation_id: id(&observation_id),
+            request_id: id(request_id),
+            purpose,
+            proof_id: id(proof_id),
+            account_id: id(&account_id),
+            calendar_id: id(&calendar_id),
+            event_id,
+            outcome,
+            revision,
+            facts,
+            matches_approved,
+            evidence_id: evidence_id.as_deref().map(id),
+            observed_at_ms: self.now,
+        };
+        let put = evidence_id.map(|evidence_id| {
+            let content = format!("frozen-evidence {evidence_id} of {request_id}");
+            Put::Evidence(evidence_id, content)
+        });
+        (Mutation::ObservationRecorded { observation }, put)
+    }
+
+    /// The read back of a change in `reconciling`: its observation and what follows from it.
+    fn read_back(
+        &mut self,
+        request_id: &str,
+        outcome: ObservationOutcome,
+        matches_approved: Option<bool>,
+        evidence: bool,
+        end: impl FnOnce(&mut World) -> Vec<Mutation>,
+    ) {
+        let proof_id = self.reconcile_proof(request_id);
+        self.tick();
+        let (observed, put) = self.observation(
+            request_id,
+            ObservationPurpose::Reconcile,
+            &proof_id,
+            outcome,
+            matches_approved,
+            evidence,
+        );
+        let mut mutations = vec![observed];
+        mutations.extend(end(self));
+        let m = self.request_meta("request.reconcile", request_id);
+        self.write(
+            m,
+            mutations,
+            put.map(|put| (0, put)).into_iter().collect(),
+            "read back",
+        );
+    }
+
+    /// `owner.resolve_outcome`: `resolved_as_applied` or `resolved_as_absent`.
+    fn resolve(&mut self, request_id: &str, state: &str) {
+        self.tick();
+        let (m, answered, _) =
+            self.command("owner.resolve_outcome", "resolve_outcome", Some(request_id));
+        let mut mutations = self.end_own(request_id, GrantEndReason::Consumed);
+        mutations.push(self.moved(request_id, plain(state), None));
+        mutations.push(answered);
+        self.commit(m, mutations, "resolve outcome");
+    }
+
+    /// A release by `releasing`, in `proving_fresh_permit`, of the result of `subject`: the
+    /// fresh permit, the release, for a held result its purge and the end of the read's grant,
+    /// and `completed`.
+    fn release(&mut self, releasing: &str, subject: &str, kind: ReleaseKind, grants: &[String]) {
+        let now = self.tick();
+        let (proof_id, proved) = self.proof(releasing, "fresh_permit", "permit", grants);
+        let held = matches!(kind, ReleaseKind::Availability | ReleaseKind::Events);
+        let held_id = if held {
+            self.requests[subject].held_id.clone()
+        } else {
+            None
+        };
+        let release_id = self.fresh("release");
+        let release = ReleaseRow {
+            release_id: id(&release_id),
+            request_id: id(releasing),
+            subject_request_id: id(subject),
+            agent_id: id(&self.requests[releasing].agent_id),
+            kind,
+            proof_id: id(&proof_id),
+            grant_ids: grants.iter().map(|g| id(g)).collect(),
+            held_result_id: held_id.as_deref().map(id),
+            result_digest: (!held).then(|| digest_of(&format!("frozen-result {release_id}"))),
+            released_at_ms: now,
+        };
+        let mut mutations = vec![proved];
+        if !grants.is_empty() {
+            mutations.push(Mutation::ReliedGrantSet {
+                request_id: id(releasing),
+                grant_ids: grants.iter().map(|g| id(g)).collect(),
+            });
+        }
+        mutations.push(Mutation::ResultReleased { release });
+        if let Some(held_id) = held_id {
+            mutations.push(Mutation::HeldResultPurged {
+                held_result_id: id(&held_id),
+                at_ms: now,
+                cause: PurgeCause::Released,
+            });
+            mutations.extend(self.end_own(subject, GrantEndReason::Consumed));
+        }
+        mutations.push(self.moved(releasing, plain("completed"), None));
+        let mut m = self.request_meta("request.release", releasing);
+        m.causation_id = Some(proof_id);
+        self.commit(m, mutations, "release");
+    }
+
+    /// A `fabric_request_result` request of `agent_id` for `subject`, carried to its release.
+    fn request_result(&mut self, agent_id: &str, subject: &str, kind: ReleaseKind) {
+        let grants: Vec<String> = self.requests[subject].own_grant.iter().cloned().collect();
+        let releasing = self.insert(agent_id, result_action(subject), None);
+        self.classify(&releasing);
+        self.allow(&releasing, &grants);
+        self.prove_fresh(&releasing);
+        self.release(&releasing, subject, kind, &grants);
+    }
+
+    /// A read of `agent_id` approved for one request and driven to its first answer.
+    fn read(
+        &mut self,
+        agent_id: &str,
+        action: Value,
+        place: (&str, &str),
+        outcome: ReadOutcome,
+    ) -> String {
+        let tool = action["tool"].as_str().unwrap().to_owned();
+        let request_id = self.insert(agent_id, action, Some(place));
+        self.classify(&request_id);
+        self.ask(&request_id);
+        self.decide(&request_id, "one_request", &[&tool]);
+        self.drive_to_dispatching(&request_id);
+        self.read_answer(&request_id, outcome);
+        request_id
+    }
+
+    /// A change of `agent_id` allowed on the lasting grant and driven to `dispatching`.
+    fn change(&mut self, agent_id: &str, action: Value, grant_id: &str) -> String {
+        let request_id = self.insert(agent_id, action, Some(ACCT_1));
+        self.classify(&request_id);
+        self.allow(&request_id, &[grant_id.to_owned()]);
+        self.drive_to_dispatching(&request_id);
+        request_id
+    }
+
+    /// `timer.result_purge`: the held result's time passed.
+    fn purge_expired(&mut self, request_id: &str) {
+        let now = self.tick();
+        let held_id = self.requests[request_id].held_id.clone().unwrap();
+        let mut mutations = vec![Mutation::HeldResultPurged {
+            held_result_id: id(&held_id),
+            at_ms: now,
+            cause: PurgeCause::Expired,
+        }];
+        mutations.extend(self.end_own(request_id, GrantEndReason::ResultExpired));
+        self.commit(
+            meta("timer.result_purge", Actor::broker(), now),
+            mutations,
+            "purge",
+        );
+    }
+
+    /// The account's next revision in `state`.
+    fn account_put(&mut self, (account_id, calendar_id): (&str, &str), state: &str) -> Mutation {
+        let revision = self.accounts.get_mut(account_id).unwrap();
+        *revision += 1;
+        Mutation::AccountPut {
+            account: contract(json!({
+                "account_id": account_id,
+                "revision": *revision,
+                "state": state,
+                "email": format!("owner.{account_id}@example.com"),
+                "calendars": [{
+                    "calendar_id": calendar_id,
+                    "name": "Owner",
+                    "access": "owner",
+                    "selected": true,
+                    "agent_drafts": false
+                }]
+            })),
+        }
+    }
+
+    /// `owner.disconnect_google`, in the core's order: each live grant on the account ends
+    /// (`reconciling`'s grant, made first, then `held_read`'s), its change in `reconciling` is
+    /// left to the owner, its held result is purged (its grant has already ended), and the
+    /// account is disconnected.
+    fn disconnect_google(&mut self, place: (&str, &str), held_read: &str, reconciling: &str) {
+        let now = self.tick();
+        let (m, answered, _) = self.command("owner.disconnect_google", "disconnect_google", None);
+        let mut mutations = self.end_own(reconciling, GrantEndReason::AccountDisconnected);
+        mutations.extend(self.end_own(held_read, GrantEndReason::AccountDisconnected));
+        mutations.extend(self.needs_resolution(reconciling, ResolutionCause::AccountDisconnected));
+        let held_id = self.requests[held_read].held_id.clone().unwrap();
+        mutations.push(Mutation::HeldResultPurged {
+            held_result_id: id(&held_id),
+            at_ms: now,
+            cause: PurgeCause::AccountDisconnected,
+        });
+        mutations.push(self.account_put(place, "disconnected"));
+        mutations.push(answered);
+        self.commit(m, mutations, "disconnect google");
+    }
+
+    /// `owner.remove_agent` of an approved agent: its session ends, its held result is purged,
+    /// its grants end, then the removal.
+    fn remove(&mut self, row: &EnrollmentRow, held_read: &str) {
+        let now = self.tick();
+        let agent_id = row.enrollment_id.as_str().to_owned();
+        let (m, answered, _) = self.command("owner.remove_agent", "remove_agent", None);
+        let session_id = self.sessions.remove(&agent_id).unwrap();
+        let mut mutations = vec![Mutation::SessionEnded {
+            session_id: id(&session_id),
+            at_ms: now,
+            reason: SessionEndReason::AgentRemoved,
+        }];
+        let held_id = self.requests[held_read].held_id.clone().unwrap();
+        mutations.push(Mutation::HeldResultPurged {
+            held_result_id: id(&held_id),
+            at_ms: now,
+            cause: PurgeCause::AgentRemoved,
+        });
+        mutations.extend(self.end_own(held_read, GrantEndReason::AgentRemoved));
+        mutations.extend(self.end_grant(&format!("list-{agent_id}"), GrantEndReason::AgentRemoved));
+        mutations.push(Mutation::EnrollmentPut {
+            enrollment: EnrollmentRow {
+                revision: row.revision + 1,
+                state: EnrollmentState::Removed,
+                removed_at_ms: Some(now),
+                ..row.clone()
+            },
+        });
+        mutations.push(answered);
+        self.commit(m, mutations, "remove agent");
+    }
+}
+
+/// The fixed script.
+fn script(w: &mut World) {
+    // The broker starts on the migrated store.
+    w.tick();
+    w.run += 1;
+    common::start_run(&mut w.store, w.run, w.now);
+
+    // Enrollments: one agent approved and later removed, one approved whose list grant the owner
+    // revokes, one left pending with its key proved.
+    let reader = w.add(READER, AgentClient::ClaudeDesktop);
+    let reader = w.prove_key(&reader, 'a');
+    let reader = w.approve(&reader);
+    let helper = w.add(HELPER, AgentClient::CodexDesktop);
+    let helper = w.prove_key(&helper, 'b');
+    w.approve(&helper);
+    let pending = w.add(PENDING, AgentClient::ClaudeCode);
+    w.prove_key(&pending, 'c');
+
+    // The enrolled agent lists the calendars on its list grant: a release of `calendars`.
+    let list_grant = format!("list-{READER}");
+    let list = w.insert(READER, list_action(), None);
+    w.classify(&list);
+    w.allow(&list, std::slice::from_ref(&list_grant));
+    w.prove_fresh(&list);
+    w.release(&list, &list, ReleaseKind::Calendars, &[list_grant]);
+
+    // A create approved until revoked, with a grant that also allows updates. Google applies it,
+    // and the agent asks for its result: a release of `effect`.
+    let first = w.insert(CODE, create_action(ACCT_1), Some(ACCT_1));
+    w.classify(&first);
+    w.ask(&first);
+    let lasting = w.decide(
+        &first,
+        "until_revoked",
+        &[
+            "fabric_calendar_propose_create",
+            "fabric_calendar_propose_update",
+        ],
+    );
+    w.drive_to_dispatching(&first);
+    w.applied(&first);
+    w.request_result(CODE, &first, ReleaseKind::Effect);
+
+    // Google applies a create with content that differs (V23); the owner resolves it applied.
+    // Google applies another and its answer names no event; it waits for the owner.
+    let differs = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.applied_differing(&differs, true);
+    w.resolve(&differs, "resolved_as_applied");
+    let unnamed = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.applied_differing(&unnamed, false);
+
+    // A create whose outcome is unknown; the read back finds it as approved: `applied`, then
+    // `reconciled`.
+    let found = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.unknown(&found);
+    w.read_back(&found, ObservationOutcome::Found, Some(true), true, |w| {
+        vec![
+            Mutation::EffectEventRecorded {
+                effect_id: w.effect_id(&found),
+                event: Some(w.event(&found)),
+                notification: Notification::NotRequested,
+                evidence_id: None,
+                at_ms: w.now,
+            },
+            w.moved(&found, plain("applied"), None),
+            w.moved(&found, plain("reconciled"), None),
+        ]
+    });
+
+    // Creates whose read back finds the event changed, or cancelled; the second the owner
+    // resolves absent.
+    let changed = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.unknown(&changed);
+    w.read_back(
+        &changed,
+        ObservationOutcome::Found,
+        Some(false),
+        true,
+        |w| w.needs_resolution(&changed, ResolutionCause::CreatedFoundDiffers),
+    );
+    let cancelled = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.unknown(&cancelled);
+    w.read_back(
+        &cancelled,
+        ObservationOutcome::Cancelled,
+        None,
+        false,
+        |w| w.needs_resolution(&cancelled, ResolutionCause::CreatedFoundCancelled),
+    );
+    w.resolve(&cancelled, "resolved_as_absent");
+
+    // An update of the first create's event, observed before its proof; its read back finds the
+    // event changed. An update of the reconciled create's event, whose read back finds it gone.
+    // An update that asks Google to notify, whose read back finds it as approved: the
+    // notification is unknown.
+    let first_event = w.event(&first);
+    let update = w.insert(
+        CODE,
+        update_action(ACCT_1, &first_event, "none"),
+        Some(ACCT_1),
+    );
+    w.req(&update).event_id = Some(first_event.event_id.as_str().to_owned());
+    w.classify(&update);
+    let refresh = w.system_proof(
+        Some(&update),
+        ACCT_1.0,
+        SystemAction::Refresh {
+            calendar: calendar_ref(ACCT_1.0, ACCT_1.1),
+        },
+        ProverKind::Isabelle,
+        ProofOutcome::Permit,
+        Vec::new(),
+    );
+    w.tick();
+    let (observed, put) = w.observation(
+        &update,
+        ObservationPurpose::Observe,
+        &refresh,
+        ObservationOutcome::Found,
+        None,
+        true,
+    );
+    let m = w.request_meta("provider.observation", &update);
+    w.write(
+        m,
+        vec![observed],
+        put.map(|p| (0, p)).into_iter().collect(),
+        "observe",
+    );
+    w.allow(&update, std::slice::from_ref(&lasting));
+    w.drive_to_dispatching(&update);
+    w.unknown(&update);
+    w.read_back(&update, ObservationOutcome::Found, Some(false), true, |w| {
+        w.needs_resolution(&update, ResolutionCause::FoundChanged)
+    });
+    let found_event = w.event(&found);
+    let gone = w.insert(
+        CODE,
+        update_action(ACCT_1, &found_event, "none"),
+        Some(ACCT_1),
+    );
+    w.req(&gone).event_id = Some(found_event.event_id.as_str().to_owned());
+    w.classify(&gone);
+    w.allow(&gone, std::slice::from_ref(&lasting));
+    w.drive_to_dispatching(&gone);
+    w.unknown(&gone);
+    w.read_back(&gone, ObservationOutcome::Absent, None, false, |w| {
+        w.needs_resolution(&gone, ResolutionCause::FoundGone)
+    });
+    let differs_event = w.event(&differs);
+    let notifying = w.insert(
+        CODE,
+        update_action(ACCT_1, &differs_event, "all"),
+        Some(ACCT_1),
+    );
+    w.req(&notifying).event_id = Some(differs_event.event_id.as_str().to_owned());
+    w.classify(&notifying);
+    w.allow(&notifying, std::slice::from_ref(&lasting));
+    w.drive_to_dispatching(&notifying);
+    w.unknown(&notifying);
+    w.read_back(
+        &notifying,
+        ObservationOutcome::Found,
+        Some(true),
+        true,
+        |w| {
+            vec![
+                Mutation::EffectEventRecorded {
+                    effect_id: w.effect_id(&notifying),
+                    event: Some(w.event(&notifying)),
+                    notification: Notification::Unknown,
+                    evidence_id: None,
+                    at_ms: w.now,
+                },
+                w.moved(&notifying, plain("applied"), None),
+                w.moved(&notifying, plain("reconciled"), None),
+            ]
+        },
+    );
+
+    // An update whose observation Isabelle refuses: the proof is recorded with its failing rule
+    // and the theory text of its check, and the request ends `undecided`.
+    let refused = w.insert(
+        CODE,
+        update_action(ACCT_1, &first_event, "none"),
+        Some(ACCT_1),
+    );
+    w.req(&refused).event_id = Some(first_event.event_id.as_str().to_owned());
+    w.classify(&refused);
+    w.tick();
+    let undecided = w.undecided(&refused, UndecidedCause::ObservationFailed);
+    w.now -= 1_000;
+    w.system_proof(
+        Some(&refused),
+        ACCT_1.0,
+        SystemAction::Refresh {
+            calendar: calendar_ref(ACCT_1.0, ACCT_1.1),
+        },
+        ProverKind::Isabelle,
+        ProofOutcome::Block,
+        vec![undecided],
+    );
+
+    // A create whose reads back fail.
+    let failing = w.change(CODE, create_action(ACCT_1), &lasting);
+    w.unknown(&failing);
+    w.reads_fail(&failing);
+
+    // A list of the account's calendars proved by the synthetic classifier, which never permits.
+    w.system_proof(
+        None,
+        ACCT_1.0,
+        SystemAction::ListCalendars {
+            account_id: id(ACCT_1.0),
+        },
+        ProverKind::Synthetic,
+        ProofOutcome::Undecided,
+        Vec::new(),
+    );
+
+    // Reads. An availability and an events result held and released to their agent.
+    let now = w.now;
+    let availability = w.read(
+        CODE,
+        availability_action(ACCT_1, now),
+        ACCT_1,
+        ReadOutcome::Held,
+    );
+    w.request_result(CODE, &availability, ReleaseKind::Availability);
+    let now = w.now;
+    let events = w.read(CODE, read_action(ACCT_1, now), ACCT_1, ReadOutcome::Held);
+    w.request_result(CODE, &events, ReleaseKind::Events);
+    // An events result held until its purge time. The clock then jumps to that time, when the
+    // timer purges it; no other held result is unpurged then, and every later row is dated after
+    // the jump.
+    let now = w.now;
+    let expiring = w.read(DESKTOP, read_action(ACCT_1, now), ACCT_1, ReadOutcome::Held);
+    let due = w
+        .store
+        .read(|r| r.held_result_of(&id(&expiring)))
+        .unwrap()
+        .unwrap()
+        .row
+        .purge_due_at_ms;
+    w.now = due - 1_000;
+    w.purge_expired(&expiring);
+    // A read whose attempts finish `transient`, `stopped` and `stale` (the owner revokes a grant
+    // while the third is in flight, so its authority no longer holds), each followed by
+    // `retry_wait` and a fresh proof, and is then held. It is still held, with its payload, when
+    // the store closes.
+    let now = w.now;
+    let retried = w.read(
+        DESKTOP,
+        availability_action(ACCT_1, now),
+        ACCT_1,
+        ReadOutcome::Transient,
+    );
+    w.drive_to_dispatching(&retried);
+    w.read_answer(&retried, ReadOutcome::Stopped);
+    w.drive_to_dispatching(&retried);
+    w.revoke_list(HELPER);
+    w.read_answer(&retried, ReadOutcome::Stale);
+    w.drive_to_dispatching(&retried);
+    w.read_answer(&retried, ReadOutcome::Held);
+    // A read with no answer before its order's watchdog, then rejected by Google.
+    let now = w.now;
+    let rejected = w.read(
+        CODE,
+        read_action(ACCT_1, now),
+        ACCT_1,
+        ReadOutcome::NoAnswerInTime,
+    );
+    w.drive_to_dispatching(&rejected);
+    w.read_answer(&rejected, ReadOutcome::Rejected);
+    // The enrolled agent connects; a read of it is held until its removal.
+    w.connect(READER);
+    let now = w.now;
+    let removed_read = w.read(
+        READER,
+        availability_action(ACCT_1, now),
+        ACCT_1,
+        ReadOutcome::Held,
+    );
+
+    // The second account connected again: a change left in `reconciling` and a held read, both
+    // ended by the account's disconnect.
+    w.tick();
+    let connected = w.account_put(ACCT_2, "connected");
+    w.commit(
+        meta("broker.seed", Actor::broker(), w.now),
+        vec![connected],
+        "connect account",
+    );
+    let stranded = w.insert(CODE, create_action(ACCT_2), Some(ACCT_2));
+    w.classify(&stranded);
+    w.ask(&stranded);
+    w.decide(
+        &stranded,
+        "one_request",
+        &["fabric_calendar_propose_create"],
+    );
+    w.drive_to_dispatching(&stranded);
+    w.unknown(&stranded);
+    let now = w.now;
+    let disconnected_read = w.read(CODE, read_action(ACCT_2, now), ACCT_2, ReadOutcome::Held);
+    w.disconnect_google(ACCT_2, &disconnected_read, &stranded);
+
+    // The owner removes the enrolled agent.
+    w.remove(&reader, &removed_read);
+}
+
+/// Checks that `content` is a held result main's core can release: it decodes as the
+/// contract's `ToolResult` with `serde_json::from_slice`, as `source_result` in the core's
+/// `service/results.rs` decodes it; its kind is `kind`; it is the canonical JSON of what it
+/// decodes to, as `shape` in the core's `service/reads.rs` writes it; and it is within the core's
+/// bound of 786,432 bytes (`MAX_READ_RESULT_BYTES`).
+fn check_held_content(content: &[u8], kind: &str) {
+    let result: ToolResult = serde_json::from_slice(content)
+        .unwrap_or_else(|e| panic!("a held payload does not decode as a result: {e}"));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["kind"], kind, "a held payload of another kind");
+    assert_eq!(
+        fabric_desktop_contracts::canonical(&value).as_bytes(),
+        content,
+        "a held payload is not canonical"
+    );
+    assert!(
+        content.len() <= 786_432,
+        "a held payload past the core's bound"
+    );
+}
+
+/// The ledger's mutations after the migration row.
+fn mutations_after_migration(c: &rusqlite::Connection) -> Vec<Value> {
+    let mut statement = c
+        .prepare("SELECT payload FROM ledger WHERE seq > ?1 ORDER BY seq")
+        .unwrap();
+    let payloads: Vec<String> = statement
+        .query_map([i64::try_from(MIGRATED_HEAD).unwrap()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    payloads
+        .iter()
+        .flat_map(|p| {
+            let payload: Value = serde_json::from_str(p).unwrap();
+            payload["mutations"].as_array().unwrap().clone()
+        })
+        .collect()
+}
+
+fn texts(c: &rusqlite::Connection, sql: &str) -> BTreeSet<String> {
+    let mut statement = c.prepare(sql).unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn count(c: &rusqlite::Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn expect_all(found: &BTreeSet<String>, wanted: &[&str], what: &str) {
+    for w in wanted {
+        assert!(
+            found.contains(*w),
+            "the store holds no {what} `{w}`: {found:?}"
+        );
+    }
+    for f in found {
+        assert!(
+            wanted.contains(&f.as_str()),
+            "the store holds an unknown {what} `{f}`"
+        );
+    }
+}
+
+/// The checks before anything is written (ruling R7-17).
+fn check_coverage(c: &rusqlite::Connection) {
+    let migrated: (String, String) = c
+        .query_row(
+            "SELECT operation_type, payload FROM ledger WHERE seq = ?1",
+            [i64::try_from(MIGRATED_HEAD).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(migrated.0, "schema.migrated");
+    assert_eq!(
+        serde_json::from_str::<Value>(&migrated.1).unwrap()["mutations"],
+        json!([{ "from": 1, "op": "schema_migrated", "to": 2 }])
+    );
+    let mutations = mutations_after_migration(c);
+    let ops: BTreeSet<String> = mutations
+        .iter()
+        .map(|m| m["op"].as_str().unwrap().to_owned())
+        .collect();
+    for kind in V2_MUTATION_KINDS {
+        assert!(
+            ops.contains(kind),
+            "the ledger after row {MIGRATED_HEAD} holds no `{kind}`"
+        );
+    }
+    for table in V2_TABLES {
+        assert!(
+            count(c, &format!("SELECT count(*) FROM {table}")) > 0,
+            "`{table}` is empty"
+        );
+    }
+    for column in V2_EFFECTS_COLUMNS {
+        assert!(
+            count(
+                c,
+                &format!("SELECT count(*) FROM effects WHERE {column} IS NOT NULL")
+            ) > 0,
+            "`effects.{column}` is null on every row"
+        );
+    }
+    expect_all(
+        &texts(c, "SELECT DISTINCT state FROM enrollments"),
+        &ENROLLMENT_STATES,
+        "enrollment state",
+    );
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM held_results h JOIN held_result_payloads p \
+             ON p.held_result_id = h.held_result_id WHERE h.purged_at_ms IS NULL"
+        ) > 0,
+        "no held result keeps its payload"
+    );
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM held_results WHERE purged_at_ms IS NOT NULL"
+        ) > 0,
+        "no held result was purged"
+    );
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM observations WHERE evidence_id IS NOT NULL"
+        ) > 0,
+        "no observation names evidence"
+    );
+    for stored in &I27 {
+        expect_all(
+            &texts(
+                c,
+                &format!(
+                    "SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL",
+                    column = stored.column,
+                    table = stored.table
+                ),
+            ),
+            stored.values,
+            &format!("{}.{}", stored.table, stored.column),
+        );
+    }
+    expect_all(
+        &texts(
+            c,
+            "SELECT DISTINCT end_reason FROM enrollment_grants WHERE end_reason IS NOT NULL",
+        ),
+        &ENROLLMENT_GRANT_ENDS,
+        "enrollment grant end reason",
+    );
+    let states: BTreeSet<String> = mutations
+        .iter()
+        .filter(|m| m["op"] == "request_moved")
+        .filter_map(|m| m["status"]["state"].as_str().map(str::to_owned))
+        .collect();
+    for state in NEW_REQUEST_STATES {
+        assert!(states.contains(state), "no request moved to `{state}`");
+    }
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM effects WHERE notification IS NOT NULL AND event_id_after IS NULL"
+        ) > 0,
+        "no effect event names no event"
+    );
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM system_proofs WHERE json_extract(record, '$.outcome') = 'block' \
+             AND json_extract(record, '$.failing_rule') IS NOT NULL \
+             AND json_extract(record, '$.check_theory_text') IS NOT NULL"
+        ) > 0,
+        "no blocked system proof with its failing rule and theory text"
+    );
+    // The times the core keeps: a purge `expired` only at or after its purge time; no other purge
+    // after it, since the timer would have purged the result first; and no result unpurged past
+    // its purge time at the last commit.
+    assert_eq!(
+        count(
+            c,
+            "SELECT count(*) FROM held_results WHERE (purge_cause = 'expired' \
+             AND purged_at_ms < purge_due_at_ms) OR (purge_cause <> 'expired' \
+             AND purged_at_ms >= purge_due_at_ms)"
+        ),
+        0,
+        "a purge at a time the core does not purge at"
+    );
+    assert_eq!(
+        count(
+            c,
+            "SELECT count(*) FROM held_results WHERE purged_at_ms IS NULL \
+             AND purge_due_at_ms <= (SELECT max(committed_at_ms) FROM ledger)"
+        ),
+        0,
+        "a held result is past its purge time at the last commit"
+    );
+    assert!(
+        count(
+            c,
+            "SELECT count(*) FROM held_results WHERE purge_cause = 'expired'"
+        ) > 0
+    );
+    // Every payload still held decodes as the result the core would release, and its row
+    // holds its digest and its length.
+    let mut statement = c
+        .prepare(
+            "SELECT p.content, p.digest, h.kind, h.bytes FROM held_result_payloads p \
+             JOIN held_results h ON h.held_result_id = p.held_result_id",
+        )
+        .unwrap();
+    let payloads: Vec<(Vec<u8>, String, String, i64)> = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!payloads.is_empty());
+    for (content, digest, kind, bytes) in payloads {
+        check_held_content(&content, &kind);
+        assert_eq!(
+            digest,
+            digest_of(std::str::from_utf8(&content).unwrap()).as_str()
+        );
+        assert_eq!(bytes, i64::try_from(content.len()).unwrap());
+    }
+}
+
+/// One SQL literal.
+fn literal(value: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => "NULL".to_owned(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(r) => panic!("a version 2 store holds no real number ({r})"),
+        ValueRef::Text(t) => format!("'{}'", std::str::from_utf8(t).unwrap().replace('\'', "''")),
+        ValueRef::Blob(b) => format!("X'{}'", common::hex(b)),
+    }
+}
+
+/// The text dump: the schema in `sqlite_schema` order, every table's rows in rowid order as
+/// `INSERT` statements, then `PRAGMA user_version`. Returns the row count of each table too.
+fn dump(c: &rusqlite::Connection) -> (String, Vec<(String, i64)>) {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "-- A frozen version 2 store (phase 2 design A.8.1), written by write_frozen_store at \
+         commit {COMMIT} on {MADE_ON}.\n-- Frozen: never regenerated and never edited. See \
+         README.md in this directory.\n\n"
+    ));
+    let schema = c
+        .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for sql in schema {
+        assert!(!sql.lines().last().unwrap().contains("--"), "{sql}");
+        out.push_str(&sql);
+        out.push_str(";\n");
+    }
+    let tables = c
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut counts = Vec::new();
+    for table in tables {
+        let mut statement = c
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        out.push('\n');
+        let mut rows = statement.query([]).unwrap();
+        let mut n = 0;
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<String> = (0..columns.len())
+                .map(|i| literal(row.get_ref(i).unwrap()))
+                .collect();
+            out.push_str(&format!(
+                "INSERT INTO {table} ({}) VALUES ({});\n",
+                columns.join(", "),
+                values.join(", ")
+            ));
+            n += 1;
+        }
+        counts.push((table, n));
+    }
+    let version: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    out.push_str(&format!("\nPRAGMA user_version = {version};\n"));
+    (out, counts)
+}
+
+/// Writes the frozen store of this commit. Run once; never again after the fixtures merge.
+#[test]
+#[ignore = "writes a frozen fixture; run by hand at its commit only"]
+fn write_frozen_store() {
+    let out = PathBuf::from(
+        std::env::var_os(OUT_DIR).unwrap_or_else(|| panic!("{OUT_DIR} names no directory")),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let temp = TempDir::new("frozen-v2");
+    let data = temp.data_dir();
+    let mut world = World::open(&data);
+    script(&mut world);
+    let last_commit_ms = world.now;
+    let store = world.store;
+    let head = verify(&store);
+    let meta = store.read(|r| r.meta()).unwrap();
+    assert_eq!(meta.schema_version, 2);
+    assert_eq!(meta.key_kind, KeyKind::Test);
+    assert_eq!(head, meta.ledger_head_seq);
+    store.close().unwrap();
+    let wal = data.join(format!("{DATABASE_FILE}-wal"));
+    assert!(!wal.exists(), "a -wal file remains after close");
+
+    #[cfg(target_os = "macos")]
+    let encrypted = std::fs::read(data.join(DATABASE_FILE)).unwrap();
+
+    let (text, counts) = {
+        let c = raw(&data);
+        check_coverage(&c);
+        let dumped = dump(&c);
+        c.close().unwrap();
+        dumped
+    };
+    std::fs::write(out.join(format!("store-v2-{COMMIT}.sql")), &text).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(&encrypted[..16], b"SQLite format 3\0");
+        std::fs::write(out.join(format!("store-v2-{COMMIT}.macos.db")), &encrypted).unwrap();
+    }
+    println!("commit {COMMIT}, ledger head {head}, last commit at {last_commit_ms}");
+    for (table, n) in counts {
+        println!("rows {table} {n}");
+    }
+}
