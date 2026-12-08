@@ -16,7 +16,7 @@ use crate::ports::{
     CalendarFact, FactActor, GrantFact, PendingEffect, ProofAction, ProofJob, SessionFact,
     SystemProofJob, TrustedFacts, system_action_digest,
 };
-use crate::service::grants::grant_is_valid;
+use crate::service::grants::{grant_is_valid, origin_terms};
 use crate::service::{Activity, epochs};
 
 /// The grants a proof of `request` is offered (10.3): the agent's live grants, a one-request
@@ -69,7 +69,9 @@ pub(crate) fn pending_effects(open: Vec<OpenEffect>) -> Vec<PendingEffect> {
 }
 
 /// The grant facts of the offered grants: `ended` when ended or failing the validity predicate
-/// now, `used` once a one-request grant's change was applied.
+/// now, `used` as B.7.2 defines it (`grants::origin_terms`): a one-request grant of a read once
+/// its result was released, of a change once the change was applied, of a list once the list
+/// completed.
 pub(crate) fn grant_facts(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -78,17 +80,7 @@ pub(crate) fn grant_facts(
 ) -> Result<Vec<GrantFact>, StoreFault> {
     let mut facts = Vec::with_capacity(grants.len());
     for grant in grants {
-        // A grant with no origin request (an enrollment approval's) has no origin state.
-        let origin_state = match grant.origin.request_id() {
-            Some(origin) => r.request(origin)?.map(|o| o.row.request.status.state()),
-            None => None,
-        };
-        let origin_open = origin_state.is_some_and(|s| !s.is_terminal());
-        let used = matches!(grant.term, GrantTerm::OneRequest { .. })
-            && matches!(
-                origin_state,
-                Some(RequestState::Applied | RequestState::Reconciled)
-            );
+        let (origin_open, used) = origin_terms(r, &grant)?;
         let session = activity.sessions.get(&grant.agent_id);
         let ended = !grant_is_valid(&grant, session, origin_open, now_ms);
         facts.push(GrantFact { grant, used, ended });

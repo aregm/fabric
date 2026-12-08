@@ -28,10 +28,11 @@ use crate::ports::{
     AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause, ReturnedEvent,
 };
 use crate::service::core::{Core, InFlight, OrderKind};
-use crate::service::grants::grant_is_valid;
+use crate::service::grants::{grant_is_valid, origin_terms};
 use crate::service::held::HeldAnswer;
 use crate::service::observe::{evidence_digest, fabric_created, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
+use crate::service::reads::dispatch_read;
 use crate::service::reconcile::outcome_unknown;
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
@@ -273,11 +274,10 @@ pub(crate) struct Context {
 /// Every `undecided` names its cause. For a kind that is not Isabelle it is `no_prover`, whatever
 /// the result states (D13). For a fresh Permit the checks run in a fixed order (R4-11, B.6.1):
 /// no authorizing grant (`no_grant` for a change or a read, `release_not_authorizable` for a
-/// list), then a read, which is not carried out (`read_tool`), then a paused agent, then, for a
-/// change only, no provider that can carry out an order on the request's account, then a prover
-/// that is not Isabelle: the report's own defect first, then the request, the agent and the
-/// run. A list needs no provider: its result is the broker's own records. A change is then
-/// authorized and a list released.
+/// list), then a paused agent, then, for a change or a read, no provider that can carry out an
+/// order on the request's account, then a prover that is not Isabelle: the report's own defect
+/// first, then the request, the agent and the run. A list needs no provider: its result is the
+/// broker's own records. A change or a read is then authorized and a list released.
 #[must_use]
 pub(crate) fn accepted(
     purpose: ProofPurpose,
@@ -306,11 +306,9 @@ pub(crate) fn accepted(
                         RequestKind::List => UndecidedCause::ReleaseNotAuthorizable,
                         RequestKind::Change | RequestKind::Read => UndecidedCause::NoGrant,
                     })
-                } else if kind == RequestKind::Read {
-                    undecided(UndecidedCause::ReadTool)
                 } else if context.agent_paused {
                     undecided(UndecidedCause::AgentPaused)
-                } else if kind == RequestKind::Change && !context.can_carry_out {
+                } else if kind != RequestKind::List && !context.can_carry_out {
                     undecided(UndecidedCause::NoProvider)
                 } else if !isabelle {
                     undecided(UndecidedCause::NoProver)
@@ -453,7 +451,8 @@ fn judge(
     Ok(Some((judgement, can_carry_out)))
 }
 
-/// The validity predicate (5.5) of one grant now, from the store and this run's activity.
+/// The validity predicate (5.5, B.7.1) of one grant now, from the store and this run's
+/// activity.
 pub(in crate::service) fn grant_valid_now(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -463,13 +462,7 @@ pub(in crate::service) fn grant_valid_now(
     let Some(grant) = r.grant(grant_id)? else {
         return Ok(false);
     };
-    // A grant with no origin request (an enrollment approval's) has no open origin.
-    let origin_open = match grant.origin.request_id() {
-        Some(origin) => r
-            .request(origin)?
-            .is_some_and(|o| !o.row.request.status.state().is_terminal()),
-        None => false,
-    };
+    let (origin_open, _) = origin_terms(r, &grant)?;
     Ok(grant_is_valid(
         &grant,
         activity.sessions.get(&grant.agent_id),
@@ -883,8 +876,10 @@ impl Core {
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
     /// consumed, the dispatch intent written, the order's target resolved (D.3) and the request
     /// made due at the order's watchdog; only after commit does `Job::Dispatch` leave, numbered
-    /// and kept in flight then. A failed check voids the authorization and starts the fresh
-    /// permit again, through the observation of the event the action names (5.7, D.6.1).
+    /// and kept in flight then. A read writes its read intent in place of the dispatch intent
+    /// and hands out `Job::Read` (B.3.3, `reads::dispatch_read`). A failed check voids the
+    /// authorization and starts the fresh permit again, through the observation of the event
+    /// the action names (5.7, D.6.1).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
@@ -906,6 +901,9 @@ impl Core {
                     authorization_id: authorization_id.clone(),
                     at_ms: cx.now_ms,
                 })?;
+                if holds_result(record.row.request.tool) {
+                    return dispatch_read(tx, cx, record, &authorization_id, &attachments);
+                }
                 let effect = tx
                     .read()
                     .effect_of(&request_id)?
@@ -1200,8 +1198,8 @@ fn settle(
 }
 
 /// `proving_fresh_permit -> queued`: the authorization (60 s; `grant_id` the first authorizing
-/// grant, the store keeping the list, L7(c)) and, the first time, the effect with a create's
-/// provider event id reserved before any call.
+/// grant, the store keeping the list, L7(c)) and, the first time for a change, the effect with
+/// a create's provider event id reserved before any call. A read never gets an effect (I19).
 fn authorize(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -1249,7 +1247,7 @@ fn authorize(
             state: AuthorizationState::Issued,
         },
     })?;
-    if tx.read().effect_of(request_id)?.is_none() {
+    if !holds_result(action.tool()) && tx.read().effect_of(request_id)?.is_none() {
         let (account_id, calendar_ids) =
             calendars_of(action).ok_or(invariant("a change names its calendar"))?;
         let calendar_id = calendar_ids
@@ -1705,14 +1703,21 @@ mod tests {
             permit(&grants, paused),
             Accepted::Undecided(UndecidedCause::AgentPaused)
         );
-        // A read is not dispatched in W04 (D33).
+        // A read is authorized as a change is, and needs a provider too (B.6.1, R5-151).
         let read = Context {
             kind_of_request: RequestKind::Read,
             ..ISABELLE
         };
+        assert_eq!(permit(&grants, read), Accepted::Authorize);
         assert_eq!(
-            permit(&grants, read),
-            Accepted::Undecided(UndecidedCause::ReadTool)
+            permit(
+                &grants,
+                Context {
+                    can_carry_out: false,
+                    ..read
+                }
+            ),
+            Accepted::Undecided(UndecidedCause::NoProvider)
         );
     }
 
@@ -1837,7 +1842,18 @@ mod tests {
                 C::NoProver,
             ),
             ("no grant", permit(fresh, &[], ISABELLE), C::NoGrant),
-            ("read tool", permit(fresh, &grants, read), C::ReadTool),
+            (
+                "a read without a provider",
+                permit(
+                    fresh,
+                    &grants,
+                    Context {
+                        can_carry_out: false,
+                        ..read
+                    },
+                ),
+                C::NoProvider,
+            ),
             ("paused", permit(fresh, &grants, paused), C::AgentPaused),
             (
                 "no provider",
@@ -1845,22 +1861,19 @@ mod tests {
                 C::NoProvider,
             ),
             // The fresh-permit order of 5.7, one row for each neighbouring pair.
+            ("no grant on a read", permit(fresh, &[], read), C::NoGrant),
             (
-                "no grant and a read tool",
-                permit(fresh, &[], read),
-                C::NoGrant,
-            ),
-            (
-                "a read tool and paused",
+                "a paused read without a provider",
                 permit(
                     fresh,
                     &grants,
                     Context {
                         agent_paused: true,
+                        can_carry_out: false,
                         ..read
                     },
                 ),
-                C::ReadTool,
+                C::AgentPaused,
             ),
             (
                 "paused and no provider",
@@ -1980,29 +1993,76 @@ mod tests {
         );
     }
 
-    /// r05, the row `Read` of B.6.1 (R5-96, R5-116): a read's fresh Permit
-    /// is never authorized; with no grant it is `no_grant`, otherwise `read_tool`, before a
-    /// paused agent and a missing provider.
+    /// r05, the row `Read` of B.6.1 (R5-151): authorized with Isabelle, a provider that can
+    /// carry it out, an agent not paused and an authorizing grant; otherwise `undecided`, in the
+    /// order no grant, paused, no provider, no prover.
     #[test]
     fn the_accepted_table_of_b6_read() {
         use UndecidedCause as C;
         let grants = [id("grant-1")];
         let read = RequestKind::Read;
         let undecided = |cause| Accepted::Undecided(cause);
-        assert_eq!(
-            fresh_permit(read, &grants, ISABELLE),
-            undecided(C::ReadTool)
-        );
+        assert_eq!(fresh_permit(read, &grants, ISABELLE), Accepted::Authorize);
         assert_eq!(fresh_permit(read, &[], ISABELLE), undecided(C::NoGrant));
-        let paused_without_provider = Context {
+        let paused = Context {
             agent_paused: true,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(read, &grants, paused),
+            undecided(C::AgentPaused)
+        );
+        let no_provider = Context {
             can_carry_out: false,
             ..ISABELLE
         };
         assert_eq!(
-            fresh_permit(read, &grants, paused_without_provider),
-            undecided(C::ReadTool)
+            fresh_permit(read, &grants, no_provider),
+            undecided(C::NoProvider)
         );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(read, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+        // Neighbouring causes: the earlier one wins.
+        assert_eq!(fresh_permit(read, &[], paused), undecided(C::NoGrant));
+        assert_eq!(
+            fresh_permit(
+                read,
+                &grants,
+                Context {
+                    can_carry_out: false,
+                    ..paused
+                }
+            ),
+            undecided(C::AgentPaused)
+        );
+        assert_eq!(
+            fresh_permit(
+                read,
+                &grants,
+                Context {
+                    kind: ProverKind::Synthetic,
+                    ..no_provider
+                }
+            ),
+            undecided(C::NoProver)
+        );
+        // No fresh Permit produces `read_tool`; the store keeps the cause.
+        for kind in [RequestKind::Change, RequestKind::Read, RequestKind::List] {
+            for authorizing in [&grants[..], &[]] {
+                for context in [ISABELLE, paused, no_provider, synthetic] {
+                    assert_ne!(
+                        fresh_permit(kind, authorizing, context),
+                        undecided(C::ReadTool)
+                    );
+                }
+            }
+        }
     }
 
     /// r05, the row `List` of B.6.1 (R5-116): released with Isabelle, an agent not paused and

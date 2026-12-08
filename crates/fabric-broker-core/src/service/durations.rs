@@ -14,8 +14,8 @@
 //!   has Agent Drafts, as the theory's `drafts` reads it, else `create_in_existing_calendar`.
 //! - A create whose row asks or blocks: `one_request`. Under asks the theory serves no lasting
 //!   grant of a create (`standing_serves`).
-//! - Availability and reads: `one_request`, a deliberate under-proposal: no read finishes
-//!   (a fresh Permit of a read is `undecided`, `read_tool`).
+//! - Availability and reads: `one_request`, so every read asks the owner. A lasting grant of a
+//!   read would be offered to every later proof of the agent, and the owner has not chosen it.
 //! - Updates, invitations and responses: `one_request`, a deliberate under-proposal while the
 //!   core holds no observed event and cannot tell the rows or the attendees apart. Lifted with
 //!   CD-W05 and a theory statement of when a lasting grant serves (PW K14).

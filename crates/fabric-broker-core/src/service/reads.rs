@@ -1,31 +1,39 @@
-//! An agent's read (B.3.3, B.3.4): the check of a read's answer against its order, the commit
-//! that stores the answer as a held result or retries the read (`request.read`), and the end of
-//! a read attempt that no answer finished.
+//! An agent's read (B.3.3, B.3.4): the read order its handoff commit hands out
+//! (`request.dispatch`), the check of a read's answer against its order, the commit that stores
+//! the answer as a held result or retries the read (`request.read`), and the end of a read
+//! attempt that no answer finished.
 //!
 //! A read changes nothing at the provider, so a read attempt that ends without a held result
 //! never leaves the outcome unknown: it retries under `retry_due` counted over the request's
 //! read attempts, or fails once the budget is spent (BD8).
 
 use std::collections::btree_map;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::{Action, EventView, ToolResult};
 use fabric_desktop_contracts::canonical;
-use fabric_desktop_contracts::common::{EventField, FailureCode};
+use fabric_desktop_contracts::common::{CalendarRef, EventField, FailureCode};
 use fabric_desktop_contracts::owner::{Failure, LifecycleStatus};
 use fabric_desktop_contracts::scalar::{Date, Explanation, Id, Timestamp};
 use fabric_storage::{
-    Actor, AuthorizationState, HeldResultRow, Mutation, ReadOutcome, ReadTx, ReleaseKind,
-    RequestRecord, StoreFault, WriteTx,
+    Actor, AuthorizationState, HeldResultRow, Mutation, ReadAttemptRow, ReadOutcome, ReadTx,
+    ReleaseKind, RequestRecord, StoreFault, WriteTx,
 };
 
-use crate::broker::{HELD_RESULT_LIFETIME_MS, MAX_READ_RESULT_BYTES, RetryPolicy, ZONE_SLACK_MS};
-use crate::ports::{ReadAnswer, ReadDone, ReadFailure, ReadSpan};
+use crate::broker::{
+    Attachments, HELD_RESULT_LIFETIME_MS, Job, MAX_READ_RESULT_BYTES, PROVIDER_CALL_MS,
+    RetryPolicy, ZONE_SLACK_MS,
+};
+use crate::ports::{OrderProof, ReadAnswer, ReadDone, ReadFailure, ReadOrder, ReadSpan};
 use crate::service::core::{Core, OrderKind};
 use crate::service::epochs::{fence_holds, fence_now};
-use crate::service::observe::{evidence_digest, offset_millis};
+use crate::service::observe::{created_by, evidence_digest, offset_millis};
 use crate::service::pipeline::{
     advance, grant_valid_now, order_overdue, order_watchdog_ms, retry_due,
 };
+use crate::service::provider::resolve_target;
 use crate::service::reducer::Event;
 use crate::service::requests::{calendars_of, record_of};
 use crate::service::{Cx, invariant};
@@ -278,6 +286,77 @@ fn retry_or_fail(
         Some(due) => advance(tx, cx, request_id, Event::ReadRetry, None, Some(due)),
         None => advance(tx, cx, request_id, Event::Fail, Some(budget_spent()?), None),
     }
+}
+
+/// The read branch of the handoff commit `request.dispatch` (B.3.3, D.3, D.4), once the
+/// authorization `authorization_id` was consumed: the read intent with the next number, the move
+/// to `dispatching`, due at the order's watchdog, then `Job::Read`, handed out after commit. The
+/// order names the targets of the action's calendars in its order, the events Fabric created
+/// in them (DD12), the consumed authorization as its proof, a flag set to true and its
+/// deadline, the commit's time plus `PROVIDER_CALL_MS`. The request's last read attempt must be
+/// finished: a queued read with one still open is a broken rule, so the store never refuses
+/// the intent.
+pub(crate) fn dispatch_read(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    record: &RequestRecord,
+    authorization_id: &Id,
+    attachments: &Attachments,
+) -> Result<(), StoreFault> {
+    let request_id = &record.row.request.request_id;
+    let attempts = tx.read().read_attempts(request_id)?;
+    if attempts.last().is_some_and(|a| a.finished.is_none()) {
+        return Err(invariant("a queued read's last attempt is finished"));
+    }
+    let number = u32::try_from(attempts.len())
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(invariant("read attempts are few"))?;
+    tx.apply(Mutation::ReadIntent {
+        attempt: ReadAttemptRow {
+            request_id: request_id.clone(),
+            number,
+            authorization_id: authorization_id.clone(),
+            started_at_ms: cx.now_ms,
+        },
+    })?;
+    let deadline_ms = u64::try_from(cx.now_ms).unwrap_or(0) + PROVIDER_CALL_MS;
+    let due = order_watchdog_ms(deadline_ms)?;
+    advance(tx, cx, request_id, Event::Dispatch, None, Some(due))?;
+    let consumed = tx
+        .read()
+        .authorization(authorization_id)?
+        .ok_or(invariant("a consumed authorization stays"))?;
+    let (account_id, calendar_ids) =
+        calendars_of(&record.row.action).ok_or(invariant("a read names its calendars"))?;
+    let mut targets = Vec::with_capacity(calendar_ids.len());
+    let mut fabric_created = Vec::new();
+    for calendar_id in calendar_ids {
+        let calendar = CalendarRef {
+            account_id: account_id.clone(),
+            calendar_id,
+        };
+        targets.push(resolve_target(&tx.read(), &calendar, attachments)?);
+        for (event_id, origin) in tx.read().created_events(&calendar)? {
+            if created_by(&tx.read(), &origin)? {
+                fabric_created.push((calendar.clone(), event_id));
+            }
+        }
+    }
+    cx.after.order(
+        Job::Read(ReadOrder {
+            order_id: 0,
+            request_id: request_id.clone(),
+            targets,
+            action: record.row.action.clone(),
+            fabric_created,
+            proof: OrderProof::Agent(consumed.authorization),
+            still_allowed: Arc::new(AtomicBool::new(true)),
+            deadline_ms,
+        }),
+        RequestState::Dispatching,
+    );
+    Ok(())
 }
 
 /// The authority check of the storing commit (B.3.4 step 2.2, V6): the fence of the
