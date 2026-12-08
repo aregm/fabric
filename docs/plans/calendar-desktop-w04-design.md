@@ -1815,7 +1815,9 @@ Each new test is listed under the id whose subject it extends, so no new id was 
 - s08: the tests run on a store of version 3 made by this build (`v3_store`) and a test-only migration 4 on the three
   real ones (`WITH_V4`). `the_v2_store_migrates_with_a_verified_backup` is now
   `the_v3_store_migrates_with_a_verified_backup`, and `restoring_the_backup_reopens_version_2` is now
-  `restoring_the_backup_reopens_version_3`. The backup is named `broker-v3-...`.
+  `restoring_the_backup_reopens_version_3`. The backup is named `broker-v3-...`. New:
+  `a_store_with_a_google_account_migrates_with_a_backup_that_replays_it`, a store with rows in both new tables whose
+  backup of version 3 verifies its chain and replay.
 - s09: `migration_1_matches_the_frozen_schema` also compares migrations 1 to 3 on an empty database, and a store made
   by `Store::open`, with `fixtures/schema-v3.sql`; migrations 1 and 2 alone still match `schema-v2.sql`. The CRLF test
   also reads `schema-v3.sql`.
@@ -1824,8 +1826,8 @@ Each new test is listed under the id whose subject it extends, so no new id was 
   store made by this build are `PROJECTION_TABLES` (26 names) and the five outside the projection, and the lists of
   `fitness.rs` and `replay.rs` are equal.
 - s17: `a_refused_token_reference_leaves_no_trace` (`secrecy.rs`): a `ProviderAccountPut` whose `token_ref` is not the
-  token's fixed name is refused, and the refused text is in no error, ledger payload or row, and, off macOS, in no
-  byte of the store's files.
+  token's fixed name is refused, and the refused text is in no error, no ledger payload and no row of
+  `provider_accounts`; the refusal leaves the write usable.
 - s24: `a_store_written_by_main_migrates_and_replays` opens each version 1 fixture with `&MIGRATIONS[..2]`, so it
   still runs migration 2 alone. New in `migration.rs`: `a_version_1_store_goes_to_version_3_in_one_open` (one backup
   of version 1, then two migration rows) and `a_version_2_store_migrates_and_replays`, on the frozen version 2 store
@@ -1851,7 +1853,8 @@ Each new test is listed under the id whose subject it extends, so no new id was 
   `a_provider_account_put_follows_its_guards`, `a_provider_calendar_put_follows_its_guards` and
   `a_subject_another_provider_account_holds_is_refused_by_the_index`.
 - s36: `src/read.rs` adds `the_provider_readers_find_nothing_on_a_new_store` and
-  `the_provider_readers_follow_their_keys_and_orders`.
+  `the_provider_readers_follow_their_keys_and_orders`; `src/apply.rs` adds
+  `the_provider_readers_fail_on_a_record_that_does_not_decode`.
 - s37: the commit check also refuses what I22 and I23 would refuse at store version 3:
   `a_google_accounts_calendars_commit_with_their_provider_rows`, `a_connected_google_account_commits_with_its_subject`,
   `the_writes_of_a_google_account_commit_in_each_order` and

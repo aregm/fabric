@@ -619,6 +619,10 @@ it prints no attendee address, event id or revision (rulings G-8).
 Ids and revisions are not content; the rows that carry them (`ObservationRow`, the mutations, `SystemAction`)
 derive `Debug` under G-7, as `EffectRow` does on main (rulings R-22).
 
+As built in step P7a (rulings R7-7, R7-10, R7-16). `ProviderAccountRow` also has `missing_scope: Option<String>`,
+and both rows of migration 3 write their own `Debug`. One more reader, `provider_calendar(&CalendarRef)`, reads one
+calendar by its key. `RevocationState` is in ST `rows.rs`. A.5 has the rest.
+
 `effect_evidence(&Id) -> Option<Id>` takes the effect id, as `effect_event` does (rulings S-5), and names the
 evidence row of a V23 attempt (`effects.evidence_id_after`, B.14);
 `get_request_details` reads it with `evidence` to build `private.after` (P2-32); for a create found under its
@@ -1540,16 +1544,16 @@ What stays open for migration 3:
 | Whether `missing_scope` of the snapshot (P2-9) is derived from `granted_scopes` (this section's assumption) or stored | section D |
 | The cap on accounts (ST10, OQ14): answered 2026-11-30, no fixed count, the budget alone (OD4; PLAN 15.5) | owner |
 
-As built in step P7a (rulings R7-1 to R7-22, I.20). `0003_google.sql` holds the SQL above, with the two header
-lines of `0002` and a comment line above each table; it has no delete trigger (rulings R7-4, R7-6). The two open
-points of the table are closed. The members are final: `ProviderAccountRow` has the fifteen of 0.5.2 and
-`missing_scope: Option<String>`, one nullable Google scope name, stored and not derived: a partial grant stores no
-scopes, so `granted_scopes` cannot give it (the CD-W05 session's answer to W5-7, 2026-12-06; ruling R7-7).
-`ProviderCalendarRow` has the ten of 0.5.2 and no name; `access_role` stays a `String` that the store does not
-check (ruling R7-8). `state_before_connect` holds the contract's `AccountState`, as the account record does.
-`RevocationState` is in ST `rows.rs` (ruling R7-9). The problem labels, the revocation state and the token
-reference are members of the record, not columns, so I27 does not grow (ruling R7-5). Both rows print neither the
-subject nor Google's calendar id (ruling R7-10).
+As built in step P7a (rulings R7-1 to R7-22, I.20). `0003_google.sql` holds the SQL above, with two header lines in
+the form of `0002`'s and a comment line above each table; it has no delete trigger (rulings R7-4, R7-6). The two
+points of the table that were still open, the members and `missing_scope`, are closed. The members are final:
+`ProviderAccountRow` has the fifteen of 0.5.2 and `missing_scope: Option<String>`, one nullable Google scope name,
+stored and not derived: a partial grant stores no scopes, so `granted_scopes` cannot give it (the CD-W05 session's
+answer to W5-7, 2026-12-06; ruling R7-7). `ProviderCalendarRow` has the ten of 0.5.2 and no name; `access_role` stays
+a `String` that the store does not check (ruling R7-8). `state_before_connect` holds the contract's `AccountState`,
+as the account record does. `RevocationState` is in ST `rows.rs` (ruling R7-9). The problem labels, the revocation
+state and the token reference are members of the record, not columns, so I27 does not grow (ruling R7-5). Both rows
+print neither the subject nor Google's calendar id (ruling R7-10).
 
 The guards of the two variants are the table's, in this order (rulings R7-11, R7-12). Each first needs store
 version 3. `ProviderAccountPut`: the `accounts` row exists; the revision rule; a stored subject never changes and
@@ -1571,8 +1575,8 @@ says, for the calendar target of D.3; `provider_calendars(&Id)` returns every ro
 calendar id order (ruling R7-16). None is gated by version. No path of the core writes or reads the two tables in
 this step: `has_provider_account` (ruling R4-10) stays false until step P7b (ruling R7-1).
 
-The frozen version 2 store was made from main `62173af`, in the first commit of the pull request (ruling R7-17;
-A.8.1). The test of ST9 with marker tokens ships with step P7b, not with this step (ruling R7-20; A.9).
+The frozen version 2 store was made from main `62173af` and added in the first commit of the pull request (ruling
+R7-17; A.8.1). The test of ST9 with marker tokens ships with step P7b, not with this step (ruling R7-20; A.9).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1739,21 +1743,22 @@ rehearsal opens it with `Store::open`.
 
 As built in step P7a (ruling R7-17), the frozen store of version 2. It is one store in two forms,
 `store-v2-62173af.sql` and `store-v2-62173af.macos.db` (SQLCipher, the test key, made on macOS), with its generator
-kept as a record that is not compiled, `write_frozen_store-62173af.rs.txt`. It was made in the first commit of the
-pull request, whose tree holds the store code of main `62173af`, the last main commit at store version 2, and no
-migration 3. The generator loads `store-v1-20eb2d8.sql` and opens it with the version 2 code, which migrates it:
-ledger row 131 is `schema.migrated` from 1 to 2. It then writes, through the store's public API and with no random
-choice, a fixed script that holds every one of the eleven mutation variants of version 2, every value of every
-stored enum that I27 lists, the six request states that came with contract version 3, a held payload that is still
-there, five that were purged, and observation evidence. The ledger head is 353, and the ledger crosses the row of
-migration 2 in its middle, as an owner's store does. The dump writes a blob as `X'..'` and ends with `PRAGMA
-user_version = 2`. The script is not a run of the core: main's core at `62173af` writes every variant of version 2
-but `EnrollmentPut`, and the README names each place where the script's rows differ from what the core writes (the
-start of a run, observations before a proof, the timing of an unknown outcome, sessions). Two points were held to
-the core's own rules, because a later check could fail on them for good: a result is purged `expired` only at or
-after its purge time, and each held payload is the canonical `ToolResult` the core stores and can release.
-`tests/frozen.rs` opens each fixture with the migrations of its own version (`&MIGRATIONS[..2]` for this one), so
-every fixture stays at its version whatever `SCHEMA_VERSION` is.
+kept as a record that is not compiled, `write_frozen_store-62173af.rs.txt`. It was made before any commit of the
+branch and added in the first commit of the pull request, whose tree holds the store code of main `62173af`, the last
+main commit at store version 2, and no migration 3. The generator loads `store-v1-20eb2d8.sql` and opens it with the
+version 2 code, which migrates it: ledger row 131 is `schema.migrated` from 1 to 2. It then writes, through the
+store's public API and with no random choice, a fixed script that holds every one of the eleven mutation variants of
+version 2, every value of every stored enum that I27 lists, the six request states the version 1 stores lack and
+main's core reaches at `62173af` (`completed`, `needs_owner_resolution`, `resolved_as_applied`, `resolved_as_absent`,
+`reconciling`, `reconciled`), a held payload that is still there, five that were purged, and observation evidence.
+The ledger head is 353, and the ledger crosses the row of migration 2 in its middle, as an owner's store does. The
+dump writes a blob as `X'..'` and ends with `PRAGMA user_version = 2`. The script is not a run of the core: main's
+core at `62173af` writes every variant of version 2 but `EnrollmentPut`, and the README names each place where the
+script's rows differ from what the core writes (the start of a run, observations before a proof, the timing of an
+unknown outcome, sessions). Two points were held to the core's own rules, because a later check could fail on them
+for good: a result is purged `expired` only at or after its purge time, and each held payload is the canonical
+`ToolResult` the core stores and can release. `tests/frozen.rs` opens each fixture with the migrations of its own
+version (`&MIGRATIONS[..2]` for this one), so every fixture stays at its version whatever `SCHEMA_VERSION` is.
 
 #### A.8.2 The rehearsal
 
@@ -1778,16 +1783,16 @@ row says otherwise.
 
 | Test | What it shows |
 |---|---|
-| `a_version_2_store_migrates_and_replays` (one case per version 2 fixture, the SQLCipher file on macOS only) | Opening `store-v2-62173af` with this build takes exactly one backup, `broker-v2-...-h353-...`, which opens at version 2 and verifies, holds the fixture's `held_results` rows and no payload row; off macOS the backup file holds no byte of the payload. The migrated store still returns the one held payload. The ledger gains exactly one row, seq 354, `schema.migrated` from 2 to 3. Every row of every table of a version 2 store is as the fixture has it, compared over all columns with a second load of the fixture opened with `&MIGRATIONS[..2]`; only the new ledger row and three `meta` values (`schema_version`, `ledger_head_seq`, `ledger_head_hash`) differ. `provider_accounts` and `provider_calendars` exist and are empty. Then a new Google account, its first sign-in and a calendar list are written under `owner.connect_google`, `provider.connect` and `provider.calendars`, and `verify_replay` passes across the migration row |
+| `a_version_2_store_migrates_and_replays` (one case per version 2 fixture, the SQLCipher file on macOS only) | Opening `store-v2-62173af` with this build takes exactly one backup, `broker-v2-...-h353-...`, which opens at version 2 and verifies, holds the fixture's `held_results` rows and no payload row; off macOS the backup file holds no byte of the payload, and the store's own file holds it. The migrated store still returns the one held payload. The ledger gains exactly one row, seq 354, `schema.migrated` from 2 to 3. Every row of every table of a version 2 store is as the fixture has it, compared over all columns with a second load of the fixture opened with `&MIGRATIONS[..2]`; only the new ledger row and three `meta` values (`schema_version`, `ledger_head_seq`, `ledger_head_hash`) differ. `provider_accounts` and `provider_calendars` exist and are empty. Then a new Google account, its first sign-in and a calendar list are written under `owner.connect_google`, `provider.connect` and `provider.calendars`, and `verify_replay` passes across the migration row |
 | `a_store_written_by_main_migrates_and_replays` | Unchanged in what it asserts about migration 2: it opens each version 1 fixture with `&MIGRATIONS[..2]` |
 | `a_version_1_store_goes_to_version_3_in_one_open` (one case per version 1 fixture) | Opened by this build, a version 1 store takes exactly one backup, `broker-v1-...`, then two migration rows, from 1 to 2 and from 2 to 3; the chain, the replay and the invariants of version 3 pass, and the tables of migrations 2 and 3 are empty |
-| s08 | One version higher: a store made by this build (`v3_store`) and a test-only migration 4 on the three real migrations (`WITH_V4`); `the_v3_store_migrates_with_a_verified_backup`, `restoring_the_backup_reopens_version_3`, backup names `broker-v3-...`. `a_held_payload_is_gone_after_its_purge` runs on that store too |
+| s08 | One version higher: a store made by this build (`v3_store`) and a test-only migration 4 on the three real migrations (`WITH_V4`); `the_v3_store_migrates_with_a_verified_backup`, `restoring_the_backup_reopens_version_3`, backup names `broker-v3-...`. `a_held_payload_is_gone_after_its_purge` runs on that store too. `a_store_with_a_google_account_migrates_with_a_backup_that_replays_it`: a store that holds rows in both new tables takes its backup of version 3 before the test-only migration 4, and the backup's replay runs `ProviderAccountPut` and `ProviderCalendarPut` from its ledger |
 | s09 frozen schema | Migrations 1 to 3 on an empty database, and a store made by `Store::open`, equal `schema-v3.sql`; migrations 1 and 2 alone still equal `schema-v2.sql` |
-| commit check (unit, `apply.rs`) | The two checks of ruling R7-13: `a_google_accounts_calendars_commit_with_their_provider_rows` and `a_connected_google_account_commits_with_its_subject` (each refused write leaves the ledger head unmoved and the store opens again); `the_writes_of_a_google_account_commit_in_each_order` (a new account, the first sign-in, a list of two calendars and a list that loses one, in each order a write can have); `an_account_without_a_provider_account_commits_its_calendars`, on a version 3 store and on a version 2 store |
-| guards and readers (unit, `apply.rs`, `read.rs`) | `a_change_of_version_3_is_refused_on_a_version_2_store`, `a_provider_account_put_follows_its_guards`, `a_provider_calendar_put_follows_its_guards`, `a_subject_another_provider_account_holds_is_refused_by_the_index` (an SQL fault that ends the write); `the_provider_readers_find_nothing_on_a_new_store`, `the_provider_readers_follow_their_keys_and_orders` |
+| commit check (unit, `apply.rs`) | The two checks of ruling R7-13: `a_google_accounts_calendars_commit_with_their_provider_rows` and `a_connected_google_account_commits_with_its_subject` (each refused write leaves the ledger head unmoved and the store opens again); `the_writes_of_a_google_account_commit_in_each_order` (a new account, the first sign-in, a list of two calendars and a list that loses one, with the account record first or last, in each order the guards allow; after them every key column of both tables equals the same member of its record); `an_account_without_a_provider_account_commits_its_calendars`, on a version 3 store and on a version 2 store |
+| guards and readers (unit, `apply.rs`, `read.rs`) | `a_change_of_version_3_is_refused_on_a_version_2_store`, `a_provider_account_put_follows_its_guards`, `a_provider_calendar_put_follows_its_guards`, `a_subject_another_provider_account_holds_is_refused_by_the_index` (an SQL fault that ends the write); `the_provider_readers_find_nothing_on_a_new_store`, `the_provider_readers_follow_their_keys_and_orders`; `the_provider_readers_fail_on_a_record_that_does_not_decode` (in `apply.rs`, the one file that may write a projection table with SQL) |
 | open invariants (`tests/invariants.rs`) | `i22_a_record_calendar_without_its_provider_calendar_fails_the_open`, `i23_a_connected_google_account_without_its_subject_fails_the_open`, each on a state made with SQL that the store never writes; `an_account_without_a_provider_account_passes_i22_and_i23` |
 | `the_lists_name_every_table_of_a_new_store` (`tests/replay.rs`; ruling R7-21) | The tables of a store made by this build are exactly `PROJECTION_TABLES` and the five outside the projection, and the list of `tests/fitness.rs` equals the list of `tests/replay.rs` |
-| `a_refused_token_reference_leaves_no_trace` (`tests/secrecy.rs`; ruling R7-20) | A `ProviderAccountPut` whose `token_ref` is not the token's fixed name is refused, and the refused text is in no error, no ledger payload, no row and, off macOS, no byte of the store's files |
+| `a_refused_token_reference_leaves_no_trace` (`tests/secrecy.rs`; ruling R7-20) | A `ProviderAccountPut` whose `token_ref` is not the token's fixed name is refused, and the refused text is in no error, no ledger payload and no row of `provider_accounts`; the refusal leaves the write usable |
 | c40 (core, `crates/fabric-broker-core/tests/migrated.rs`; the s18 of the table above) and `no_applied_after_the_first_start` (`tests/applied.rs`) | Written against `SCHEMA_VERSION` and `MIGRATIONS` (ruling R7-2): past the fixture's head the start writes one `schema.migrated` row per migration after the first, each from n to n + 1, then `broker.started`. With migration 3 that is three rows, seq 131 to 133, not the two the s18 row above names |
 
 #### A.8.3 Lists that grow
@@ -1947,6 +1952,8 @@ store is 4. No test of the core or the binary pinned a run id or a seq of a new 
   `fence`, `undecided_reason`, `check_theory_text` (0.5.2).
 - Built in step P3: `MAX_EVIDENCE_BYTES` in ST `lib.rs` (rulings S-2); the readers
   `latest_found_observation_of_event` and `evidence_digest` and the index `observations_event` (rulings S-6).
+- Built in step P7a: the reader `provider_calendar`, `ProviderAccountRow.missing_scope`, and the commit checks (f)
+  for I22 and (g) for I23 (rulings R7-7, R7-13, R7-16).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -4809,7 +4816,9 @@ held is therefore a store fault (REV-port PO1 answer 3), never a fallback.
 
 As built in step P4, `resolve_target` has only the practice row (a debug build with `ProviderKind::Practice`
 attached) and the fault row, and only the dispatch's commit `request.dispatch` calls it. `has_provider_account`
-answers false until step P7a gives it the store's reader; the Google row is step P7b's (rulings R4-10, R4-13).
+answers false until step P7a gives it the store's reader; the Google row is step P7b's (rulings R4-10, R4-13). As
+built in step P7a, the reader `provider_account` exists and the function still answers false: step P7b makes the
+call (ruling R7-1).
 
 ### D.4 Proofs on orders (PO8)
 
@@ -6777,7 +6786,7 @@ the first one named owns it.
 | ST6 | "Fabric created this" from the store | Accepted: DD12, no schema change | D.0, A.9 |
 | ST7 | `applied` among open effects | Not built (V7); ruled by the lead 2026-11-17, agreed by the CD-W05 session 2026-11-18 (W5-6) | D.13, A.9; OP5 |
 | ST8 | one list of operation types | Accepted with this change: one dated amendment of ADR-115 D2, 34 at store version 2 and 40 at version 3 (P2-11 is in the draft at `97b315d`; X9, X3-6) | A.6, A.3 |
-| ST9 | no token in the store | Accepted; a secrecy test with marker tokens ships with migration 3 | A.7, A.9 |
+| ST9 | no token in the store | Accepted; a secrecy test with marker tokens ships with migration 3. As built, it ships with step P7b, and migration 3 ships the store's part (ruling R7-20) | A.7, A.9 |
 | ST10 | the snapshot budget and a cap on accounts | Decision needed: 96 KiB reserve per account, the owner decides the cap; answered 2026-11-30: no fixed cap, the budget alone (OD4; PLAN 15.5) | D.11; owner OD4 |
 | ST11 | a frozen version 1 store and the rehearsal | Accepted with this change: fixtures made by the version 1 code at two commits plus a SQLCipher file | A.8 |
 | CO1 | `connect_google` | Accepted with a connect generation, one epoch raise, the budget check | D.8.1 |
@@ -8024,24 +8033,25 @@ confirmed by R5-181; K-26 was changed by R5-167 (VC2 refuses a list target, and 
 
 ### I.20 The rulings for the build of step P7a (2026-12-08)
 
-These are the rulings made on 2026-12-08 while step P7a, store migration 3, was built, on points where the design
-was silent or where the build had to depart from it. Where a ruling and the design differ, the ruling wins, and
-section A says what was built. The storage crate's fixtures README and one generator record cite them as "ruling
-R7-n". The step was built by a session of its own, beside step P6, acting for the lead on `crates/fabric-storage`.
+These are the rulings made on 2026-12-08 while step P7a, store migration 3, was built, on points where the design was
+silent or where the build had to depart from it. Where a ruling and the design differ, the ruling wins, and section A
+says what was built. The storage crate's fixtures README, one generator record and comments in its source and test
+files cite them as "ruling R7-n". The step was built by a session of its own, beside step P6, acting for the lead on
+`crates/fabric-storage`.
 
 **Scope (R7-1 to R7-3).**
 
 | # | Ruling | Where |
 |---|---|---|
-| R7-1 | The step builds the store only (G-1 carried over). A new mutation, reader or type has no caller in the core, and no production code outside `crates/fabric-storage` changes. `has_provider_account` in the core (ruling R4-10) stays false: step P7b gives it the reader `provider_account` | E.2.1 P7a, I.15 R4-10 |
+| R7-1 | The step builds the store only (G-1 carried over). A new mutation, reader or type has no caller in the core, and no production code outside `crates/fabric-storage` changes. `has_provider_account` in the core (ruling R4-10) stays false: step P7a builds the reader `provider_account`, and step P7b makes the call. D.3 and R4-10 say "until step P7a gives it the store's reader"; that reads as this | E.2.1 P7a, D.3, I.15 R4-10 |
 | R7-2 | E.2.1's "`crates/fabric-storage/**` only" does not hold: four tests outside the crate named store version 2 or built a newer store by hand, and fail at version 3. They change in this step and are written against `SCHEMA_VERSION` and `MIGRATIONS`, so a later migration does not touch them again: `crates/fabric-broker-core/tests/migrated.rs` (c40), `tests/applied.rs` (`no_applied_after_the_first_start`), `tests/q10.rs` (Q19) and `apps/fabric-broker/tests/process.rs` (p03). A test that needs a store one version newer builds its list from `MIGRATIONS` plus one entry at `SCHEMA_VERSION + 1` | E.2.1 P7a, E.2.3, A.8.4 |
-| R7-3 | G-2 to G-7, G-11, R-6, R-10, R-16 and R-22 of I.14 hold for migration 3, with "version 2" read as "version 3": the design's text for every guard, column and stored form; no guard the design does not state; where the design is silent, the weaker reading; a refused guard is `StoreFault::Invariant`; encodings freeze at the merge and get byte pins; Option members are written as null | I.14 |
+| R7-3 | G-2 to G-7 (G-7 less `Debug`, R7-10), G-11, R-6, R-10, R-16 and R-22 of I.14 hold for migration 3, with "version 2" read as "version 3": the design's text for every guard, column and stored form; no guard the design does not state; where the design is silent, the weaker reading; a refused guard is `StoreFault::Invariant`; encodings freeze at the merge and get byte pins; Option members are written as null | I.14 |
 
 **The SQL (R7-4 to R7-6).**
 
 | # | Ruling | Where |
 |---|---|---|
-| R7-4 | `migrations/0003_google.sql` holds exactly A.5's two tables and two indexes, with A.5's names. Its header has the two lines of `0002`, and one comment line stands above each table | A.5 |
+| R7-4 | `migrations/0003_google.sql` holds exactly A.5's two tables and two indexes, with A.5's names. Its header has two lines in the form of `0002`'s, in place of A.5's one, and one comment line stands above each table | A.5 |
 | R7-5 | The problem labels, the revocation state and the token reference are members of the record, not columns. 0.4.7's "column in migration 3" and A.7's "`provider_accounts.token_ref`" mean members of `ProviderAccountRow`. So invariant I27 does not grow. The doc comments of `ConnectProblem`, `AuthLostCause` and `ListProblem` in ST `rows.rs` say so | 0.4.7, A.5, A.7 |
 | R7-6 | No delete trigger on either table. No store path deletes a projection row and no mutation deletes one; "rows are never deleted" is held by that | A.5 |
 
@@ -8049,7 +8059,7 @@ R7-n". The step was built by a session of its own, beside step P6, acting for th
 
 | # | Ruling | Where |
 |---|---|---|
-| R7-7 | `ProviderAccountRow` has sixteen members: the fifteen of 0.5.2 and `missing_scope: Option<String>`. It is stored, as one nullable Google scope name. It cannot be derived from `granted_scopes`, as A.5 assumed: a partial grant stores no scopes, and a reconnect that ends in a partial grant leaves the scopes of the token before it. This closes W5-7 with the CD-W05 session's answer of 2026-12-06. `state_before_connect` holds the contract's `AccountState`, as 0.5.2 gives it and as the account record does. When each member is set and cleared is the core's rule, in step P7b; the store checks only what R7-11 lists | 0.5.2, A.5, D.8.7, H.2 W5-7 |
+| R7-7 | `ProviderAccountRow` has sixteen members: the fifteen of 0.5.2 and `missing_scope: Option<String>`. It is stored, as one nullable Google scope name. It cannot be derived from `granted_scopes`, as A.5 assumed: a partial grant stores no scopes, and a reconnect that ends in a partial grant leaves the scopes of the token before it. This closes W5-7 with the CD-W05 session's answer of 2026-12-06. `state_before_connect` holds the contract's `AccountState`, as 0.5.2 gives it and as the account record does. When each member is set and cleared is the core's rule, in step P7b; the store checks only what R7-11 lists | 0.5.2, A.5, A.11, D.8.7, H.2 W5-7, I.2 A-11, I.12 X3-8 |
 | R7-8 | `ProviderCalendarRow` has the ten members of 0.5.2 and no name: the name stays in the account record, so D.9.2 item 1's "or name changed" touches the account record only. `access_role` is a `String`, as 0.5.2, D.2 and the port's `ListedCalendarEntry` have it: the contract's `CalendarAccess` in its snake_case text. The store does not check the text (G-2, the weaker reading) | 0.5.2, D.2, D.9.2 |
 | R7-9 | `RevocationState` is the store's own copy of the contract's `Revocation` (X21): `not_requested`, `pending`, `revoked`, `not_confirmed`, with `name()`, `ALL` and `of_name()` | 0.4.7, 0.5.2 |
 | R7-10 | Both rows have a `Debug` written by hand. `ProviderAccountRow` prints whether a subject is set and never the subject. `ProviderCalendarRow` never prints `provider_calendar_id`: Google's id of a primary calendar is the owner's address. Every other member prints. The port's `ConnectOrder` and `ListedCalendarEntry` do the same. R-22 lets a row that carries ids derive `Debug`; these two values are an identity and an address, not ids the broker made | 0.5.2, I.14 R-22 |
@@ -8066,7 +8076,7 @@ R7-n". The step was built by a session of its own, beside step P6, acting for th
 
 | # | Ruling | Where |
 |---|---|---|
-| R7-14 | I22 and I23 have A.5's SQL word for word, since version 3. `INVARIANTS` has 29 entries: 7 apply at version 1, 26 at version 2, 28 at version 3. I22 does not test `listed`. No invariant compares the columns of the two tables with their record, as I12 does for enrollments: apply writes both from one row, and the replay check finds a change made beside apply | A.5, A.8.3 |
+| R7-14 | I22 and I23 have A.5's SQL word for word, since version 3. `INVARIANTS` has 29 entries: 7 apply at version 1, 26 at version 2, 28 at version 3. I22 does not test `listed`. The review of the whole change asked for it; it was weighed and left as A.5 writes it: no state of D.8 or D.9 has a record that names a calendar whose row is `listed` false, but an open invariant that is too strict keeps a store from opening, and a stricter net costs nothing later as a commit check (see the list for step P7b below). No invariant compares the columns of the two tables with their record, as I12 does for enrollments: apply writes both from one row, the replay check finds a change made beside apply, and a unit test compares the columns with the record | A.5, A.8.3 |
 | R7-15 | `OPERATION_TYPES` has 40 names: A.6's rows 35 to 40 in that order. G-4 holds: the store checks only that a type is in the list | A.6 |
 | R7-16 | Readers, none gated by version (R-10): `provider_account(&Id)`, `provider_accounts()` in account id order, `provider_account_by_subject(&str)`, `provider_calendars(&Id)` (every row of the account, listed or not, in calendar id order), and one that 0.5.2 did not name: `provider_calendar(&CalendarRef)`, one row by its key whatever `listed` says, for the calendar target of D.3 (E.2.3: a reader found missing goes into P7a) | 0.5.2, D.3 |
 
@@ -8074,10 +8084,10 @@ R7-n". The step was built by a session of its own, beside step P6, acting for th
 
 | # | Ruling | Where |
 |---|---|---|
-| R7-17 | The frozen version 2 store is made in the first commit of the pull request, whose tree holds the store code of main `62173af` and no migration 3: `store-v2-62173af.sql`, `store-v2-62173af.macos.db` and the generator record `write_frozen_store-62173af.rs.txt`. It starts from the frozen `store-v1-20eb2d8.sql`, which the version 2 code migrates (ledger row 131), and is then written through the store's public API with every one of the eleven mutation variants of version 2 and both stores outside the ledger, so its ledger crosses the row of migration 2 in its middle. The script is not a run of the core; the README names where its rows differ from what main's core writes. Two points were held to the core's own rules because a later check could fail on them for good: a result is purged `expired` only at or after its purge time, and each held payload is the canonical `ToolResult` the core stores and can release | A.5, A.8.1 |
+| R7-17 | The frozen version 2 store is made before any commit of the branch and added in the first commit of the pull request, whose tree holds the store code of main `62173af` and no migration 3: `store-v2-62173af.sql`, `store-v2-62173af.macos.db` and the generator record `write_frozen_store-62173af.rs.txt`. It starts from the frozen `store-v1-20eb2d8.sql`, which the version 2 code migrates (ledger row 131), and is then written through the store's public API with every one of the eleven mutation variants of version 2 and both tables kept outside the ledger (`held_result_payloads`, `observation_evidence`), so its ledger crosses the row of migration 2 in its middle. "The v3 fixture" of E.2.1's row is this store and `schema-v3.sql`. The script is not a run of the core; the README names where its rows differ from what main's core writes. Two points were held to the core's own rules because a later check could fail on them for good: a result is purged `expired` only at or after its purge time, and each held payload is the canonical `ToolResult` the core stores and can release | A.5, A.8.1 |
 | R7-18 | Rehearsals. (a) `a_version_2_store_migrates_and_replays` on each version 2 fixture: one verified `broker-v2-...` backup that holds no held payload row though the store holds one; one `schema.migrated` row from 2 to 3; every row of the version 2 tables as the fixture has it; both new tables empty; then writes of version 3 and the replay check across the migration row. (b) The version 1 rehearsal keeps every assertion by opening with `&MIGRATIONS[..2]`. (c) `a_version_1_store_goes_to_version_3_in_one_open`: one `broker-v1-...` backup, two migration rows, the invariants at 3 | A.8.2 |
 | R7-19 | Every test-only "migration 3" becomes a test-only migration 4 built on the three real migrations, and every pinned head, version and backup name of a store made by this build moves up by one, as A.8.4 did for migration 2 | A.8.4 |
-| R7-20 | ST9's test with marker tokens from the fake Google server ships with step P7b: it needs the Google core, and the fake as a dev-dependency, which the broker gets there. This step ships the store's part: the byte pin of `ProviderAccountRow`, whose member list shows that none holds a token; the guard of `token_ref`; and `a_refused_token_reference_leaves_no_trace` | A.5, A.9 ST9 |
+| R7-20 | ST9's test with marker tokens from the fake Google server ships with step P7b: it needs the Google core, and the fake as a dev-dependency, which the broker gets there. This step ships the store's part: the byte pin of `ProviderAccountRow`, whose member list shows that none holds a token; the guard of `token_ref`; and `a_refused_token_reference_leaves_no_trace` | A.5, A.9 ST9, E.2.1 P7b, F ST9 |
 | R7-21 | `PROJECTION_TABLES` has 26 names in both test files, `replay_differs` gains the two names, the replay model writes both tables while I22 and I23 hold, and the tamper list gains both. One new test, `the_lists_name_every_table_of_a_new_store`, compares the lists with the tables of a store made by this build, so a table of a later migration cannot be left out unseen | A.8.3 |
 | R7-22 | Encodings freeze at the merge (G-6, R-6): byte pins of both rows and of every `RevocationState` text in ST `rows.rs`, and literal payloads of both new variants in ST `ledger.rs`, with every Option null at least once and set at least once | A.2 R6 |
 
@@ -8093,3 +8103,33 @@ R7-n". The step was built by a session of its own, beside step P6, acting for th
 - `token_ref` is exactly `refresh-token-v1.<account id>`; the store refuses any other text (R7-11).
 - `first_seen_ms` is set once. A calendar row is written only when D.9.2 item 1 says so; when a calendar becomes
   unlisted, its `last_seen_ms` is the account's `calendars_listed_at_ms` as it was before that commit.
+
+**For step P7b, from the review of the whole change (not built here; each is a point of section D or A.6).**
+
+- D.9.2 item 6 counts the account's `provider_calendars` rows, and rows are never deleted. An account whose calendars
+  come and go reaches 250 rows while Google lists far fewer, and from then on every list fails `too_many_calendars`
+  for good. The unique index on `subject` keeps the owner from starting again with a new account for the same Google
+  identity. The store has no guard on the count (R8), so the correction needs no migration: bound the entries of a
+  list and the rows it leaves `listed`, not all rows.
+- D.9.2 item 1 does not say that the row of a calendar that returns gets `listed: true` again. It must, in the
+  commit that puts the calendar back into the record.
+- D.8.1 item 2, "`state_before_connect` keeps the state it had": a second `connect_google` while the account is
+  `awaiting_consent` must not store `awaiting_consent` there, or D.8.4 restores an account that has a subject into
+  `awaiting_consent` with no sign-in running.
+- D.8.1 items 1 and 3 leave open whether the first stored `connect_generation` of a new account is 1 or 2, that is
+  whether that commit holds one `ProviderAccountPut` or two. The store accepts both.
+- A.6's sentence on existing types that carry new mutations does not name the Google ones: `owner.disconnect_google`
+  (D.8.3 item 4), `broker.started` (D.8.4) and the `AuthLost` branch of a result commit each carry a
+  `ProviderAccountPut`.
+- `missing_scope` holds Google's name of the scope. The port's `PartialGrant` gives labels and the contract's member
+  is a `Label`. The core maps one to the other, with a test over the four names.
+- "No revocation asked" has two stored forms: `revocation` null for an account never disconnected, and
+  `not_requested` (D.8.3). D.8.7 sends both as `not_requested`.
+- `time_zone` is required in the row, as in the port's `ListedCalendarEntry`. A calendar for which Google gives no
+  zone never reaches the core. If that has to change, the member can become optional: rows already stored keep
+  their bytes.
+- A check that the store should hold as well can be added at any time as a commit check (`tx::check_commit`) or a
+  write rule (`WriteTx::apply`). Neither runs in replay, so neither needs a store version. The review named four:
+  check (f) also requiring `listed` (R7-14); a `connect_generation` that never falls; a subject that is never
+  empty; a `state_before_connect` that is never `awaiting_consent`. A core test that after every list commit the
+  record's calendars are exactly the rows `listed` true is the first net.

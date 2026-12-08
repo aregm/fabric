@@ -196,7 +196,7 @@ The stored answer, the agent in the form of contract version 2:
 
 The generator has the shape of the version 1 generators. It is self-contained: its own fixed script
 of writes, not `run_sequence` of `tests/replay.rs`, whose model gains version 3 writes later on the
-branch that adds migration 3 (ruling R7-17). It uses the public API of `fabric-storage` at
+branch that adds migration 3 (rulings R7-17, R7-21). It uses the public API of `fabric-storage` at
 `62173af` and `tests/common`, builds contract values from JSON, and writes no table with SQL. Its
 dump writer is the one of `20eb2d8`, with the header and the version changed.
 
