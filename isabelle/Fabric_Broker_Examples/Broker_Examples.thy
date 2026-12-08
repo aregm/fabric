@@ -1266,4 +1266,414 @@ proof -
     using assms(1,3,5) by (rule a_list_only_grant_authorizes_no_other_action)
 qed
 
+subsection \<open>The release of a result (phase 2 design, B.5)\<close>
+
+text \<open>
+  A result request (fabric_request_result) is checked as Disclose of the action whose result is
+  released, bound to that action's digest. For a read the release falls under the read's row.
+  For a change it falls under no row.
+\<close>
+
+definition held :: "grant list \<Rightarrow> broker_context" where
+  "held gs = base\<lparr>ctx_grants := gs, ctx_result_held := True\<rparr>"
+
+definition the_availability :: action where
+  "the_availability = Read_availability ''acct-1'' [''primary''] 0 100"
+
+definition the_create :: action where
+  "the_create = Create_event ''acct-1'' ''team''"
+
+text \<open>
+  The four checks of a read that the owner approves once, and of the release of its result.
+\<close>
+
+lemma a_read_and_its_release_under_one_approval:
+  "outcome base the_read = Need_approval"
+  "first_failing base the_read = Some Authority"
+  "outcome (base\<lparr>ctx_grants := [one_read], ctx_relied := [''g-read-once'']\<rparr>) the_read
+     = Permit"
+  "authorizes (base\<lparr>ctx_grants := [one_read], ctx_relied := [''g-read-once'']\<rparr>)
+     the_read one_read"
+  "authorizes (held [one_read]) (Disclose the_read) one_read"
+  "outcome ((held [one_read])\<lparr>ctx_relied := [''g-read-once'']\<rparr>) (Disclose the_read)
+     = Permit"
+  "outcome (held []) (Disclose the_read) = Need_approval"
+  "first_failing (held []) (Disclose the_read) = Some Authority"
+  by (simp_all add: broker_simps example_defs held_def one_read_def the_read_def
+      first_failing_def)
+
+text \<open>
+  A result that is not held is not released, whatever the grants. When the grant the release
+  relies on has ended as well, the rule for relied grants fails first.
+\<close>
+
+lemma a_result_that_is_not_held_is_not_released:
+  "outcome (base\<lparr>ctx_grants := [read_grant]\<rparr>) (Disclose the_read) = Block"
+  "first_failing (base\<lparr>ctx_grants := [read_grant]\<rparr>) (Disclose the_read)
+     = Some Result_held"
+  "outcome
+     (base\<lparr>ctx_grants := [one_read\<lparr>g_ended := True\<rparr>],
+        ctx_relied := [''g-read-once'']\<rparr>)
+     (Disclose the_read) = Block"
+  "first_failing
+     (base\<lparr>ctx_grants := [one_read\<lparr>g_ended := True\<rparr>],
+        ctx_relied := [''g-read-once'']\<rparr>)
+     (Disclose the_read) = Some Relied_grant_live"
+  by (simp_all add: broker_simps example_defs read_grant_def one_read_def the_read_def
+      first_failing_def)
+
+text \<open>
+  Which grant a released read rests on: a one-request grant only for this digest, unused and
+  not ended. A standing grant only when it covers the read. A grant with no window covers no
+  read.
+\<close>
+
+lemma the_grant_a_released_read_rests_on:
+  "outcome (held [one_read\<lparr>g_duration := One_request ''d-other'' False\<rparr>])
+     (Disclose the_read) = Need_approval"
+  "\<not> authorizes (held [one_read\<lparr>g_duration := One_request ''d-other'' False\<rparr>])
+     (Disclose the_read) (one_read\<lparr>g_duration := One_request ''d-other'' False\<rparr>)"
+  "outcome (held [one_read\<lparr>g_ended := True\<rparr>]) (Disclose the_read) = Need_approval"
+  "\<not> authorizes (held [one_read\<lparr>g_duration := One_request ''d-this'' True\<rparr>])
+     (Disclose the_read) (one_read\<lparr>g_duration := One_request ''d-this'' True\<rparr>)"
+  "authorizes (held [read_grant]) (Disclose the_read) read_grant"
+  "outcome (held [read_grant])
+     (Disclose (Read_events ''acct-1'' [''primary''] 10 20 [Field_title, Field_attendees]))
+     = Need_approval"
+  "outcome (held [read_grant\<lparr>g_window := None\<rparr>]) (Disclose the_read) = Need_approval"
+  "outcome (base\<lparr>ctx_grants := [read_grant\<lparr>g_window := None\<rparr>]\<rparr>) the_read
+     = Need_approval"
+  "outcome (held [availability_grant, one_read]) (Disclose the_read) = Permit"
+  "\<not> authorizes (held [availability_grant, one_read]) (Disclose the_read) availability_grant"
+  "authorizes (held [availability_grant, one_read]) (Disclose the_read) one_read"
+  by (simp_all add: broker_simps example_defs held_def one_read_def the_read_def
+      read_grant_def availability_grant_def)
+
+text \<open>
+  The profile's row of the read governs its release. Under Asks a standing grant does not
+  serve the row of availability, and the owner's approval of exactly this read does. A blocked
+  row blocks the release. So does a calendar that is no longer selected.
+\<close>
+
+lemma the_release_of_a_read_follows_the_reads_row:
+  "outcome (held [availability_grant]) (Disclose the_availability) = Permit"
+  "outcome ((held [availability_grant])\<lparr>ctx_profile := asking\<rparr>)
+     (Disclose the_availability) = Need_approval"
+  "first_failing ((held [availability_grant])\<lparr>ctx_profile := asking\<rparr>)
+     (Disclose the_availability) = Some Authority"
+  "outcome ((held [approval])\<lparr>ctx_profile := asking\<rparr>) (Disclose the_availability)
+     = Permit"
+  "first_failing
+     ((held [one_read])\<lparr>ctx_profile := careful\<lparr>p_read := Blocks\<rparr>\<rparr>)
+     (Disclose the_read) = Some Mode_not_blocked"
+  "first_failing ((held [one_read])\<lparr>ctx_calendars := []\<rparr>) (Disclose the_read)
+     = Some Calendar_selected"
+  by (simp_all add: broker_simps example_defs held_def the_availability_def
+      availability_grant_def asking_def one_read_def the_read_def first_failing_def)
+
+text \<open>
+  The six rules that can block the release of the outcome of a change, each failing first.
+\<close>
+
+lemma what_blocks_the_release_of_a_change:
+  "first_failing (system\<lparr>ctx_result_held := True\<rparr>) (Disclose the_create) = Some Actor"
+  "first_failing ((held [])\<lparr>ctx_paused := True\<rparr>) (Disclose the_create)
+     = Some Agent_not_paused"
+  "first_failing ((held [])\<lparr>ctx_connected := []\<rparr>) (Disclose the_create)
+     = Some Account_connected"
+  "first_failing ((held [])\<lparr>ctx_calendars := []\<rparr>) (Disclose the_create)
+     = Some Calendar_selected"
+  "first_failing ((held [])\<lparr>ctx_relied := [''g-gone'']\<rparr>) (Disclose the_create)
+     = Some Relied_grant_live"
+  "first_failing base (Disclose the_create) = Some Result_held"
+  by (simp_all add: broker_simps example_defs held_def system_def the_create_def
+      first_failing_def)
+
+text \<open>
+  What does not block it: that every grant has ended, a profile that blocks the change's own
+  row, a calendar that cannot be written, and that the broker has no observation of the event
+  the change named.
+\<close>
+
+lemma what_does_not_block_the_release_of_a_change:
+  "outcome (held [create_grant\<lparr>g_ended := True\<rparr>]) (Disclose the_create) = Permit"
+  "\<not> authorizes (held [create_grant\<lparr>g_ended := True\<rparr>]) (Disclose the_create)
+     (create_grant\<lparr>g_ended := True\<rparr>)"
+  "outcome ((held [])\<lparr>ctx_profile := careful\<lparr>p_existing := Blocks\<rparr>\<rparr>)
+     (Disclose the_create) = Permit"
+  "outcome (held []) (Disclose (Create_event ''acct-1'' ''readonly'')) = Permit"
+  "outcome (held []) (Disclose delete_own) = Permit"
+  by (simp_all add: broker_simps example_defs held_def create_grant_def the_create_def
+      delete_own_def)
+
+text \<open>
+  The same for every context. A release without a held result is blocked. So is a release of
+  anything that is neither a read nor a change, for example of a release or of a warning.
+\<close>
+
+lemma a_release_without_a_held_result_is_blocked:
+  assumes "\<not> ctx_result_held c"
+  shows "outcome c (Disclose a) = Block" and "\<not> holds Result_held c (Disclose a)"
+proof -
+  show not_held: "\<not> holds Result_held c (Disclose a)"
+    using assms by (simp add: holds_def)
+  then show "outcome c (Disclose a) = Block"
+    by (auto simp add: block_iff block_rules_def)
+qed
+
+lemma a_release_of_neither_a_read_nor_a_change_is_blocked:
+  assumes "\<not> is_read a" and "\<not> is_change a"
+  shows "outcome c (Disclose a) = Block"
+proof -
+  have "\<not> holds Result_held c (Disclose a)"
+    using assms by (simp add: holds_def)
+  then show ?thesis
+    by (auto simp add: block_iff block_rules_def)
+qed
+
+text \<open>
+  The release of a read is decided as the read is. Every rule but Result_held has the same
+  value for the release as for the read, and a grant authorizes the one exactly when it
+  authorizes the other. (This is the general form of a_read_permit_is_its_release above.)
+\<close>
+
+lemma the_release_of_a_read_is_decided_as_the_read:
+  assumes "is_read a"
+  shows "r \<noteq> Result_held \<Longrightarrow> holds r c (Disclose a) = holds r c a"
+    and "outcome c (Disclose a) = (if ctx_result_held c then outcome c a else Block)"
+    and "authorizes c (Disclose a) g = authorizes c a g"
+proof -
+  show "r \<noteq> Result_held \<Longrightarrow> holds r c (Disclose a) = holds r c a"
+    using assms by (cases a; cases r) (simp_all add: holds_def)
+  show "outcome c (Disclose a) = (if ctx_result_held c then outcome c a else Block)"
+    using assms a_read_permit_is_its_release a_release_without_a_held_result_is_blocked(1)
+    by auto
+  show "authorizes c (Disclose a) g = authorizes c a g"
+    using assms by (cases a) (simp_all add: authorizes_def)
+qed
+
+text \<open>
+  Which grants authorize the release of a read: exactly the grants that have not ended and
+  that are either a one-request grant for the digest being checked that is not used, or a grant
+  for a live session or until revoked that may serve the read's row and covers the read.
+\<close>
+
+lemma what_authorizes_the_release_of_a_read:
+  assumes "is_read a"
+  shows "authorizes c (Disclose a) g \<longleftrightarrow>
+           \<not> g_ended g \<and>
+           (case g_duration g of
+              One_request d used \<Rightarrow> \<not> used \<and> d = ctx_digest c
+            | Session s \<Rightarrow> session_live c s \<and>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a)
+            | Until_revoked \<Rightarrow>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a))"
+proof -
+  have "rows c (Disclose a) = rows c a" and "rows c a \<noteq> []" and "subject (Disclose a) = a"
+    using assms by (cases a; simp)+
+  then show ?thesis
+    by (cases "g_duration g") (auto simp add: authorizes_def live_def exact_def standing_def)
+qed
+
+lemma a_permitted_release_of_a_read_rests_on_such_a_grant:
+  assumes "outcome c (Disclose a) = Permit" and "is_read a"
+  shows "ctx_result_held c"
+    and "\<exists>g \<in> set (ctx_grants c). authorizes c (Disclose a) g"
+    and "\<exists>g \<in> set (ctx_grants c). \<not> g_ended g \<and>
+           (case g_duration g of
+              One_request d used \<Rightarrow> \<not> used \<and> d = ctx_digest c
+            | Session s \<Rightarrow> session_live c s \<and>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a)
+            | Until_revoked \<Rightarrow>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a))"
+proof -
+  show "ctx_result_held c"
+    using assms(1) by (rule a_result_is_released_only_when_held)
+  have "rows c (Disclose a) \<noteq> []"
+    using assms(2) by (cases a) simp_all
+  then show some: "\<exists>g \<in> set (ctx_grants c). authorizes c (Disclose a) g"
+    using assms(1) by (intro permit_rests_on_an_authorizing_grant) simp_all
+  then show "\<exists>g \<in> set (ctx_grants c). \<not> g_ended g \<and>
+           (case g_duration g of
+              One_request d used \<Rightarrow> \<not> used \<and> d = ctx_digest c
+            | Session s \<Rightarrow> session_live c s \<and>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a)
+            | Until_revoked \<Rightarrow>
+                (\<exists>r \<in> set (rows c a).
+                   standing_serves c a r \<and> scope_covers c g r a))"
+    using what_authorizes_the_release_of_a_read[OF assms(2)] by blast
+qed
+
+text \<open>
+  Spelled out for the two reads that hold a result. A grant with no window covers neither.
+\<close>
+
+lemma a_released_read_stays_inside_its_grant:
+  assumes "outcome c (Disclose (Read_events acct ids s e fs)) = Permit"
+  shows "\<exists>g \<in> set (ctx_grants c). live c g \<and>
+           (exact c g \<or>
+            (Tool_read \<in> set (g_tools g) \<and> covers_calendars g (map (Pair acct) ids) \<and>
+             covers_window g s e \<and> covers_fields g fs))"
+proof -
+  have "ctx_result_held c"
+    using assms by (rule a_result_is_released_only_when_held)
+  then have "outcome c (Read_events acct ids s e fs) = Permit"
+    using assms the_release_of_a_read_is_decided_as_the_read(2)[of "Read_events acct ids s e fs"]
+    by simp
+  then show ?thesis
+    by (rule a_read_stays_inside_its_grant)
+qed
+
+lemma released_availability_stays_inside_its_grant:
+  assumes "outcome c (Disclose (Read_availability acct ids s e)) = Permit"
+  shows "\<exists>g \<in> set (ctx_grants c). live c g \<and>
+           (exact c g \<or>
+            (Tool_availability \<in> set (g_tools g) \<and>
+             covers_calendars g (map (Pair acct) ids) \<and> covers_window g s e))"
+  using assms
+  by (auto simp add: permit_iff approval_rules_def holds_def row_authorized_def)
+
+lemma a_grant_without_a_window_covers_no_read:
+  assumes "g_window g = None"
+  shows "\<not> scope_covers c g r (Read_events acct ids s e fs)"
+    and "\<not> scope_covers c g r (Read_availability acct ids s e)"
+  using assms by (simp_all add: covers_window_def)
+
+text \<open>
+  The release of the outcome of a change. It falls under no row, so no grant authorizes it
+  and no rule sends it to the owner. It is permitted exactly when the agent is not paused, the
+  account is connected, the calendar is selected, every grant the request relies on is live,
+  and the outcome is held.
+\<close>
+
+lemma a_change_is_not_a_read: "is_change a \<Longrightarrow> \<not> is_read a"
+  by (cases a) simp_all
+
+lemma the_release_of_a_change_falls_under_no_row:
+  assumes "\<not> is_read a"
+  shows "rows c (Disclose a) = []"
+    and "\<not> authorizes c (Disclose a) g"
+    and "outcome c (Disclose a) \<noteq> Need_approval"
+proof -
+  show none: "rows c (Disclose a) = []"
+    using assms by simp
+  then show "\<not> authorizes c (Disclose a) g"
+    by (rule no_grant_authorizes_an_action_without_rows)
+  show "outcome c (Disclose a) \<noteq> Need_approval"
+    using none by (simp add: need_approval_iff approval_rules_def holds_def)
+qed
+
+lemma the_release_of_a_change_is_permitted_exactly_when:
+  assumes "is_change a"
+  shows "outcome c (Disclose a) = Permit \<longleftrightarrow>
+           ctx_actor c \<noteq> System \<and> \<not> ctx_paused c \<and>
+           (\<forall>k \<in> set (named_calendars a).
+              fst k \<in> set (ctx_connected c) \<and> selected c k) \<and>
+           (\<forall>i \<in> set (ctx_relied c).
+              \<exists>g \<in> set (ctx_grants c). g_id g = i \<and> live c g) \<and>
+           ctx_result_held c"
+  using assms
+  by (cases a) (auto simp add: permit_iff block_rules_def approval_rules_def holds_def)
+
+lemma the_outcome_of_a_change_is_released_with_no_grant:
+  assumes "is_change a" and "ctx_actor c \<noteq> System" and "\<not> ctx_paused c"
+    and "\<forall>k \<in> set (named_calendars a).
+           fst k \<in> set (ctx_connected c) \<and> selected c k"
+    and "ctx_relied c = []" and "ctx_result_held c"
+  shows "outcome c (Disclose a) = Permit"
+    and "outcome (c\<lparr>ctx_grants := []\<rparr>) (Disclose a) = Permit"
+  using assms
+  by (simp_all add: the_release_of_a_change_is_permitted_exactly_when
+      calendar_conditions_ignore_grants)
+
+lemma only_six_rules_can_block_the_release_of_a_change:
+  assumes "\<not> is_read a" and "\<not> holds r c (Disclose a)"
+  shows "r \<in> {Actor, Agent_not_paused, Account_connected, Calendar_selected,
+              Relied_grant_live, Result_held}"
+  using assms by (cases r) (simp_all add: holds_def)
+
+text \<open>
+  Of the agent's grants, the release of a change reads only the ones the request relies on.
+  A release of a change relies on none, since no grant authorizes it. So it is decided the same
+  whatever grants the check is offered, also when it is offered none.
+\<close>
+
+lemma the_release_of_a_change_reads_only_the_grants_relied_on:
+  assumes "\<not> is_read a" and "set gs \<subseteq> set (ctx_grants c)"
+    and "\<forall>g \<in> set (ctx_grants c) - set gs. g_id g \<notin> set (ctx_relied c)"
+  shows "holds r (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds r c (Disclose a)"
+    and "outcome (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = outcome c (Disclose a)"
+proof -
+  have relied:
+    "satisfied Relied_grant_live (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) =
+       satisfied Relied_grant_live c (Disclose a)"
+    using assms(2,3) by (rule relied_grants_without_grants_not_relied_on)
+  have same:
+    "holds q (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds q c (Disclose a)" for q
+  proof (cases q)
+    case Relied_grant_live
+    then show ?thesis
+      using relied by (simp add: holds_def)
+  qed (simp_all add: holds_def ignores_grants assms(1) cong: if_cong)
+  then show "holds r (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds r c (Disclose a)" .
+  show "outcome (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = outcome c (Disclose a)"
+    using same by (simp add: outcome_def)
+qed
+
+lemma the_release_of_a_change_is_decided_without_the_grants:
+  assumes "\<not> is_read a" and "ctx_relied c = []"
+  shows "holds r (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds r c (Disclose a)"
+    and "outcome (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = outcome c (Disclose a)"
+proof -
+  have same:
+    "holds q (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds q c (Disclose a)" for q
+    by (cases q) (simp_all add: holds_def ignores_grants assms cong: if_cong)
+  then show "holds r (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = holds r c (Disclose a)" .
+  show "outcome (c\<lparr>ctx_grants := gs\<rparr>) (Disclose a) = outcome c (Disclose a)"
+    using same by (simp add: outcome_def)
+qed
+
+text \<open>
+  A release names no event. No rule reads the broker's observation of an event for it.
+\<close>
+
+lemma live_ignores_event: "live (c\<lparr>ctx_event := e\<rparr>) g = live c g"
+  by (simp add: live_def session_live_def split: duration.split option.split prod.split)
+
+lemma exact_ignores_event: "exact (c\<lparr>ctx_event := e\<rparr>) g = exact c g"
+  by (simp add: exact_def split: duration.split)
+
+lemma calendar_conditions_ignore_event:
+  "selected (c\<lparr>ctx_event := e\<rparr>) k = selected c k"
+  "standing_serves (c\<lparr>ctx_event := e\<rparr>) a r = standing_serves c a r"
+  by (simp_all add: selected_def standing_serves_def in_drafts_def drafts_def split: mode.split)
+
+lemma a_release_reads_no_event:
+  shows "holds r (c\<lparr>ctx_event := e\<rparr>) (Disclose a) = holds r c (Disclose a)"
+    and "outcome (c\<lparr>ctx_event := e\<rparr>) (Disclose a) = outcome c (Disclose a)"
+    and "authorizes (c\<lparr>ctx_event := e\<rparr>) (Disclose a) g = authorizes c (Disclose a) g"
+proof -
+  have read:
+    "rows (c\<lparr>ctx_event := e\<rparr>) a = rows c a" "Row_invite \<notin> set (rows c a)"
+    "scope_covers (c\<lparr>ctx_event := e\<rparr>) h q a = scope_covers c h q a"
+    if "is_read a" for h q
+    using that by (cases a; simp)+
+  have same: "holds q (c\<lparr>ctx_event := e\<rparr>) (Disclose a) = holds q c (Disclose a)" for q
+    by (cases "is_read a"; cases q)
+      (simp_all add: holds_def read row_authorized_def live_ignores_event exact_ignores_event
+        calendar_conditions_ignore_event cong: if_cong)
+  then show "holds r (c\<lparr>ctx_event := e\<rparr>) (Disclose a) = holds r c (Disclose a)" .
+  show "outcome (c\<lparr>ctx_event := e\<rparr>) (Disclose a) = outcome c (Disclose a)"
+    using same by (simp add: outcome_def)
+  show "authorizes (c\<lparr>ctx_event := e\<rparr>) (Disclose a) g = authorizes c (Disclose a) g"
+    by (cases "is_read a")
+      (simp_all add: authorizes_def read live_ignores_event exact_ignores_event
+        calendar_conditions_ignore_event)
+qed
+
 end
