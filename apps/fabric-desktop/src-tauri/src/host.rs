@@ -7,7 +7,9 @@
 //! tells it where Isabelle and the rule theory are ([`BrokerProver`]): the installed layout, or
 //! in a debug build the developer's three paths; the broker checks them and runs the prover.
 
-use std::ffi::{OsStr, OsString};
+#[cfg(debug_assertions)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -64,9 +66,16 @@ impl Trace {
 /// Where the broker's store key comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerKeySource {
-    /// The generic password in the login Keychain: the product.
+    /// The generic password in the login Keychain under the product's names: the product.
     Keychain,
-    /// The public test key: debug builds started from a terminal with a scratch directory.
+    /// The generic password in the login Keychain under the debug names: debug builds given a
+    /// scratch directory and no test key. Only the host sends it; it refuses it in its own
+    /// environment.
+    #[cfg(debug_assertions)]
+    KeychainDebug,
+    /// The public test key: debug builds started from a terminal with a scratch directory. A
+    /// release host never sends it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Test,
 }
 
@@ -74,6 +83,8 @@ impl BrokerKeySource {
     fn as_str(self) -> &'static str {
         match self {
             BrokerKeySource::Keychain => "keychain",
+            #[cfg(debug_assertions)]
+            BrokerKeySource::KeychainDebug => "keychain-debug",
             BrokerKeySource::Test => "test",
         }
     }
@@ -127,10 +138,13 @@ const BROKER_DIRECTORY: &str = "broker";
 
 impl BrokerStore {
     /// From the host's own environment. Release builds: root = `app_data_dir`, Keychain, no synthetic agent, the
-    /// installed layout, all six names ignored. Debug builds: root = `FABRIC_DESKTOP_DATA_DIR` if set; `FABRIC_BROKER_KEY_SOURCE=test` and
-    /// `FABRIC_BROKER_SYNTHETIC_AGENT=1` are honoured only with `FABRIC_DESKTOP_DATA_DIR` set, and the synthetic agent
-    /// only with the test key; the three prover paths are passed when all three are set and absolute, with any
-    /// store, and the installed layout when none is set; otherwise `Err(detail)`. `resources_dir` is the
+    /// installed layout, all six names ignored. Debug builds: root = `FABRIC_DESKTOP_DATA_DIR` if set, which must
+    /// not be `app_data_dir` or lie inside it ([`scratch_refusal`]); with it, no key source or `keychain` sends
+    /// `keychain-debug` and `test` sends `test`; without it the key source is `keychain`. `FABRIC_BROKER_KEY_SOURCE=test`
+    /// and `FABRIC_BROKER_SYNTHETIC_AGENT=1` are honoured only with `FABRIC_DESKTOP_DATA_DIR` set, and the synthetic
+    /// agent only with the test key; `keychain-debug` in the host's own environment is refused; the three prover
+    /// paths are passed when all three are set and absolute, with any store, and the installed layout when none is
+    /// set; otherwise `Err(detail)`. `resources_dir` is the
     /// application's resources folder, `None` when Tauri could not resolve it. Returns the root (the lock
     /// directory) and the store settings (`data_dir = root/broker`).
     pub fn from_environment(
@@ -166,7 +180,7 @@ impl BrokerStore {
     }
 
     /// The rule of [`BrokerStore::from_environment`] once the variables are found; `release` is
-    /// true in a release build, which ignores all three.
+    /// true in a release build, which ignores all three. A release build has no other rule.
     fn store_from(
         app_data_dir: &Path,
         desktop: Option<OsString>,
@@ -174,17 +188,29 @@ impl BrokerStore {
         synthetic: Option<OsString>,
         release: bool,
     ) -> (PathBuf, Result<BrokerStore, String>) {
-        if release {
-            let _ = (desktop, key, synthetic);
-            return (
-                app_data_dir.to_path_buf(),
-                Ok(BrokerStore::under(
-                    app_data_dir,
-                    BrokerKeySource::Keychain,
-                    false,
-                )),
-            );
+        #[cfg(debug_assertions)]
+        if !release {
+            return BrokerStore::debug_store_from(app_data_dir, desktop, key, synthetic);
         }
+        let _ = (desktop, key, synthetic, release);
+        (
+            app_data_dir.to_path_buf(),
+            Ok(BrokerStore::under(
+                app_data_dir,
+                BrokerKeySource::Keychain,
+                false,
+            )),
+        )
+    }
+
+    /// The rule of a debug build.
+    #[cfg(debug_assertions)]
+    fn debug_store_from(
+        app_data_dir: &Path,
+        desktop: Option<OsString>,
+        key: Option<OsString>,
+        synthetic: Option<OsString>,
+    ) -> (PathBuf, Result<BrokerStore, String>) {
         let root = match desktop {
             None => None,
             Some(value) => {
@@ -198,12 +224,26 @@ impl BrokerStore {
                         )),
                     );
                 }
+                if let Some(detail) = scratch_refusal(app_data_dir, &root) {
+                    return (app_data_dir.to_path_buf(), Err(detail));
+                }
                 Some(root)
             }
         };
         let key_source = match key.as_deref().map(OsStr::to_str) {
+            // A scratch directory keeps the Keychain under the debug names, so a scratch run
+            // never reads or makes the product's item.
+            None | Some(Some("keychain")) if root.is_some() => BrokerKeySource::KeychainDebug,
             None | Some(Some("keychain")) => BrokerKeySource::Keychain,
             Some(Some("test")) => BrokerKeySource::Test,
+            Some(Some("keychain-debug")) => {
+                return (
+                    app_data_dir.to_path_buf(),
+                    Err(format!(
+                        "{KEY_SOURCE} is keychain-debug, which only the host sends, for a scratch directory; leave it unset or use keychain or test; nothing was started"
+                    )),
+                );
+            }
             Some(_) => {
                 return (
                     app_data_dir.to_path_buf(),
@@ -306,6 +346,150 @@ impl BrokerStore {
         }
         variables
     }
+}
+
+/// The refusal of a debug host's scratch directory `scratch` (absolute) that is the application's
+/// data directory or lies inside it, whatever the key source: otherwise the test key or the debug
+/// Keychain names could be used on the product's store. A path with a `..` component is refused.
+/// Both paths are compared as given and as resolved ([`resolved`]), each against each, component
+/// by component on lower-cased text, as the file system of a Mac ignores letter case. A path that
+/// cannot be resolved is refused. The scratch directory is also refused when one of its existing
+/// ancestors, as given or as resolved, is the same directory as the application's, or as the
+/// nearest existing ancestor of it with the remaining components equal
+/// ([`lies_within_by_identity`]): this sees a path through a firmlink, which resolving does not
+/// translate, a symbolic link to such a path, and two spellings of an existing name that differ
+/// only in their Unicode normalization. Nothing is created.
+#[cfg(debug_assertions)]
+fn scratch_refusal(app_data_dir: &Path, scratch: &Path) -> Option<String> {
+    use std::path::Component;
+    if scratch.components().any(|c| c == Component::ParentDir) {
+        return Some(format!(
+            "{DESKTOP_DATA_DIR} is {:?}, which has a \"..\" component; a scratch directory is named without one; nothing was started",
+            scratch.display()
+        ));
+    }
+    let unresolved = |path: &Path, error: std::io::Error| {
+        format!(
+            "{DESKTOP_DATA_DIR} is {:?}, and {:?} could not be resolved ({error}), so the host cannot tell whether it lies inside the application's data directory; nothing was started",
+            scratch.display(),
+            path.display()
+        )
+    };
+    let scratch_resolved = match resolved(scratch) {
+        Ok(path) => path,
+        Err(error) => return Some(unresolved(scratch, error)),
+    };
+    let app_resolved = match resolved(app_data_dir) {
+        Ok(path) => path,
+        Err(error) => return Some(unresolved(app_data_dir, error)),
+    };
+    let inside_by_text = [scratch, scratch_resolved.as_path()].iter().any(|inner| {
+        [app_data_dir, app_resolved.as_path()]
+            .iter()
+            .any(|outer| lies_within(inner, outer))
+    });
+    let mut inside = inside_by_text;
+    for given in [scratch, scratch_resolved.as_path()] {
+        if inside {
+            break;
+        }
+        inside = match lies_within_by_identity(given, app_data_dir) {
+            Ok(inside) => inside,
+            Err((path, error)) => return Some(unresolved(&path, error)),
+        };
+    }
+    inside.then(|| {
+        format!(
+            "{DESKTOP_DATA_DIR} is {:?}, which is the application's data directory {:?} or lies inside it; a scratch directory must lie elsewhere; nothing was started",
+            scratch.display(),
+            app_data_dir.display()
+        )
+    })
+}
+
+/// True when an existing ancestor of `scratch` (itself included) is the same directory as the
+/// nearest existing ancestor of `app_data_dir`, by device and inode, and the components of
+/// `scratch` below that ancestor begin with those of `app_data_dir` below its own, on lower-cased
+/// text. This sees a directory named through another path that [`resolved`] does not translate,
+/// such as the Data volume's firmlinks under `/System/Volumes/Data`. Only metadata is read;
+/// nothing is created. A path whose metadata cannot be read is `Err((path, error))`.
+#[cfg(debug_assertions)]
+fn lies_within_by_identity(
+    scratch: &Path,
+    app_data_dir: &Path,
+) -> Result<bool, (PathBuf, std::io::Error)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(|error| (path.to_path_buf(), error))
+    };
+    let lower = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let (app_anchor, app_rest) = nearest_existing(app_data_dir)?;
+    let app_identity = identity(&app_anchor)?;
+    let app_rest = lower(&app_rest);
+    let (scratch_anchor, _) = nearest_existing(scratch)?;
+    for ancestor in scratch_anchor.ancestors() {
+        if identity(ancestor)? == app_identity {
+            let rest = scratch.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            let rest = lower(rest);
+            if rest.len() >= app_rest.len() && rest[..app_rest.len()] == app_rest[..] {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The nearest ancestor of `path` (itself included) that exists, without following a link at
+/// that ancestor, and the components of `path` below it.
+#[cfg(debug_assertions)]
+fn nearest_existing(path: &Path) -> Result<(PathBuf, PathBuf), (PathBuf, std::io::Error)> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let rest = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                return Ok((ancestor.to_path_buf(), rest.to_path_buf()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err((ancestor.to_path_buf(), error)),
+        }
+    }
+    Err((
+        path.to_path_buf(),
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no part of the path exists"),
+    ))
+}
+
+/// `path` with every symbolic link resolved: its nearest existing ancestor resolved, then the
+/// components below it as given. Nothing is created. An ancestor that exists but cannot be
+/// resolved (a link to nothing, or no permission to look) is an error.
+#[cfg(debug_assertions)]
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let (ancestor, rest) = nearest_existing(path).map_err(|(_, error)| error)?;
+    let base = std::fs::canonicalize(ancestor)?;
+    Ok(if rest.as_os_str().is_empty() {
+        base
+    } else {
+        base.join(rest)
+    })
+}
+
+/// True when `inner` is `outer` or lies inside it, comparing components on lower-cased text.
+#[cfg(debug_assertions)]
+fn lies_within(inner: &Path, outer: &Path) -> bool {
+    let lower = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let inner = lower(inner);
+    let outer = lower(outer);
+    inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
 }
 
 /// The configuration error of a host that cannot resolve its resources folder: without it the
@@ -665,6 +849,7 @@ fn describe_frame(frame: &Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -1002,14 +1187,285 @@ mod tests {
             assert!(store.is_err(), "{refused:?} was accepted: {store:?}");
         }
 
-        // A scratch directory alone moves the store and keeps the Keychain.
+        // A scratch directory alone moves the store and keeps the Keychain under the debug
+        // names (e21).
         let (root, store) = BrokerStore::from_environment(
             app,
             resources,
             vars(&[(DESKTOP_DATA_DIR, &scratch_text)]),
         );
         assert_eq!(root, scratch);
-        assert_eq!(store.unwrap().key_source, BrokerKeySource::Keychain);
+        assert_eq!(store.unwrap().key_source, BrokerKeySource::KeychainDebug);
+    }
+
+    /// e21: the key source a debug host sends, and its refusal of `keychain-debug` in its own
+    /// environment. Only values are computed; nothing is created or started.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_sends_keychain_debug_for_a_scratch_directory() {
+        let app = Path::new("/Users/someone/Library/Application Support/app");
+        let scratch = std::env::temp_dir().join("fabric-scratch");
+        let scratch_text = scratch.to_string_lossy().into_owned();
+        let resources = Some(Path::new(RESOURCES));
+        let key_of = |list: &[(&str, &str)]| {
+            let (_, store) = BrokerStore::from_environment(app, resources, vars(list));
+            store.map(|store| store.key_source)
+        };
+        let sent = |list: &[(&str, &str)]| {
+            let (_, store) = BrokerStore::from_environment(app, resources, vars(list));
+            store
+                .unwrap()
+                .variables()
+                .into_iter()
+                .find(|(name, _)| name.as_os_str() == KEY_SOURCE)
+                .map(|(_, value)| value)
+        };
+        for list in [
+            vec![(DESKTOP_DATA_DIR, scratch_text.as_str())],
+            vec![
+                (DESKTOP_DATA_DIR, scratch_text.as_str()),
+                (KEY_SOURCE, "keychain"),
+            ],
+        ] {
+            assert_eq!(
+                key_of(&list),
+                Ok(BrokerKeySource::KeychainDebug),
+                "{list:?}"
+            );
+            assert_eq!(
+                sent(&list),
+                Some(OsString::from("keychain-debug")),
+                "{list:?}"
+            );
+        }
+        let test = [
+            (DESKTOP_DATA_DIR, scratch_text.as_str()),
+            (KEY_SOURCE, "test"),
+        ];
+        assert_eq!(key_of(&test), Ok(BrokerKeySource::Test));
+        assert_eq!(sent(&test), Some(OsString::from("test")));
+        for list in [vec![], vec![(KEY_SOURCE, "keychain")]] {
+            assert_eq!(key_of(&list), Ok(BrokerKeySource::Keychain), "{list:?}");
+            assert_eq!(sent(&list), Some(OsString::from("keychain")), "{list:?}");
+        }
+        let refusal = "FABRIC_BROKER_KEY_SOURCE is keychain-debug, which only the host sends, for a scratch directory; leave it unset or use keychain or test; nothing was started";
+        for list in [
+            vec![(KEY_SOURCE, "keychain-debug")],
+            vec![
+                (DESKTOP_DATA_DIR, scratch_text.as_str()),
+                (KEY_SOURCE, "keychain-debug"),
+            ],
+        ] {
+            let (root, store) = BrokerStore::from_environment(app, resources, vars(&list));
+            assert_eq!(root, app, "{list:?}");
+            assert_eq!(store, Err(refusal.to_owned()), "{list:?}");
+        }
+    }
+
+    /// A fresh directory under the system's temporary directory, removed on drop, for the tests
+    /// of the scratch refusal. Its path is as `temp_dir` gives it, which on macOS lies under a
+    /// link (`/var` is `/private/var`).
+    #[cfg(debug_assertions)]
+    struct Scratch(PathBuf);
+
+    #[cfg(debug_assertions)]
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "fabric-desktop-scratch-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The store a debug host computes for a scratch directory `scratch` (and no key source),
+    /// with `app` as the application's data directory.
+    #[cfg(debug_assertions)]
+    fn debug_store(app: &Path, scratch: &Path) -> (PathBuf, Result<BrokerStore, String>) {
+        BrokerStore::from_environment(
+            app,
+            Some(Path::new(RESOURCES)),
+            vec![(
+                OsString::from(DESKTOP_DATA_DIR),
+                scratch.as_os_str().to_owned(),
+            )],
+        )
+    }
+
+    /// e21 (LK10): a scratch directory that is the application's data directory or lies inside
+    /// it is refused with any key source, and nothing is created. A temporary directory stands
+    /// for the application's.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_refuses_the_application_directory_as_a_scratch_directory() {
+        let base = Scratch::new("refusal");
+        let app = base.0.join("Application Support").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let inside = |detail: &str| {
+            detail.contains("is the application's data directory")
+                && detail.contains("nothing was started")
+        };
+
+        // Equal, inside, inside and not made, another letter case.
+        let upper = PathBuf::from(app.to_string_lossy().to_uppercase());
+        for scratch in [
+            app.clone(),
+            app.join("scratch"),
+            app.join("not").join("made"),
+            upper.clone(),
+            upper.join("Scratch"),
+        ] {
+            let (root, store) = debug_store(&app, &scratch);
+            assert_eq!(root, app, "{scratch:?}");
+            let detail = store.unwrap_err();
+            assert!(inside(&detail), "{scratch:?}: {detail}");
+        }
+        assert!(!app.join("not").exists(), "nothing was created");
+
+        // With every key source and with the synthetic agent too.
+        for key in ["keychain", "test"] {
+            let (_, store) = BrokerStore::from_environment(
+                &app,
+                Some(Path::new(RESOURCES)),
+                vars(&[
+                    (DESKTOP_DATA_DIR, &app.join("s").to_string_lossy()),
+                    (KEY_SOURCE, key),
+                    (SYNTHETIC_AGENT, "1"),
+                ]),
+            );
+            assert!(inside(&store.unwrap_err()), "{key}");
+        }
+
+        // Through a symbolic link to the application's directory, and to a directory inside it.
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        for scratch in [link.clone(), link.join("scratch")] {
+            let detail = debug_store(&app, &scratch).1.unwrap_err();
+            assert!(inside(&detail), "{scratch:?}: {detail}");
+        }
+
+        // The application's directory given through a link, the scratch directory by its
+        // resolved path.
+        let resolved_app = std::fs::canonicalize(&app).unwrap();
+        let detail = debug_store(&link, &resolved_app.join("scratch"))
+            .1
+            .unwrap_err();
+        assert!(inside(&detail), "{detail}");
+
+        // The application's directory named through the Data volume's firmlink, which resolving
+        // does not translate: the temporary directory resolves to /private/var/..., and the same
+        // directory is /System/Volumes/Data/private/var/....
+        let data_volume = Path::new("/System/Volumes/Data");
+        let through_firmlink = |path: &Path| data_volume.join(path.strip_prefix("/").unwrap());
+        assert!(
+            through_firmlink(&resolved_app).exists(),
+            "the Data volume's path exists"
+        );
+        for scratch in [
+            through_firmlink(&resolved_app),
+            through_firmlink(&resolved_app).join("scratch"),
+            through_firmlink(&resolved_app).join("not").join("made"),
+        ] {
+            let detail = debug_store(&app, &scratch).1.unwrap_err();
+            assert!(inside(&detail), "{scratch:?}: {detail}");
+        }
+        // The application's directory not made, and the scratch directory inside it by the
+        // firmlink path of its existing parent.
+        let unmade = resolved_app.join("unmade-app");
+        let detail = debug_store(&unmade, &through_firmlink(&unmade).join("scratch"))
+            .1
+            .unwrap_err();
+        assert!(inside(&detail), "{detail}");
+        assert!(!unmade.exists(), "nothing was created");
+        // A symbolic link elsewhere to the firmlink path of a directory inside the application's:
+        // the link resolves to the firmlink path, which the text comparison does not match.
+        let sub = app.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let elsewhere = base.0.join("elsewhere-link");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let firmlink_link = elsewhere.join("link");
+        std::os::unix::fs::symlink(through_firmlink(&resolved_app).join("sub"), &firmlink_link)
+            .unwrap();
+        for scratch in [firmlink_link.clone(), firmlink_link.join("new")] {
+            let detail = debug_store(&app, &scratch).1.unwrap_err();
+            assert!(inside(&detail), "{scratch:?}: {detail}");
+        }
+        assert!(!sub.join("new").exists(), "nothing was created");
+
+        // A ".." component, wherever it leads.
+        for scratch in [
+            app.join("..").join("app"),
+            base.0.join("elsewhere").join("..").join("other"),
+        ] {
+            let detail = debug_store(&app, &scratch).1.unwrap_err();
+            assert!(detail.contains("\"..\" component"), "{scratch:?}: {detail}");
+        }
+
+        // A path that cannot be resolved: a link to nothing, and a directory the host may not
+        // look into.
+        let dangling = base.0.join("dangling");
+        std::os::unix::fs::symlink(base.0.join("no-such-target"), &dangling).unwrap();
+        let detail = debug_store(&app, &dangling.join("scratch")).1.unwrap_err();
+        assert!(detail.contains("could not be resolved"), "{detail}");
+        let closed = base.0.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = debug_store(&app, &closed.join("inner").join("scratch")).1;
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let detail = result.unwrap_err();
+            assert!(detail.contains("could not be resolved"), "{detail}");
+        }
+
+        // An unrelated temporary directory, existing or not, is accepted, as is a sibling whose
+        // name only starts with the application directory's name.
+        let other = Scratch::new("unrelated");
+        for scratch in [
+            other.0.clone(),
+            other.0.join("not-made"),
+            base.0.join("Application Support").join("app-other"),
+            through_firmlink(&std::fs::canonicalize(&base.0).unwrap())
+                .join("Application Support")
+                .join("app-other"),
+        ] {
+            let (root, store) = debug_store(&app, &scratch);
+            assert_eq!(root, scratch);
+            assert_eq!(
+                store.map(|store| store.key_source),
+                Ok(BrokerKeySource::KeychainDebug),
+                "{scratch:?}"
+            );
+        }
+        assert!(!other.0.join("not-made").exists(), "nothing was created");
+    }
+
+    /// e21: the refusal is the host's configuration error: nothing is locked or started.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_refused_scratch_directory_locks_and_starts_nothing() {
+        let base = Scratch::new("refused-start");
+        let app = base.0.join("app");
+        let (root, store) = debug_store(&app, &app.join("scratch"));
+        let detail = store.clone().unwrap_err();
+        let host = Host::new(Trace::new(false));
+        host.start(&root, Path::new(STAGED_BROKER), store);
+        let (run, state) = state_of(next(&attached(&host)));
+        assert_eq!(run, 0, "no broker start was counted");
+        assert_eq!(state, HostState::ConfigurationError { detail });
+        assert!(!app.exists(), "nothing was locked or created");
     }
 
     #[test]
@@ -1031,6 +1487,15 @@ mod tests {
             (some("relative"), some("test"), None),
             (None, some("test"), some("1")),
             (None, None, None),
+            // A scratch directory alone or with the Keychain, which a debug build sends as
+            // keychain-debug; keychain-debug itself, which a debug build refuses; and the
+            // application's own directory and a ".." component, which a debug build refuses.
+            (Some(scratch.clone()), None, None),
+            (Some(scratch.clone()), some("keychain"), None),
+            (Some(scratch.clone()), some("keychain-debug"), None),
+            (None, some("keychain-debug"), None),
+            (Some(app.as_os_str().to_owned()), None, None),
+            (Some(app.join("..").into_os_string()), some("test"), None),
         ] {
             let case = format!("{desktop:?} {key:?} {synthetic:?}");
             let (root, store) = BrokerStore::store_from(app, desktop, key, synthetic, true);

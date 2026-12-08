@@ -202,22 +202,36 @@ impl Plan {
     }
 }
 
+/// The Keychain service of the store's key with the key source `keychain-debug`; the account is
+/// the product's.
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub const STORE_DEBUG_SERVICE: &str = "ai.paracels.fabric.calendar.store.debug";
+
+/// The Keychain service and account of the store's key for each Keychain value of the key
+/// source: the product's names for `keychain`, the debug service and the product's account for
+/// `keychain-debug`; `None` for the test key. Nothing is opened or read here.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn store_key_names(key_source: KeySource) -> Option<(&'static str, &'static str)> {
+    use fabric_storage::KeychainKey;
+    match key_source {
+        KeySource::Keychain => Some((KeychainKey::SERVICE, KeychainKey::ACCOUNT)),
+        #[cfg(debug_assertions)]
+        KeySource::KeychainDebug => Some((STORE_DEBUG_SERVICE, KeychainKey::ACCOUNT)),
+        #[cfg(debug_assertions)]
+        KeySource::Test => None,
+    }
+}
+
 /// Opens the store of `config` with its key; called at start and for every reopen attempt.
 /// Moved from main.
 #[must_use]
 pub fn opener(config: &Config) -> Opener {
     match config.key_source {
         #[cfg(target_os = "macos")]
-        KeySource::Keychain => {
-            let data_dir = config.data_dir.clone();
-            Box::new(move |now_ms| {
-                Store::open(OpenOptions {
-                    data_dir: data_dir.clone(),
-                    key: Box::new(fabric_storage::KeychainKey::product()),
-                    now_ms,
-                })
-            })
-        }
+        KeySource::Keychain => keychain_opener(config),
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        KeySource::KeychainDebug => keychain_opener(config),
         #[cfg(debug_assertions)]
         KeySource::Test => {
             let data_dir = config.data_dir.clone();
@@ -230,6 +244,22 @@ pub fn opener(config: &Config) -> Opener {
             })
         }
     }
+}
+
+/// The opener of a Keychain value of the key source, with the names of [`store_key_names`].
+#[cfg(target_os = "macos")]
+fn keychain_opener(config: &Config) -> Opener {
+    let Some((service, account)) = store_key_names(config.key_source) else {
+        unreachable!("the opener calls this for the Keychain values only, which all have names");
+    };
+    let data_dir = config.data_dir.clone();
+    Box::new(move |now_ms| {
+        Store::open(OpenOptions {
+            data_dir: data_dir.clone(),
+            key: Box::new(fabric_storage::KeychainKey::with_names(service, account)),
+            now_ms,
+        })
+    })
 }
 
 /// The build named in `hello`: ` synthetic` or ` synthetic practice` after `CD-W04`.
@@ -3286,5 +3316,66 @@ mod tests {
             ]
         );
         assert!(shell.stop(&events));
+    }
+
+    /// e22: the Keychain names of the store's key for each value of the key source. A pure
+    /// function: nothing is opened or read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn store_key_names_gives_the_names_of_each_keychain_value() {
+        assert_eq!(
+            store_key_names(KeySource::Keychain),
+            Some(("ai.paracels.fabric.calendar.store", "database-key-v1"))
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                store_key_names(KeySource::KeychainDebug),
+                Some(("ai.paracels.fabric.calendar.store.debug", "database-key-v1"))
+            );
+            assert_eq!(store_key_names(KeySource::Test), None);
+        }
+    }
+
+    /// e22, a source scan: the broker's source never asks for the product's key by its shortcut,
+    /// and builds a Keychain key in one place, the opener's. The two needles are built at run
+    /// time, so this file's own text holds neither.
+    #[test]
+    fn the_source_builds_the_keychain_key_in_one_place() {
+        fn files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let product = ["KeychainKey", "::", "product", "()"].concat();
+        let with_names = ["KeychainKey", "::", "with_names"].concat();
+        let mut found = Vec::new();
+        files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.len() > 5, "{found:?}");
+        let mut product_at = Vec::new();
+        let mut with_names_at = Vec::new();
+        for path in &found {
+            let text = std::fs::read_to_string(path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.contains(&product) {
+                    product_at.push(format!("{}:{}", path.display(), n + 1));
+                }
+                with_names_at.extend(
+                    line.matches(&with_names)
+                        .map(|_| format!("{}:{}", path.display(), n + 1)),
+                );
+            }
+        }
+        assert!(product_at.is_empty(), "{product_at:?}");
+        assert_eq!(with_names_at.len(), 1, "{with_names_at:?}");
+        assert!(with_names_at[0].contains("shell.rs"), "{with_names_at:?}");
     }
 }
