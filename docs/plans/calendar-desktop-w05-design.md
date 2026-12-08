@@ -1330,8 +1330,13 @@ LK5 to LK12 of I.13 of its phase 2 design; requests W5-19 and W5-20). RUNBOOK ga
    request stands behind, so also the answer to an invitation (13) and the reads of rows 7, 10 and 15; that
    reading is this session's.
 5. The client is started from the debug configuration text, which names `--socket` alone. No key file is made.
-   The owner allows one Keychain dialog for the debug bridge at the first tool call, and compares the pairing
-   code on the Agents screen with the one in the agent's first answer before approving.
+   At the client's first tool call macOS asks nothing: the debug bridge finds no item for the new agent and adds
+   its own (W06 14.4). A Keychain dialog at that moment means an item for that agent's id was already there: the
+   owner denies it and stops. The agent's first answer after the bridge reaches the broker shows the pairing
+   code; the owner compares it with the one on the Agents screen and approves only when they are the same. A
+   dialog may appear later, after the debug bridge or the debug build was rebuilt, when it reads an item an
+   earlier build made. Corrected 2026-12-08 by the lead's ruling R6-11: this step said before that the owner
+   allows one Keychain dialog at the first tool call.
 6. Clean-up, in this order: disconnect the Google account in the page, so that its token item leaves the
    Keychain; remove the agent; quit the debug build; delete in Keychain Access every item of the services
    `ai.paracels.fabric.calendar.store.debug`, `ai.paracels.fabric.calendar.google.debug` and
