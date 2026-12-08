@@ -236,7 +236,7 @@ fn private_database(data_dir: &Path) -> PathBuf {
     database
 }
 
-/// Loads the text dump of a frozen store (`tests/fixtures/store-v1-*.sql`) into a new database
+/// Loads the text dump of a frozen store (`tests/fixtures/store-v*.sql`) into a new database
 /// in `data_dir`, keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere), in one
 /// transaction, and closes it.
 pub fn load_frozen_sql(data_dir: &Path, dump: &str) {
@@ -248,7 +248,7 @@ pub fn load_frozen_sql(data_dir: &Path, dump: &str) {
     connection.close().unwrap();
 }
 
-/// Copies a frozen SQLCipher file (`tests/fixtures/store-v1-*.macos.db`) into `data_dir` as the
+/// Copies a frozen SQLCipher file (`tests/fixtures/store-v*.macos.db`) into `data_dir` as the
 /// store's database.
 pub fn load_frozen_db(data_dir: &Path, file: &Path) {
     let database = private_database(data_dir);
