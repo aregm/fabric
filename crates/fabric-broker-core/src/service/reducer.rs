@@ -70,6 +70,8 @@ pub(crate) enum Event {
     /// No call waits any more for a list or a release: its held answer left before the request
     /// settled, or was dropped (BD4).
     CallGone,
+    /// A list's fresh Permit released its result to the call that waits for it (B.4.1).
+    Release,
 }
 
 /// What the reconcile reads of a change concluded.
@@ -87,7 +89,7 @@ pub(crate) enum ReadVerdict {
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 30] = [
+    pub(crate) const ALL: [Event; 31] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -118,6 +120,7 @@ impl Event {
         Event::Resolved(Resolution::Applied),
         Event::Resolved(Resolution::Absent),
         Event::CallGone,
+        Event::Release,
     ];
 }
 
@@ -175,6 +178,7 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
             | S::ProvingFreshPermit,
             Event::CallGone,
         ) => S::Cancelled,
+        (S::ProvingFreshPermit, Event::Release) => S::Completed,
         _ => return None,
     };
     debug_assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
@@ -188,8 +192,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 39 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 39] = [
+    /// The transitions the reducer drives: 40 of the contract's 43.
+    const DRIVEN: [(RequestState, RequestState); 40] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -229,6 +233,7 @@ mod tests {
         (S::Allowed, S::Cancelled),
         (S::Approved, S::Cancelled),
         (S::ProvingFreshPermit, S::Cancelled),
+        (S::ProvingFreshPermit, S::Completed),
     ];
 
     fn produced() -> BTreeSet<(RequestState, RequestState)> {
@@ -294,12 +299,11 @@ mod tests {
             .filter(|pair| !driven.contains(pair))
             .collect();
         // The cancellations of a request that waits for the owner, for its handoff or for a
-        // retry, and the end of a request the broker completes itself.
+        // retry.
         let expected: BTreeSet<_> = [
             (S::PendingApproval, S::Cancelled),
             (S::Queued, S::Cancelled),
             (S::RetryWait, S::Cancelled),
-            (S::ProvingFreshPermit, S::Completed),
         ]
         .into_iter()
         .collect();

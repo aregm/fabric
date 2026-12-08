@@ -393,7 +393,8 @@ impl Core {
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
     /// without a session, whose held answers are dropped with no reply, then the work of the
-    /// ended requests, then the jobs, each proof and system proof numbered and kept in flight,
+    /// ended requests, then the released results, kept for the held answers of this step, then
+    /// the jobs, each proof and system proof numbered and kept in flight,
     /// and each dispatch, observe and reconcile numbered and kept in flight with the state its
     /// commit handed over. The first observe of a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
@@ -403,6 +404,7 @@ impl Core {
             jobs,
             sessions,
             ended,
+            released,
         } = after;
         for change in sessions {
             self.activity.apply(change);
@@ -427,6 +429,7 @@ impl Core {
         for request_id in &ended {
             self.end_work_of(request_id);
         }
+        self.held.released.extend(released);
         for Handed { job, expects } in jobs {
             match job {
                 Job::Prove(mut job) => {

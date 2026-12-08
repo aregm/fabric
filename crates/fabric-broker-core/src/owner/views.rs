@@ -5,7 +5,7 @@
 //! committed (PLAN 11 para 5).
 
 use fabric_desktop_contracts::agent::EventView;
-use fabric_desktop_contracts::common::{OwnerResolutionReason, UndecidedReason};
+use fabric_desktop_contracts::common::{OwnerResolutionReason, ToolName, UndecidedReason};
 use fabric_desktop_contracts::error::OwnerFault;
 use fabric_desktop_contracts::owner::{
     self, GetProofParams, GetRequestDetailsParams, OwnerMethod, OwnerResult, PrivateDetails,
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use super::frames::{refuse, result_frame};
 use crate::broker::{MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES};
 use crate::service::core::Core;
+use crate::service::results::release_record;
 use crate::service::sessions::agent_view;
 use crate::service::{Activity, invariant, timestamp};
 
@@ -32,6 +33,10 @@ const MAX_ATTEMPTS: usize = 20;
 /// The most system proofs a request's details list: the newest ones. The schema allows 200;
 /// fewer are sent so that the largest answer fits one frame.
 pub(crate) const MAX_DETAIL_SYSTEM_PROOFS: usize = 20;
+/// The most releases a request's details list: the newest ones (`more_releases` tells whether
+/// older ones exist). The schema allows 200; fewer are sent so that the largest answer fits one
+/// frame.
+pub(crate) const MAX_DETAIL_RELEASES: usize = 20;
 /// The audit kind of a full-detail read.
 pub(crate) const FULL_DETAILS_AUDIT: &str = "request_details_full";
 /// The most bytes the owner's own records may take in a snapshot, in canonical form: the
@@ -196,6 +201,20 @@ fn read_details(
     let more_system_proofs = system_proofs.len() > MAX_DETAIL_SYSTEM_PROOFS;
     system_proofs.truncate(MAX_DETAIL_SYSTEM_PROOFS);
     let system_proofs = system_proofs.into_iter().map(system_proof_report).collect();
+    // A result request shows its own release; every other request the releases of its result,
+    // a list's own release among them. One more than the limit is read here too.
+    let (releases, more_releases) = if record.row.request.tool == ToolName::RequestResult {
+        (r.release_of(&p.request_id)?.into_iter().collect(), false)
+    } else {
+        let mut releases = r.releases_of_subject(&p.request_id, MAX_DETAIL_RELEASES + 1)?;
+        let more = releases.len() > MAX_DETAIL_RELEASES;
+        releases.truncate(MAX_DETAIL_RELEASES);
+        (releases, more)
+    };
+    let releases = releases
+        .into_iter()
+        .map(release_record)
+        .collect::<Result<Vec<_>, _>>()?;
     // The views are read only for a full answer, the only one that carries them.
     let (before, after) = match p.redaction {
         Redaction::Full => {
@@ -239,9 +258,8 @@ fn read_details(
         system_proofs: List::new(system_proofs)
             .map_err(|_| invariant("at most 200 system proofs"))?,
         more_system_proofs,
-        // No release exists.
-        releases: List::new(Vec::new()).map_err(|_| invariant("no releases"))?,
-        more_releases: false,
+        releases: List::new(releases).map_err(|_| invariant("at most 200 releases"))?,
+        more_releases,
     }))
 }
 

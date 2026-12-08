@@ -3192,3 +3192,38 @@ fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
     assert_eq!(read.undecided_reason, None);
     run.verify();
 }
+
+/// R5-118, B.2 R3: the release commit hands the list's result to the held answers once it
+/// returned; the wake at the end of the same step takes it for the answer, and no result is
+/// left in memory after the wake.
+#[test]
+fn a_released_result_lives_only_until_the_end_of_its_step() {
+    let mut run = Run::new();
+    run.setup();
+    let out = run.call(1, "call-1", "fabric_calendar_list", json!({}));
+    let request_id = request_of(&out, "call-1");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let grant = classification
+        .facts
+        .grants
+        .iter()
+        .find(|g| g.grant.origin.request_id().is_none())
+        .expect("the seeded list grant is offered")
+        .grant
+        .grant_id
+        .clone();
+    let out = run.prove(done(&classification, "permit", &[&grant]));
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    let permit = done(&fresh, "permit", &[&grant]);
+    let mut held_before_the_wake = None;
+    let out = run.step(|core| {
+        core.proof_done(permit).unwrap();
+        held_before_the_wake = Some(core.held.released.contains_key(&request_id));
+    });
+    assert_eq!(held_before_the_wake, Some(true));
+    assert!(run.core().held.released.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Completed);
+    let reply = reply_to(&out, "call-1").expect("the held answer leaves");
+    assert_eq!(reply["result"]["result"]["kind"], json!("calendars"));
+    run.verify();
+}

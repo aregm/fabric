@@ -80,6 +80,10 @@ pub(crate) struct Held {
     /// The requests of lists and releases whose entry left with no answer, or that were never
     /// held, in that order: the end of the step cancels each (BD4).
     gone: Vec<Id>,
+    /// The results released in this step, by releasing request: the release commit hands each
+    /// over once it returned, and the wake of the same step takes it for the held answer. Empty
+    /// at the end of every wake (B.2 R3).
+    pub(crate) released: HashMap<Id, ToolResult>,
 }
 
 impl Held {
@@ -143,6 +147,26 @@ impl Held {
         std::mem::take(&mut self.gone)
     }
 
+    /// The entry of the call that still waits for `request_id` at `now_ms` (BD3, B.8.1
+    /// `waits_for`): a valid entry for the request whose deadline has not passed. At most one
+    /// entry exists for a request, since a repeat is never held.
+    pub(crate) fn waiting(
+        &self,
+        request_id: &Id,
+        connections: &HashMap<ConnectionId, Connection>,
+        activity: &Activity,
+        now_ms: i64,
+    ) -> Option<HeldAnswer> {
+        self.answers
+            .values()
+            .find(|a| {
+                &a.request_id == request_id
+                    && now_ms < a.deadline_ms
+                    && a.valid(connections, activity)
+            })
+            .cloned()
+    }
+
     /// The earliest deadline of an entry, on the core clock.
     pub(crate) fn next_deadline_ms(&self) -> Option<i64> {
         self.answers.values().map(|a| a.deadline_ms).min()
@@ -176,7 +200,8 @@ pub(crate) fn settled(state: RequestState) -> bool {
 }
 
 /// The answer to a call: the request's status and `result`. Every answer the broker sends for
-/// a request is built here.
+/// a request is built here, and this is the only function that puts a result in a frame: only
+/// [`Core::wake_held`] passes one, the result a release of the same step handed over (B.2 R1).
 #[must_use]
 pub(crate) fn answer_reply(
     connection: ConnectionId,
@@ -219,13 +244,16 @@ impl Core {
 
     /// The end of a step (B.8.3, BD4): reads every held request in one store read; in `seq`
     /// order, each valid entry whose request settled or whose deadline passed is answered with
-    /// its status and removed, and each invalid entry is removed with no reply. Then each list
-    /// or release answered before its request settled, and each one whose entry left with no
+    /// its status and removed, and each invalid entry is removed with no reply. An answer
+    /// carries the result its request released in this step, and no other. The results
+    /// released in this step are then dropped, so none outlives its step. Then each list or
+    /// release answered before its request settled, and each one whose entry left with no
     /// answer in this step, is cancelled, one commit each. The answers carry the state from
     /// before the cancels and reach the outbox, in `seq` order, only once every cancel has
     /// committed: a cancel that faults sends none of them. Runs after every lifecycle move of
     /// the step.
     pub(crate) fn wake_held(&mut self) -> Result<(), StoreFault> {
+        let mut released = std::mem::take(&mut self.held.released);
         if self.held.is_empty() {
             return Ok(());
         }
@@ -247,17 +275,19 @@ impl Core {
                 if !is_settled && needs_its_call(entry.tool) {
                     unsettled.push(entry.request_id.clone());
                 }
+                let result = released.remove(&entry.request_id);
                 answers.push(answer_reply(
                     entry.connection,
                     entry.call_id,
                     entry.tool,
                     request,
-                    None,
+                    result,
                 ));
             } else {
                 self.held.answers.insert(entry.seq, entry);
             }
         }
+        drop(released);
         unsettled.extend(self.held.take_gone());
         for request_id in unsettled {
             self.cancel_call_gone(&request_id)?;
@@ -361,6 +391,72 @@ mod tests {
         let taken = held.take_all();
         assert_eq!(taken.len(), 1);
         assert!(held.is_empty());
+    }
+
+    /// h11. B.2 R5: the answer to `fabric_request_status` carries the request's status and a
+    /// null result in each of the 26 states, a completed one included; the bytes of the frame
+    /// are checked.
+    #[test]
+    fn fabric_request_status_never_carries_a_result_in_any_of_26_states() {
+        use crate::service::agent::status_reply;
+        use fabric_desktop_contracts::canonical;
+        use serde_json::json;
+
+        let at = serde_json::to_value(crate::format_timestamp(1_795_190_400_000)).unwrap();
+        let mut seen = 0;
+        for state in RequestState::ALL {
+            let name = state.as_str();
+            let (owner, agent) = match state {
+                RequestState::PendingApproval => (
+                    json!({"state": name, "approval_expires_at": at}),
+                    json!({"state": name, "approval_expires_at": at}),
+                ),
+                RequestState::Blocked => (
+                    json!({"state": name, "denial": {"rule": "test_rule",
+                           "explanation": "Because.", "proof_id": "proof-1"}}),
+                    json!({"state": name, "denial": {"rule": "test_rule",
+                           "explanation": "Because."}}),
+                ),
+                RequestState::TerminalFailure => (
+                    json!({"state": name, "failure": {"code": "invalid_arguments",
+                           "explanation": "Because."}}),
+                    json!({"state": name, "failure_code": "invalid_arguments"}),
+                ),
+                _ => (json!({"state": name}), json!({"state": name})),
+            };
+            let request: Request = serde_json::from_value(json!({
+                "request_id": "request-1",
+                "revision": 3,
+                "agent_id": "agent-a",
+                "tool": "fabric_calendar_list",
+                "account_id": null,
+                "received_at": at,
+                "updated_at": at,
+                "request_digest": format!("sha256:{}", "c".repeat(64)),
+                "status": owner
+            }))
+            .unwrap();
+            let reply = status_reply(
+                ConnectionId(1),
+                Id::new("status-1").unwrap(),
+                ToolName::RequestStatus,
+                &request,
+            );
+            let mut line = canonical(&json!({
+                "protocol": "fabric-desktop/1",
+                "id": "status-1",
+                "method": "fabric_request_status",
+                "result": {
+                    "request": {"request_id": "request-1", "updated_at": at, "status": agent},
+                    "result": null
+                }
+            }));
+            line.push('\n');
+            assert_eq!(reply.connection, ConnectionId(1));
+            assert_eq!(reply.frame.to_line(), line, "{state:?}");
+            seen += 1;
+        }
+        assert_eq!(seen, 26);
     }
 
     /// 0.5.1: settled holds the terminal states, `pending_approval`, `applied`,

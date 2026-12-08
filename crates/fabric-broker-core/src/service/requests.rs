@@ -1,7 +1,7 @@
 //! Request moves: one lifecycle step, its revision and its owner notice.
 
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::{Addresses, CalendarRef, ToolName};
+use fabric_desktop_contracts::common::{Addresses, CalendarRef};
 use fabric_desktop_contracts::owner::{
     Change, GrantEndReason, GrantTerm, LifecycleStatus, RecipientRule, Scope,
 };
@@ -122,19 +122,6 @@ pub(crate) fn task_of(action: &Action) -> Option<Task> {
         Action::ProposeResponse(a) => Some(a.task.clone()),
         Action::ProposeDelete(a) => Some(a.task.clone()),
     }
-}
-
-/// True for a tool that changes a calendar: only these are dispatched to the provider.
-#[must_use]
-pub(crate) fn is_change(tool: ToolName) -> bool {
-    matches!(
-        tool,
-        ToolName::ProposeCreate
-            | ToolName::ProposeUpdate
-            | ToolName::ProposeInvitation
-            | ToolName::ProposeResponse
-            | ToolName::ProposeDelete
-    )
 }
 
 /// The scope an action needs: its calendars and, where they apply, its window, fields,

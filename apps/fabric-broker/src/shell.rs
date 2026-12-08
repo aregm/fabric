@@ -2086,6 +2086,167 @@ mod tests {
         assert!(shell.stop(&events));
     }
 
+    /// A scripted Isabelle `Permit` for `job`, resting on `grant`.
+    #[cfg(debug_assertions)]
+    fn permit(job: &ProofJob, grant: &Id) -> ProofDone {
+        let report = fabric_desktop_contracts::decode_record(
+            &serde_json::to_vec(&serde_json::json!({
+                "proof_id": format!("proof-{}", job.job_id),
+                "request_id": job.request_id,
+                "purpose": job.purpose,
+                "outcome": "permit",
+                "failing_rule": null,
+                "rule_verdicts": [],
+                "isabelle_version": "Isabelle2025",
+                "theory_hash": format!("sha256:{}", "a".repeat(64)),
+                "context_digest": format!("sha256:{}", "b".repeat(64)),
+                "action_digest": job.action_digest,
+                "started_at": fabric_broker_core::format_timestamp(job.started_at_ms),
+                "elapsed_ms": 10
+            }))
+            .expect("a JSON value serializes"),
+        )
+        .expect("a proof report");
+        ProofDone {
+            job_id: job.job_id,
+            request_id: job.request_id.clone(),
+            purpose: job.purpose,
+            report: Some(report),
+            ruling: None,
+            authorizing_grants: vec![grant.clone()],
+            undecided_reason: None,
+            check_theory_text: None,
+            cause: None,
+        }
+    }
+
+    /// e14 (E.1.12, B.4.2, BD2): in a practice run, a list by the seeded agent under its list
+    /// grant, proved by Isabelle, completes and its answer lists the seeded account's selected
+    /// calendar only, from the broker's records. No output holds an order for the provider, and
+    /// the practice calendar is never called: `dispatches()` and `calls()` stay at zero.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e14_a_list_in_a_practice_run_completes_and_asks_the_provider_nothing() {
+        use crate::practice::{Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent};
+        use fabric_broker_core::ports::{AgentInput, ProverIdentity};
+
+        let dir = TempDir::new("e14");
+        let config = config(&dir.data(), true, None);
+        let attachments = Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            provider: Some(ProviderKind::Practice),
+        };
+        let (mut broker, _) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            now_ms(),
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let mut provider = calendar.provider();
+        let mut outputs = vec![broker.seed(&SyntheticAgent::seed(), now_ms())];
+        let connection = SyntheticAgent::CONNECTION;
+        outputs.push(broker.handle(
+            Input::Agent(AgentInput::Connect {
+                connection,
+                agent_id: Id::new(AGENT_ID).expect("an id"),
+            }),
+            now_ms(),
+        ));
+        let request: fabric_desktop_contracts::agent::AgentRequest =
+            match fabric_desktop_contracts::decode(
+                fabric_desktop_contracts::Entry::AgentRequest,
+                br#"{"protocol":"fabric-desktop/1","id":"list-1","method":"fabric_calendar_list","params":{}}"#,
+            ) {
+                Ok(fabric_desktop_contracts::Frame::AgentRequest(request)) => request,
+                other => panic!("not an agent request: {other:?}"),
+            };
+        let called = broker.handle(
+            Input::Agent(AgentInput::Call {
+                connection,
+                request,
+            }),
+            now_ms(),
+        );
+        let proof_jobs = |output: &Output| -> Vec<ProofJob> {
+            output
+                .jobs
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Prove(job) => Some(job.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let classification = proof_jobs(&called);
+        assert_eq!(classification.len(), 1);
+        assert_eq!(classification[0].purpose, ProofPurpose::Classification);
+        let grant = classification[0]
+            .facts
+            .grants
+            .iter()
+            .find(|g| g.grant.origin.request_id().is_none())
+            .expect("the seeded agent's list grant is offered")
+            .grant
+            .grant_id
+            .clone();
+        outputs.push(called);
+        let allowed = broker.handle(
+            Input::ProofDone(permit(&classification[0], &grant)),
+            now_ms(),
+        );
+        let fresh = proof_jobs(&allowed);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
+        outputs.push(allowed);
+        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), now_ms());
+        assert!(released.halt.is_none(), "{:?}", released.halt);
+        let answers: Vec<serde_json::Value> = released
+            .agent
+            .iter()
+            .filter(|r| r.connection == connection)
+            .map(|r| r.frame.to_value())
+            .collect();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0]["id"], serde_json::json!("list-1"));
+        assert_eq!(
+            answers[0]["result"]["request"]["status"]["state"],
+            serde_json::json!("completed")
+        );
+        assert_eq!(
+            answers[0]["result"]["result"],
+            serde_json::json!({
+                "kind": "calendars",
+                "accounts": [{
+                    "account_id": ACCOUNT_ID,
+                    "calendars": [{
+                        "calendar_id": CALENDAR_ID,
+                        "name": "Synthetic calendar (test build)",
+                        "access": "owner",
+                        "agent_drafts": false
+                    }]
+                }]
+            })
+        );
+        outputs.push(released);
+        // Every job the run handed out goes where the shell routes it: none is the provider's.
+        for output in outputs {
+            for job in output.jobs {
+                if let Ok(order) = ProviderOrder::of(job) {
+                    let _ = carry_out(&mut provider, &order, Instant::now());
+                    panic!("a list handed out an order for the provider");
+                }
+            }
+        }
+        assert_eq!(calendar.dispatches(), 0);
+        assert_eq!(calendar.calls(), 0);
+    }
+
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the
     /// `until` the worker gets lies between the stamps around the call plus `PROVIDER_CALL_MS`.
     /// An order whose `until` has passed when the worker takes it is not started; one in time
