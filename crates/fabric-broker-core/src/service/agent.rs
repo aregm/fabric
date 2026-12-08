@@ -29,7 +29,7 @@ use crate::service::core::{Connection, Core};
 use crate::service::held::{HeldAnswer, answer_reply};
 use crate::service::limits::{Load, busy};
 use crate::service::requests::{record_of, request_digest_of, scope_of};
-use crate::service::sessions::{end_session, start_session};
+use crate::service::sessions::{end_session, seeded, start_session};
 use crate::service::{invariant, plain, timestamp};
 
 /// The agent's view of a request's status: the card's expiry, the bounded denial, the failure
@@ -106,12 +106,17 @@ impl Core {
         }
     }
 
-    /// A connect: a session for an enrolled agent (one commit, `agent.connect`). For an unknown
-    /// one the connection is first treated as a disconnect (its held answers are forgotten, its
-    /// binding removed and its session ended when it is the live one; nothing for a connection
-    /// that is not bound, R5-135), then it is closed and one audit row written (5.5).
+    /// A connect: a session for a seeded agent, which has an agents row and no enrollment (one
+    /// commit, `agent.connect`). An agent the owner added never gets a session here. For any
+    /// other id the connection is first treated as a disconnect (its held
+    /// answers are forgotten, its binding removed and its session ended when it is the live
+    /// one; nothing for a connection that is not bound, R5-135), then it is closed and one audit
+    /// row written (5.5).
     fn connect(&mut self, connection: ConnectionId, agent_id: Id) -> Result<(), StoreFault> {
-        if self.store.read(|r| r.agent(&agent_id))?.is_none() {
+        let is_seeded = self
+            .store
+            .read(|r| Ok(r.agent_view(&agent_id)?.as_ref().is_some_and(seeded)))?;
+        if !is_seeded {
             self.disconnect(connection)?;
             self.outbox.close.push(connection);
             return self.write_audit(vec![AuditEntry {
@@ -385,7 +390,8 @@ impl Core {
     }
 
     /// Creates the seed's agents and accounts that do not exist yet, in one `broker.seed`
-    /// commit; a seed with nothing new writes nothing (debug builds; 5.10).
+    /// commit; a seed with nothing new writes nothing (debug builds; 5.10). A seed agent whose id
+    /// has an agents row or an enrollment is skipped.
     ///
     /// A seeded agent counts as approved and holds the calendar list until revoked (V13): each
     /// seed agent with no enrollment that never had the list grant gets it in the same commit,
@@ -402,7 +408,9 @@ impl Core {
         self.commit(meta, |tx, cx| {
             for agent in &seed.agents {
                 let id = &agent.agent_id;
-                if tx.read().agent(id)?.is_none() {
+                // An id the owner added is never seeded: its agents row comes only from its
+                // approval.
+                if tx.read().agent_view(id)?.is_none() {
                     put_seed_agent(tx, cx, agent)?;
                 }
             }

@@ -23,7 +23,7 @@ use super::frames::{refuse, result_frame};
 use crate::broker::{MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES};
 use crate::service::core::Core;
 use crate::service::results::release_record;
-use crate::service::sessions::agent_view;
+use crate::service::sessions::{agent_of, widest_agent};
 use crate::service::{Activity, invariant, timestamp};
 
 /// The most proof ids a request's details list.
@@ -40,10 +40,11 @@ pub(crate) const MAX_DETAIL_RELEASES: usize = 20;
 /// The audit kind of a full-detail read.
 pub(crate) const FULL_DETAILS_AUDIT: &str = "request_details_full";
 /// The most bytes the owner's own records may take in a snapshot, in canonical form: the
-/// recipient sets, the profiles and the live grants (README section 1, plan 9.1). One recipient
-/// set of the schema's maximum (2000 addresses of 320 bytes and 50 domains of 253) fits; what is
-/// left of the 1,048,576-byte frame bound holds the open requests (at most 100), the agents,
-/// the accounts, the health and the preferences. The profiles notice is part of it.
+/// recipient sets, the profiles, the live grants and the agents, each agent at its widest form
+/// (README section 1, plan 9.1). One recipient set of the schema's maximum (2000 addresses of
+/// 320 bytes and 50 domains of 253) fits; what is left of the 1,048,576-byte frame bound holds
+/// the open requests (at most 100), the accounts, the health and the preferences. The profiles
+/// notice is part of it.
 pub(crate) const OWNER_STATE_BUDGET_BYTES: usize = 720 * 1024;
 
 /// `get_snapshot`: the whole state the page shows, in one read.
@@ -61,8 +62,8 @@ fn read_snapshot(
     health: fabric_desktop_contracts::owner::Health,
 ) -> Result<Snapshot, StoreFault> {
     let mut agents = Vec::new();
-    for row in r.agents()? {
-        agents.push(agent_view(r, activity, &row.agent_id)?.ok_or(invariant("the agent exists"))?);
+    for view in r.agent_views()? {
+        agents.push(agent_of(r, activity, view)?);
     }
     let requests = r
         .open_requests()?
@@ -86,10 +87,17 @@ fn read_snapshot(
 }
 
 /// The bytes the owner's own records take in a snapshot (see [`OWNER_STATE_BUDGET_BYTES`]).
+/// Each agent counts at its widest form ([`widest_agent`]), since its record grows without an
+/// owner command.
 pub(crate) fn owner_state_bytes(r: &ReadTx<'_>) -> Result<usize, StoreFault> {
+    let mut agents = 0;
+    for view in r.agent_views()? {
+        agents += encoded_len(&widest_agent(&view)?)?;
+    }
     Ok(encoded_len(&r.recipient_sets()?)?
         + encoded_len(&r.profiles()?)?
-        + encoded_len(&r.live_grants()?)?)
+        + encoded_len(&r.live_grants()?)?
+        + agents)
 }
 
 /// The length of a value's canonical form.

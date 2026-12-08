@@ -38,6 +38,7 @@ use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
 use crate::service::requests::{calendars_of, holds_result, move_request_with, record_of};
 use crate::service::results;
+use crate::service::sessions::agent_not_approved;
 use crate::service::system::{Attached, begin_fresh_permit, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
 
@@ -427,6 +428,8 @@ struct Judged {
     /// True for a result request released by this judgement whose target holds no result for
     /// the agent now (`result_source`, B.4.1): nothing can be released.
     source_absent: bool,
+    /// True for a release whose agent is not approved (R5-184): nothing can be released.
+    agent_removed: bool,
 }
 
 /// Judges a result in one read (5.7): the report's binding to its job first, then the grant
@@ -449,6 +452,7 @@ fn judge(
         judgement,
         can_carry_out: false,
         source_absent: false,
+        agent_removed: false,
     };
     let Some(record) = r.request(&job.request_id)? else {
         return Ok(None);
@@ -526,10 +530,13 @@ fn judge(
         }
         _ => false,
     };
+    let agent_removed =
+        judgement == Judgement::Accept(Accepted::Release) && agent_not_approved(r, agent_id)?;
     Ok(Some(Judged {
         judgement,
         can_carry_out,
         source_absent,
+        agent_removed,
     }))
 }
 
@@ -1120,6 +1127,7 @@ impl Core {
             judgement,
             can_carry_out,
             source_absent,
+            agent_removed,
         }) = judged
         else {
             return Ok(());
@@ -1137,7 +1145,9 @@ impl Core {
         };
         let operation_type = match (&judgement, &call) {
             (Judgement::Accept(Accepted::Authorize), _) => "request.authorize",
-            (Judgement::Accept(Accepted::Release), Some(_)) if !source_absent => "request.release",
+            (Judgement::Accept(Accepted::Release), Some(_)) if !source_absent && !agent_removed => {
+                "request.release"
+            }
             _ => "request.proof",
         };
         let causation = done.report.as_ref().map(|r| r.proof_id.as_str().to_owned());
@@ -1253,6 +1263,13 @@ struct Terms {
     source_absent: bool,
 }
 
+/// True when the request's agent is not approved, read in the commit that would release to it.
+/// Checked first for every accepted release, of a list, of a read and of a change.
+fn release_to_removed(tx: &WriteTx<'_>, request_id: &Id) -> Result<bool, StoreFault> {
+    let agent_id = record_of(tx, request_id)?.row.request.agent_id;
+    agent_not_approved(&tx.read(), &agent_id)
+}
+
 /// Applies a judgement in the commit that handles the result (5.7, D36).
 fn settle(
     tx: &mut WriteTx<'_>,
@@ -1311,6 +1328,13 @@ fn settle(
                     advance(tx, cx, request_id, Event::Allow, None, Some(now))
                 }
                 Accepted::Authorize => authorize(tx, cx, job, &done),
+                Accepted::Release if release_to_removed(tx, request_id)? => {
+                    // The agent is not approved: nothing is released, so the store's guard on
+                    // `ResultReleased` is never reached (R5-184).
+                    advance(tx, cx, request_id, Event::AgentRemoved, None, None)?;
+                    cx.after.end(request_id.clone());
+                    Ok(())
+                }
                 Accepted::Release => match &terms.call {
                     Some(_) if terms.source_absent => {
                         // The result is no longer held: nothing is released (B.4.1).

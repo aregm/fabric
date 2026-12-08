@@ -25,7 +25,9 @@ use crate::service::reconcile::owner_takes_reads_of_account;
 use crate::service::reducer::{Event, next};
 use crate::service::relied::set_relied;
 use crate::service::requests::{decided, move_request, record_of};
-use crate::service::sessions::{agent_view, stale_pending_of_account};
+use crate::service::sessions::{
+    agent_not_approved, agent_view, not_approved, revision_of, stale_pending_of_account,
+};
 use crate::service::{Cx, OwnerRefusal, epochs, invariant, timestamp};
 
 /// A refusal of the command; its transaction rolls back.
@@ -46,17 +48,30 @@ pub(crate) fn not_found<T>(what: &str) -> Result<T, TxError<OwnerRefusal>> {
 
 /// `conflict` with the record's current revision (5.3 step 6).
 pub(crate) fn conflict<T>(current_revision: u64, what: &str) -> Result<T, TxError<OwnerRefusal>> {
-    let current_revision =
-        Count::new(current_revision).map_err(|_| invariant("a revision is a safe integer"))?;
-    refused(
-        OwnerFault::Conflict(Conflict { current_revision }),
+    conflict_because(
+        current_revision,
         &format!("The {what} changed since it was shown, so look at it again before changing it."),
     )
 }
 
-/// The answer to a command that would grow the owner's records past their budget.
-pub(crate) const BUDGET_MESSAGE: &str = "The recipient sets, profiles and grants would no longer \
-     fit in one snapshot frame of 1,048,576 bytes, so remove or shorten some first.";
+/// `conflict` with the record's current revision and a message of its own.
+pub(crate) fn conflict_because<T>(
+    current_revision: u64,
+    message: &str,
+) -> Result<T, TxError<OwnerRefusal>> {
+    let current_revision =
+        Count::new(current_revision).map_err(|_| invariant("a revision is a safe integer"))?;
+    refused(OwnerFault::Conflict(Conflict { current_revision }), message)
+}
+
+/// The answer to a pause of an agent that is pending or removed (C.3.5).
+pub(crate) const NOT_APPROVED_MESSAGE: &str = "This agent is not approved.";
+
+/// The answer to a command that would grow the owner's records past their budget. The agents
+/// count toward the budget, but the owner can only shorten the other records.
+pub(crate) const BUDGET_MESSAGE: &str = "The recipient sets, profiles, grants and agents would \
+     no longer fit in one snapshot frame of 1,048,576 bytes, so remove or shorten some recipient \
+     sets, profiles or grants first.";
 
 /// Refuses a command whose changes so far grew the owner's records (`before` bytes) past
 /// their budget, so that a snapshot stays within the frame bound (README section 1).
@@ -95,9 +110,11 @@ pub(crate) fn decide_request(
     };
     let request = &record.row.request;
     let state = request.status.state();
+    // An agent that is not approved gets no grant (C.3.5): its request is stale to the owner.
     if state != RequestState::PendingApproval
         || request.revision.get() != p.expected_revision.get()
         || request.request_digest != p.request_digest
+        || agent_not_approved(&tx.read(), &request.agent_id)?
     {
         return refused(
             OwnerFault::StaleRequest,
@@ -187,8 +204,11 @@ pub(crate) fn decide_request(
     })
 }
 
-/// `pause_agent` (6.1, 5.6): every targeted agent's revision rises by one with a notice, even
-/// when its pause does not change; a pause raises `pause_epoch` once.
+/// `pause_agent` (6.1, 5.6, C.3.5): every targeted agent's revision rises by one with a
+/// notice, even when its pause does not change; a pause raises `pause_epoch` once. The
+/// revision checked is the contract's sum of the agent's two rows. One agent that is pending or
+/// removed gets `conflict`; all agents are the approved and the seeded ones, never a pending or
+/// removed one, whose agents row a pause must not change.
 pub(crate) fn pause_agent(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -199,16 +219,29 @@ pub(crate) fn pause_agent(
             agent_id,
             expected_revision,
         } => {
-            let Some(agent) = tx.read().agent(agent_id)? else {
+            let Some(view) = tx.read().agent_view(agent_id)? else {
                 return not_found("agent");
             };
-            if agent.revision != expected_revision.get() {
-                return conflict(agent.revision, "agent");
+            let revision = revision_of(&view);
+            if revision != expected_revision.get() {
+                return conflict(revision, "agent");
             }
-            vec![agent]
+            if not_approved(view.enrollment.as_ref()) {
+                return conflict_because(revision, NOT_APPROVED_MESSAGE);
+            }
+            vec![
+                view.agent
+                    .ok_or(invariant("an approved agent has its row"))?,
+            ]
         }
         PauseTarget::AllAgents => {
-            let agents = tx.read().agents()?;
+            let agents: Vec<_> = tx
+                .read()
+                .agent_views()?
+                .into_iter()
+                .filter(|view| !not_approved(view.enrollment.as_ref()))
+                .filter_map(|view| view.agent)
+                .collect();
             if agents.is_empty() {
                 // CCR-3: a command that changes nothing has no commit sequence.
                 return refused(OwnerFault::NotFound, "The broker has no agent to pause.");
