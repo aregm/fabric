@@ -29,7 +29,7 @@ use fabric_storage::{
     Notification, ObservationOutcome, ObservationPurpose, ObservationRow, OpMeta, ProofRecord,
     ProverKind, ProviderAccountRow, ProviderCalendarRow, PurgeCause, ReadAttemptRow, ReadOutcome,
     ReleaseKind, ReleaseRow, RequestRow, ResolutionCause, SessionEndReason, SessionRow, Store,
-    SystemAction, SystemActionKind, SystemProofRecord, SystemProofRow, UndecidedCause,
+    StoreFault, SystemAction, SystemActionKind, SystemProofRecord, SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
@@ -191,9 +191,16 @@ struct Model {
     /// Changes Google applied with content that differs (V23), and changes reconciled.
     differing: usize,
     reconciled: usize,
-    /// The Google account once connected (phase 2 design D.8, D.9). It is not in `accounts`: only
-    /// its own writes change it, and each keeps its provider rows in step with its record.
+    /// The Google account once connected (phase 2 design D.8, D.9). It is not in the model's
+    /// `accounts` list: only its own writes change it, and each keeps its provider rows in step
+    /// with its record.
     google: Option<Google>,
+    /// Google writes of each kind past the first sign-in and list: the sign-in lost, the sign-in
+    /// made again, a calendar unlisted and a calendar listed again.
+    google_auth_lost: usize,
+    google_reconnected: usize,
+    google_unlisted: usize,
+    google_relisted: usize,
 }
 
 /// What the model knows of its Google account.
@@ -281,6 +288,10 @@ impl Model {
             differing: 0,
             reconciled: 0,
             google: None,
+            google_auth_lost: 0,
+            google_reconnected: 0,
+            google_unlisted: 0,
+            google_relisted: 0,
         }
     }
 
@@ -756,6 +767,7 @@ impl Model {
             google.connected = true;
             google.provider.auth_lost = None;
             google.provider.connected_at_ms = Some(now);
+            self.google_reconnected += 1;
             self.step(
                 meta("provider.connect", Actor::broker(), now),
                 vec![google.provider_put(), google.account_put()],
@@ -764,6 +776,7 @@ impl Model {
         } else if !google.calendars.is_empty() && self.rng.chance(25) {
             google.connected = false;
             google.provider.auth_lost = Some(AuthLostCause::GrantEnded);
+            self.google_auth_lost += 1;
             self.step(
                 meta("provider.auth_lost", Actor::broker(), now),
                 vec![google.provider_put(), google.account_put()],
@@ -785,8 +798,10 @@ impl Model {
                     row.listed = !row.listed;
                     // An unlisted calendar was last seen at the list before this one (D.9.2).
                     row.last_seen_ms = if row.listed {
+                        self.google_relisted += 1;
                         now
                     } else {
+                        self.google_unlisted += 1;
                         google.provider.calendars_listed_at_ms.unwrap_or(now)
                     };
                     row.clone()
@@ -1881,6 +1896,16 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
             }
         }
     }
+    // The Google account loses its sign-in and signs in again, and a calendar is unlisted and
+    // listed again (phase 2 design D.8, D.9).
+    while model.google_auth_lost == 0
+        || model.google_reconnected == 0
+        || model.google_unlisted == 0
+        || model.google_relisted == 0
+    {
+        let step = model.google_step();
+        commit(&mut store, step);
+    }
     while let Some(index) = model.open_pipeline() {
         advance(&mut store, &mut model, index);
     }
@@ -1943,7 +1968,8 @@ fn the_lists_name_every_table_of_a_new_store() {
 }
 
 /// s13 (4): replay compares the projection; a projection row changed outside `apply` (by a
-/// second connection with the key) makes `verify_replay` fail, while the chain still verifies.
+/// second connection with the key) makes `verify_replay` fail with a fault that names the table,
+/// while the chain still verifies.
 #[test]
 fn replay_detects_a_projection_changed_outside_apply() {
     for (table, sql) in [
@@ -1993,9 +2019,12 @@ fn replay_detects_a_projection_changed_outside_apply() {
         store
             .verify_chain()
             .unwrap_or_else(|e| panic!("{table}: the chain failed: {e:?}"));
-        assert!(
-            store.verify_replay().is_err(),
-            "{table}: a projection changed outside apply passed replay"
-        );
+        // The fault names the table that differs.
+        match store.verify_replay() {
+            Err(StoreFault::Chain { what, .. }) => {
+                assert_eq!(what, format!("replay differs in {table}"), "{table}");
+            }
+            other => panic!("{table}: a projection changed outside apply gave {other:?}"),
+        }
     }
 }

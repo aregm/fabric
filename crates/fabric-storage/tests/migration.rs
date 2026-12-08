@@ -1309,6 +1309,17 @@ fn rehearse_v2(name: &str) {
         "{name}"
     );
     store.close().unwrap();
+    // Off macOS the closed store's own file holds the payload's bytes. This shows the search of
+    // the backup below finds the payload where it is, so its finding none means something.
+    if !cfg!(target_os = "macos") {
+        let bytes = std::fs::read(data.join(DATABASE_FILE)).unwrap();
+        assert!(
+            bytes
+                .windows(payload.len())
+                .any(|w| w == payload.as_slice()),
+            "{name}: the search does not see the payload in the store's file"
+        );
+    }
 
     // One backup, of version 2, that verifies and holds the held results without a payload.
     let backup = only_backup(&data);
@@ -1434,6 +1445,55 @@ fn a_version_2_store_migrates_and_replays() {
     rehearse_v2("store-v2-62173af.sql");
     #[cfg(target_os = "macos")]
     rehearse_v2("store-v2-62173af.macos.db");
+}
+
+/// s08 (3.6) on a store that holds a Google account: a store made by this build, with the writes
+/// of a new Google account, migrates to the test-only version 4. Its backup is of version 3, opens
+/// with the same key and verifies its chain and its replay, which rebuilds both tables of version 3
+/// from the ledger. The migrated store verifies too, and both tables keep their rows.
+#[test]
+fn a_store_with_a_google_account_migrates_with_a_backup_that_replays_it() {
+    let dir = TempDir::new("s08-google");
+    let data = dir.data_dir();
+    let mut store = new_store(&data);
+    connect_google(&mut store, T0 + 1_000);
+    let head = verify(&store);
+    let store_id = store.store_id().to_owned();
+    store.close().unwrap();
+    let held = |connection: &rusqlite::Connection| -> Vec<i64> {
+        PROJECTION_OF_V3
+            .iter()
+            .map(|table| query_i64(connection, &format!("SELECT count(*) FROM {table}")))
+            .collect()
+    };
+    let before = held(&raw(&data));
+    assert_eq!(before, vec![1, 2]);
+
+    let store = open_v4(&data, T0 + 100_000);
+    assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 4);
+    assert_eq!(verify(&store), head + 1);
+    store.close().unwrap();
+    assert_eq!(held(&raw(&data)), before);
+
+    // The backup, as a store of its own at version 3, with the same key.
+    let backup = only_backup(&data);
+    let copy = TempDir::new("s08-google-copy");
+    let copy_data = copy.data_dir();
+    make_data_dir(&copy_data);
+    std::fs::copy(&backup, copy_data.join(DATABASE_FILE)).unwrap();
+    let store = open(&copy_data, T0 + 200_000);
+    assert_eq!(store.store_id(), store_id);
+    assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 3);
+    assert_eq!(verify(&store), head);
+    assert_eq!(
+        store
+            .read(|r| r.provider_calendars(&id("account-google-1")))
+            .unwrap()
+            .len(),
+        2
+    );
+    store.close().unwrap();
+    assert_eq!(held(&raw(&copy_data)), before);
 }
 
 /// The normalized form of one schema statement: SQL comments removed, whitespace collapsed, no

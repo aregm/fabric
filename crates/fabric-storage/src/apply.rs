@@ -5968,6 +5968,63 @@ mod tests {
         assert!(!format!("{fault:?}").contains(marker));
     }
 
+    /// Each reader of store version 3 fails with the decode fault of its table and `record` on a
+    /// record that lacks a member. The store never writes such a record: the test reaches the state
+    /// by changing the rows with SQL after valid puts. It lives here, not beside the readers, because
+    /// only this module may write a projection table with SQL (`tests/fitness.rs`).
+    #[test]
+    fn the_provider_readers_fail_on_a_record_that_does_not_decode() {
+        let dir = TempDir::new();
+        let mut store = google_world(&dir);
+        apply(
+            &mut store,
+            vec![
+                account_put(&ProviderAccountRow {
+                    subject: Some("sub-1".to_owned()),
+                    ..provider_account("account-g1", 1)
+                }),
+                calendar_put(&provider_calendar("account-g1", "cal-a", "g-a", 1)),
+            ],
+        )
+        .unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "UPDATE provider_accounts SET record = json_remove(record, '$.provider');
+                 UPDATE provider_calendars SET record = json_remove(record, '$.access_role');",
+            )
+            .unwrap();
+        let accounts = StoreFault::Decode {
+            table: "provider_accounts",
+            column: "record",
+        };
+        let calendars = StoreFault::Decode {
+            table: "provider_calendars",
+            column: "record",
+        };
+        let calendar = CalendarRef {
+            account_id: id("account-g1"),
+            calendar_id: id("cal-a"),
+        };
+        assert_eq!(
+            store.read(|r| r.provider_account(&id("account-g1"))),
+            Err(accounts.clone())
+        );
+        assert_eq!(store.read(|r| r.provider_accounts()), Err(accounts.clone()));
+        assert_eq!(
+            store.read(|r| r.provider_account_by_subject("sub-1")),
+            Err(accounts)
+        );
+        assert_eq!(
+            store.read(|r| r.provider_calendars(&id("account-g1"))),
+            Err(calendars.clone())
+        );
+        assert_eq!(
+            store.read(|r| r.provider_calendar(&calendar)),
+            Err(calendars)
+        );
+    }
+
     // Ruling R-16: the checks of `tx::check_commit` that keep the end of a write within the open
     // invariants of version 2. Each refused write leaves the ledger head where it was, and the store
     // closes and opens again with no fault; each order of A.4.8 still commits.
@@ -6486,6 +6543,42 @@ mod tests {
                     .len(),
                 2
             );
+            // The key columns follow the record through every put: the sign-in sets a subject that
+            // was null, and later puts raise both tables' revisions. Readers decode `record` only,
+            // so a column an upsert left behind would show here alone.
+            for (table, differ) in [
+                (
+                    "provider_accounts",
+                    "SELECT count(*) FROM provider_accounts WHERE \
+                     account_id IS NOT json_extract(record, '$.account_id') \
+                     OR revision IS NOT json_extract(record, '$.revision') \
+                     OR subject IS NOT json_extract(record, '$.subject')",
+                ),
+                (
+                    "provider_calendars",
+                    "SELECT count(*) FROM provider_calendars WHERE \
+                     account_id IS NOT json_extract(record, '$.account_id') \
+                     OR calendar_id IS NOT json_extract(record, '$.calendar_id') \
+                     OR provider_calendar_id IS NOT json_extract(record, '$.provider_calendar_id') \
+                     OR revision IS NOT json_extract(record, '$.revision')",
+                ),
+            ] {
+                let rows: i64 = store
+                    .connection()
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert!(rows > 0, "{table} is empty");
+                let differing: i64 = store
+                    .connection()
+                    .query_row(differ, [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(
+                    differing, 0,
+                    "{table}: a key column differs from its record"
+                );
+            }
             store.verify_replay().unwrap();
             reopens(&dir, store);
         }

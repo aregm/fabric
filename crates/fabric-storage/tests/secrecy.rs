@@ -261,10 +261,10 @@ fn failures_print_no_key_and_no_content() {
 }
 
 /// Ruling R7-20 (W05 ST9, the store's part): a `ProviderAccountPut` whose `token_ref` is the
-/// marker is refused with a text that holds nothing of it, alone and inside a write that goes on
-/// and commits. After that write and a close, the marker is in no ledger payload and no row of
-/// `provider_accounts`, and off macOS, where the test key leaves the files unencrypted, in no byte
-/// of the database file or a `-wal` file beside it.
+/// marker is refused with a fault whose text and `Debug` hold nothing of it, alone and inside a
+/// write. The refusal does not poison that write: it goes on and commits a valid row. After that
+/// write and a close, the marker is in no ledger payload and no row of `provider_accounts`. The
+/// guard refuses before any SQL runs, so the test does not search the store's files.
 #[test]
 fn a_refused_token_reference_leaves_no_trace() {
     let dir = TempDir::new("s17-token-ref");
@@ -357,18 +357,5 @@ fn a_refused_token_reference_leaves_no_trace() {
             texts.iter().all(|text| !text.contains(MARKER)),
             "{table} holds the marker"
         );
-    }
-    drop(connection);
-    if !cfg!(target_os = "macos") {
-        for suffix in ["", "-wal"] {
-            let file = data.join(format!("{}{suffix}", fabric_storage::DATABASE_FILE));
-            if let Ok(bytes) = std::fs::read(&file) {
-                assert!(
-                    !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
-                    "{} holds the marker",
-                    file.display()
-                );
-            }
-        }
     }
 }

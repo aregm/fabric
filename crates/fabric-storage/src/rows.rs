@@ -1190,9 +1190,9 @@ pub struct ObservationRow {
     pub observed_at_ms: i64,
 }
 
-// The types below are new with store version 3: the Google side of an account. The rules of the types of
-// version 2 hold for them, except that `state_before_connect` holds the contract's `AccountState`, as the
-// account record does.
+// The types below are new with store version 3: the Google side of an account. Like the types of version 2
+// they are the store's own, except `state_before_connect`, which holds the contract's `AccountState` as the
+// account record does. Both rows write their own `Debug`.
 
 /// Whether Google confirmed a revocation of an account's connection. A member of the provider account's record
 /// (`ProviderAccountRow::revocation`). The store's own copy of the contract's `Revocation`.
