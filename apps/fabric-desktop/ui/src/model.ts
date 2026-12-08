@@ -9,7 +9,7 @@ import type {
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
 import {
   AGENT_CHANNEL_PROBLEM, ALLOWED_TEXT, CHANNEL_DOWN, CHANNEL_UP, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
-  durationWithin, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
+  durationWithin, isChangeTool, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
 } from "./text.ts";
 import type { Names } from "./text.ts";
 
@@ -50,6 +50,7 @@ export interface Entry {
   details: RequestDetails | null; // the last get_request_details answer, the content of the card
   detailsRun: number;
   reading: boolean;
+  readAfter: boolean; // read again once the read in flight ends: its answer may be from before a release
   undecided: { readonly reason: UndecidedReason | null } | null; // why no proof decided it, as the details said; null until read
   reasonReading: boolean; // a redacted read for the reason alone is in flight
   detailsOpen: boolean; // the owner has the details open: they are read, and read again when the request changes
@@ -328,10 +329,15 @@ export class Model {
     return true;
   }
 
-  // Reads a request's open details again now, as after a command that found the request changed.
+  // Reads a request's open details again now, as after a command that found the request changed. While
+  // a read is in flight, once more when it ends.
   readAgain(requestId: string): void {
     const e = this.requests.get(requestId);
-    if (e === undefined || !e.detailsOpen || !this.ready || e.reading) return;
+    if (e === undefined || !e.detailsOpen || !this.ready) return;
+    if (e.reading) {
+      e.readAfter = true;
+      return;
+    }
     this.readDetails(e);
     this.deps.changed();
   }
@@ -473,9 +479,24 @@ export class Model {
       case "recipient_set_deleted": this.recipientSets.delete(c.recipient_set_id); break;
       case "grant": this.applyGrant(c.grant); break;
       case "health": this.applyHealth(c.health); break;
-      case "request": this.applyRequest(c.request, true); break;
+      case "request":
+        this.applyRequest(c.request, true);
+        if (c.request.tool === "fabric_request_result" && c.request.status.state === "completed") this.releaseDone(c.request.agent_id);
+        break;
     }
     this.log(n.sequence, changeText(c, this.names));
+  }
+
+  // A release of a result completed. The broker sends no notice for the release itself, and the request
+  // record in a notice does not name the request whose result was asked for, so the open details of
+  // every read and change of the agent are read again for their releases. A purge changes nothing in
+  // a request's details, so nothing is read for it.
+  private releaseDone(agentId: string): void {
+    for (const e of this.requests.values()) {
+      const r = e.request;
+      const released = r.tool === "fabric_calendar_availability" || r.tool === "fabric_calendar_read" || isChangeTool(r.tool);
+      if (r.agent_id === agentId && released) this.readAgain(r.request_id);
+    }
   }
 
   private log(sequence: number, text: string): void {
@@ -617,7 +638,7 @@ export class Model {
     if (e === undefined) {
       e = {
         request: r, requestRun: this.run, available: true, checkingDelayMs: null, details: null, detailsRun: -1,
-        reading: false, undecided: null, reasonReading: false, detailsOpen: false, changed: false, duration: "one_request", command: null, approval: null,
+        reading: false, readAfter: false, undecided: null, reasonReading: false, detailsOpen: false, changed: false, duration: "one_request", command: null, approval: null,
         note: null,
       };
       this.requests.set(r.request_id, e);
@@ -673,6 +694,7 @@ export class Model {
 
   private readDetails(e: Entry): void {
     e.reading = true;
+    e.readAfter = false; // this read comes after what asked for it
     this.query("get_request_details", { request_id: e.request.request_id, redaction: "full" }, (d) => {
       e.reading = false;
       const before = e.details;
@@ -688,6 +710,7 @@ export class Model {
       e.approval = approvalHolds(e.request.status.state) ? d.approval : null;
       if (d.request.status.state === "undecided") e.undecided = { reason: d.undecided_reason };
       if (this.needsRead(e)) return this.readDetails(e); // a newer revision arrived meanwhile
+      if (e.readAfter && e.detailsOpen) return this.readDetails(e); // a release was told meanwhile
       if (this.needsReason(e)) this.readReason(e); // it became undecided meanwhile
       if (d.card === null || d.request.status.state !== "pending_approval") return;
       const what = requestTitle(this.names, d.request);
@@ -696,6 +719,7 @@ export class Model {
       else if (this.cardStatus(e).kind === "ready") this.deps.announce(`You can decide again: ${what}.`);
     }, (f) => {
       e.reading = false;
+      e.readAfter = false;
       if (f.code === "not_found") e.available = false;
       else e.note = `This request could not be read: ${f.text}`;
     });

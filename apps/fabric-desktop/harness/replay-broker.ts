@@ -20,6 +20,12 @@
 // from the received notice and the list record, one proposing "until_revoked", one "one_request";
 // their agent has no live session either.
 //
+// Two permissions are announced that no notice fixture has. Both are made here from the grant
+// record that ended with result_expired, each as a read's one-request permission (the tools and
+// scope of a read, a one-request term) under an id of its own: one ended with result_expired as the
+// record has it, so that the end of a permission whose held result was deleted can be looked at,
+// and one still in force, so that how long such a permission lasts can be looked at.
+//
 // The snapshot's two accounts stay as they are. So that the screens for Google can be looked at,
 // four more accounts are announced, three of them made here from fixtures of other accounts under
 // ids (and addresses) of their own, since no fixture has them: acct-3 in partial_grant with its
@@ -40,13 +46,13 @@
 // fixtures share one request id, as do the two with releases; here each gets its own, from its file
 // name. The first subscribe of the process is followed by notices built from the fixtures, 300
 // milliseconds apart: first the four accounts, each account before its provider account, then
-// eighteen requests and the four made here, three grant changes; four seconds later the prover
-// becoming unavailable with no cause named, and then, six seconds apart, each cause the broker can
-// name, the wrong rules last, the agent channel not listening with a cause named (the path too
-// long), and last without one. A health change carries the whole health: with the channel's two the
-// prover is ready again, as their fixtures say. Every frame is judged by the contract's checker
-// before it is written; a frame the checker does not accept is not written, and one line about it
-// goes to stderr. stdout carries frames only.
+// eighteen requests and the four made here, three grant changes and the two permissions made here;
+// four seconds later the prover becoming unavailable with no cause named, and then, six seconds
+// apart, each cause the broker can name, the wrong rules last, the agent channel not listening with
+// a cause named (the path too long), and last without one. A health change carries the whole
+// health: with the channel's two the prover is ready again, as their fixtures say. Every frame is
+// judged by the contract's checker before it is written; a frame the checker does not accept is not
+// written, and one line about it goes to stderr. stdout carries frames only.
 //
 // It ignores the environment serve.ts passes for the real broker and writes nothing to disk. End
 // of input ends it.
@@ -187,6 +193,21 @@ const ACCOUNT_CHANGES: object[] = (() => {
   ];
 })();
 
+// Two read's one-request permissions made from the grant record that ended with result_expired: one
+// ended as the record has it, one in force.
+const GRANT_CHANGES: object[] = (() => {
+  const expired = value("accept-record-grant-ended-result-expired.json");
+  const read = {
+    ...expired, tools: ["fabric_calendar_read"],
+    scope: { ...expired.scope, recipients: null, send_updates: null, fields: ["time", "title"] },
+    term: SNAPSHOT.grants.find((g: any) => g.term.kind === "one_request").term,
+  };
+  return [
+    { kind: "grant", grant: { ...read, grant_id: "grant-6-result-expired" } },
+    { kind: "grant", grant: { ...read, grant_id: "grant-6-read-one-request", revision: 1, ended: null } },
+  ];
+})();
+
 // The changes announced after the first subscribe, in order; the health changes come later.
 const CHANGES: object[] = [
   ...ACCOUNT_CHANGES,
@@ -202,6 +223,7 @@ const CHANGES: object[] = [
   ...["grant-created", "grant-ended-consumed", "grant-ended-session-idle-timeout"].map(
     (name) => value(`accept-owner-notice-${name}.json`).change,
   ),
+  ...GRANT_CHANGES,
 ];
 // The prover unavailable with no cause named, then each cause, the wrong rules last; then the agent
 // channel not listening with a cause named, and without one. A health change carries the whole

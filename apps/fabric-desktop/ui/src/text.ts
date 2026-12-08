@@ -75,6 +75,7 @@ const STATE_TEXT_BY_TOOL: Partial<Record<RequestState, Partial<Record<ToolName, 
     fabric_calendar_list: "Ended without releasing the list of your calendars to the agent",
     fabric_request_result: "Ended without releasing the result to the agent",
   },
+  undecided: { fabric_request_result: "Not done: the result was not released to the agent" },
 };
 
 // The words for the state of a request of this tool.
@@ -245,11 +246,13 @@ export function proverUnavailableText(p: ProverProblem | null): string {
   return `${proverProblemText(p)} Fabric allows nothing it cannot prove, so nothing an agent asks for is done while the rule checker is not running. ${PROVER_NOT_READY_REQUESTS}`;
 }
 
-// Why no proof decided a request, as the broker recorded it (contract README, section 7).
+// Why no proof decided a request, as the broker recorded it (contract README, section 7). The broker
+// also records failed when no permission authorizes the request or its release, or when what was read
+// or the held result is too large or not held any more.
 export const UNDECIDED_REASON: Record<UndecidedReason, string> = {
   prover_unavailable: "The rule checker was starting or not running.",
   out_of_time: "The rule checker did not finish within its time limit.",
-  failed: "The rule checker ran and did not decide the request, or its report could not be used.",
+  failed: "Fabric's check did not end in a decision it could act on. The rule checker did not decide, its report could not be used, or something the request needs was missing or too large.",
   provider_unreachable: "Fabric could not read the event from the calendar to check the request.",
 };
 export const UNDECIDED_REASON_UNKNOWN = "The broker did not record why.";
@@ -716,6 +719,8 @@ export const RELEASE_TEXT: Record<ReleaseKind, string> = {
   effect: "How the change went",
 };
 export const NO_RELEASE = "No release of this result is recorded.";
+// After NO_RELEASE for a read.
+export const READ_RESULT_KEPT = "Fabric keeps what a read found for the agent for at most 24 hours and deletes it once it is released.";
 export const MORE_RELEASES = "Older releases are not shown.";
 
 export function releaseLine(r: ReleaseRecord, zone: string): string {
@@ -773,8 +778,30 @@ export const GRANT_END_TEXT: Record<GrantEndReason, string> = {
   session_idle_timeout: "The agent's session ended after a long time without activity.",
   app_quit: "The agent's session ended because the app was quit.",
   broker_restart: "The agent's session ended because the broker restarted.",
-  result_expired: "The result it was given for was not released to the agent in time.",
+  result_expired: "The result of the request it was given for was not released to the agent within 24 hours, and Fabric deleted it.",
 };
+
+// A read's one-request permission stays in force after the read ended, while Fabric holds its result,
+// and ends consumed when the result is released or the read ended without one.
+export function isReadOneRequest(g: Grant): boolean {
+  return g.term.kind === "one_request" && g.tools.some((t) => t === "fabric_calendar_availability" || t === "fabric_calendar_read");
+}
+
+export const READ_GRANT_HELD = "If that request reads something, the permission stays in force until the result is released to the agent, for at most 24 hours";
+export const READ_GRANT_TAKEN_BACK = "If you take it back before then, the agent gets the result only if another of its permissions covers it";
+export const READ_GRANT_CONSUMED = "The one request it was given for has ended. Fabric holds no result of it for the agent.";
+
+// Why a permission that has ended ended.
+export function grantEndText(g: Grant): string {
+  const reason = g.ended?.reason ?? "consumed";
+  return reason === "consumed" && isReadOneRequest(g) ? READ_GRANT_CONSUMED : GRANT_END_TEXT[reason];
+}
+
+// How long a permission lasts. A read's one-request permission in force says how its result keeps it.
+export function termValues(g: Grant, agent: string): string[] {
+  const term = termText(g.term, agent);
+  return g.ended === null && isReadOneRequest(g) ? [term, READ_GRANT_HELD, READ_GRANT_TAKEN_BACK] : [term];
+}
 
 export function termText(term: GrantTerm, agent: string): string {
   const words: { readonly [K in GrantTerm["kind"]]: string } = {
@@ -921,13 +948,13 @@ export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, R
     ...(g.purpose === "" ? [] : [{ term: "Its purpose, in the agent's own words (not checked by Fabric)", values: [g.purpose], untrusted: true }]),
     { term: over ? "What it allowed" : "What it may do", values: g.tools.map((t) => OPERATION[t]) },
     ...scope,
-    { term: over ? "How long it was given for" : "How long it lasts", values: [termText(g.term, agentName(names, g.agent_id))] },
+    { term: over ? "How long it was given for" : "How long it lasts", values: termValues(g, agentName(names, g.agent_id)) },
     // A permission given with the agent names no request: when it was given and how, under one term.
     { term: "Given", values: source.kind === "approval" ? [given, GIVEN_AT_APPROVAL] : source.kind === "test_build" ? [given, GIVEN_BY_TEST_BUILD] : [given] },
     { term: "Given under", values: [`${profile}, version ${g.policy.version}`] },
     ...(source.kind === "request" ? [{ term: "Given for request", values: [source.title] }] : []),
   ];
-  if (g.ended !== null) facts.push({ term: "Ended", values: [`${formatInstant(g.ended.at, names.zone)}. ${GRANT_END_TEXT[g.ended.reason]}`] });
+  if (g.ended !== null) facts.push({ term: "Ended", values: [`${formatInstant(g.ended.at, names.zone)}. ${grantEndText(g)}`] });
   return facts;
 }
 

@@ -9,8 +9,8 @@ import type { Model } from "./model.ts";
 import { ROW_NAME } from "./profiles.ts";
 import { isLabel } from "./shape.ts";
 import {
-  AGENT_CLIENT_TEXT, GRANT_END_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
-  grantTitle, requestStateLine, requestTitle,
+  AGENT_CLIENT_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
+  grantEndText, grantTitle, requestStateLine, requestTitle,
 } from "./text.ts";
 import type { Fact, GrantSource } from "./text.ts";
 
@@ -715,7 +715,7 @@ export class AgentsModel {
       .filter((e) => e.request.agent_id === id && TERMINAL[e.request.status.state])
       .map((e) => requestStateLine(e.request));
     const grants = this.grants(id).flatMap((g) => (g.ended === null ? []
-      : [`Permission: ${grantTitle(g)}. Ended ${formatInstant(g.ended.at, z)}. ${GRANT_END_TEXT[g.ended.reason]}`]));
+      : [`Permission: ${grantTitle(g)}. Ended ${formatInstant(g.ended.at, z)}. ${grantEndText(g)}`]));
     return {
       id,
       name: a.registered_name,
