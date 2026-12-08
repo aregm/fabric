@@ -3451,7 +3451,8 @@ What a proof is offered (ruling R5-144, which amends W04 10.3): a grant that nam
 the agent's grants as before. The lead measured that the seeded list grant, offered to every proof of a change, made
 each check about 0.3 s slower (the practice script's seven checks: a mean of 1.23 to 1.27 s without it, 1.40 to
 1.57 s with it). That put the live test `checks_are_timed` over PLAN 5's mean of 1.5 s; the bound and the test stay
-as they are. The rule changes no verdict. In the theory such a grant is never `exact` (it is not for one request),
+as they are. The rule changes no verdict. In the theory such a grant is `exact` only for the list it was approved
+for (a one-request grant is offered only to its origin request, and an approval's grant names its request's tool),
 `scope_covers` is false for it on every action but `List_calendars`, and it approves no recipient; so
 `row_authorized`, `authorizes` and `approved_recipient` read the same with or without it, and `Relied_grant_live`
 is kept by offering every relied grant.
@@ -7428,7 +7429,7 @@ refuted; no defect was found in built behaviour.
 
 | # | Ruling | Where |
 |---|---|---|
-| R5-144 | What a change's proof is offered. A grant that names only the tool `fabric_calendar_list` and carries no recipient rule is offered only to a `fabric_calendar_list` request. A relied grant is offered as before. Why: the lead measured that the seeded list permission, offered to every proof of a change, makes each check about 0.3 s slower (the practice script's seven checks: mean 1.23 to 1.27 s on main and with the list permission revoked, 1.40 to 1.57 s with it; the same Mac, the same load, runs taken in turn), which puts the live test `checks_are_timed` over PLAN 5's mean of 1.5 s. The bound and the test stay as they are. No verdict changes: in the theory such a grant is never `exact` (it is not for one request), `scope_covers` is false for it on every action but `List_calendars`, and it approves no recipient; so `row_authorized`, `authorizes` and `approved_recipient` read the same with or without it, and `Relied_grant_live` is kept by offering every relied grant. A list's own proofs are offered the agent's grants as before. This amends W04 10.3 | B.5.2, C.4.2 |
+| R5-144 | What a change's proof is offered. A grant that names only the tool `fabric_calendar_list` and carries no recipient rule is offered only to a `fabric_calendar_list` request. A relied grant is offered as before. Why: the lead measured that the seeded list permission, offered to every proof of a change, makes each check about 0.3 s slower (the practice script's seven checks: mean 1.23 to 1.27 s on main and with the list permission revoked, 1.40 to 1.57 s with it; the same Mac, the same load, runs taken in turn), which puts the live test `checks_are_timed` over PLAN 5's mean of 1.5 s. The bound and the test stay as they are. No verdict changes: in the theory such a grant is `exact` only for the list it was approved for (a one-request grant is offered only to its origin request, and an approval's grant names its request's own tool), `scope_covers` is false for it on every action but `List_calendars`, and it approves no recipient; so `row_authorized`, `authorizes` and `approved_recipient` read the same with or without it, and `Relied_grant_live` is kept by offering every relied grant. A list's own proofs are offered the agent's grants as before. The contract session checked this against the theory on 2026-12-07 and found no defect; it corrected the wording on `exact`. This amends W04 10.3 | B.5.2, C.4.2 |
 | R5-145 | The cost of a grant in a check is recorded as a known limit in PW section 9 and put to the owner: each live grant offered to a check costs about 0.3 s on this Mac (a classification with no grant 0.84 to 1.04 s, with one 1.00 to 1.32 s; a fresh permit with one grant 1.47 to 1.84 s, with two 1.62 to 2.19 s). An agent that holds lasting permissions for changes therefore has checks over PLAN 5's mean already. The plan says W03 reopens the proof timeout in that case; that question is the owner's. The contract session is asked for a lemma that removing such a list-only grant from the context changes no verdict of an action that is not a list | E.2.2 |
 
 **Provisional, for the second pull request.** These points are recorded for P5b-2 and are confirmed or changed when
@@ -7444,4 +7445,6 @@ frame: P5b-2 drives the branch with a held read and decides the operation type o
 `request.release` with no release row today); K-23 (a release that ends its target's one-request grant `consumed` is
 tested as a read's release; a list can never reach it); K-24b (h11 over real stored rows in every state, the details
 test of 21 releases, and c33 on a `fabric_request_result` request). Also for P5b-2: K-25 (the comment on
-`AgentInput::Call` in CORE `ports.rs` names `agent_cancel`).
+`AgentInput::Call` in CORE `ports.rs` names `agent_cancel`); K-26 (the rule of R5-144 decides by the request's tool,
+and the theory by the subject of the action; the two agree for a `fabric_request_result` request only because
+check VC2 refuses one that names a list, so P5b-2 builds VC2 with a test that names this).

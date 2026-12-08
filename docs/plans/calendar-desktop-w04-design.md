@@ -1984,7 +1984,9 @@ a `fabric_calendar_list` request; a relied grant is offered as before, and a lis
 grants as before (ruling R5-144). The lead measured that the seeded list permission, offered to every proof of a change,
 made each check about 0.3 s slower (the practice script's seven checks: mean 1.23 to 1.27 s without it, 1.40 to 1.57 s
 with it). That put the live test `checks_are_timed` over PLAN 5's mean of 1.5 s. No verdict changes: in the theory such
-a grant is never `exact`, `scope_covers` is false for it on every action but `List_calendars`, and it approves no
+a grant is `exact` only for the list it was approved for (a one-request grant is offered only to its origin request,
+and an approval's grant names its request's own tool), `scope_covers` is false for it on every action but
+`List_calendars`, and it approves no
 recipient, so `row_authorized`, `authorizes` and `approved_recipient` read the same with or without it, and offering
 every relied grant keeps `Relied_grant_live`.
 
