@@ -537,7 +537,8 @@ fn a_duplicate_command_gets_the_same_bytes_and_changes_nothing() {
     after["cursor"] = before["cursor"].clone();
     after["requests"] = before["requests"].clone();
     assert_eq!(after, before);
-    assert_eq!(run.snapshot()["grants"].as_array().map(Vec::len), Some(1));
+    // The approval's grant, and the seeded agent's list grant.
+    assert_eq!(run.snapshot()["grants"].as_array().map(Vec::len), Some(2));
 
     // After a restart the stored answer is the same, byte for byte.
     run.restart();
@@ -625,7 +626,10 @@ fn stale_unknown_and_narrowed_decisions_are_refused() {
         );
     }
     assert_eq!(run.state(&request_id), "pending_approval");
-    assert_eq!(run.snapshot()["grants"], json!([]));
+    // Only the seeded agent's list grant.
+    let grants = run.snapshot()["grants"].clone();
+    assert_eq!(grants.as_array().map(Vec::len), Some(1));
+    assert_eq!(grants[0]["origin"], json!({"enrollment_id": AGENT}));
     // A request that is no longer pending is stale too.
     let _ = run.send("deny", "decide_request", base.clone());
     let output = run.send("deny-again", "decide_request", base);

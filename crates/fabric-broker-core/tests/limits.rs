@@ -357,7 +357,16 @@ fn the_owner_records_are_bounded_so_a_snapshot_fits_in_one_frame() {
     let snapshot = result(&response);
     assert!(longest_owner_frame(&output) <= MAX_FRAME_BYTES);
     assert!(snapshot["recipient_sets"].as_array().map_or(0, Vec::len) >= 1);
-    assert!(snapshot["grants"].as_array().is_some_and(Vec::is_empty));
+    // Only the seeded agent's list grant.
+    assert_eq!(
+        snapshot["grants"].as_array().map(Vec::len),
+        Some(1),
+        "an approval's grant was stored"
+    );
+    assert_eq!(
+        snapshot["grants"][0]["origin"],
+        json!({"enrollment_id": AGENT})
+    );
 
     // A command that adds nothing still goes through.
     let (response, _) = h.decide(&pending, "deny", Value::Null);

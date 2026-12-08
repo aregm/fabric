@@ -1127,14 +1127,26 @@ impl Harness {
             .unwrap_or_else(|| panic!("no agent {agent_id} in the snapshot"))
     }
 
-    /// The live grants in the snapshot.
+    /// The live grants in the snapshot whose origin is not an enrollment: a seeded agent's
+    /// list grant is left out.
     pub fn live_grants(&mut self) -> Vec<String> {
         self.snapshot()["grants"]
             .as_array()
             .expect("grants")
             .iter()
+            .filter(|g| g["origin"]["enrollment_id"].is_null())
             .map(|g| g["grant_id"].as_str().expect("a grant id").to_owned())
             .collect()
+    }
+
+    /// The live list grant from the enrollment of `agent_id`, if any.
+    pub fn list_grant(&mut self, agent_id: &str) -> Option<String> {
+        self.snapshot()["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| g["origin"]["enrollment_id"] == json!(agent_id))
+            .map(|g| g["grant_id"].as_str().expect("a grant id").to_owned())
     }
 
     /// Revokes a live grant at its current revision; returns the result.

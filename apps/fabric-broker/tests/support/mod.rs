@@ -26,8 +26,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
-    AgentInput, ConnectionId, ObserveAnswer, ObserveDone, ObservedEvent, ProofDone, ProofJob,
-    ProverIdentity, ProverKind, ProverStatus, SystemProofDone,
+    AgentInput, ConnectionId, GrantFact, ObserveAnswer, ObserveDone, ObservedEvent, ProofDone,
+    ProofJob, ProverIdentity, ProverKind, ProverStatus, SystemProofDone,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Output, ProviderKind, Seed, SeedAgent, Settings,
@@ -35,7 +35,7 @@ use fabric_broker_core::{
 };
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::owner::{
-    Account, Destination, ProofOutcome, ProofPurpose, ProofReport, Ruling,
+    Account, Change, Destination, ProofOutcome, ProofPurpose, ProofReport, Ruling,
 };
 use fabric_desktop_contracts::scalar::{Id, Label};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
@@ -448,6 +448,93 @@ impl Core {
             grant,
             job_for(&output, request_id, ProofPurpose::FreshPermit),
         )
+    }
+
+    /// Approves the list card `request_id` for `duration`. No fresh proof follows: the list is
+    /// cancelled in the approval's own step, since its call was answered when the card opened.
+    /// Then the agent lists again. Returns the new grant and the classification job of that
+    /// second list, with the new grant among its grants as the approval made it: a one-request
+    /// grant has ended with its list and is offered to no other request, so it is added.
+    pub fn approve_list(&mut self, request_id: &str, duration: &str) -> (String, ProofJob) {
+        let cursor = self.snapshot()["cursor"].clone();
+        let _ = self.ok("subscribe", json!({"cursor": cursor}));
+        let details = self.details(request_id);
+        let request = &details["request"];
+        let line = serde_json::to_vec(&json!({
+            "protocol": "fabric-desktop/1",
+            "id": self.next("decide"),
+            "method": "decide_request",
+            "params": {
+                "request_id": request_id,
+                "request_digest": request["request_digest"],
+                "expected_revision": request["revision"],
+                "decision": "approve",
+                "selected": null,
+                "duration": {"kind": duration}
+            }
+        }))
+        .expect("a JSON value serializes");
+        let output = self.handle(Input::OwnerLine(line));
+        assert!(output.jobs.is_empty(), "an approved list started a proof");
+        let response = output
+            .owner
+            .iter()
+            .find(|f| matches!(f, Frame::OwnerResponse(_)))
+            .expect("an answer to decide_request")
+            .to_value();
+        let grant_id = response["result"]["approval"]["grant_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the approval was refused: {response}"))
+            .to_owned();
+        let grant = output
+            .owner
+            .iter()
+            .filter_map(|f| match f {
+                Frame::OwnerNotice(n) => match &n.change {
+                    Change::Grant(g) if g.grant_id.as_str() == grant_id && g.ended.is_none() => {
+                        Some(g.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .next()
+            .expect("the notice of the new grant");
+        assert_eq!(
+            self.details(request_id)["request"]["status"]["state"],
+            json!("cancelled")
+        );
+        let call_id = self.next("call");
+        let line = serde_json::to_vec(&json!({
+            "protocol": "fabric-desktop/1",
+            "id": call_id,
+            "method": "fabric_calendar_list",
+            "params": {}
+        }))
+        .expect("a JSON value serializes");
+        let call = match decode(Entry::AgentRequest, &line) {
+            Ok(Frame::AgentRequest(call)) => call,
+            other => panic!("not an agent request: {other:?}"),
+        };
+        let output = self.handle(Input::Agent(AgentInput::Call {
+            connection: ConnectionId(CONNECTION),
+            request: call,
+        }));
+        let next = request_made(&output, &call_id);
+        let mut job = job_for(&output, &next, ProofPurpose::Classification);
+        if !job
+            .facts
+            .grants
+            .iter()
+            .any(|g| g.grant.grant_id == grant.grant_id)
+        {
+            job.facts.grants.push(GrantFact {
+                grant,
+                used: false,
+                ended: false,
+            });
+        }
+        (grant_id, job)
     }
 }
 

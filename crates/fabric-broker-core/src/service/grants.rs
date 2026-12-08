@@ -1,6 +1,6 @@
 //! Grants: creation, ending, and the validity predicate (5.5).
 
-use fabric_desktop_contracts::common::CalendarRef;
+use fabric_desktop_contracts::common::{CalendarRef, ToolName};
 use fabric_desktop_contracts::error::{InvalidParams, OwnerFault};
 use fabric_desktop_contracts::owner::{
     Change, Duration, DurationKind, Grant, GrantEnd, GrantEndReason, GrantOrigin, GrantTerm,
@@ -48,10 +48,15 @@ pub(crate) fn create_grant(
         },
         DurationKind::UntilRevoked => GrantTerm::UntilRevoked,
     };
-    let purpose =
-        task_of(&request.row.action).ok_or(invariant("an approved request has a task"))?;
-    let (profile_id, version, _) = tx.read().active_profile()?;
-    let revocation_epoch = tx.read().counters()?.revocation_epoch;
+    // A list names no task: its grant's purpose is empty (CD21).
+    let purpose = match task_of(&request.row.action) {
+        Some(task) => task,
+        None if request.row.action.tool() == ToolName::CalendarList => {
+            Text::new(String::new()).map_err(|_| invariant("an empty task is a task"))?
+        }
+        None => return Err(invariant("an approved request has a task").into()),
+    };
+    let (policy, revocation_epoch) = policy_and_epoch(tx)?;
     let grant = Grant {
         grant_id: crate::ids::new_id("grant"),
         revision: PositiveCount::of(1),
@@ -65,13 +70,8 @@ pub(crate) fn create_grant(
             request_id: request.row.request.request_id.clone(),
             approval_digest: approval_digest.clone(),
         },
-        policy: PolicyVersion {
-            profile_id,
-            version: PositiveCount::new(version)
-                .map_err(|_| invariant("a profile version is positive"))?,
-        },
-        revocation_epoch: Count::new(revocation_epoch)
-            .map_err(|_| invariant("an epoch is a safe integer"))?,
+        policy,
+        revocation_epoch,
         created_at: timestamp(cx.now_ms),
         ended: None,
     };
@@ -80,6 +80,69 @@ pub(crate) fn create_grant(
     })?;
     let sequence = tx.notify(Change::Grant(grant.clone()))?;
     Ok((grant, sequence))
+}
+
+/// The active profile and its version, and the current revocation epoch, for a new grant.
+fn policy_and_epoch(tx: &WriteTx<'_>) -> Result<(PolicyVersion, Count), StoreFault> {
+    let (profile_id, version, _) = tx.read().active_profile()?;
+    let revocation_epoch = tx.read().counters()?.revocation_epoch;
+    Ok((
+        PolicyVersion {
+            profile_id,
+            version: PositiveCount::new(version)
+                .map_err(|_| invariant("a profile version is positive"))?,
+        },
+        Count::new(revocation_epoch).map_err(|_| invariant("an epoch is a safe integer"))?,
+    ))
+}
+
+/// Gives the agent the calendar list until revoked (C.4.1): a grant in `enrollment_grants` with
+/// the tool `fabric_calendar_list`, the scope that names no calendar and the purpose `""`,
+/// whose origin is the agent's enrollment. Returns it with its notice's sequence. It raises no
+/// epoch. The store keeps one such grant per agent ever, so a caller gives it only to an agent
+/// that never had one.
+///
+/// The debug seed is its only caller, so a release build does not use it.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub(crate) fn create_enrollment_grant(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    agent_id: &Id,
+) -> Result<(Grant, PositiveCount), StoreFault> {
+    let (policy, revocation_epoch) = policy_and_epoch(tx)?;
+    let grant = Grant {
+        grant_id: crate::ids::new_id("grant"),
+        revision: PositiveCount::of(1),
+        agent_id: agent_id.clone(),
+        purpose: Text::new(String::new()).map_err(|_| invariant("an empty task is a task"))?,
+        tools: List::new(vec![ToolName::CalendarList])
+            .map_err(|_| invariant("a grant names one tool"))?,
+        scope: list_scope()?,
+        term: GrantTerm::UntilRevoked,
+        origin: GrantOrigin::Enrollment {
+            enrollment_id: agent_id.clone(),
+        },
+        policy,
+        revocation_epoch,
+        created_at: timestamp(cx.now_ms),
+        ended: None,
+    };
+    tx.apply(Mutation::EnrollmentGrantInserted {
+        grant: grant.clone(),
+    })?;
+    let sequence = tx.notify(Change::Grant(grant.clone()))?;
+    Ok((grant, sequence))
+}
+
+/// The scope of a calendar list: it names no calendar (CD21).
+pub(crate) fn list_scope() -> Result<Scope, StoreFault> {
+    Ok(Scope {
+        calendars: List::new(Vec::new()).map_err(|_| invariant("a scope may name no calendar"))?,
+        window: None,
+        fields: None,
+        recipients: None,
+        send_updates: None,
+    })
 }
 
 /// Ends one grant, raises revocation_epoch, emits the grant notice. None when already ended.

@@ -832,18 +832,3 @@ fn an_old_move_without_a_cause_reads_null() {
     );
     assert_eq!(reason(&mut h, &request_id), Value::Null);
 }
-
-/// c33. README section 7: a proof that decided but could not be acted on stores its cause, and the
-/// details read null, since the contract has no value for it. Here a NeedApproval for the list
-/// tool, which names no calendar and so has no scope a card can show.
-#[test]
-fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
-    let mut h = Harness::new("no-scope", isabelle());
-    h.setup();
-    let (request_id, output) = h.propose_call(1, "call-1", "fabric_calendar_list", json!({}));
-    let job = job_for(&output, &request_id, ProofPurpose::Classification);
-    let output = h.prove(&job, Outcome::NeedApproval, &[]);
-    assert!(output.halt.is_none());
-    assert_undecided(&mut h, &request_id, "no_scope", Value::Null);
-    h.verify();
-}

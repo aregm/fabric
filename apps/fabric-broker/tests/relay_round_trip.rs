@@ -396,7 +396,9 @@ fn approval_then_denial() {
     };
     assert_eq!(approval.command_id.as_str(), "decide-1");
     assert_eq!(decided.request.request_digest, pending.request_digest);
-    let grant = relay.notice(|n| n.change.kind() == "grant");
+    // The approval's grant; the seeded agent's list grant has no origin request.
+    let grant =
+        relay.notice(|n| matches!(&n.change, Change::Grant(g) if g.origin.request_id().is_some()));
     let Change::Grant(grant) = &grant.change else {
         panic!()
     };
@@ -464,11 +466,15 @@ fn a_duplicate_command_is_answered_once() {
         .filter(|(_, n)| is_request_in(n, &request_id, RequestState::Approved))
         .count();
     assert_eq!(approvals, 1);
-    // One grant was made; its end with the request is a second notice of the same grant.
+    // One grant was made; its end with the request is a second notice of the same grant. The
+    // seeded agent's list grant has no origin request.
     let grants = relay
         .notices
         .iter()
-        .filter(|(_, n)| matches!(&n.change, Change::Grant(g) if g.ended.is_none()))
+        .filter(|(_, n)| {
+            matches!(&n.change,
+                Change::Grant(g) if g.ended.is_none() && g.origin.request_id().is_some())
+        })
         .count();
     assert_eq!(grants, 1);
 

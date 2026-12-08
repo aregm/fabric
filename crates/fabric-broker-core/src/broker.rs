@@ -139,7 +139,8 @@ pub struct SeedAgent {
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
-    /// Agents to enroll.
+    /// Agents to enroll. Each counts as approved and gets the calendar list until revoked,
+    /// once ever (V13, V22).
     pub agents: Vec<SeedAgent>,
     /// Accounts to add.
     pub accounts: Vec<Account>,

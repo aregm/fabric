@@ -134,7 +134,10 @@ fn a_failed_authorize_or_dispatch_write_hands_off_nothing_and_halts() {
         RequestState::PendingApproval
     );
     assert_eq!(request.approval, None);
-    assert!(h.read(|r| r.grants_of_agent(&id(AGENT))).is_empty());
+    // Only the seeded agent's list grant.
+    let grants = h.read(|r| r.grants_of_agent(&id(AGENT)));
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].origin.request_id().is_none());
     h.verify();
 }
 

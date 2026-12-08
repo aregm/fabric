@@ -168,7 +168,7 @@ fn careful_create_in_an_existing_calendar_proposes_one_request_and_refuses_longe
     );
     assert_eq!(details["request"]["revision"], revision);
     assert_eq!(details["approval"], Value::Null);
-    assert_eq!(h.snapshot()["grants"], json!([]));
+    assert!(h.live_grants().is_empty());
 
     let (grant, _) = h.approve(&request_id, "one_request");
     assert_eq!(term_of(&mut h, &grant)["kind"], json!("one_request"));

@@ -383,32 +383,25 @@ impl Core {
 
     /// Creates the seed's agents and accounts that do not exist yet, in one `broker.seed`
     /// commit; a seed with nothing new writes nothing (debug builds; 5.10).
+    ///
+    /// A seeded agent counts as approved and holds the calendar list until revoked (V13): each
+    /// seed agent with no enrollment that never had the list grant gets it in the same commit,
+    /// after the agents and the accounts: a new agent, and an agent of an older store. An agent
+    /// whose list grant was revoked never gets it again from the seed (V22).
     #[cfg(debug_assertions)]
     pub(crate) fn seed(&mut self, seed: &crate::broker::Seed) -> Result<(), StoreFault> {
-        use fabric_storage::{AgentRow, Counter};
+        use fabric_desktop_contracts::owner::GrantOrigin;
+        use fabric_storage::Counter;
 
-        use crate::service::epochs;
-        use crate::service::sessions::agent_view;
+        use crate::service::{epochs, grants};
 
         let meta = self.meta("broker.seed", Actor::broker(), None, None);
         self.commit(meta, |tx, cx| {
             for agent in &seed.agents {
-                if tx.read().agent(&agent.agent_id)?.is_some() {
-                    continue;
+                let id = &agent.agent_id;
+                if tx.read().agent(id)?.is_none() {
+                    put_seed_agent(tx, cx, agent)?;
                 }
-                tx.apply(Mutation::AgentPut {
-                    agent: AgentRow {
-                        agent_id: agent.agent_id.clone(),
-                        revision: 1,
-                        registered_name: agent.registered_name.clone(),
-                        destination: agent.destination.clone(),
-                        paused: false,
-                        enrolled_at_ms: cx.now_ms,
-                    },
-                })?;
-                let view = agent_view(&tx.read(), cx.activity, &agent.agent_id)?
-                    .ok_or(invariant("a seeded agent exists"))?;
-                tx.notify(Change::Agent(view))?;
             }
             let mut added = false;
             for account in &seed.accounts {
@@ -428,7 +421,49 @@ impl Core {
             if added {
                 epochs::raise(tx, Counter::RevocationEpoch)?;
             }
+            // The list grants come last, so each carries the epoch this commit ends with.
+            for agent in &seed.agents {
+                let id = &agent.agent_id;
+                let unlisted = {
+                    let r = tx.read();
+                    let listed = r
+                        .grants_of_agent(id)?
+                        .iter()
+                        .any(|g| matches!(g.origin, GrantOrigin::Enrollment { .. }));
+                    !listed && r.enrollment(id)?.is_none()
+                };
+                if unlisted {
+                    grants::create_enrollment_grant(tx, cx, id)?;
+                }
+            }
             Ok(())
         })
     }
+}
+
+/// Writes a new seed agent's row and its notice (debug builds; 5.10).
+#[cfg(debug_assertions)]
+fn put_seed_agent(
+    tx: &mut fabric_storage::WriteTx<'_>,
+    cx: &mut crate::service::Cx<'_>,
+    agent: &crate::broker::SeedAgent,
+) -> Result<(), StoreFault> {
+    use fabric_storage::AgentRow;
+
+    use crate::service::sessions::agent_view;
+
+    tx.apply(Mutation::AgentPut {
+        agent: AgentRow {
+            agent_id: agent.agent_id.clone(),
+            revision: 1,
+            registered_name: agent.registered_name.clone(),
+            destination: agent.destination.clone(),
+            paused: false,
+            enrolled_at_ms: cx.now_ms,
+        },
+    })?;
+    let view = agent_view(&tx.read(), cx.activity, &agent.agent_id)?
+        .ok_or(invariant("a seeded agent exists"))?;
+    tx.notify(Change::Agent(view))?;
+    Ok(())
 }

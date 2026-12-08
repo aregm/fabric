@@ -572,7 +572,16 @@ fn an_ended_relied_grant_is_offered_to_the_fresh_proof_marked_ended() {
     assert!(orders(&out).is_empty());
     let again = job(&out, &request_id, ProofPurpose::FreshPermit);
     assert_eq!(again.facts.relied, vec![grant.clone()]);
-    assert_eq!(offered(&again), vec![(grant.as_str().to_owned(), true)]);
+    // The seeded agent's list grant is offered too, live.
+    let approvals: Vec<(String, bool)> = again
+        .facts
+        .grants
+        .iter()
+        .filter(|f| f.grant.origin.request_id().is_some())
+        .map(|f| (f.grant.grant_id.as_str().to_owned(), f.ended))
+        .collect();
+    assert_eq!(approvals, vec![(grant.as_str().to_owned(), true)]);
+    assert_eq!(again.facts.grants.len(), 2);
     let reproofs = run
         .core()
         .read(|r| r.request(&request_id))
@@ -3094,5 +3103,92 @@ fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
     assert!(out.agent.is_empty());
     assert_eq!(run.ledger_head(), head);
     assert_eq!(run.state(&request_id), RequestState::PendingApproval);
+    run.verify();
+}
+
+/// c33. README section 7: a proof that decided but could not be acted on stores its cause, and
+/// the details read null, since the contract has no value for it. Here a NeedApproval for a
+/// request with no scope a card can show: the row an earlier build stored for a list, before a
+/// list's scope named no calendar (CD21). A start cancels such a list, since no call waits for
+/// it, so the row is written in the run as `propose` writes one. `fabric_request_result`, the
+/// one tool with no scope, reaches the same cause through an agent's call once a result request
+/// is proved.
+#[test]
+fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
+    use fabric_desktop_contracts::agent::Action;
+    use fabric_desktop_contracts::common::ToolName;
+    use fabric_desktop_contracts::owner::{
+        GetRequestDetailsParams, OwnerResponse, OwnerResult, Redaction, Request,
+    };
+    use fabric_desktop_contracts::scalar::PositiveCount;
+    use fabric_storage::{IdempotencyScope, RequestRow};
+
+    use super::plain;
+    use super::requests::request_digest_of;
+    use crate::owner::views::details;
+
+    let mut run = Run::new();
+    run.setup();
+    let request_id = id("request-stored-list");
+    let action = Action::from_parts::<serde_json::Error>(ToolName::CalendarList, json!({}))
+        .unwrap()
+        .unwrap();
+    let now = i64::try_from(run.now).unwrap();
+    let row = RequestRow {
+        request: Request {
+            request_id: request_id.clone(),
+            revision: PositiveCount::of(1),
+            agent_id: id(AGENT),
+            tool: ToolName::CalendarList,
+            account_id: None,
+            received_at: timestamp(now),
+            updated_at: timestamp(now),
+            request_digest: request_digest_of(&id(AGENT), &action, None),
+            status: plain(RequestState::Received).unwrap(),
+        },
+        action,
+        scope: None,
+        session_id: None,
+        call_id: id("call-stored"),
+    };
+    let core = run.core();
+    let mut meta = core.meta(
+        "agent.call",
+        Actor::agent(id(AGENT)),
+        Some(&request_id),
+        Some("call-stored".to_owned()),
+    );
+    meta.idempotency = Some((IdempotencyScope::AgentCall, format!("{AGENT}/call-stored")));
+    core.commit(meta, |tx, _| {
+        tx.apply(Mutation::RequestInserted {
+            row,
+            due_at_ms: Some(now),
+        })
+    })
+    .unwrap();
+    let out = run.tick();
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let out = run.prove(done(&classification, "need_approval", &[]));
+    assert!(out.agent.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Undecided);
+    let cause = run
+        .core()
+        .read(|r| r.undecided_cause_of(&request_id))
+        .unwrap();
+    assert_eq!(cause, Some(UndecidedCause::NoScope));
+    let params = GetRequestDetailsParams {
+        request_id: request_id.clone(),
+        redaction: Redaction::Redacted,
+    };
+    let frame = details(run.core(), id("frame-details"), &params).unwrap();
+    let Frame::OwnerResponse(OwnerResponse::Result {
+        result: OwnerResult::GetRequestDetails(read),
+        ..
+    }) = frame
+    else {
+        panic!("not request details: {frame:?}")
+    };
+    assert_eq!(read.request.status.state(), RequestState::Undecided);
+    assert_eq!(read.undecided_reason, None);
     run.verify();
 }

@@ -741,6 +741,17 @@ impl Core {
                     }
                 }
             }
+            RequestState::Approved if record.row.action.tool() == ToolName::CalendarList => {
+                // A list approved through a card: its call was answered when the card opened,
+                // so no call waits for it and no fresh proof runs (BD5). A one-request grant it
+                // made ends `consumed`; a session or until-revoked grant stays.
+                let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
+                self.commit(meta, |tx, cx| {
+                    advance(tx, cx, &request_id, Event::CallGone, None, None)?;
+                    cx.after.end(request_id.clone());
+                    Ok(())
+                })
+            }
             RequestState::Allowed | RequestState::Approved | RequestState::RetryWait => {
                 // The request newly enters `proving_fresh_permit`: its observe need starts
                 // afresh.
@@ -946,11 +957,13 @@ impl Core {
         );
         // The two facts `accepted` checks before it authorizes: whether this run can carry out a
         // change on the request's account, which a card's proposed duration needs too (D40).
+        // A list's card reads the prover's kind alone.
         let terms = Terms {
             kind,
             card: CardTerms {
                 lifetime_ms: card_ms,
                 can_change: kind == ProverKind::Isabelle && can_carry_out,
+                isabelle: kind == ProverKind::Isabelle,
             },
             attached,
         };
@@ -1025,6 +1038,8 @@ struct CardTerms {
     /// This run can carry out a change: an Isabelle prover and a provider that can carry out an
     /// order on the request's account (D40).
     can_change: bool,
+    /// The prover's kind is Isabelle: a list's card reads only this fact of the run.
+    isabelle: bool,
 }
 
 /// What the commit that handles a proof result needs of this run.
@@ -1220,6 +1235,7 @@ fn open_card(
         &profile,
         &calendars,
         card.can_change,
+        card.isabelle,
         lasting_origin,
     );
     let scope = record.row.scope.ok_or(invariant("a card shows a scope"))?;
