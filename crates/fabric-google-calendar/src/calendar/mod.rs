@@ -108,7 +108,7 @@ impl fmt::Debug for CalendarListEntry {
 /// The answer to a calendar list (6.2; W5-17).
 #[derive(Clone, PartialEq, Eq)]
 pub enum CalendarListing {
-    /// Every usable entry of the account's list.
+    /// Every usable entry of the account's list; no two name one Google calendar id (6.2, RK27).
     Listed(Vec<CalendarListEntry>),
     /// More than 250 calendars or more than 20 pages: no entry is given, since a cut list
     /// would look like lost calendars (PD23, 18.6, CO7).

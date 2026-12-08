@@ -1084,6 +1084,30 @@ fn a_list_of_251_calendars_is_too_many() {
     world.check_log();
 }
 
+/// g18 (6.2, RK27): a listing that names one Google calendar id twice is answered with the
+/// port's transient read failure and lists nothing.
+#[test]
+fn a_list_that_names_one_calendar_id_twice_fails_and_lists_nothing() {
+    let (mut world, alice) = World::with_alice();
+    let item = json!({
+        "id": "team@group.example.com",
+        "summary": "Shared",
+        "timeZone": ZONE,
+        "accessRole": "reader",
+    });
+    world.fake.arm(Fault::on(
+        "GET",
+        "/calendar/v3/users/me/calendarList",
+        FaultAction::Json(200, json!({"items": [item.clone(), item]})),
+    ));
+    let mut provider = provider(&world);
+    let order = list_order(&alice.id);
+    let done = world.as_account_on(&alice, || provider.list(&order, in_time()));
+    assert_eq!(done.answer, ListAnswer::Failed(read_late()));
+    assert_eq!(done.account_signal, None);
+    world.check_log();
+}
+
 /// A refresh answered `invalid_grant`: the answer's code is `account_authentication_required`
 /// and the signal `AuthLost(GrantEnded)` for the call's account; no Calendar request is sent.
 #[test]

@@ -1,5 +1,7 @@
 //! The calendar list (6.2).
 
+use std::collections::HashSet;
+
 use fabric_desktop_contracts::scalar::Id;
 use serde_json::Value;
 
@@ -21,7 +23,10 @@ impl Google {
     /// page after page (6.2). More than 250 calendars in all, or more than 20 pages, is
     /// [`CalendarListing::TooMany`] with no entry (PD23, 18.6; W5-17): a cut list would look
     /// like lost calendars (CO7). Entries with an unusable id, an unknown role or an unusable
-    /// zone are left out; they count toward the 250.
+    /// zone are left out; they count toward the 250. A listing whose items name one Google
+    /// calendar id twice, on one page or across pages, fails as a whole with
+    /// `ReadFailure::transient()` and reads no further page (6.2, RK27): the broker's store keeps
+    /// one row per account and Google calendar id, and a second row would halt the broker.
     pub fn list_calendars(
         &mut self,
         account: &Id,
@@ -31,6 +36,8 @@ impl Google {
         let token = self.read_token(account, deadline)?;
         let mut entries = Vec::new();
         let mut seen = 0usize;
+        // The raw ids of this call's items, read before translation (6.2, RK27).
+        let mut ids: HashSet<String> = HashSet::new();
         let mut page_token: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
             let mut request = Request::new(Method::Get, Target::CalendarList, BodyBound::Large)
@@ -56,6 +63,11 @@ impl Google {
                 return Ok(CalendarListing::TooMany);
             }
             for item in items {
+                if let Some(Value::String(id)) = item.get("id")
+                    && !ids.insert(id.clone())
+                {
+                    return Err(ReadFailure::transient());
+                }
                 let Ok(item) = calendar_list_item(item) else {
                     return Err(ReadFailure::transient());
                 };
