@@ -47,7 +47,7 @@ use fabric_desktop_contracts::scalar::Id;
 #[cfg(any(debug_assertions, target_os = "macos"))]
 use fabric_storage::{OpenOptions, Store};
 
-#[cfg(any(debug_assertions, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
 use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
@@ -224,40 +224,45 @@ pub fn store_key_names(key_source: KeySource) -> Option<(&'static str, &'static 
 }
 
 /// Opens the store of `config` with its key; called at start and for every reopen attempt.
-/// Moved from main.
+/// The key follows [`store_key_names`] alone: names give the Keychain key under those names, and
+/// no names give the test key, which only a debug build has. Moved from main.
 #[must_use]
 pub fn opener(config: &Config) -> Opener {
-    match config.key_source {
-        #[cfg(target_os = "macos")]
-        KeySource::Keychain => keychain_opener(config),
-        #[cfg(all(target_os = "macos", debug_assertions))]
-        KeySource::KeychainDebug => keychain_opener(config),
-        #[cfg(debug_assertions)]
-        KeySource::Test => {
-            let data_dir = config.data_dir.clone();
-            Box::new(move |now_ms| {
-                Store::open(OpenOptions {
-                    data_dir: data_dir.clone(),
-                    key: Box::new(fabric_storage::TestKey),
-                    now_ms,
-                })
+    #[cfg(target_os = "macos")]
+    if let Some((service, account)) = store_key_names(config.key_source) {
+        let data_dir = config.data_dir.clone();
+        return Box::new(move |now_ms| {
+            Store::open(OpenOptions {
+                data_dir: data_dir.clone(),
+                key: Box::new(fabric_storage::KeychainKey::with_names(service, account)),
+                now_ms,
             })
-        }
+        });
     }
+    unnamed_opener(config)
 }
 
-/// The opener of a Keychain value of the key source, with the names of [`store_key_names`].
-#[cfg(target_os = "macos")]
-fn keychain_opener(config: &Config) -> Opener {
-    let Some((service, account)) = store_key_names(config.key_source) else {
-        unreachable!("the opener calls this for the Keychain values only, which all have names");
-    };
+/// The opener of a key source without Keychain names: the public test key.
+#[cfg(debug_assertions)]
+fn unnamed_opener(config: &Config) -> Opener {
     let data_dir = config.data_dir.clone();
     Box::new(move |now_ms| {
         Store::open(OpenOptions {
             data_dir: data_dir.clone(),
-            key: Box::new(fabric_storage::KeychainKey::with_names(service, account)),
+            key: Box::new(fabric_storage::TestKey),
             now_ms,
+        })
+    })
+}
+
+/// A release build has no key source without Keychain names, so this opener is never built; if
+/// it were, it would refuse the store as a configuration error and open nothing.
+#[cfg(not(debug_assertions))]
+fn unnamed_opener(_config: &Config) -> Opener {
+    Box::new(|_| {
+        Err(fabric_storage::OpenError::Config {
+            check: "key source without a key",
+            path: None,
         })
     })
 }
@@ -927,6 +932,8 @@ mod tests {
 
     use super::*;
     use crate::config::IsabelleSettings;
+    #[cfg(all(debug_assertions, not(target_os = "macos")))]
+    use crate::config::KeySource;
     #[cfg(debug_assertions)]
     use fabric_broker_core::ports::ProverKind;
     use std::path::{Path, PathBuf};
@@ -3318,7 +3325,9 @@ mod tests {
         assert!(shell.stop(&events));
     }
 
-    /// e22: the Keychain names of the store's key for each value of the key source. A pure
+    /// e22: the Keychain names of the store's key for each value of the key source. The opener
+    /// takes its key from these names alone, so this pins which key each key source gets: the
+    /// Keychain key under the names shown, or the test key where there are none. A pure
     /// function: nothing is opened or read.
     #[cfg(target_os = "macos")]
     #[test]

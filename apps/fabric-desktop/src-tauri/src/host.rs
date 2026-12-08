@@ -227,6 +227,11 @@ impl BrokerStore {
                 if let Some(detail) = scratch_refusal(app_data_dir, &root) {
                     return (app_data_dir.to_path_buf(), Err(detail));
                 }
+                // The store's own entry too, so a link there into the application's directory
+                // is refused.
+                if let Some(detail) = entry_refusal(app_data_dir, &root.join(BROKER_DIRECTORY)) {
+                    return (app_data_dir.to_path_buf(), Err(detail));
+                }
                 Some(root)
             }
         };
@@ -358,53 +363,106 @@ impl BrokerStore {
 /// nearest existing ancestor of it with the remaining components equal
 /// ([`lies_within_by_identity`]): this sees a path through a firmlink, which resolving does not
 /// translate, a symbolic link to such a path, and two spellings of an existing name that differ
-/// only in their Unicode normalization. Nothing is created.
+/// only in their Unicode normalization. It is refused too when its path, as given or as
+/// resolved, holds an application data directory of Fabric Calendar under any home
+/// ([`holds_application_tail`]), as the application's directory follows the home the process was
+/// started with. Nothing is created.
 #[cfg(debug_assertions)]
 fn scratch_refusal(app_data_dir: &Path, scratch: &Path) -> Option<String> {
+    path_refusal(
+        app_data_dir,
+        scratch,
+        &format!("{DESKTOP_DATA_DIR} is {:?}", scratch.display()),
+    )
+}
+
+/// The refusal of the store's entry `entry` under a scratch directory that [`scratch_refusal`]
+/// accepted, by the same rule: a symbolic link there into the application's directory is
+/// refused. Nothing is created.
+#[cfg(debug_assertions)]
+fn entry_refusal(app_data_dir: &Path, entry: &Path) -> Option<String> {
+    path_refusal(
+        app_data_dir,
+        entry,
+        &format!(
+            "the store's entry of {DESKTOP_DATA_DIR} is {:?}",
+            entry.display()
+        ),
+    )
+}
+
+/// The rule of [`scratch_refusal`] for `path`; `named` begins each refusal text.
+#[cfg(debug_assertions)]
+fn path_refusal(app_data_dir: &Path, path: &Path, named: &str) -> Option<String> {
     use std::path::Component;
-    if scratch.components().any(|c| c == Component::ParentDir) {
+    if path.components().any(|c| c == Component::ParentDir) {
         return Some(format!(
-            "{DESKTOP_DATA_DIR} is {:?}, which has a \"..\" component; a scratch directory is named without one; nothing was started",
-            scratch.display()
+            "{named}, which has a \"..\" component; a scratch directory is named without one; nothing was started"
         ));
     }
-    let unresolved = |path: &Path, error: std::io::Error| {
+    let unresolved = |cause: &Path, error: std::io::Error| {
         format!(
-            "{DESKTOP_DATA_DIR} is {:?}, and {:?} could not be resolved ({error}), so the host cannot tell whether it lies inside the application's data directory; nothing was started",
-            scratch.display(),
-            path.display()
+            "{named}, and {:?} could not be resolved ({error}), so the host cannot tell whether it lies inside the application's data directory; nothing was started",
+            cause.display()
         )
     };
-    let scratch_resolved = match resolved(scratch) {
-        Ok(path) => path,
-        Err(error) => return Some(unresolved(scratch, error)),
+    let path_resolved = match resolved(path) {
+        Ok(resolved) => resolved,
+        Err(error) => return Some(unresolved(path, error)),
     };
     let app_resolved = match resolved(app_data_dir) {
-        Ok(path) => path,
+        Ok(resolved) => resolved,
         Err(error) => return Some(unresolved(app_data_dir, error)),
     };
-    let inside_by_text = [scratch, scratch_resolved.as_path()].iter().any(|inner| {
+    let inside_by_text = [path, path_resolved.as_path()].iter().any(|inner| {
         [app_data_dir, app_resolved.as_path()]
             .iter()
             .any(|outer| lies_within(inner, outer))
     });
     let mut inside = inside_by_text;
-    for given in [scratch, scratch_resolved.as_path()] {
+    for given in [path, path_resolved.as_path()] {
         if inside {
             break;
         }
         inside = match lies_within_by_identity(given, app_data_dir) {
             Ok(inside) => inside,
-            Err((path, error)) => return Some(unresolved(&path, error)),
+            Err((cause, error)) => return Some(unresolved(&cause, error)),
         };
     }
-    inside.then(|| {
-        format!(
-            "{DESKTOP_DATA_DIR} is {:?}, which is the application's data directory {:?} or lies inside it; a scratch directory must lie elsewhere; nothing was started",
-            scratch.display(),
+    if inside {
+        return Some(format!(
+            "{named}, which is the application's data directory {:?} or lies inside it; a scratch directory must lie elsewhere; nothing was started",
             app_data_dir.display()
-        )
-    })
+        ));
+    }
+    let identifier = app_data_dir.file_name()?;
+    [path, path_resolved.as_path()]
+        .iter()
+        .any(|given| holds_application_tail(given, identifier))
+        .then(|| {
+            format!(
+                "{named}, which is an application data directory of Fabric Calendar (Library/Application Support/{}) or lies inside it; a scratch directory must lie elsewhere; nothing was started",
+                identifier.to_string_lossy()
+            )
+        })
+}
+
+/// True when `path` holds, next to each other and in this order, the components `Library`,
+/// `Application Support` and `identifier`, on lower-cased text: an application data directory
+/// of the application under any home, or a path inside one. The identifier is the last component
+/// of the application's data directory, where Tauri puts the application's identifier.
+#[cfg(debug_assertions)]
+fn holds_application_tail(path: &Path, identifier: &OsStr) -> bool {
+    let tail = [
+        "library".to_owned(),
+        "application support".to_owned(),
+        identifier.to_string_lossy().to_lowercase(),
+    ];
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    components.windows(tail.len()).any(|window| window == tail)
 }
 
 /// True when an existing ancestor of `scratch` (itself included) is the same directory as the
@@ -1334,18 +1392,22 @@ mod tests {
         }
         assert!(!app.join("not").exists(), "nothing was created");
 
-        // With every key source and with the synthetic agent too.
-        for key in ["keychain", "test"] {
-            let (_, store) = BrokerStore::from_environment(
-                &app,
-                Some(Path::new(RESOURCES)),
-                vars(&[
-                    (DESKTOP_DATA_DIR, &app.join("s").to_string_lossy()),
-                    (KEY_SOURCE, key),
-                    (SYNTHETIC_AGENT, "1"),
-                ]),
-            );
-            assert!(inside(&store.unwrap_err()), "{key}");
+        // With every key source, each with and without the synthetic agent. The refusal comes
+        // before the refusal of keychain-debug in the host's own environment.
+        let inner = app.join("s").to_string_lossy().into_owned();
+        for key in [None, Some("keychain"), Some("keychain-debug"), Some("test")] {
+            for synthetic in [false, true] {
+                let mut list = vec![(DESKTOP_DATA_DIR, inner.as_str())];
+                if let Some(key) = key {
+                    list.push((KEY_SOURCE, key));
+                }
+                if synthetic {
+                    list.push((SYNTHETIC_AGENT, "1"));
+                }
+                let (_, store) =
+                    BrokerStore::from_environment(&app, Some(Path::new(RESOURCES)), vars(&list));
+                assert!(inside(&store.unwrap_err()), "{list:?}");
+            }
         }
 
         // Through a symbolic link to the application's directory, and to a directory inside it.
@@ -1430,6 +1492,34 @@ mod tests {
             assert!(detail.contains("could not be resolved"), "{detail}");
         }
 
+        // Two spellings of an existing name that differ only in Unicode normalization, in both
+        // directions. The refusal is asserted only where the volume of the temporary directory
+        // treats the two spellings as one name (APFS does): elsewhere they name two
+        // directories, and the scratch path is not inside the application's.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        for (made, other) in [(nfc, nfd), (nfd, nfc)] {
+            let spelled = Scratch::new("normalization");
+            let app = spelled.0.join(made);
+            std::fs::create_dir(&app).unwrap();
+            if spelled.0.join(other).exists() {
+                for scratch in [spelled.0.join(other), spelled.0.join(other).join("x")] {
+                    let detail = debug_store(&app, &scratch).1.unwrap_err();
+                    assert!(inside(&detail), "{scratch:?}: {detail}");
+                }
+            }
+            // The recorded gap: an application directory that does not exist, and a scratch
+            // path under it in the other spelling, are not seen as one.
+            let gap = spelled.0.join("gap");
+            let (_, store) = debug_store(&gap.join(made), &gap.join(other).join("x"));
+            assert_eq!(
+                store.map(|store| store.key_source),
+                Ok(BrokerKeySource::KeychainDebug),
+                "{made:?} {other:?}"
+            );
+            assert!(!gap.exists(), "nothing was created");
+        }
+
         // An unrelated temporary directory, existing or not, is accepted, as is a sibling whose
         // name only starts with the application directory's name.
         let other = Scratch::new("unrelated");
@@ -1450,6 +1540,190 @@ mod tests {
             );
         }
         assert!(!other.0.join("not-made").exists(), "nothing was created");
+    }
+
+    /// The application's identifier, as Tauri puts it last in the application's data directory.
+    #[cfg(debug_assertions)]
+    const IDENTIFIER: &str = "ai.paracels.fabric.calendar";
+
+    /// e21 (LK10): a scratch directory that holds `Library`, `Application Support` and the
+    /// application's identifier next to each other is refused under any home, though the
+    /// application's directory passed in lies under another home; a path with only two of the
+    /// three, or with them apart, is accepted. Letter case does not matter. Nothing is created.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_refuses_an_application_data_directory_under_any_home() {
+        let base = Scratch::new("any-home");
+        let support = |home: &Path| home.join("Library").join("Application Support");
+        let app = support(&base.0.join("home-a")).join(IDENTIFIER);
+        let fake = support(&base.0.join("home-b")).join(IDENTIFIER);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&fake).unwrap();
+        let link = base.0.join("link-to-fake");
+        std::os::unix::fs::symlink(&fake, &link).unwrap();
+        let other_home = |tail: &str| {
+            detail_of(&app, &base.0.join(tail))
+                .contains("an application data directory of Fabric Calendar")
+        };
+        for scratch in [
+            fake.clone(),
+            fake.join("scratch"),
+            fake.join("not").join("made"),
+            link.clone(),
+            link.join("scratch"),
+            PathBuf::from(fake.to_string_lossy().to_uppercase()),
+        ] {
+            let detail = detail_of(&app, &scratch);
+            assert!(
+                detail.contains("an application data directory of Fabric Calendar")
+                    && detail.contains("nothing was started"),
+                "{scratch:?}: {detail}"
+            );
+        }
+        assert!(other_home(
+            "Users/other/Library/Application Support/ai.paracels.fabric.calendar"
+        ));
+        assert!(other_home(
+            "users/OTHER/LIBRARY/application support/AI.Paracels.Fabric.Calendar/x"
+        ));
+        assert!(!base.0.join("Users").exists() && !base.0.join("users").exists());
+        assert!(!fake.join("not").exists(), "nothing was created");
+
+        let home_b = base.0.join("home-b");
+        for scratch in [
+            home_b.join("Library").join(IDENTIFIER),
+            home_b.join("Application Support").join(IDENTIFIER),
+            support(&home_b),
+            home_b
+                .join("Library")
+                .join("x")
+                .join("Application Support")
+                .join(IDENTIFIER),
+            home_b
+                .join("Library")
+                .join("Application Support")
+                .join("x")
+                .join(IDENTIFIER),
+            support(&home_b).join(format!("{IDENTIFIER}.other")),
+        ] {
+            let (root, store) = debug_store(&app, &scratch);
+            assert_eq!(root, scratch);
+            assert_eq!(
+                store.map(|store| store.key_source),
+                Ok(BrokerKeySource::KeychainDebug),
+                "{scratch:?}"
+            );
+        }
+    }
+
+    /// The refusal text of a debug host's scratch directory that is refused.
+    #[cfg(debug_assertions)]
+    fn detail_of(app: &Path, scratch: &Path) -> String {
+        debug_store(app, scratch).1.unwrap_err()
+    }
+
+    /// The tail of an application data directory, on pure paths: in order and next to each
+    /// other, in any letter case.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_tail_of_an_application_data_directory_is_found_on_text() {
+        let identifier = OsStr::new(IDENTIFIER);
+        for path in [
+            "/Users/u/Library/Application Support/ai.paracels.fabric.calendar",
+            "/Users/u/Library/Application Support/ai.paracels.fabric.calendar/broker",
+            "/USERS/U/library/APPLICATION SUPPORT/Ai.Paracels.Fabric.Calendar",
+            "/Volumes/Other/Users/u/Library/Application Support/ai.paracels.fabric.calendar/x",
+        ] {
+            assert!(
+                holds_application_tail(Path::new(path), identifier),
+                "{path}"
+            );
+        }
+        for path in [
+            "/Users/u/Library/ai.paracels.fabric.calendar",
+            "/Users/u/Application Support/ai.paracels.fabric.calendar",
+            "/Users/u/Library/Application Support",
+            "/Users/u/Library/x/Application Support/ai.paracels.fabric.calendar",
+            "/Users/u/Library/Application Support/x/ai.paracels.fabric.calendar",
+            "/Users/u/Application Support/Library/ai.paracels.fabric.calendar",
+            "/Users/u/Library/Application Support/ai.paracels.fabric.calendar.other",
+        ] {
+            assert!(
+                !holds_application_tail(Path::new(path), identifier),
+                "{path}"
+            );
+        }
+    }
+
+    /// e21 (LK10): the store's entry under a scratch directory that is a link to the application's
+    /// directory is refused, and nothing is created; a plain directory there is accepted.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_refuses_a_store_entry_that_links_into_the_application_directory() {
+        let base = Scratch::new("entry");
+        let app = base.0.join("app");
+        let scratch = base.0.join("scratch");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        std::os::unix::fs::symlink(&app, scratch.join(BROKER_DIRECTORY)).unwrap();
+        let detail = detail_of(&app, &scratch);
+        assert!(
+            detail.starts_with("the store's entry of FABRIC_DESKTOP_DATA_DIR")
+                && detail.contains("is the application's data directory")
+                && detail.contains("nothing was started"),
+            "{detail}"
+        );
+        let entries = |path: &Path| std::fs::read_dir(path).unwrap().count();
+        assert_eq!(entries(&app), 0, "nothing was created");
+        assert_eq!(entries(&scratch), 1, "nothing was created");
+
+        let plain = base.0.join("plain");
+        std::fs::create_dir_all(plain.join(BROKER_DIRECTORY)).unwrap();
+        let (root, store) = debug_store(&app, &plain);
+        assert_eq!(root, plain);
+        assert_eq!(
+            store.map(|store| store.key_source),
+            Ok(BrokerKeySource::KeychainDebug)
+        );
+    }
+
+    /// The text comparison alone, on pure paths: no file is looked at.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_text_comparison_is_by_component_in_any_letter_case() {
+        let within = |inner: &str, outer: &str| lies_within(Path::new(inner), Path::new(outer));
+        assert!(within(
+            "/A/Application Support/App/x",
+            "/a/application support/app"
+        ));
+        assert!(within("/a/b/app", "/a/b/app"));
+        assert!(within("/a/b/APP", "/a/b/app"));
+        assert!(!within("/a/b/app-other", "/a/b/app"));
+        assert!(!within("/a/b/app-other/x", "/a/b/app"));
+        assert!(!within("/a/b", "/a/b/app"));
+        assert!(!within("/c/b/app", "/a/b/app"));
+    }
+
+    /// The resolution alone: a missing tail under a link resolves to the link's target joined
+    /// with the tail, and nothing is created.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_missing_tail_resolves_through_its_nearest_existing_ancestor() {
+        let base = Scratch::new("resolution");
+        let target = base.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let tail = Path::new("missing").join("tail");
+        assert_eq!(
+            resolved(&link.join(&tail)).unwrap(),
+            std::fs::canonicalize(&target).unwrap().join(&tail)
+        );
+        assert_eq!(
+            resolved(&link).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+        assert!(!target.join("missing").exists(), "nothing was created");
     }
 
     /// e21: the refusal is the host's configuration error: nothing is locked or started.

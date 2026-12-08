@@ -1474,7 +1474,10 @@ fn configuration_errors_exit_78_before_any_frame() {
 /// line, before any frame and before any store opens: on macOS a debug build refuses the
 /// synthetic agent with any Keychain value, and elsewhere the key source itself is refused. The
 /// refusal comes from the configuration check, which main runs before it builds the store's
-/// opener, so the Keychain is never asked.
+/// opener, so the Keychain is never asked. `FABRIC_BROKER_APP_RESOURCES_DIR` set alone is a
+/// guard: the configuration check refuses it after the synthetic agent's check, so if that
+/// refusal stopped working, this test would fail on another line, still with exit 78 and
+/// still before any store opens. The exact line shows which refusal came first.
 #[test]
 fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
     let dir = TempDir::new("keychain-debug");
@@ -1483,7 +1486,8 @@ fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
     command
         .env(DATA_DIR, &data)
         .env(KEY_SOURCE, "keychain-debug")
-        .env(SYNTHETIC_AGENT, "1");
+        .env(SYNTHETIC_AGENT, "1")
+        .env(APP_RESOURCES_DIR, dir.0.join("resources"));
     let mut child = spawn(
         command
             .stdin(Stdio::piped())
