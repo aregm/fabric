@@ -3,12 +3,13 @@
 //!
 //! The adapter hands the core raw lines as [`AgentInput`]s; `handshake` reads each by the
 //! phase of its connection (C.6.2) and passes a bound connection's tool frame to `call`. A
-//! debug connect of a seeded agent opens a session (5.5); a tool call on a connection whose
-//! session is the agent's live one is activity (D35); a proposal inserts a request in the only
-//! transaction with `agent_call` idempotency, after the limits (5.9), and its answer is held
-//! until the request settles or the hold passes (B.8); a repeated call returns its request at
-//! once and writes nothing (D25). A cancel drops the held answer of one call of its connection,
-//! which is then never answered, and is not activity (B.8.4).
+//! proved handshake opens a session, and in a debug build so does the connect of a seeded agent
+//! (5.5); a tool call on a connection whose session is the agent's live one is activity (D35);
+//! a proposal inserts a request in the only transaction with `agent_call` idempotency, after
+//! the limits (5.9), and its answer is held until the request settles or the hold passes
+//! (B.8); a repeated call returns its request at once and writes nothing (D25). A cancel drops
+//! the held answer of one call of its connection, which is then never answered, and is not
+//! activity (B.8.4).
 
 use fabric_desktop_contracts::Frame;
 use fabric_desktop_contracts::RequestState;

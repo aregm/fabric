@@ -35,14 +35,8 @@ pub(crate) fn raise_agent(
 }
 
 /// Starts a session of the agent in this run, ending its live session first (`Replaced`), and
-/// raises the agent revision once with one agent notice (5.4, 5.5). Returns the new session.
-#[cfg_attr(
-    not(debug_assertions),
-    allow(
-        dead_code,
-        reason = "a release core starts a session only at a proved handshake, which it does not make"
-    )
-)]
+/// raises the agent revision once with one agent notice (5.4, 5.5). Returns the new session. A
+/// proved handshake calls it, and in a debug build the connect of a seeded agent.
 pub(crate) fn start_session(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

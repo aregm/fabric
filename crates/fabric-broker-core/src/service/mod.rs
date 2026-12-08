@@ -30,6 +30,8 @@ pub(crate) mod reads;
 pub(crate) mod reconcile;
 pub(crate) mod recovery;
 pub(crate) mod reducer;
+#[cfg(all(test, not(debug_assertions)))]
+mod release_tests;
 pub(crate) mod relied;
 pub(crate) mod requests;
 pub(crate) mod results;

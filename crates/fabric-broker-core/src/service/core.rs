@@ -157,6 +157,20 @@ pub(crate) struct Outbox {
     pub(crate) stderr: Vec<String>,
 }
 
+/// Whether a run with `attachments` serves the practice calendar: the practice provider is
+/// attached (ruling R6-16).
+#[cfg(debug_assertions)]
+fn practice_of(attachments: &Attachments) -> bool {
+    attachments.provider == Some(crate::broker::ProviderKind::Practice)
+}
+
+/// A release build has no practice provider, so its runs never serve the practice calendar
+/// (ruling R6-16).
+#[cfg(not(debug_assertions))]
+fn practice_of(_attachments: &Attachments) -> bool {
+    false
+}
+
 /// The core over an open store.
 pub(crate) struct Core {
     pub(in crate::service) store: Store,
@@ -191,9 +205,12 @@ pub(crate) struct Core {
     /// The connections the core closed whose `Disconnect` has not come (CD13): a line on one is
     /// dropped.
     pub(in crate::service) closing: HashSet<ConnectionId>,
-    /// Per agent, when a handshake started a session, within the last 60 s (CD10). No input of
-    /// this core starts a session through the handshake, so it stays empty.
+    /// Per agent, when a proved handshake started a session, oldest first, within the last
+    /// `SESSION_START_WINDOW_MS` (CD10). A debug connect is not counted.
     pub(in crate::service) session_starts: HashMap<Id, VecDeque<i64>>,
+    /// Whether this run serves the practice calendar, read once at the start from what is
+    /// attached (ruling R6-16): the answer to a key proof says it.
+    pub(in crate::service) practice: bool,
     /// The answers held for their requests to settle (B.8).
     pub(in crate::service) held: Held,
     pub(in crate::service) busy: BusyWindows,
@@ -227,6 +244,7 @@ impl Core {
             ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
             |p| p.health,
         );
+        let practice = practice_of(&attachments);
         let mut core = Core {
             store,
             settings,
@@ -248,6 +266,7 @@ impl Core {
             handshakes: HashMap::new(),
             closing: HashSet::new(),
             session_starts: HashMap::new(),
+            practice,
             held: Held::default(),
             busy: BusyWindows::default(),
             handshake_windows: HandshakeWindows::default(),

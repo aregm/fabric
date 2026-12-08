@@ -75,6 +75,17 @@ pub const MAX_HANDSHAKES: usize = 8;
 pub const NONCE_BYTES: usize = 32;
 /// The window of one `handshake_failed` audit row per cause and known agent id.
 pub const HANDSHAKE_AUDIT_WINDOW_MS: i64 = 60_000;
+/// The least time between two keys a waiting agent proves: a new key proved sooner after the
+/// current one is refused `key_change_too_soon`.
+pub const KEY_CHANGE_INTERVAL_MS: i64 = 60_000;
+/// The most keys a waiting agent may prove after its first: past it a new key is refused
+/// `too_many_keys`, and the owner removes the agent and adds it again.
+pub const MAX_KEY_CHANGES: u64 = 20;
+/// The most sessions one agent may start through the handshake within
+/// `SESSION_START_WINDOW_MS`: one more is answered `busy`.
+pub const SESSIONS_PER_AGENT_WINDOW: usize = 6;
+/// The window over which an agent's session starts are counted.
+pub const SESSION_START_WINDOW_MS: i64 = 60_000;
 
 /// How a transient provider failure is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

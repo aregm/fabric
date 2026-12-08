@@ -1,9 +1,9 @@
-//! The agent channel before a session (design C.5, C.6, C.7.3; rulings R6-14, R6-15): one line
-//! by the phase of its connection, `agent_hello` and its challenge, the refusals of the
-//! handshake and their audit windows, and the unavailable broker. Every line goes in as
-//! `AgentInput::Line`, as the adapter passes it. No session starts through the handshake in
-//! this core: `agent_prove` is refused, and the tests of its rows (ct04 to ct13, ct16) are not
-//! here.
+//! The agent channel before a session (design C.5, C.6, C.7; rulings R6-14 to R6-16): one line
+//! by the phase of its connection, `agent_hello` and its challenge, `agent_prove` and each of
+//! its decisions, the session a proof starts, the refusals of the handshake and their audit
+//! windows, and the unavailable broker. Every line goes in as `AgentInput::Line`, as the
+//! adapter passes it, and every key is the key of a fixed seed: the contract's handshake
+//! fixtures, RFC 8032's test key, and seeds of one repeated byte.
 
 #![cfg(debug_assertions)]
 
@@ -13,7 +13,11 @@ use std::collections::BTreeSet;
 
 use common::*;
 use fabric_broker_core::ports::{ConnectionId, HandshakeFailure};
-use fabric_broker_core::{HANDSHAKE_AUDIT_WINDOW_MS, HANDSHAKE_MS, MAX_HANDSHAKES, Output};
+use fabric_broker_core::{
+    HANDSHAKE_AUDIT_WINDOW_MS, HANDSHAKE_MS, KEY_CHANGE_INTERVAL_MS, MAX_HANDSHAKES,
+    MAX_KEY_CHANGES, Output, SESSION_START_WINDOW_MS, SESSIONS_PER_AGENT_WINDOW,
+};
+use fabric_desktop_contracts::owner::ProofPurpose;
 use fabric_desktop_contracts::owner::{AgentClient, Destination};
 use fabric_desktop_contracts::scalar::{Label, PublicKey};
 use fabric_storage::{AgentRow, EnrollmentRow, EnrollmentState, Mutation, SCHEMA_VERSION};
@@ -23,9 +27,9 @@ use serde_json::{Value, json};
 const REFUSED: &str = "The broker refused this connection.";
 /// The public key of the contract's first handshake fixture (RFC 8032 test 1).
 const KEY: &str = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-/// A second key.
+/// The public key of the contract's second handshake fixture.
 const OTHER_KEY: &str = "ed25519:095acc33714f1c29e75bc9445d03e517ee55a0ebeb01b7a420e96e505abf5429";
-/// A signature of the right form; this core checks none.
+/// A signature of the right form that no key made.
 fn signature() -> Value {
     json!({"signature": "0".repeat(128)})
 }
@@ -111,11 +115,11 @@ fn nonce_of(output: &Output, connection: u64) -> String {
     nonce
 }
 
-/// The rows of an agent the owner approved and, with `removed`, then removed, written by hand
-/// in one write: the enrollment `add_agent` writes, the key a proof writes, the agents row and
-/// the approval `approve_agent` writes, and the removal `remove_agent` writes. Those commands
-/// make these states; `approve_agent` and `remove_agent` do not run in this core.
-fn enrolled_by_hand(h: &mut Harness, agent_id: &str, key: &str, removed: bool) {
+/// The rows of an agent the owner approved with `key` and then removed, written by hand in one
+/// write: the enrollment `add_agent` writes, the key a proof writes, the agents row and the
+/// approval `approve_agent` writes, and the removal `remove_agent` writes. `remove_agent` makes
+/// this state and does not run in this core, so nothing but a write by hand can.
+fn removed_by_hand(h: &mut Harness, agent_id: &str, key: &str) {
     let name = Label::new("By hand").expect("a label");
     let destination = Destination::Cloud {
         processor: Label::new("Anthropic").expect("a label"),
@@ -146,7 +150,14 @@ fn enrolled_by_hand(h: &mut Harness, agent_id: &str, key: &str, removed: bool) {
         approved_at_ms: Some(at),
         ..proved.clone()
     };
-    let mut mutations = vec![
+    let removed = EnrollmentRow {
+        revision: 4,
+        state: EnrollmentState::Removed,
+        removed_at_ms: Some(at),
+        ..approved.clone()
+    };
+    h.kill();
+    h.write(vec![
         Mutation::EnrollmentPut {
             enrollment: pending,
         },
@@ -162,21 +173,12 @@ fn enrolled_by_hand(h: &mut Harness, agent_id: &str, key: &str, removed: bool) {
             },
         },
         Mutation::EnrollmentPut {
-            enrollment: approved.clone(),
+            enrollment: approved,
         },
-    ];
-    if removed {
-        mutations.push(Mutation::EnrollmentPut {
-            enrollment: EnrollmentRow {
-                revision: 4,
-                state: EnrollmentState::Removed,
-                removed_at_ms: Some(at),
-                ..approved
-            },
-        });
-    }
-    h.kill();
-    h.write(mutations);
+        Mutation::EnrollmentPut {
+            enrollment: removed,
+        },
+    ]);
     let _ = h.start();
 }
 
@@ -192,8 +194,8 @@ fn a_hello_answers_every_id_alike_and_writes_nothing() {
         .as_str()
         .expect("an id")
         .to_owned();
-    enrolled_by_hand(&mut h, "agent-approved", KEY, false);
-    enrolled_by_hand(&mut h, "agent-removed", OTHER_KEY, true);
+    let approved = h.enroll("Approved", &AgentKey::fixture_3(), 90);
+    removed_by_hand(&mut h, "agent-removed", OTHER_KEY);
     let _ = h.subscribe();
     let head = h.ledger_head();
     let audit = h.audit().len();
@@ -201,7 +203,7 @@ fn a_hello_answers_every_id_alike_and_writes_nothing() {
     let ids = [
         "agent-unknown",
         pending.as_str(),
-        "agent-approved",
+        approved.as_str(),
         "agent-removed",
         AGENT,
     ];
@@ -436,36 +438,6 @@ fn a_challenged_connection_takes_only_a_prove() {
     assert_eq!(
         windows(&h),
         vec![("frame_before_hello".to_owned(), Value::Null, 4)]
-    );
-    h.verify();
-}
-
-/// C.6.4 step 1 as far as this core goes: a prove on a challenged connection gets the
-/// handshake's `not_permitted` and a close; no session starts, nothing is written and nothing
-/// is counted, and the challenge is forgotten. Once the connection disconnected, a prove on its
-/// id is a frame before the hello.
-#[test]
-fn a_prove_is_refused_and_its_challenge_forgotten() {
-    let mut h = Harness::new("prove", isabelle());
-    let _ = h.seed(&[AGENT], vec![]);
-    let _ = h.subscribe();
-    let head = h.ledger_head();
-    let _ = nonce_of(&h.hello_on(1, AGENT, KEY), 1);
-    let output = h.send_line(1, "prove-1", "agent_prove", signature());
-    assert_refused(&output, 1, "prove-1", "agent_prove");
-    assert!(output.bound.is_empty());
-    assert!(output.owner.is_empty(), "{:?}", output.owner);
-    assert_eq!(h.ledger_head(), head);
-    assert_eq!(h.broker().next_due_ms(), None);
-    assert_eq!(h.agent_view(AGENT)["session"], Value::Null);
-
-    assert_silent(&h.disconnect(1));
-    let output = h.send_line(1, "prove-2", "agent_prove", signature());
-    assert_refused(&output, 1, "prove-2", "agent_prove");
-    end_windows(&mut h);
-    assert_eq!(
-        windows(&h),
-        vec![("frame_before_hello".to_owned(), Value::Null, 1)]
     );
     h.verify();
 }
@@ -779,5 +751,648 @@ fn the_debug_inputs_keep_their_meaning() {
     }
     let output = h.send_line(1, "call-1", "fabric_request_status", status_params());
     assert_eq!(the_error(&output, 1)["code"], json!("not_found"));
+    h.verify();
+}
+
+// agent_prove (C.6.4), the session it starts (C.7.1) and pause (C.7.2).
+
+/// An agent the owner added; returns its id.
+fn added(h: &mut Harness, name: &str) -> String {
+    h.add_agent(name, "claude_code")["agent"]["agent_id"]
+        .as_str()
+        .expect("an id")
+        .to_owned()
+}
+
+/// Asserts the one reply on `connection` answers the proof `prove-<connection>` with
+/// `enrollment` and the practice fact of a run with the practice provider.
+fn assert_proved(output: &Output, connection: u64, enrollment: &str) {
+    let reply = the_reply(output, connection);
+    assert_eq!(reply["id"], json!(format!("prove-{connection}")), "{reply}");
+    assert_eq!(reply["method"], json!("agent_prove"), "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({"enrollment": enrollment, "practice": true}),
+        "{reply}"
+    );
+}
+
+/// The ledger rows after `head`, as `(operation type, its operations, its agent actor)`.
+fn rows_after(h: &Harness, head: i64) -> Vec<(String, Vec<String>, Option<String>)> {
+    h.ledger()
+        .into_iter()
+        .filter(|row| row.seq > head)
+        .map(|row| {
+            let actor: Option<String> = h
+                .raw()
+                .query_row(
+                    "SELECT actor_agent_id FROM ledger WHERE seq = ?1",
+                    [row.seq],
+                    |r| r.get(0),
+                )
+                .expect("a ledger row");
+            (row.operation_type, h.operations(row.seq), actor)
+        })
+        .collect()
+}
+
+/// The signature `signature` with the lowest bit of its first byte flipped.
+fn flipped(signature: &str) -> String {
+    let first = signature[..1].chars().next().expect("a digit");
+    let digit = first.to_digit(16).expect("a hex digit") ^ 1;
+    format!(
+        "{}{}",
+        char::from_digit(digit, 16).expect("a hex digit"),
+        &signature[1..]
+    )
+}
+
+/// ct04 (C.6.4 step 2, CD8). A signature with one bit flipped, and the signature of a key of
+/// small order that the plain check accepts and the strict check refuses, are refused
+/// `not_permitted` with the handshake's one message: the connection closes, nothing is bound
+/// and nothing is written. Each is counted `bad_signature` with no id, though the store knows
+/// the id, because the store is read only once a signature holds.
+#[test]
+fn a_signature_that_does_not_hold_is_refused_and_counted_with_no_id() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let mut h = Harness::new("ct04", isabelle());
+    let agent = added(&mut h, "Waiting");
+    let _ = h.subscribe();
+    let head = h.ledger_head();
+    let key = AgentKey::rfc_8032();
+    let nonce = nonce_in(&h.hello_on(1, &agent, &key.public_key()), 1);
+    let output = h.send_line(
+        1,
+        "prove-1",
+        "agent_prove",
+        json!({"signature": flipped(&key.sign(&agent, &nonce))}),
+    );
+    assert_refused(&output, 1, "prove-1", "agent_prove");
+    assert!(output.bound.is_empty() && output.owner.is_empty());
+
+    // The identity point as the key, and R the identity and S zero as the signature.
+    let weak = format!("ed25519:01{}", "0".repeat(62));
+    let nonce = nonce_in(&h.hello_on(2, &agent, &weak), 2);
+    let text = fabric_desktop_contracts::handshake::handshake_text(
+        fabric_desktop_contracts::SCHEMA_VERSION,
+        &id(&agent),
+        &PublicKey::new(weak.as_str()).expect("a key"),
+        &fabric_desktop_contracts::scalar::Nonce::new(nonce).expect("a nonce"),
+    );
+    let mut key_bytes = [0_u8; 32];
+    key_bytes[0] = 1;
+    let mut signature_bytes = [0_u8; 64];
+    signature_bytes[0] = 1;
+    let weak_key = VerifyingKey::from_bytes(&key_bytes).expect("a point");
+    let weak_signature = Signature::from_bytes(&signature_bytes);
+    assert!(weak_key.verify(text.as_bytes(), &weak_signature).is_ok());
+    assert!(
+        weak_key
+            .verify_strict(text.as_bytes(), &weak_signature)
+            .is_err()
+    );
+    let output = h.send_line(
+        2,
+        "prove-2",
+        "agent_prove",
+        json!({"signature": format!("01{}", "0".repeat(126))}),
+    );
+    assert_refused(&output, 2, "prove-2", "agent_prove");
+    assert!(output.bound.is_empty() && output.owner.is_empty());
+
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.agent_view(&agent)["pairing_code"], Value::Null);
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("bad_signature".to_owned(), Value::Null, 2)]
+    );
+    h.verify();
+}
+
+/// ct05 (C.6.4 step 2). The nonce is in the signed text and is the connection's own: a
+/// signature made for connection 1's nonce is refused on connection 2, and holds on 1.
+#[test]
+fn a_signature_for_another_connection_s_nonce_is_refused() {
+    let mut h = Harness::new("ct05", isabelle());
+    let agent = added(&mut h, "Waiting");
+    let key = AgentKey::fixture_2();
+    let first = nonce_in(&h.hello_on(1, &agent, &key.public_key()), 1);
+    let second = nonce_in(&h.hello_on(2, &agent, &key.public_key()), 2);
+    assert_ne!(first, second);
+    let signature = json!({"signature": key.sign(&agent, &first)});
+    let output = h.send_line(2, "prove-2", "agent_prove", signature.clone());
+    assert_refused(&output, 2, "prove-2", "agent_prove");
+    let output = h.send_line(1, "prove-1", "agent_prove", signature);
+    assert_proved(&output, 1, "pending");
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("bad_signature".to_owned(), Value::Null, 1)]
+    );
+    h.verify();
+}
+
+/// ct06 (C.6.4 step 1). A nonce serves one proof: the challenge leaves memory at the proof, so
+/// the same proof again on its connection is dropped while the connection closes, and after
+/// its `Disconnect` it is a frame before the hello. A proof again on a connection it bound is
+/// refused and closes it with no count (ruling R6-15), and the session lives on. The proof that
+/// binds leaves no challenge behind: `MAX_HANDSHAKES` hellos on other connections are all
+/// answered, and at `HANDSHAKE_MS` the pump closes those and not the bound connection.
+#[test]
+fn a_nonce_serves_one_proof() {
+    let mut h = Harness::new("ct06", isabelle());
+    let agent = added(&mut h, "Waiting");
+    let key = AgentKey::fixture_3();
+    let nonce = nonce_in(&h.hello_on(1, &agent, &key.public_key()), 1);
+    let line = agent_line(
+        "prove-1",
+        "agent_prove",
+        json!({"signature": key.sign(&agent, &nonce)}),
+    );
+    assert_proved(&h.line(1, &line), 1, "pending");
+    let head = h.ledger_head();
+    assert_silent(&h.line(1, &line));
+    assert_silent(&h.disconnect(1));
+    let output = h.line(1, &line);
+    assert_refused(&output, 1, "prove-1", "agent_prove");
+    assert_eq!(h.ledger_head(), head);
+
+    let (response, _) = h.approve_agent(&agent);
+    let _ = result(&response);
+    let nonce = nonce_in(&h.hello_on(2, &agent, &key.public_key()), 2);
+    let line = agent_line(
+        "prove-2",
+        "agent_prove",
+        json!({"signature": key.sign(&agent, &nonce)}),
+    );
+    let output = h.line(2, &line);
+    assert_proved(&output, 2, "approved");
+    assert_eq!(output.bound, vec![ConnectionId(2)]);
+
+    let cap = u64::try_from(MAX_HANDSHAKES).expect("a cap");
+    let challenged: Vec<u64> = (10..10 + cap).collect();
+    for &connection in &challenged {
+        let _ = nonce_of(
+            &h.hello_on(connection, "agent-unknown", OTHER_KEY),
+            connection,
+        );
+    }
+    h.advance(u64::try_from(HANDSHAKE_MS).expect("a deadline"));
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", output.agent);
+    assert_eq!(
+        output.close,
+        challenged
+            .iter()
+            .map(|&c| ConnectionId(c))
+            .collect::<Vec<_>>()
+    );
+
+    let output = h.line(2, &line);
+    assert_refused(&output, 2, "prove-2", "agent_prove");
+    assert!(output.bound.is_empty());
+    assert_ne!(h.agent_view(&agent)["session"], Value::Null);
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("frame_before_hello".to_owned(), Value::Null, 1)]
+    );
+    h.verify();
+}
+
+/// ct07 and ct08 (C.6.4 rows h and k, CD9). A waiting agent's first proof stores its key in one
+/// `agent.prove_key` commit by the agent: the answer is `pending` with the practice fact, the
+/// connection closes, nothing is bound, and the agent notice shows the pairing code of the key,
+/// its proof time and revision 2. The same key proved again is answered `pending` and closed,
+/// and writes and sends nothing: the proof time stays the first one's.
+#[test]
+fn a_waiting_agent_s_key_is_stored_once() {
+    let mut h = Harness::new("ct07", isabelle());
+    let agent = added(&mut h, "Waiting");
+    let _ = h.subscribe();
+    let head = h.ledger_head();
+    let key = AgentKey::rfc_8032();
+    let proved_at = h.now;
+    let output = h.prove_on(3, &agent, &key);
+    assert_proved(&output, 3, "pending");
+    assert_eq!(output.close, vec![ConnectionId(3)]);
+    assert!(output.bound.is_empty());
+    assert_eq!(
+        rows_after(&h, head),
+        vec![(
+            "agent.prove_key".to_owned(),
+            vec!["enrollment_put".to_owned()],
+            Some(agent.clone())
+        )]
+    );
+    let sent = notices_of(&output, "agent");
+    assert_eq!(sent.len(), 1);
+    let view = sent[0]["change"]["agent"].clone();
+    assert_eq!(view["enrollment"], json!("pending"));
+    assert_eq!(view["revision"], json!(2));
+    assert_eq!(view["pairing_code"], json!(key.pairing_code()));
+    assert_eq!(view["pairing_code"], json!("100D-25BE-C78D"));
+    assert_eq!(view["key_proven_at"], timestamp(proved_at));
+    assert_eq!(h.agent_view(&agent), view);
+
+    h.advance(1_000);
+    let head = h.ledger_head();
+    let output = h.prove_on(4, &agent, &key);
+    assert_proved(&output, 4, "pending");
+    assert_eq!(output.close, vec![ConnectionId(4)]);
+    assert!(notices(&output).is_empty());
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.agent_view(&agent), view);
+    end_windows(&mut h);
+    assert!(windows(&h).is_empty(), "{:?}", windows(&h));
+    h.verify();
+}
+
+/// Ruling R6-16: the proof's answer says practice exactly when the run has the practice
+/// provider attached.
+#[test]
+fn the_proof_says_practice_only_with_the_practice_provider() {
+    for (attachments, practice) in [(isabelle(), true), (isabelle_without_provider(), false)] {
+        let mut h = Harness::new("practice-fact", attachments);
+        let agent = added(&mut h, "Waiting");
+        let output = h.prove_on(1, &agent, &AgentKey::fixture_2());
+        assert_eq!(
+            the_reply(&output, 1)["result"],
+            json!({"enrollment": "pending", "practice": practice})
+        );
+        h.verify();
+    }
+}
+
+/// ct09 (C.6.4 rows i, j and k, ruling R6-15). A waiting agent's new key is refused
+/// `key_change_too_soon` less than `KEY_CHANGE_INTERVAL_MS` after the current key's proof and
+/// stored once that much time passed, raising the revision; after `MAX_KEY_CHANGES` changes
+/// the next one is refused `too_many_keys`. A refused key leaves the stored one, and each
+/// refusal is counted with the agent's id.
+#[test]
+fn a_waiting_agent_changes_its_key_once_a_minute_and_twenty_times_at_most() {
+    let mut h = Harness::new("ct09", isabelle());
+    let agent = added(&mut h, "Waiting");
+    let interval = u64::try_from(KEY_CHANGE_INTERVAL_MS).expect("an interval");
+    assert_proved(&h.prove_on(1, &agent, &AgentKey::numbered(1)), 1, "pending");
+    h.advance(interval - 1);
+    let output = h.prove_on(2, &agent, &AgentKey::numbered(2));
+    assert_refused(&output, 2, "prove-2", "agent_prove");
+    assert_eq!(
+        h.agent_view(&agent)["pairing_code"],
+        json!(AgentKey::numbered(1).pairing_code())
+    );
+    h.advance(1);
+    assert_proved(&h.prove_on(3, &agent, &AgentKey::numbered(2)), 3, "pending");
+    let view = h.agent_view(&agent);
+    assert_eq!(view["revision"], json!(3));
+    assert_eq!(
+        view["pairing_code"],
+        json!(AgentKey::numbered(2).pairing_code())
+    );
+    let max = u8::try_from(MAX_KEY_CHANGES).expect("a small count");
+    for n in 3..=max + 1 {
+        h.advance(interval);
+        let connection = 10 + u64::from(n);
+        assert_proved(
+            &h.prove_on(connection, &agent, &AgentKey::numbered(n)),
+            connection,
+            "pending",
+        );
+    }
+    assert_eq!(h.agent_view(&agent)["revision"], json!(MAX_KEY_CHANGES + 2));
+    h.advance(interval);
+    let output = h.prove_on(99, &agent, &AgentKey::numbered(max + 2));
+    assert_refused(&output, 99, "prove-99", "agent_prove");
+    assert_eq!(
+        h.agent_view(&agent)["pairing_code"],
+        json!(AgentKey::numbered(max + 1).pairing_code())
+    );
+    let proofs = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row.operation_type == "agent.prove_key")
+        .count();
+    assert_eq!(proofs, usize::from(max) + 1);
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![
+            ("key_change_too_soon".to_owned(), json!(agent), 1),
+            ("too_many_keys".to_owned(), json!(agent), 1),
+        ]
+    );
+    h.verify();
+}
+
+/// ct10 (C.6.4 row g). A key another enrollment holds, whether that one waits, is approved or
+/// was removed, is refused `key_in_use` for the waiting agent that proves it: nothing is
+/// written, so the store's one key per enrollment is never refused and the broker does not
+/// halt. The removed holder's rows are written by hand (`removed_by_hand`).
+#[test]
+fn a_key_another_enrollment_holds_is_refused_and_the_broker_runs_on() {
+    let mut h = Harness::new("ct10", isabelle());
+    removed_by_hand(&mut h, "agent-removed", &AgentKey::numbered(3).public_key());
+    let holder = added(&mut h, "Holder");
+    assert_proved(
+        &h.prove_on(1, &holder, &AgentKey::numbered(1)),
+        1,
+        "pending",
+    );
+    let _ = h.enroll("Approved", &AgentKey::numbered(2), 2);
+    let claimant = added(&mut h, "Claimant");
+    let head = h.ledger_head();
+    for n in 1..=3 {
+        let connection = 10 + u64::from(n);
+        let output = h.prove_on(connection, &claimant, &AgentKey::numbered(n));
+        assert!(output.halt.is_none());
+        assert_refused(
+            &output,
+            connection,
+            &format!("prove-{connection}"),
+            "agent_prove",
+        );
+    }
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.agent_view(&claimant)["pairing_code"], Value::Null);
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("key_in_use".to_owned(), json!(claimant), 3)]
+    );
+    h.verify();
+}
+
+/// C.6.4 rows a, b and c. A proof that holds for an id nothing has is counted `unknown_id`
+/// with no id; for a seeded agent, which has no key and connects only by the debug connect,
+/// `unknown_id` with its id; for a removed agent `removed` with its id. Each is the
+/// handshake's `not_permitted` and a close, and nothing is written. The removed agent's rows
+/// are written by hand (`removed_by_hand`).
+#[test]
+fn unknown_seeded_and_removed_ids_are_refused_with_their_causes() {
+    let mut h = Harness::new("rows-a-to-c", isabelle());
+    let _ = h.seed(&[AGENT], vec![]);
+    removed_by_hand(&mut h, "agent-removed", &AgentKey::numbered(3).public_key());
+    let head = h.ledger_head();
+    for (connection, agent, key) in [
+        (1, "agent-unknown", AgentKey::rfc_8032()),
+        (2, AGENT, AgentKey::numbered(1)),
+        (3, "agent-removed", AgentKey::numbered(3)),
+    ] {
+        let output = h.prove_on(connection, agent, &key);
+        assert_refused(
+            &output,
+            connection,
+            &format!("prove-{connection}"),
+            "agent_prove",
+        );
+        assert!(output.bound.is_empty());
+    }
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.agent_view(AGENT)["session"], Value::Null);
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![
+            ("removed".to_owned(), json!("agent-removed"), 1),
+            ("unknown_id".to_owned(), Value::Null, 1),
+            ("unknown_id".to_owned(), json!(AGENT), 1),
+        ]
+    );
+    h.verify();
+}
+
+/// ct14 for proofs (C.6.5). 100 proofs that hold for ids nothing has, in one window, make one
+/// `unknown_id` row with no id and a count of 100; no claimed id reaches the audit.
+#[test]
+fn failed_proofs_for_unknown_ids_are_one_audit_row() {
+    let mut h = Harness::new("ct14-unknown", isabelle());
+    let claimed = "agent-claimed-by-a-peer";
+    let key = AgentKey::fixture_2();
+    for n in 0..100 {
+        let connection = 1_000 + n;
+        let output = h.prove_on(connection, &format!("{claimed}-{n}"), &key);
+        assert_refused(
+            &output,
+            connection,
+            &format!("prove-{connection}"),
+            "agent_prove",
+        );
+    }
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("unknown_id".to_owned(), Value::Null, 100)]
+    );
+    for row in h.audit() {
+        assert!(!row.detail.to_string().contains("claimed"), "{row:?}");
+    }
+    h.verify();
+}
+
+/// ct12 (C.6.4 row f, C.7.1). An approved agent that proves its stored key gets `approved` with
+/// the practice fact, its connection is bound and listed in `Output.bound` and stays open, and
+/// one `agent.connect` commit by the agent starts its session. A tool line on the connection
+/// is then a call.
+#[test]
+fn an_approved_agent_s_proof_starts_a_session_and_binds_its_connection() {
+    let mut h = Harness::new("ct12", isabelle());
+    let key = AgentKey::fixture_2();
+    let agent = h.enroll("Approved", &key, 1);
+    let _ = h.subscribe();
+    let head = h.ledger_head();
+    let output = h.prove_on(2, &agent, &key);
+    assert_proved(&output, 2, "approved");
+    assert_eq!(output.bound, vec![ConnectionId(2)]);
+    assert!(output.close.is_empty());
+    assert_eq!(
+        rows_after(&h, head),
+        vec![(
+            "agent.connect".to_owned(),
+            vec!["session_started".to_owned(), "agent_put".to_owned()],
+            Some(agent.clone())
+        )]
+    );
+    let sent = notices_of(&output, "agent");
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0]["change"]["agent"]["session"], Value::Null);
+    assert_eq!(h.agent_view(&agent), sent[0]["change"]["agent"]);
+    let output = h.send_line(2, "call-1", "fabric_request_status", status_params());
+    assert_eq!(the_error(&output, 2)["code"], json!("not_found"));
+    assert!(output.close.is_empty());
+    end_windows(&mut h);
+    assert!(windows(&h).is_empty(), "{:?}", windows(&h));
+    h.verify();
+}
+
+/// ct13 (C.6.4 row d). An approved agent that proves another key is refused `wrong_key` with
+/// its id: no session starts and the stored key stays.
+#[test]
+fn an_approved_agent_that_proves_another_key_is_refused() {
+    let mut h = Harness::new("ct13", isabelle());
+    let key = AgentKey::fixture_2();
+    let agent = h.enroll("Approved", &key, 1);
+    let head = h.ledger_head();
+    let output = h.prove_on(2, &agent, &AgentKey::fixture_3());
+    assert_refused(&output, 2, "prove-2", "agent_prove");
+    assert!(output.bound.is_empty());
+    assert_eq!(h.ledger_head(), head);
+    let view = h.agent_view(&agent);
+    assert_eq!(view["pairing_code"], json!(key.pairing_code()));
+    assert_eq!(view["session"], Value::Null);
+    end_windows(&mut h);
+    assert_eq!(windows(&h), vec![("wrong_key".to_owned(), json!(agent), 1)]);
+    h.verify();
+}
+
+/// ct16 (C.6.4 rows e and f, CD10). One agent's good handshakes in one minute start at most
+/// `SESSIONS_PER_AGENT_WINDOW` sessions. Each new session replaces the one before, whose
+/// connection closes in the same step and whose held answer is dropped with no reply; past the
+/// limit a proof gets `busy` with the limit, its maximum and the wait until the oldest start
+/// leaves the window, and a close, and is counted `too_many_sessions` with the agent's id.
+/// Once the window passed, a proof starts a session again.
+#[test]
+fn an_agent_starts_at_most_six_sessions_a_minute() {
+    let mut h = Harness::new("ct16", isabelle());
+    let key = AgentKey::fixture_3();
+    let agent = h.enroll("Approved", &key, 1);
+    let head = h.ledger_head();
+    let output = h.prove_on(100, &agent, &key);
+    assert_eq!(output.bound, vec![ConnectionId(100)]);
+    let output = h.send_line(100, "list-1", "fabric_calendar_list", json!({}));
+    assert!(
+        agent_replies(&output, 100).is_empty(),
+        "the list was answered"
+    );
+    let limit = u64::try_from(SESSIONS_PER_AGENT_WINDOW).expect("a limit");
+    let window = u64::try_from(SESSION_START_WINDOW_MS).expect("a window");
+    for n in 1..100 {
+        let connection = 100 + n;
+        let output = h.prove_on(connection, &agent, &key);
+        assert!(output.halt.is_none());
+        if n < limit {
+            assert_proved(&output, connection, "approved");
+            assert_eq!(output.bound, vec![ConnectionId(connection)]);
+            assert_eq!(output.close, vec![ConnectionId(connection - 1)]);
+            assert!(agent_replies(&output, connection - 1).is_empty());
+        } else {
+            let error = the_error(&output, connection);
+            assert_eq!(error["code"], json!("busy"), "{error}");
+            assert_eq!(
+                error["detail"],
+                json!({"limit": "sessions_per_minute_per_agent", "maximum": limit,
+                       "retry_after_ms": window})
+            );
+            assert_eq!(output.close, vec![ConnectionId(connection)]);
+            assert!(output.bound.is_empty());
+        }
+    }
+    let connects = rows_after(&h, head)
+        .into_iter()
+        .filter(|(operation, ..)| operation == "agent.connect")
+        .count();
+    assert_eq!(connects, SESSIONS_PER_AGENT_WINDOW);
+    let list_answered = h.transcript.iter().any(
+        |said| matches!(said, Said::Agent { connection: 100, line } if line.contains("list-1")),
+    );
+    assert!(!list_answered, "the dropped list was answered");
+    h.advance(window);
+    let output = h.prove_on(300, &agent, &key);
+    assert_proved(&output, 300, "approved");
+    end_windows(&mut h);
+    assert_eq!(
+        windows(&h),
+        vec![("too_many_sessions".to_owned(), json!(agent), 100 - limit)]
+    );
+    h.verify();
+}
+
+/// C.7.2 with a session from a handshake: pausing the agent leaves its session and its
+/// connection open, a paused agent's proof still starts a session, and once resumed its call
+/// makes a request.
+#[test]
+fn a_paused_agent_keeps_its_handshake_session() {
+    let mut h = Harness::new("pause-handshake", isabelle());
+    let _ = h.seed(&[], vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)]);
+    let key = AgentKey::fixture_2();
+    let agent = h.enroll("Approved", &key, 1);
+    let _ = h.prove_on(2, &agent, &key);
+    let session = h.agent_view(&agent)["session"]["session_id"].clone();
+    let revision = h.agent_view(&agent)["revision"].clone();
+    let (response, output) = h.owner(
+        "pause_agent",
+        json!({"target": {"kind": "agent", "agent_id": agent, "expected_revision": revision},
+               "paused": true}),
+    );
+    let _ = result(&response);
+    assert!(output.close.is_empty());
+    let view = h.agent_view(&agent);
+    assert_eq!(view["paused"], json!(true));
+    assert_eq!(view["session"]["session_id"], session);
+    let output = h.send_line(2, "call-1", "fabric_request_status", status_params());
+    assert_eq!(the_error(&output, 2)["code"], json!("not_found"));
+
+    let output = h.prove_on(3, &agent, &key);
+    assert_proved(&output, 3, "approved");
+    assert_eq!(output.close, vec![ConnectionId(2)]);
+    let _ = h.pause(&agent, false);
+    assert_eq!(h.agent_view(&agent)["paused"], json!(false));
+    let (request_id, output) = h.propose(3, "call-2");
+    assert!(output.halt.is_none());
+    assert_eq!(h.details(&request_id)["request"]["agent_id"], json!(agent));
+    h.verify();
+}
+
+/// An approved agent's calls after its handshake are carried as a seeded agent's are: a change
+/// is asked, approved, dispatched and applied, and a read is asked, approved, read and its
+/// held result released to the agent, through the store's guards for an enrolled agent's
+/// requests, grants, session and release.
+#[test]
+fn an_approved_agent_s_calls_go_through_the_pipeline() {
+    let mut h = Harness::new("enrolled-calls", isabelle());
+    let _ = h.seed(&[], vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)]);
+    let key = AgentKey::fixture_2();
+    let agent = h.enroll("Approved", &key, 9);
+    assert_eq!(h.prove_on(1, &agent, &key).bound, vec![ConnectionId(1)]);
+
+    let (change, grant, job) = h.approved(1, "call-1", "one_request");
+    let order = h.dispatch(&job, &[&grant]);
+    let output = h.attempt(&order, applied_as_approved(&order));
+    assert!(output.halt.is_none());
+    assert_eq!(h.state(&change), "reconciled");
+    assert_eq!(h.details(&change)["request"]["agent_id"], json!(agent));
+
+    let answer = busy_answer(&[(
+        CALENDAR,
+        WINDOW_START_MS + 9 * HOUR_MS,
+        WINDOW_START_MS + 10 * HOUR_MS,
+    )]);
+    let (read, grant, _, _) = h.read_held(
+        1,
+        "call-2",
+        AVAILABILITY,
+        availability_params(&[CALENDAR]),
+        answer,
+    );
+    let (release, output) = h.propose_call(
+        1,
+        "call-3",
+        "fabric_request_result",
+        json!({"request_id": read}),
+    );
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    let fresh = job_for(&output, &release, ProofPurpose::FreshPermit);
+    let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    assert!(output.halt.is_none());
+    assert_eq!(h.state(&release), "completed");
+    let reply = reply_to(&output, 1, "call-3").expect("the result was released");
+    assert_eq!(
+        reply["result"]["result"]["kind"],
+        json!("availability"),
+        "{reply}"
+    );
     h.verify();
 }

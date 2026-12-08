@@ -467,6 +467,92 @@ pub fn hello_params(schema_version: u64, enrollment_id: &str, public_key: &str) 
            "public_key": public_key})
 }
 
+/// An agent's Ed25519 key of a fixed seed, as a test signs the handshake with it.
+pub struct AgentKey(ed25519_dalek::SigningKey);
+
+impl AgentKey {
+    /// The key of the 32-byte seed written in 64 hexadecimal digits.
+    #[must_use]
+    pub fn of_seed(seed: &str) -> AgentKey {
+        let bytes: Vec<u8> = (0..32)
+            .map(|n| u8::from_str_radix(&seed[2 * n..2 * n + 2], 16).expect("a hex seed"))
+            .collect();
+        AgentKey(ed25519_dalek::SigningKey::from_bytes(
+            &bytes.try_into().expect("32 bytes"),
+        ))
+    }
+
+    /// The key of the contract's first handshake fixture: RFC 8032, test 1.
+    #[must_use]
+    pub fn rfc_8032() -> AgentKey {
+        AgentKey::of_seed("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    }
+
+    /// The key of the contract's second handshake fixture.
+    #[must_use]
+    pub fn fixture_2() -> AgentKey {
+        AgentKey::of_seed("ba4c2cafa66cd16ed5b68653cad1ba510f4cfd7a04ab89f653486aa3691c3992")
+    }
+
+    /// The key of the contract's third handshake fixture.
+    #[must_use]
+    pub fn fixture_3() -> AgentKey {
+        AgentKey::of_seed("26046e16adc3cd88b04ac47bbba48d5e581c28fbb61b698d8a4e5f2e4c2c8ad0")
+    }
+
+    /// The key of the seed whose 32 bytes are all `n`: one more fixed key per number.
+    #[must_use]
+    pub fn numbered(n: u8) -> AgentKey {
+        AgentKey(ed25519_dalek::SigningKey::from_bytes(&[n; 32]))
+    }
+
+    /// The public key as the contract writes it.
+    #[must_use]
+    pub fn public_key(&self) -> String {
+        format!(
+            "ed25519:{}",
+            fabric_desktop_contracts::digest::hex(&self.0.verifying_key().to_bytes())
+        )
+    }
+
+    /// The pairing code of the key.
+    #[must_use]
+    pub fn pairing_code(&self) -> String {
+        let key = fabric_desktop_contracts::scalar::PublicKey::new(self.public_key())
+            .expect("a public key");
+        fabric_desktop_contracts::pairing_code(&key)
+            .as_str()
+            .to_owned()
+    }
+
+    /// The signature, in 128 hexadecimal digits, of the handshake text at the contract's schema
+    /// version for `enrollment_id`, this key and `nonce`, as the bridge signs it.
+    #[must_use]
+    pub fn sign(&self, enrollment_id: &str, nonce: &str) -> String {
+        use ed25519_dalek::Signer;
+
+        let text = fabric_desktop_contracts::handshake::handshake_text(
+            fabric_desktop_contracts::SCHEMA_VERSION,
+            &id(enrollment_id),
+            &fabric_desktop_contracts::scalar::PublicKey::new(self.public_key())
+                .expect("a public key"),
+            &fabric_desktop_contracts::scalar::Nonce::new(nonce).expect("a nonce"),
+        );
+        fabric_desktop_contracts::digest::hex(&self.0.sign(text.as_bytes()).to_bytes())
+    }
+}
+
+/// The nonce of the answer to a hello on `connection` in `output`.
+#[must_use]
+pub fn nonce_in(output: &Output, connection: u64) -> String {
+    let replies = agent_replies(output, connection);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    replies[0]["result"]["broker_nonce"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no nonce: {}", replies[0]))
+        .to_owned()
+}
+
 /// The request the call `call_id` made, from the call's own output: the reply when it left in
 /// that step; otherwise the request of the classification proof job of `action` (for a result
 /// request, the job that proves a disclosure), or the request the one system proof job serves.
@@ -1753,6 +1839,51 @@ impl Harness {
             "add_agent",
             json!({"registered_name": name, "client": client}),
         )
+    }
+
+    /// A hello for `enrollment_id` with `key` on `connection`, then the proof of its challenge
+    /// signed with `key`; returns the output of the proof.
+    pub fn prove_on(&mut self, connection: u64, enrollment_id: &str, key: &AgentKey) -> Output {
+        let output = self.hello_on(connection, enrollment_id, &key.public_key());
+        let nonce = nonce_in(&output, connection);
+        self.send_line(
+            connection,
+            &format!("prove-{connection}"),
+            "agent_prove",
+            json!({"signature": key.sign(enrollment_id, &nonce)}),
+        )
+    }
+
+    /// `approve_agent` of `agent_id` at its current revision with the pairing code it shows;
+    /// returns the response and the whole output.
+    pub fn approve_agent(&mut self, agent_id: &str) -> (Value, Output) {
+        let agent = self.agent_view(agent_id);
+        self.owner(
+            "approve_agent",
+            json!({"agent_id": agent_id, "expected_revision": agent["revision"],
+                   "pairing_code": agent["pairing_code"]}),
+        )
+    }
+
+    /// An agent the owner added as `name`, that proved `key` on `connection`, which then
+    /// disconnected, and that the owner approved by its pairing code; returns its id.
+    pub fn enroll(&mut self, name: &str, key: &AgentKey, connection: u64) -> String {
+        let agent_id = self.add_agent(name, "claude_code")["agent"]["agent_id"]
+            .as_str()
+            .expect("an id")
+            .to_owned();
+        let output = self.prove_on(connection, &agent_id, key);
+        let replies = agent_replies(&output, connection);
+        assert_eq!(
+            replies.last().map(|r| r["result"]["enrollment"].clone()),
+            Some(json!("pending")),
+            "{replies:?}"
+        );
+        let _ = self.disconnect(connection);
+        let (response, output) = self.approve_agent(&agent_id);
+        assert!(output.halt.is_none());
+        let _ = result(&response);
+        agent_id
     }
 
     /// The audit rows of failed handshakes (C.6.5), in order.

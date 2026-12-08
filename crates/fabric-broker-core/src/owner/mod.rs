@@ -154,7 +154,6 @@ impl OwnerChannel {
             )),
             // not implemented in this build (contract schema version 3)
             OwnerCall::RefreshCalendars(_)
-            | OwnerCall::ApproveAgent(_)
             | OwnerCall::RemoveAgent(_)
             | OwnerCall::GetAgentConfiguration(_)
             | OwnerCall::ListEndedRequests(_) => out.push(frames::refuse(
@@ -164,6 +163,7 @@ impl OwnerChannel {
                 frames::NOT_IN_THIS_BUILD_MESSAGE,
             )),
             OwnerCall::AddAgent(_)
+            | OwnerCall::ApproveAgent(_)
             | OwnerCall::SaveProfile(_)
             | OwnerCall::SavePreferences(_)
             | OwnerCall::SaveGroup(_)
