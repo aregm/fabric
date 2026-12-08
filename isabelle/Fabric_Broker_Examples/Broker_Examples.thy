@@ -868,4 +868,402 @@ lemma a_request_resting_on_two_grants_is_blocked_when_one_ends:
   by (simp_all add: broker_simps example_defs edit_grant_def invite_grant_def edit_own_def
       both_edit_grants_def first_failing_def)
 
+subsection \<open>The list of calendars and a grant for the list alone (phase 2 design, C.4)\<close>
+
+text \<open>
+  When the owner approves an agent, the broker gives it one grant: the list tool alone, until
+  revoked, with a scope that names no calendar and with no recipient rule. It is the approval
+  of no request.
+\<close>
+
+definition list_grant :: grant where
+  "list_grant = standing_grant\<lparr>g_id := ''g-list'', g_tools := [Tool_list]\<rparr>"
+
+text \<open>
+  Without a live grant that names the list tool, a list of the agent's calendars asks, under
+  Allows and under Asks.
+\<close>
+
+lemma a_list_without_a_list_grant_asks:
+  "outcome base List_calendars = Need_approval"
+  "first_failing base List_calendars = Some Authority"
+  "outcome (base\<lparr>ctx_profile := asking\<rparr>) List_calendars = Need_approval"
+  "outcome (base\<lparr>ctx_grants := [create_grant]\<rparr>) List_calendars = Need_approval"
+  "outcome (base\<lparr>ctx_grants := [list_grant\<lparr>g_ended := True\<rparr>]\<rparr>)
+     List_calendars = Need_approval"
+  by (simp_all add: broker_simps example_defs asking_def create_grant_def list_grant_def
+      first_failing_def)
+
+text \<open>
+  Under the list grant the list is permitted. The list grant authorizes it, and a grant for
+  another tool does not.
+\<close>
+
+lemma a_list_under_the_list_grant_is_permitted:
+  "outcome (base\<lparr>ctx_grants := [list_grant]\<rparr>) List_calendars = Permit"
+  "authorizes (base\<lparr>ctx_grants := [list_grant]\<rparr>) List_calendars list_grant"
+  "outcome (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>) List_calendars = Permit"
+  "\<not> authorizes (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>) List_calendars
+     create_grant"
+  "authorizes (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>) List_calendars
+     list_grant"
+  by (simp_all add: broker_simps example_defs create_grant_def list_grant_def)
+
+text \<open>
+  A permitted list rests on the list grant. Once that grant has ended, a list that rests on it
+  is blocked.
+\<close>
+
+lemma a_permitted_list_rests_on_the_list_grant:
+  "outcome (base\<lparr>ctx_grants := [list_grant], ctx_relied := [''g-list'']\<rparr>)
+     List_calendars = Permit"
+  "outcome
+     (base\<lparr>ctx_grants := [list_grant\<lparr>g_ended := True\<rparr>],
+        ctx_relied := [''g-list'']\<rparr>)
+     List_calendars = Block"
+  "first_failing
+     (base\<lparr>ctx_grants := [list_grant\<lparr>g_ended := True\<rparr>],
+        ctx_relied := [''g-list'']\<rparr>)
+     List_calendars = Some Relied_grant_live"
+  by (simp_all add: broker_simps example_defs list_grant_def first_failing_def)
+
+text \<open>
+  Under Asks no standing grant serves the list, so the list grant does not either. Where the
+  profile blocks the row, the list is blocked.
+\<close>
+
+lemma the_list_grant_does_not_serve_under_ask:
+  "outcome (base\<lparr>ctx_profile := asking, ctx_grants := [list_grant]\<rparr>) List_calendars
+     = Need_approval"
+  "first_failing (base\<lparr>ctx_profile := asking, ctx_grants := [list_grant]\<rparr>)
+     List_calendars = Some Authority"
+  "\<not> authorizes (base\<lparr>ctx_profile := asking, ctx_grants := [list_grant]\<rparr>)
+     List_calendars list_grant"
+  "outcome
+     (base\<lparr>ctx_profile := careful\<lparr>p_list := Blocks\<rparr>,
+        ctx_grants := [list_grant]\<rparr>)
+     List_calendars = Block"
+  "first_failing
+     (base\<lparr>ctx_profile := careful\<lparr>p_list := Blocks\<rparr>,
+        ctx_grants := [list_grant]\<rparr>)
+     List_calendars = Some Mode_not_blocked"
+  by (simp_all add: broker_simps example_defs asking_def list_grant_def first_failing_def)
+
+text \<open>
+  The list grant serves the list alone. It covers no create and no read of availability, and
+  next to another grant it does not authorize what that grant covers.
+\<close>
+
+lemma the_list_grant_serves_no_other_action:
+  "outcome (base\<lparr>ctx_grants := [list_grant]\<rparr>) (Create_event ''acct-1'' ''drafts'')
+     = Need_approval"
+  "outcome (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>)
+     (Create_event ''acct-1'' ''drafts'') = Permit"
+  "authorizes (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>)
+     (Create_event ''acct-1'' ''drafts'') create_grant"
+  "\<not> authorizes (base\<lparr>ctx_grants := [create_grant, list_grant]\<rparr>)
+     (Create_event ''acct-1'' ''drafts'') list_grant"
+  "outcome (base\<lparr>ctx_grants := [list_grant]\<rparr>)
+     (Read_availability ''acct-1'' [''primary''] 0 100) = Need_approval"
+  by (simp_all add: broker_simps example_defs create_grant_def list_grant_def)
+
+text \<open>
+  The same for every context. Without a live grant that names the list tool or approves
+  exactly this list, a list is not permitted; when no other rule blocks it, it asks. Under
+  Allows a live standing grant that names the list tool permits it and authorizes it.
+\<close>
+
+lemma a_list_without_a_list_grant_is_not_permitted:
+  assumes "\<forall>g \<in> set (ctx_grants c).
+             live c g \<longrightarrow> \<not> exact c g \<and> Tool_list \<notin> set (g_tools g)"
+  shows "outcome c List_calendars \<noteq> Permit"
+proof -
+  have "\<not> holds Authority c List_calendars"
+    using assms by (auto simp add: holds_def row_authorized_def)
+  then show ?thesis
+    by (auto simp add: permit_iff approval_rules_def)
+qed
+
+lemma a_list_without_a_list_grant_needs_approval:
+  assumes "ctx_actor c \<noteq> System" and "\<not> ctx_paused c" and "ctx_relied c = []"
+    and "mode_of (ctx_profile c) Row_list \<noteq> Blocks"
+    and "\<forall>g \<in> set (ctx_grants c).
+           live c g \<longrightarrow> \<not> exact c g \<and> Tool_list \<notin> set (g_tools g)"
+  shows "outcome c List_calendars = Need_approval"
+proof -
+  have "\<not> holds Authority c List_calendars"
+    using assms(5) by (auto simp add: holds_def row_authorized_def)
+  moreover have "\<forall>r \<in> set block_rules. holds r c List_calendars"
+    using assms(1-4) by (simp add: block_rules_def holds_def)
+  ultimately show ?thesis
+    by (auto simp add: need_approval_iff approval_rules_def)
+qed
+
+lemma a_live_list_grant_permits_the_list_under_allow:
+  assumes "ctx_actor c \<noteq> System" and "\<not> ctx_paused c"
+    and "mode_of (ctx_profile c) Row_list = Allows"
+    and "g \<in> set (ctx_grants c)" and "live c g" and "standing g"
+    and "Tool_list \<in> set (g_tools g)"
+    and "\<forall>i \<in> set (ctx_relied c).
+           \<exists>h \<in> set (ctx_grants c). g_id h = i \<and> live c h"
+  shows "outcome c List_calendars = Permit" and "authorizes c List_calendars g"
+proof -
+  have "row_authorized c List_calendars Row_list"
+    using assms(3-7) by (auto simp add: row_authorized_def standing_serves_def)
+  then show "outcome c List_calendars = Permit"
+    using assms(1-3,8)
+    by (simp add: permit_iff block_rules_def approval_rules_def holds_def)
+  show "authorizes c List_calendars g"
+    using assms(3,5-7) by (simp add: authorizes_def standing_serves_def)
+qed
+
+text \<open>
+  A grant that names only the list tool and carries no recipient rule matters to a list alone.
+  So a check of any other action may be given the agent's grants without it. A grant for a
+  session or until revoked is never the approval of exactly one action.
+\<close>
+
+lemma a_standing_grant_is_not_exact: "standing g \<Longrightarrow> \<not> exact c g"
+  by (simp add: standing_def exact_def split: duration.splits)
+
+lemma a_list_only_grant_covers_no_other_action:
+  assumes "g_tools g = [Tool_list]" and "a \<noteq> List_calendars"
+  shows "\<not> scope_covers c g r a"
+  using assms by (cases a) auto
+
+lemma a_list_only_grant_authorizes_no_other_action:
+  assumes "g_tools g = [Tool_list]" and "\<not> exact c g" and "subject a \<noteq> List_calendars"
+  shows "\<not> authorizes c a g"
+  using assms a_list_only_grant_covers_no_other_action[of g "subject a"]
+  by (auto simp add: authorizes_def)
+
+text \<open>
+  No condition reads the agent's grants, apart from the three that look for a grant.
+\<close>
+
+lemma live_ignores_grants: "live (c\<lparr>ctx_grants := gs\<rparr>) g = live c g"
+  by (simp add: live_def session_live_def split: duration.split option.split prod.split)
+
+lemma exact_ignores_grants: "exact (c\<lparr>ctx_grants := gs\<rparr>) g = exact c g"
+  by (simp add: exact_def split: duration.split)
+
+lemma calendar_conditions_ignore_grants:
+  "selected (c\<lparr>ctx_grants := gs\<rparr>) k = selected c k"
+  "writable (c\<lparr>ctx_grants := gs\<rparr>) k = writable c k"
+  "drafts (c\<lparr>ctx_grants := gs\<rparr>) k = drafts c k"
+  "in_drafts (c\<lparr>ctx_grants := gs\<rparr>) a = in_drafts c a"
+  by (simp_all add: selected_def writable_def drafts_def in_drafts_def)
+
+lemma event_conditions_ignore_grants:
+  "fabric_created (c\<lparr>ctx_grants := gs\<rparr>) = fabric_created c"
+  "attendees (c\<lparr>ctx_grants := gs\<rparr>) = attendees c"
+  by (simp_all add: fabric_created_def attendees_def)
+
+lemma recipient_conditions_ignore_grants:
+  "in_rule (c\<lparr>ctx_grants := gs\<rparr>) x r = in_rule c x r"
+  "covers_recipients (c\<lparr>ctx_grants := gs\<rparr>) g rs = covers_recipients c g rs"
+  by (simp_all add: in_rule_def covers_recipients_def split: recipient_rule.split option.split)
+
+lemma standing_serves_ignores_grants:
+  "standing_serves (c\<lparr>ctx_grants := gs\<rparr>) a r = standing_serves c a r"
+  by (simp add: standing_serves_def calendar_conditions_ignore_grants split: mode.split)
+
+lemma rows_ignore_grants: "rows (c\<lparr>ctx_grants := gs\<rparr>) a = rows c a"
+  by (induction a)
+    (simp_all add: calendar_conditions_ignore_grants event_conditions_ignore_grants)
+
+lemma reached_ignores_grants: "reached (c\<lparr>ctx_grants := gs\<rparr>) a = reached c a"
+  by (cases a) (simp_all add: event_conditions_ignore_grants)
+
+lemma system_authorized_ignores_grants:
+  "system_authorized (c\<lparr>ctx_grants := gs\<rparr>) a = system_authorized c a"
+  by (cases a) (simp_all add: calendar_conditions_ignore_grants)
+
+lemma scope_covers_ignores_grants:
+  "scope_covers (c\<lparr>ctx_grants := gs\<rparr>) g r a = scope_covers c g r a"
+  by (cases a) (simp_all add: event_conditions_ignore_grants recipient_conditions_ignore_grants)
+
+lemmas ignores_grants =
+  live_ignores_grants exact_ignores_grants calendar_conditions_ignore_grants
+  event_conditions_ignore_grants recipient_conditions_ignore_grants
+  standing_serves_ignores_grants rows_ignore_grants reached_ignores_grants
+  system_authorized_ignores_grants scope_covers_ignores_grants
+
+text \<open>
+  The rules read the grants only to ask whether some live grant serves a row, is relied on,
+  or names a recipient. So leaving grants out can only make a rule fail.
+\<close>
+
+lemma row_authorized_with_fewer_grants:
+  assumes "set gs \<subseteq> set (ctx_grants c)"
+    and "row_authorized (c\<lparr>ctx_grants := gs\<rparr>) b r"
+  shows "row_authorized c b r"
+  using assms by (auto simp add: row_authorized_def ignores_grants)
+
+lemma approved_recipient_with_fewer_grants:
+  assumes "set gs \<subseteq> set (ctx_grants c)"
+    and "approved_recipient (c\<lparr>ctx_grants := gs\<rparr>) x"
+  shows "approved_recipient c x"
+  using assms by (auto simp add: approved_recipient_def ignores_grants split: option.splits)
+
+lemma leaving_grants_out_permits_nothing_more:
+  assumes "set gs \<subseteq> set (ctx_grants c)"
+  shows "holds r (c\<lparr>ctx_grants := gs\<rparr>) a \<Longrightarrow> holds r c a"
+    and "outcome (c\<lparr>ctx_grants := gs\<rparr>) a = Permit
+           \<Longrightarrow> outcome c a = Permit"
+proof -
+  have fewer: "holds q c a" if "holds q (c\<lparr>ctx_grants := gs\<rparr>) a" for q
+    using that
+  proof (cases q)
+    case Relied_grant_live
+    then show ?thesis
+      using that assms by (fastforce simp add: holds_def ignores_grants)
+  next
+    case No_strangers
+    then show ?thesis
+      using that assms approved_recipient_with_fewer_grants
+      by (auto simp add: holds_def ignores_grants)
+  next
+    case Invitation_authority
+    then show ?thesis
+      using that assms row_authorized_with_fewer_grants
+      by (auto simp add: holds_def ignores_grants)
+  next
+    case Authority
+    then show ?thesis
+      using that assms row_authorized_with_fewer_grants
+      by (fastforce simp add: holds_def ignores_grants)
+  qed (simp_all add: holds_def ignores_grants cong: if_cong)
+  then show "holds r (c\<lparr>ctx_grants := gs\<rparr>) a \<Longrightarrow> holds r c a" .
+  show "outcome (c\<lparr>ctx_grants := gs\<rparr>) a = Permit
+          \<Longrightarrow> outcome c a = Permit"
+    using fewer by (simp add: permit_iff)
+qed
+
+text \<open>
+  Take grants that name only the list tool, that are not the owner's approval of exactly the
+  action being checked, that name no recipient and that are not relied on. Leaving them out
+  changes no rule for any action but a list.
+\<close>
+
+lemma row_authorized_without_list_only_grants:
+  assumes "set gs \<subseteq> set (ctx_grants c)" and "b \<noteq> List_calendars"
+    and "\<forall>g \<in> set (ctx_grants c) - set gs.
+           g_tools g = [Tool_list] \<and> \<not> exact c g"
+  shows "row_authorized (c\<lparr>ctx_grants := gs\<rparr>) b r = row_authorized c b r"
+proof
+  assume "row_authorized (c\<lparr>ctx_grants := gs\<rparr>) b r"
+  then show "row_authorized c b r"
+    by (rule row_authorized_with_fewer_grants[OF assms(1)])
+next
+  assume "row_authorized c b r"
+  then obtain g where g: "g \<in> set (ctx_grants c)" "live c g"
+    and serves:
+      "exact c g \<or> (standing g \<and> standing_serves c b r \<and> scope_covers c g r b)"
+    by (auto simp add: row_authorized_def)
+  have "g \<in> set gs"
+  proof (rule ccontr)
+    assume "g \<notin> set gs"
+    then have "g_tools g = [Tool_list]" and "\<not> exact c g"
+      using assms(3) g(1) by auto
+    then show False
+      using serves a_list_only_grant_covers_no_other_action[OF _ assms(2)] by blast
+  qed
+  then show "row_authorized (c\<lparr>ctx_grants := gs\<rparr>) b r"
+    using g serves by (auto simp add: row_authorized_def ignores_grants)
+qed
+
+lemma approved_recipient_without_grants_that_name_no_recipient:
+  assumes "set gs \<subseteq> set (ctx_grants c)"
+    and "\<forall>g \<in> set (ctx_grants c) - set gs. g_recipients g = None"
+  shows "approved_recipient (c\<lparr>ctx_grants := gs\<rparr>) x = approved_recipient c x"
+proof
+  assume "approved_recipient (c\<lparr>ctx_grants := gs\<rparr>) x"
+  then show "approved_recipient c x"
+    by (rule approved_recipient_with_fewer_grants[OF assms(1)])
+next
+  assume "approved_recipient c x"
+  then obtain g allowed where g: "g \<in> set (ctx_grants c)" "live c g"
+    and named: "g_recipients g = Some allowed" "in_rule c allowed x"
+    by (auto simp add: approved_recipient_def split: option.splits)
+  have "g \<in> set gs"
+  proof (rule ccontr)
+    assume "g \<notin> set gs"
+    then have "g_recipients g = None"
+      using assms(2) g(1) by auto
+    then show False
+      using named(1) by simp
+  qed
+  then show "approved_recipient (c\<lparr>ctx_grants := gs\<rparr>) x"
+    using g named by (auto simp add: approved_recipient_def ignores_grants)
+qed
+
+lemma relied_grants_without_grants_not_relied_on:
+  assumes "set gs \<subseteq> set (ctx_grants c)"
+    and "\<forall>g \<in> set (ctx_grants c) - set gs. g_id g \<notin> set (ctx_relied c)"
+  shows "satisfied Relied_grant_live (c\<lparr>ctx_grants := gs\<rparr>) a =
+           satisfied Relied_grant_live c a"
+  using assms by (fastforce simp add: ignores_grants)
+
+text \<open>
+  So the broker may check any action whose subject is not a list against the agent's grants
+  without the grants for the list alone: every rule, the outcome and the grants that
+  authorize stay the same. The subject of a release is the action whose result is released,
+  so the release of a list is a list here.
+\<close>
+
+lemma grants_for_the_list_alone_change_no_other_check:
+  assumes "subject a \<noteq> List_calendars"
+    and "set gs \<subseteq> set (ctx_grants c)"
+    and "\<forall>g \<in> set (ctx_grants c) - set gs.
+           g_tools g = [Tool_list] \<and> g_recipients g = None \<and> \<not> exact c g \<and>
+           g_id g \<notin> set (ctx_relied c)"
+  shows "holds r (c\<lparr>ctx_grants := gs\<rparr>) a = holds r c a"
+    and "outcome (c\<lparr>ctx_grants := gs\<rparr>) a = outcome c a"
+    and "authorizes (c\<lparr>ctx_grants := gs\<rparr>) a h = authorizes c a h"
+proof -
+  have authority: "row_authorized (c\<lparr>ctx_grants := gs\<rparr>) (subject a) q =
+      row_authorized c (subject a) q" for q
+    using assms by (simp add: row_authorized_without_list_only_grants)
+  have recipients:
+    "approved_recipient (c\<lparr>ctx_grants := gs\<rparr>) x = approved_recipient c x" for x
+    using assms(2,3) by (simp add: approved_recipient_without_grants_that_name_no_recipient)
+  have relied:
+    "satisfied Relied_grant_live (c\<lparr>ctx_grants := gs\<rparr>) a =
+       satisfied Relied_grant_live c a"
+    using assms(3) by (intro relied_grants_without_grants_not_relied_on[OF assms(2)]) blast
+  have same: "holds q (c\<lparr>ctx_grants := gs\<rparr>) a = holds q c a" for q
+  proof (cases q)
+    case Relied_grant_live
+    then show ?thesis
+      using relied by (simp add: holds_def)
+  qed (simp_all add: holds_def ignores_grants authority recipients cong: if_cong)
+  then show "holds r (c\<lparr>ctx_grants := gs\<rparr>) a = holds r c a" .
+  show "outcome (c\<lparr>ctx_grants := gs\<rparr>) a = outcome c a"
+    using same by (simp add: outcome_def)
+  show "authorizes (c\<lparr>ctx_grants := gs\<rparr>) a h = authorizes c a h"
+    by (simp add: authorizes_def ignores_grants)
+qed
+
+lemma removing_a_list_only_grant_changes_no_other_check:
+  assumes "g_tools g = [Tool_list]" and "g_recipients g = None" and "\<not> exact c g"
+    and "g_id g \<notin> set (ctx_relied c)" and "subject a \<noteq> List_calendars"
+  shows "holds r (c\<lparr>ctx_grants := removeAll g (ctx_grants c)\<rparr>) a = holds r c a"
+    and "outcome (c\<lparr>ctx_grants := removeAll g (ctx_grants c)\<rparr>) a = outcome c a"
+    and "\<not> authorizes c a g"
+proof -
+  have subset: "set (removeAll g (ctx_grants c)) \<subseteq> set (ctx_grants c)"
+    by auto
+  have left_out: "\<forall>h \<in> set (ctx_grants c) - set (removeAll g (ctx_grants c)).
+      g_tools h = [Tool_list] \<and> g_recipients h = None \<and> \<not> exact c h \<and>
+      g_id h \<notin> set (ctx_relied c)"
+    using assms(1-4) by auto
+  show "holds r (c\<lparr>ctx_grants := removeAll g (ctx_grants c)\<rparr>) a = holds r c a"
+    using assms(5) subset left_out by (rule grants_for_the_list_alone_change_no_other_check)
+  show "outcome (c\<lparr>ctx_grants := removeAll g (ctx_grants c)\<rparr>) a = outcome c a"
+    using assms(5) subset left_out by (rule grants_for_the_list_alone_change_no_other_check)
+  show "\<not> authorizes c a g"
+    using assms(1,3,5) by (rule a_list_only_grant_authorizes_no_other_action)
+qed
+
 end

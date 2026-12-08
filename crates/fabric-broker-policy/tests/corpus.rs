@@ -186,6 +186,15 @@ fn create_grant() -> Grant {
     }
 }
 
+/// `list_grant`.
+fn list_grant() -> Grant {
+    Grant {
+        id: s("g-list"),
+        tools: vec![Tool::List],
+        ..standing_grant()
+    }
+}
+
 fn edit_grant() -> Grant {
     Grant {
         id: s("g-edit"),
@@ -1631,6 +1640,10 @@ fn cases() -> Vec<Case> {
     };
     let relying_on_both =
         |context: Context| with(context, |c| c.relied = vec![s("g-edit"), s("g-invite")]);
+    let ended_list_grant = || Grant {
+        ended: true,
+        ..list_grant()
+    };
     let mut new = vec![
         (
             "an_edit_that_reaches_attendees_rests_on_two_grants (1, 2, 3)",
@@ -1735,6 +1748,118 @@ fn cases() -> Vec<Case> {
             Some(Block),
             Some(Rule::ReliedGrantLive),
             None,
+        ),
+        // The list of calendars and a grant for the list alone (phase 2 design, C.4).
+        (
+            "a_list_without_a_list_grant_asks (1, 2)",
+            base(),
+            Action::ListCalendars,
+            Some(Ask),
+            Some(Rule::Authority),
+            Some(vec![]),
+        ),
+        (
+            "a_list_without_a_list_grant_asks (3)",
+            with(base(), |c| c.profile = asking()),
+            Action::ListCalendars,
+            Some(Ask),
+            None,
+            Some(vec![]),
+        ),
+        (
+            "a_list_without_a_list_grant_asks (4)",
+            grants(vec![create_grant()]),
+            Action::ListCalendars,
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "a_list_without_a_list_grant_asks (5)",
+            grants(vec![ended_list_grant()]),
+            Action::ListCalendars,
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "a_list_under_the_list_grant_is_permitted (1, 2)",
+            grants(vec![list_grant()]),
+            Action::ListCalendars,
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "a_list_under_the_list_grant_is_permitted (3, 4, 5)",
+            grants(vec![create_grant(), list_grant()]),
+            Action::ListCalendars,
+            Some(Permit),
+            None,
+            Some(vec![false, true]),
+        ),
+        (
+            "a_permitted_list_rests_on_the_list_grant (1)",
+            with(grants(vec![list_grant()]), |c| c.relied = vec![s("g-list")]),
+            Action::ListCalendars,
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "a_permitted_list_rests_on_the_list_grant (2, 3)",
+            with(grants(vec![ended_list_grant()]), |c| {
+                c.relied = vec![s("g-list")]
+            }),
+            Action::ListCalendars,
+            Some(Block),
+            Some(Rule::ReliedGrantLive),
+            None,
+        ),
+        (
+            "the_list_grant_does_not_serve_under_ask (1, 2, 3)",
+            with(grants(vec![list_grant()]), |c| c.profile = asking()),
+            Action::ListCalendars,
+            Some(Ask),
+            Some(Rule::Authority),
+            Some(vec![false]),
+        ),
+        (
+            "the_list_grant_does_not_serve_under_ask (4, 5)",
+            with(grants(vec![list_grant()]), |c| {
+                c.profile = Profile {
+                    list: Mode::Blocks,
+                    ..Profile::CAREFUL
+                };
+            }),
+            Action::ListCalendars,
+            Some(Block),
+            Some(Rule::ModeNotBlocked),
+            None,
+        ),
+        (
+            "the_list_grant_serves_no_other_action (1)",
+            grants(vec![list_grant()]),
+            create("acct-1", "drafts"),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_list_grant_serves_no_other_action (2, 3, 4)",
+            grants(vec![create_grant(), list_grant()]),
+            create("acct-1", "drafts"),
+            Some(Permit),
+            None,
+            Some(vec![true, false]),
+        ),
+        (
+            "the_list_grant_serves_no_other_action (5)",
+            grants(vec![list_grant()]),
+            availability(&["primary"], 0, 100),
+            Some(Ask),
+            None,
+            Some(vec![false]),
         ),
     ];
     for (name, context, action, outcome, failing, authorizes) in new.drain(..) {
