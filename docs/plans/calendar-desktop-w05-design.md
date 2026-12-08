@@ -910,7 +910,9 @@ one. The table below is then a pure function of that answer,
 yet", read_back, time of this read) -> Verdict`. The lead's answer of 2026-11-17
 is that the core owns this table (18.5), and its phase 2 design has it (D.7.3). `decide` in GC stays as the table
 in plain code: it is the oracle the adapter's tests compare with, and nothing in the broker calls it (the lead's
-request W5-3).
+request W5-3). As built in the second half of the lead's step P5a, the core's table is the function `verdict`
+(CORE `service/reconcile.rs`), written to be the same table as `decide`; its doc says so. A change to `decide`
+is therefore told to the lead (2026-12-07).
 
 | Tool | Read back | Verdict | Lifecycle (CR 9) |
 |---|---|---|---|
@@ -1404,6 +1406,25 @@ third reader reviewed the whole change. The readers found the windows of 18.8, t
 planned would have hidden a refused delete, and that `open` could print the sign-in address; the third reader
 found no wrong mapping and no request past the three checks. All of it was fixed before the pull request.
 
+### 15.7 Results after the view of a returned event was built
+
+macOS, Apple silicon, 2026-12-08, debug profile, on a branch from `main` at `62173af`:
+
+- `sh scripts/verify.sh`: passed. 1788 tests passed, 0 failed, 50 ignored in the workspace.
+- The adapter alone: 327 passed, 0 failed, 1 ignored (the Keychain round trip). That is the 322 of 15.6 and five
+  new tests.
+- `sh scripts/run.sh cargo check --release --locked -p fabric-google-calendar --lib --tests`: finished.
+- Clippy with warnings as errors and the docs, on a scratch copy of the two crates with the platform switches set
+  as on Linux and then as on Windows: no warning.
+- Not run: Linux and Windows builds; anything against the real Google; the core calling `view`.
+
+The new tests (18.8, "The view of a returned event"): in `tests/port_provider.rs`, the view of a create answered
+in another form and the view of a create read back with other content each have the order's event id and the
+answer's revision and are within the core's bound; the view of an observe's evidence equals its before-image;
+bytes that are no event and a target that is no calendar have no view. Each checks that `view` sent nothing. A
+unit test in `translate` shows no view for an event without an id, a cancelled event and a cut attendee list.
+No existing test changed.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 16. Integration (phase 2), in order
@@ -1735,7 +1756,7 @@ order before anything is sent, as the practice provider does (phase 2 design E.1
   create, the action's event id (for an answer to one occurrence, its instance id) is the order's `event_id`.
   The proof binds the order's event, and the read uses the action's, so the two must be one. For a create the
   order's `event_id` is the reserved id. This check is the session's addition; the core always sends such an
-  order.
+  order. The lead accepted it on 2026-12-07 and gave the practice provider the same check.
 - A refused dispatch carries one of two fixed sentences: "The order does not match its proof." when the proof
   fails, and "The order does not fit its calendar." for the rest of C2 and for C3.
 
@@ -1756,6 +1777,36 @@ given as a function, so that a test can answer "allowed" before one page and "no
 Every answer carries the account's signal when the call learned
 one: `AuthLost(GrantEnded)`, `AuthLost(ClientRejected)` or `AccessChanged` (3.8, 6.10). `finished_at_ms` is the
 transport's clock.
+
+The labels of an applied answer that is not confirmed (6.12; a cancelled event is `status`, plus every content
+member that differs, plus `event` when no revision can be held) were accepted by the lead on 2026-12-07. The
+core reads only the label `event`; the others are text for the audit.
+
+**The view of a returned event** (added 2026-12-08; the lead's ruling R5-55). The port's `Provider` has a sixth
+method, `view(target, raw) -> Option<EventView>`, whose default gives none. The shell calls it on the provider's
+worker right after an answer, in two cases only: a dispatch answered `Applied`, not confirmed, with a returned
+event (`raw` is `ReturnedEvent.raw`); and a reconcile of a create answered `Found` with `matches_approved` false
+(`raw` is the evidence). The core shows a view it keeps to the owner as the event as returned (`private.after`
+of the request's details). Without a view the owner sees the reason and the event as it was, and no event as
+returned.
+
+- `GoogleProvider::view` checks the target (C3) and reads `raw` as an event with the code of the before-image
+  (6.5): every field, the target's calendar and zone, `fabric_created` false, as the bytes do not say. The core
+  overwrites the calendar and `fabric_created`. It keeps the view only when its event id is the order's target
+  event, its revision is the answer's when the answer names one, and its canonical form is at most the core's
+  `MAX_BEFORE_VIEW_BYTES`.
+- It has no order, so no bound and no proof, and it sends nothing. The bytes are whole events: an insert, a
+  PATCH and the GET of an observe or a reconcile send no `fields=`; only the events list does.
+- There is no view for bytes that are not an event; for a cancelled event; for an attendee list that is cut or
+  longer than 2 000; for a target whose calendar id has not the form of 5.3. A view has no member for the
+  status, so the view of a cancelled event would show it as a live one; the label `status` says what happened.
+  A cancelled read-back is `Cancelled` and never comes to `view`. A missing view never changes the answer.
+- An attendee whose address the contract cannot hold is left out of the view, as in a read (PD25). The
+  before-image of an observe fails in that case (6.5). The view does not: the change has happened, and the
+  owner should see what can be shown.
+- The adapter does not measure the view. The core does, and a test of the adapter checks the core's three
+  conditions with the bound written as a number, because the bound is not in `ports` (2.1). A test through the
+  real core belongs to the lead's step P7b.
 
 **`GoogleLink`.** `GoogleLink::handles` gives two handles, one for the sign-in worker (it has the browser) and
 one for the unlink worker. They share the token store, the access cache, one `Flow` and a registry of the core's
