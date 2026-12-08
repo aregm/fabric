@@ -564,6 +564,18 @@ fn assert_consecutive(notices: &[OwnerNotice]) {
     assert_eq!(sequences, expected, "the notices do not rise by one");
 }
 
+/// The grants of a snapshot whose origin is not an enrollment: the seeded agent's list grant is
+/// left out.
+fn approval_grants(snapshot: &Value) -> Vec<Value> {
+    snapshot["grants"]
+        .as_array()
+        .expect("grants")
+        .iter()
+        .filter(|g| g["origin"]["enrollment_id"].is_null())
+        .cloned()
+        .collect()
+}
+
 /// The duration the card of `request_id` proposes, from its details.
 fn proposed(broker: &mut Broker, request_id: &str) -> DurationKind {
     let details = request(
@@ -726,7 +738,7 @@ fn an_approval_of_a_synthetic_request_creates_a_grant_and_ends_undecided() {
     assert_eq!(
         kinds,
         [
-            "agent", "account", "agent", "request", "request", "request", "request"
+            "agent", "account", "grant", "agent", "request", "request", "request", "request"
         ]
     );
     assert_eq!(
@@ -835,7 +847,7 @@ fn an_approval_of_a_synthetic_request_creates_a_grant_and_ends_undecided() {
         Some(GrantEndReason::Consumed)
     );
     let snapshot = broker.snapshot();
-    assert_eq!(snapshot["grants"], json!([]));
+    assert!(approval_grants(&snapshot).is_empty());
     assert!(
         snapshot["requests"]
             .as_array()
@@ -910,7 +922,13 @@ fn refused_decisions_and_a_denial() {
     assert_eq!(second.tool.as_str(), "fabric_calendar_propose_create");
     let states = states_of(&broker.notices, &request_id);
     assert_eq!(first_invalid(&states), None);
-    assert!(broker.notices.iter().all(|n| n.change.kind() != "grant"));
+    // The only grant notice is the seeded agent's list grant.
+    assert!(
+        !broker
+            .notices
+            .iter()
+            .any(|n| matches!(&n.change, Change::Grant(g) if g.origin.request_id().is_some()))
+    );
     assert_consecutive(&broker.notices);
 }
 
@@ -1608,7 +1626,7 @@ fn state_survives_sigkill_and_restart() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0]["request_id"], json!(second_id));
     assert_eq!(requests[0]["status"]["state"], "pending_approval");
-    assert_eq!(snapshot["grants"], json!([]));
+    assert!(approval_grants(&snapshot).is_empty());
     assert_eq!(proposed(&mut run, &second_id), DurationKind::OneRequest);
     let details = request(
         "details-2",
@@ -1647,7 +1665,7 @@ fn state_survives_sigkill_and_restart() {
     let mut run = Broker::after_kill(&dir.data(), false);
     let snapshot = run.snapshot();
     assert!(snapshot["cursor"].as_u64().unwrap() >= cursor);
-    assert_eq!(snapshot["grants"], json!([]));
+    assert!(approval_grants(&snapshot).is_empty());
     assert_eq!(snapshot["requests"], json!([]));
     assert_eq!(snapshot["health"]["store"], "ready");
 }
@@ -1719,7 +1737,7 @@ fn end_of_input_ends_sessions_and_exits_within_the_bound() {
 
     let mut run = Broker::on(&dir.data(), false);
     let snapshot = run.snapshot();
-    assert_eq!(snapshot["grants"], json!([]));
+    assert!(approval_grants(&snapshot).is_empty());
     assert_eq!(snapshot["agents"][0]["session"], Value::Null);
 }
 
@@ -1833,7 +1851,7 @@ fn the_synthetic_agent_waits_for_subscribe_asks_and_an_approval_ends_undecided()
     let second = broker.pending(&[&request_id]);
     assert_ne!(second.request_id.as_str(), request_id);
     assert_consecutive(&broker.notices);
-    assert_eq!(broker.snapshot()["grants"], json!([]));
+    assert!(approval_grants(&broker.snapshot()).is_empty());
 }
 
 /// p08: stdout holds frames only and no event content outside a full-detail read; stderr holds
@@ -1941,9 +1959,9 @@ impl Broker {
 
 /// PW p41: an Isabelle that cannot start leaves the prover unavailable, with the problem
 /// `failed_will_retry`: the synthetic agent of the practice run proposes nothing, no request is
-/// made, stderr names no path, and after quit the prover's work directory is gone. (A request
-/// made while the prover is down ends `undecided`: the shell's unit test PW sh06, since the
-/// practice script never proposes then.)
+/// made, stderr names no path, and after quit the prover's work directory is gone. (A call
+/// made while the prover is down is refused `prover_unavailable` and records nothing: the
+/// shell's unit test PW sh06, since the practice script never proposes then.)
 #[cfg(unix)]
 #[test]
 fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_nothing() {

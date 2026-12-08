@@ -77,7 +77,7 @@ fn an_idle_session_ends_at_1800_s_with_session_idle_timeout() {
 /// c06. Design 5.5, D35 and R20: a status poll is activity, so it moves the idle deadline.
 #[test]
 fn a_status_poll_keeps_a_session_alive() {
-    let mut h = Harness::new("c06b", no_prover());
+    let mut h = Harness::new("c06b", synthetic());
     h.setup();
     let (request_id, _) = h.propose(1, "call-1");
     h.advance(1_000_000);

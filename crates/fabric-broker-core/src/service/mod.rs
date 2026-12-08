@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::agent::ToolResult;
 use fabric_desktop_contracts::error::OwnerFault;
 use fabric_desktop_contracts::owner::LifecycleStatus;
 use fabric_desktop_contracts::scalar::{Id, Timestamp};
@@ -18,6 +19,7 @@ pub(crate) mod durations;
 pub(crate) mod epochs;
 pub(crate) mod facts;
 pub(crate) mod grants;
+pub(crate) mod held;
 pub(crate) mod limits;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
@@ -27,6 +29,7 @@ pub(crate) mod recovery;
 pub(crate) mod reducer;
 pub(crate) mod relied;
 pub(crate) mod requests;
+pub(crate) mod results;
 pub(crate) mod sessions;
 pub(crate) mod system;
 #[cfg(all(test, debug_assertions))]
@@ -76,9 +79,13 @@ pub(crate) struct Handed {
 pub(crate) struct AfterCommit {
     pub(crate) jobs: Vec<Handed>,
     pub(crate) sessions: Vec<SessionChange>,
-    /// The requests whose work in memory ends with this commit: their orders and system jobs in
-    /// flight are dropped, with their tries, re-proof counts and failed reads (D.8.3 step 3).
+    /// The requests whose work in memory ends with this commit: their proof jobs, orders and
+    /// system jobs in flight are dropped, with their tries, re-proof counts and failed reads
+    /// (D.8.3 step 3, R5-102).
     pub(crate) ended: Vec<Id>,
+    /// The results this commit released, by releasing request: handed to the held answers
+    /// once the commit returned (B.4.1 step 7).
+    pub(crate) released: Vec<(Id, ToolResult)>,
 }
 
 impl AfterCommit {

@@ -29,12 +29,14 @@ use crate::ports::{
 };
 use crate::service::core::{Core, InFlight, OrderKind};
 use crate::service::grants::grant_is_valid;
+use crate::service::held::HeldAnswer;
 use crate::service::observe::{evidence_digest, fabric_created, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
 use crate::service::reconcile::outcome_unknown;
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
-use crate::service::requests::{calendars_of, is_change, move_request_with, record_of};
+use crate::service::requests::{calendars_of, move_request_with, record_of};
+use crate::service::results;
 use crate::service::system::{Attached, begin_fresh_permit, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
 
@@ -212,12 +214,44 @@ pub(crate) enum Accepted {
     Allow,
     /// Fresh Permit that can authorize: an authorization, then `queued`.
     Authorize,
+    /// Fresh Permit of a list that can release: its result goes to the call that waits for it,
+    /// and the list is `completed` (B.4.1); with no call waiting it is `cancelled` (BD3).
+    Release,
     /// NeedApproval with a ruling: a card.
     Ask(Ruling),
     /// Block with a ruling.
     Block(Ruling),
     /// Anything else: `undecided`, with its cause.
     Undecided(UndecidedCause),
+}
+
+/// The kind of a request, as the acceptance of a fresh Permit tells them apart (B.6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// A tool that changes a calendar: authorized, then dispatched.
+    Change,
+    /// An availability or an event read.
+    Read,
+    /// A calendar list: released to the call that waits for it.
+    List,
+}
+
+impl RequestKind {
+    /// The kind of a request of `tool`; `None` for a result request (`fabric_request_result`),
+    /// which validation ends before any proof, and for a status call, which makes no request.
+    #[must_use]
+    pub(crate) fn of(tool: ToolName) -> Option<RequestKind> {
+        match tool {
+            ToolName::CalendarList => Some(RequestKind::List),
+            ToolName::CalendarAvailability | ToolName::CalendarRead => Some(RequestKind::Read),
+            ToolName::RequestResult | ToolName::RequestStatus => None,
+            ToolName::ProposeCreate
+            | ToolName::ProposeUpdate
+            | ToolName::ProposeInvitation
+            | ToolName::ProposeResponse
+            | ToolName::ProposeDelete => Some(RequestKind::Change),
+        }
+    }
 }
 
 /// What the broker knows about an accepted result besides the result itself.
@@ -227,8 +261,8 @@ pub(crate) struct Context {
     /// This run can carry out an order on the request's account (`provider::can_carry_out`).
     pub(crate) can_carry_out: bool,
     pub(crate) agent_paused: bool,
-    /// The request's tool changes a calendar.
-    pub(crate) change: bool,
+    /// The kind of the request.
+    pub(crate) kind_of_request: RequestKind,
     /// The request has a scope a card can show.
     pub(crate) scoped: bool,
 }
@@ -237,10 +271,13 @@ pub(crate) struct Context {
 /// the prover stated for an undecided verdict.
 ///
 /// Every `undecided` names its cause. For a kind that is not Isabelle it is `no_prover`, whatever
-/// the result states (D13). For an Isabelle fresh Permit the checks run in a fixed order: no
-/// authorizing grant, then a tool that changes no calendar, then a paused agent, then no
-/// provider that can carry out an order on the request's account: the report's own defect
-/// first, then the request, the agent and the run.
+/// the result states (D13). For a fresh Permit the checks run in a fixed order (R4-11, B.6.1):
+/// no authorizing grant (`no_grant` for a change or a read, `release_not_authorizable` for a
+/// list), then a read, which is not carried out (`read_tool`), then a paused agent, then, for a
+/// change only, no provider that can carry out an order on the request's account, then a prover
+/// that is not Isabelle: the report's own defect first, then the request, the agent and the
+/// run. A list needs no provider: its result is the broker's own records. A change is then
+/// authorized and a list released.
 #[must_use]
 pub(crate) fn accepted(
     purpose: ProofPurpose,
@@ -263,18 +300,24 @@ pub(crate) fn accepted(
             ProofPurpose::Classification if isabelle => Accepted::Allow,
             ProofPurpose::Classification => undecided(UndecidedCause::NoProver),
             ProofPurpose::FreshPermit => {
+                let kind = context.kind_of_request;
                 if authorizing.is_empty() {
-                    undecided(UndecidedCause::NoGrant)
-                } else if !context.change {
+                    undecided(match kind {
+                        RequestKind::List => UndecidedCause::ReleaseNotAuthorizable,
+                        RequestKind::Change | RequestKind::Read => UndecidedCause::NoGrant,
+                    })
+                } else if kind == RequestKind::Read {
                     undecided(UndecidedCause::ReadTool)
                 } else if context.agent_paused {
                     undecided(UndecidedCause::AgentPaused)
-                } else if !context.can_carry_out {
+                } else if kind == RequestKind::Change && !context.can_carry_out {
                     undecided(UndecidedCause::NoProvider)
-                } else if isabelle {
-                    Accepted::Authorize
-                } else {
+                } else if !isabelle {
                     undecided(UndecidedCause::NoProver)
+                } else if kind == RequestKind::List {
+                    Accepted::Release
+                } else {
+                    Accepted::Authorize
                 }
             }
         },
@@ -386,11 +429,17 @@ fn judge(
         .agent(&record.row.request.agent_id)?
         .ok_or(invariant("the agent exists"))?;
     let can_carry_out = carries_out(r, attachments, &record.row.action)?;
+    let Some(kind_of_request) = RequestKind::of(record.row.action.tool()) else {
+        // A request with no kind is never proved: validation ends it before any proof.
+        // If one were proved, it would end undecided with release_not_authorizable.
+        let refused = Accepted::Undecided(UndecidedCause::ReleaseNotAuthorizable);
+        return Ok(Some((Judgement::Accept(refused), false)));
+    };
     let context = Context {
         kind,
         can_carry_out,
         agent_paused: agent.paused,
-        change: is_change(record.row.action.tool()),
+        kind_of_request,
         scoped: record.row.scope.is_some(),
     };
     let judgement = Judgement::Accept(accepted(
@@ -741,6 +790,17 @@ impl Core {
                     }
                 }
             }
+            RequestState::Approved if record.row.action.tool() == ToolName::CalendarList => {
+                // A list approved through a card: its call was answered when the card opened,
+                // so no call waits for it and no fresh proof runs (BD5). A one-request grant it
+                // made ends `consumed`; a session or until-revoked grant stays.
+                let meta = self.meta("request.advance", Actor::broker(), Some(&request_id), None);
+                self.commit(meta, |tx, cx| {
+                    advance(tx, cx, &request_id, Event::CallGone, None, None)?;
+                    cx.after.end(request_id.clone());
+                    Ok(())
+                })
+            }
             RequestState::Allowed | RequestState::Approved | RequestState::RetryWait => {
                 // The request newly enters `proving_fresh_permit`: its observe need starts
                 // afresh.
@@ -904,7 +964,9 @@ impl Core {
 
     /// A prover's result (5.7). A result for an unknown or expired job, or for a request no
     /// longer in the job's proving state, is ignored and not recorded; every other is recorded
-    /// (when it has a report) in the commit that handles it.
+    /// (when it has a report) in the commit that handles it. A list's fresh Permit that can
+    /// release is released only while its call still waits, in this step (BD3): the commit is
+    /// then `request.release`; with no call waiting it is `request.proof` and cancels the list.
     pub(crate) fn proof_done(&mut self, done: ProofDone) -> Result<(), StoreFault> {
         let Some(job) = self.in_flight.get(&done.job_id).cloned() else {
             return Ok(());
@@ -932,10 +994,16 @@ impl Core {
             self.observe_tries.remove(&job.request_id);
         }
         let attached = self.attached();
-        let operation_type = if judgement == Judgement::Accept(Accepted::Authorize) {
-            "request.authorize"
+        let call = if judgement == Judgement::Accept(Accepted::Release) {
+            self.held
+                .waiting(&job.request_id, &self.connections, &self.activity, now)
         } else {
-            "request.proof"
+            None
+        };
+        let operation_type = match (&judgement, &call) {
+            (Judgement::Accept(Accepted::Authorize), _) => "request.authorize",
+            (Judgement::Accept(Accepted::Release), Some(_)) => "request.release",
+            _ => "request.proof",
         };
         let causation = done.report.as_ref().map(|r| r.proof_id.as_str().to_owned());
         let meta = self.meta(
@@ -946,13 +1014,16 @@ impl Core {
         );
         // The two facts `accepted` checks before it authorizes: whether this run can carry out a
         // change on the request's account, which a card's proposed duration needs too (D40).
+        // A list's card reads the prover's kind alone.
         let terms = Terms {
             kind,
             card: CardTerms {
                 lifetime_ms: card_ms,
                 can_change: kind == ProverKind::Isabelle && can_carry_out,
+                isabelle: kind == ProverKind::Isabelle,
             },
             attached,
+            call,
         };
         self.commit(meta, |tx, cx| settle(tx, cx, &job, done, judgement, &terms))
     }
@@ -1025,6 +1096,8 @@ struct CardTerms {
     /// This run can carry out a change: an Isabelle prover and a provider that can carry out an
     /// order on the request's account (D40).
     can_change: bool,
+    /// The prover's kind is Isabelle: a list's card reads only this fact of the run.
+    isabelle: bool,
 }
 
 /// What the commit that handles a proof result needs of this run.
@@ -1035,6 +1108,9 @@ struct Terms {
     card: CardTerms,
     /// What this run attached, for a proof started again.
     attached: Attached,
+    /// The held answer of the call that waits for a list to release, read in the step of the
+    /// commit (BD3); `None` when no call waits or the result releases nothing.
+    call: Option<HeldAnswer>,
 }
 
 /// Applies a judgement in the commit that handles the result (5.7, D36).
@@ -1095,6 +1171,15 @@ fn settle(
                     advance(tx, cx, request_id, Event::Allow, None, Some(now))
                 }
                 Accepted::Authorize => authorize(tx, cx, job, &done),
+                Accepted::Release => match &terms.call {
+                    Some(call) => results::release(tx, cx, job, &done, call),
+                    None => {
+                        // No call waits for the list any more: nothing is released (BD3).
+                        advance(tx, cx, request_id, Event::CallGone, None, None)?;
+                        cx.after.end(request_id.clone());
+                        Ok(())
+                    }
+                },
                 Accepted::Ask(ruling) => open_card(tx, cx, request_id, ruling, card),
                 Accepted::Block(ruling) => advance(
                     tx,
@@ -1220,6 +1305,7 @@ fn open_card(
         &profile,
         &calendars,
         card.can_change,
+        card.isabelle,
         lasting_origin,
     );
     let scope = record.row.scope.ok_or(invariant("a card shows a scope"))?;
@@ -1531,7 +1617,7 @@ mod tests {
         kind: ProverKind::Isabelle,
         can_carry_out: true,
         agent_paused: false,
-        change: true,
+        kind_of_request: RequestKind::Change,
         scoped: true,
     };
 
@@ -1617,7 +1703,7 @@ mod tests {
         );
         // A read is not dispatched in W04 (D33).
         let read = Context {
-            change: false,
+            kind_of_request: RequestKind::Read,
             ..ISABELLE
         };
         assert_eq!(
@@ -1679,7 +1765,7 @@ mod tests {
             ..ISABELLE
         };
         let read = Context {
-            change: false,
+            kind_of_request: RequestKind::Read,
             ..ISABELLE
         };
         let paused = Context {
@@ -1822,6 +1908,167 @@ mod tests {
         ];
         for (case, verdict, cause) in rows {
             assert_eq!(verdict, Accepted::Undecided(cause), "{case}");
+        }
+    }
+
+    /// A fresh Permit of a request of `kind` under `context`, with `authorizing` as its grants.
+    fn fresh_permit(kind: RequestKind, authorizing: &[Id], context: Context) -> Accepted {
+        accepted(
+            ProofPurpose::FreshPermit,
+            ProofOutcome::Permit,
+            None,
+            authorizing,
+            None,
+            Context {
+                kind_of_request: kind,
+                ..context
+            },
+        )
+    }
+
+    /// r05, the row `Change` of B.6.1 (R5-116): authorized with Isabelle, a provider that can
+    /// carry it out, an agent not paused and an authorizing grant; otherwise `undecided`, in
+    /// the order no grant, paused, no provider, no prover.
+    #[test]
+    fn the_accepted_table_of_b6_change() {
+        use UndecidedCause as C;
+        let grants = [id("grant-1")];
+        let change = RequestKind::Change;
+        let undecided = |cause| Accepted::Undecided(cause);
+        assert_eq!(fresh_permit(change, &grants, ISABELLE), Accepted::Authorize);
+        assert_eq!(fresh_permit(change, &[], ISABELLE), undecided(C::NoGrant));
+        let paused = Context {
+            agent_paused: true,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(change, &grants, paused),
+            undecided(C::AgentPaused)
+        );
+        let no_provider = Context {
+            can_carry_out: false,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(change, &grants, no_provider),
+            undecided(C::NoProvider)
+        );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(change, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+        // Neighbouring causes: the earlier one wins.
+        assert_eq!(fresh_permit(change, &[], paused), undecided(C::NoGrant));
+        assert_eq!(
+            fresh_permit(
+                change,
+                &grants,
+                Context {
+                    can_carry_out: false,
+                    ..paused
+                }
+            ),
+            undecided(C::AgentPaused)
+        );
+    }
+
+    /// r05, the row `Read` of B.6.1 (R5-96, R5-116): a read's fresh Permit
+    /// is never authorized; with no grant it is `no_grant`, otherwise `read_tool`, before a
+    /// paused agent and a missing provider.
+    #[test]
+    fn the_accepted_table_of_b6_read() {
+        use UndecidedCause as C;
+        let grants = [id("grant-1")];
+        let read = RequestKind::Read;
+        let undecided = |cause| Accepted::Undecided(cause);
+        assert_eq!(
+            fresh_permit(read, &grants, ISABELLE),
+            undecided(C::ReadTool)
+        );
+        assert_eq!(fresh_permit(read, &[], ISABELLE), undecided(C::NoGrant));
+        let paused_without_provider = Context {
+            agent_paused: true,
+            can_carry_out: false,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(read, &grants, paused_without_provider),
+            undecided(C::ReadTool)
+        );
+    }
+
+    /// r05, the row `List` of B.6.1 (R5-116): released with Isabelle, an agent not paused and
+    /// an authorizing grant, whether or not a provider could carry out an order; with no
+    /// authorizing grant `release_not_authorizable`, then paused, then no prover.
+    #[test]
+    fn the_accepted_table_of_b6_list() {
+        use UndecidedCause as C;
+        let grants = [id("grant-1")];
+        let list = RequestKind::List;
+        let undecided = |cause| Accepted::Undecided(cause);
+        assert_eq!(fresh_permit(list, &grants, ISABELLE), Accepted::Release);
+        let no_provider = Context {
+            can_carry_out: false,
+            ..ISABELLE
+        };
+        assert_eq!(fresh_permit(list, &grants, no_provider), Accepted::Release);
+        assert_eq!(
+            fresh_permit(list, &[], ISABELLE),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let paused = Context {
+            agent_paused: true,
+            ..no_provider
+        };
+        assert_eq!(
+            fresh_permit(list, &grants, paused),
+            undecided(C::AgentPaused)
+        );
+        assert_eq!(
+            fresh_permit(list, &[], paused),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(list, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+        assert_eq!(fresh_permit(list, &[], synthetic), undecided(C::NoProver));
+        // A classification Permit of a list is allowed like any other.
+        assert_eq!(
+            accepted(
+                ProofPurpose::Classification,
+                ProofOutcome::Permit,
+                None,
+                &[],
+                None,
+                Context {
+                    kind_of_request: list,
+                    ..ISABELLE
+                }
+            ),
+            Accepted::Allow
+        );
+    }
+
+    /// The kind of each tool: a result request and a status call have none.
+    #[test]
+    fn each_tool_has_its_kind() {
+        for tool in ToolName::ALL {
+            let expected = match tool {
+                ToolName::CalendarList => Some(RequestKind::List),
+                ToolName::CalendarAvailability | ToolName::CalendarRead => Some(RequestKind::Read),
+                ToolName::RequestResult | ToolName::RequestStatus => None,
+                _ => Some(RequestKind::Change),
+            };
+            assert_eq!(RequestKind::of(tool), expected, "{tool:?}");
         }
     }
 

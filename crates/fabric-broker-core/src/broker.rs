@@ -51,6 +51,9 @@ pub const RECONCILE_SECOND_READ_MS: i64 = 60_000;
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
 pub const SESSION_IDLE_MS: i64 = 1_800_000;
+/// How long the answer to a call that inserted a request is held for the request to settle:
+/// past it the answer leaves with the request's status of that moment.
+pub const AGENT_ANSWER_HOLD_MS: i64 = 20_000;
 /// The window of one `busy` audit row per agent.
 pub const BUSY_AUDIT_WINDOW_MS: i64 = 60_000;
 
@@ -136,7 +139,8 @@ pub struct SeedAgent {
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
-    /// Agents to enroll.
+    /// Agents to enroll. Each counts as approved and gets the calendar list until revoked,
+    /// once ever (V13, V22).
     pub agents: Vec<SeedAgent>,
     /// Accounts to add.
     pub accounts: Vec<Account>,
@@ -282,7 +286,8 @@ fn needs_store(line: &[u8]) -> bool {
     )
 }
 
-/// One input against a ready core: due work, the input, due work again (5.1).
+/// One input against a ready core: due work, the input, due work again, then the held answers
+/// that settled or whose hold passed (5.1, B.8.3).
 fn step_ready(
     core: &mut Core,
     owner: &mut OwnerChannel,
@@ -315,6 +320,7 @@ fn step_ready(
     }
     drain(core, owner, out);
     core.pump()?;
+    core.wake_held()?;
     drain(core, owner, out);
     Ok(())
 }
@@ -361,8 +367,9 @@ impl Broker {
         ))
     }
 
-    /// Due work, the input, due work again. In the unavailable mode an owner frame that needs the store may first
-    /// try `Core::open` again (3.4 table).
+    /// Due work, the input, due work again, then the held answers that settled or whose hold
+    /// passed. In the unavailable mode an owner frame that needs the store may first try
+    /// `Core::open` again (3.4 table).
     pub fn handle(&mut self, input: Input, now_ms: u64) -> Output {
         let mut out = Output::default();
         if let Some(fault) = &self.halted {
@@ -487,7 +494,8 @@ impl Broker {
         self.halted = Some(fault);
     }
 
-    /// Earliest of the store's due requests, live sessions' idle deadlines, proof watchdogs and `busy` windows.
+    /// Earliest of the store's due requests, live sessions' idle deadlines, proof watchdogs,
+    /// `busy` windows and held answers' deadlines.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {
@@ -542,7 +550,8 @@ impl Broker {
         let _ = core.now_ms(now_ms);
         let result = core.seed(seed).and_then(|()| {
             drain(core, owner, &mut out);
-            core.pump()
+            core.pump()?;
+            core.wake_held()
         });
         drain(core, owner, &mut out);
         if let Err(fault) = result {

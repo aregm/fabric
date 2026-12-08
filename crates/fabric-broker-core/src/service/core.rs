@@ -21,6 +21,7 @@ use fabric_storage::{
 use crate::broker::{Attachments, Job, Opener, Settings};
 use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
+use crate::service::held::Held;
 use crate::service::limits::BusyWindows;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
 
@@ -167,6 +168,8 @@ pub(crate) struct Core {
     /// The provider orders handed out and not answered, by order id (B.13, D.5).
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
+    /// The answers held for their requests to settle (B.8).
+    pub(in crate::service) held: Held,
     pub(in crate::service) busy: BusyWindows,
     pub(in crate::service) outbox: Outbox,
 }
@@ -214,6 +217,7 @@ impl Core {
             next_order_id: 0,
             orders: BTreeMap::new(),
             connections: HashMap::new(),
+            held: Held::default(),
             busy: BusyWindows::default(),
             outbox: Outbox::default(),
         };
@@ -315,14 +319,16 @@ impl Core {
         now
     }
 
-    /// What the store's due requests, the live sessions' idle deadlines and the open `busy`
-    /// windows next need, on the raw wall clock; `None` when nothing waits.
+    /// What the store's due requests, the live sessions' idle deadlines, the open `busy`
+    /// windows and the held answers' deadlines next need, on the raw wall clock; `None` when
+    /// nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let stored = self.store.read(|r| r.next_due_ms()).ok().flatten();
         [
             stored,
             self.activity.next_idle_ms(),
             self.busy.next_end_ms(),
+            self.held.next_deadline_ms(),
         ]
         .into_iter()
         .flatten()
@@ -338,6 +344,16 @@ impl Core {
     /// The prover's kind, fixed at start (D13); `None` when no prover is attached.
     pub(in crate::service) fn prover_kind(&self) -> Option<ProverKind> {
         self.attachments.prover.as_ref().map(|p| p.kind)
+    }
+
+    /// Whether a call may create a request (B.10): a prover is attached and its status is
+    /// `Ready`. In a debug build the synthetic classifier counts as ready: it answers every job
+    /// at once and reports its status as unavailable.
+    pub(crate) fn prover_ready(&self) -> bool {
+        self.attachments.prover.as_ref().is_some_and(|p| {
+            self.prover_health == ProverStatus::Ready
+                || (cfg!(debug_assertions) && p.kind == ProverKind::Synthetic)
+        })
     }
 
     /// The envelope of one of the service's own writes at the step's `now`.
@@ -376,10 +392,11 @@ impl Core {
     }
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, then the work of the ended requests, then the jobs, each proof and
-    /// system proof numbered and kept in flight, and each dispatch, observe and reconcile
-    /// numbered and kept in flight with the state its commit handed over. The first observe of
-    /// a need starts its tries.
+    /// without a session, whose held answers are dropped with no reply, then the work of the
+    /// ended requests, then the released results, kept for the held answers of this step, then
+    /// the jobs, each proof and system proof numbered and kept in flight,
+    /// and each dispatch, observe and reconcile numbered and kept in flight with the state its
+    /// commit handed over. The first observe of a need starts its tries.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -387,6 +404,7 @@ impl Core {
             jobs,
             sessions,
             ended,
+            released,
         } = after;
         for change in sessions {
             self.activity.apply(change);
@@ -404,12 +422,14 @@ impl Core {
             .map(|(connection, _)| *connection)
             .collect();
         for connection in stale {
+            let _ = self.held.forget_connection(connection);
             self.connections.remove(&connection);
             self.outbox.close.push(connection);
         }
         for request_id in &ended {
             self.end_work_of(request_id);
         }
+        self.held.released.extend(released);
         for Handed { job, expects } in jobs {
             match job {
                 Job::Prove(mut job) => {
@@ -531,10 +551,12 @@ impl Core {
         }
     }
 
-    /// Drops the work in memory of `request_id` (D.8.3 step 3): every order and system job in
-    /// flight that serves it, its observe tries, its re-proof counts and its failed reads. A
-    /// late answer of a dropped order or job then matches nothing and is ignored.
+    /// Drops the work in memory of `request_id` (D.8.3 step 3, R5-102): its proof job, every
+    /// order and system job in flight that serves it, its observe tries, its re-proof counts
+    /// and its failed reads. A late answer of a dropped order or job then matches nothing and
+    /// is ignored.
     fn end_work_of(&mut self, request_id: &Id) {
+        self.in_flight.retain(|_, j| &j.request_id != request_id);
         self.orders.retain(|_, o| &o.request_id != request_id);
         self.system_in_flight
             .retain(|_, j| j.serves.as_ref() != Some(request_id));
@@ -812,5 +834,73 @@ mod tests {
                 (ProverHealth::Starting, None),
             ]
         );
+    }
+
+    /// B.10, R5-109: `prover_ready()` holds exactly when a prover is attached and its status is
+    /// `Ready`, or its kind is the synthetic classifier and the build is a debug build; a status
+    /// change after the start counts.
+    #[test]
+    fn the_prover_is_ready_when_its_status_is_ready_or_it_is_the_synthetic_classifier() {
+        let debug = cfg!(debug_assertions);
+        let table = [
+            (ProverKind::Isabelle, ProverStatus::Starting, false),
+            (ProverKind::Isabelle, ProverStatus::Ready, true),
+            (ProverKind::Isabelle, ProverStatus::Unavailable(None), false),
+            (
+                ProverKind::Isabelle,
+                ProverStatus::Unavailable(Some(ProverProblem::Failed)),
+                false,
+            ),
+            (
+                ProverKind::Isabelle,
+                ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
+                false,
+            ),
+            (ProverKind::Synthetic, ProverStatus::Starting, debug),
+            (ProverKind::Synthetic, ProverStatus::Ready, true),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(None),
+                debug,
+            ),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(Some(ProverProblem::Failed)),
+                debug,
+            ),
+            (
+                ProverKind::Synthetic,
+                ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
+                debug,
+            ),
+        ];
+        for kind in ProverKind::ALL {
+            assert!(table.iter().any(|(k, ..)| *k == kind), "{kind:?}");
+        }
+        for (kind, status, expected) in table {
+            let dir = TempDir::new();
+            let attachments = Attachments {
+                prover: Some(ProverIdentity {
+                    kind,
+                    health: status,
+                }),
+                provider: testing::isabelle().provider,
+            };
+            let core = testing::open(&dir, attachments, T0);
+            assert_eq!(core.prover_ready(), expected, "{kind:?} {status:?}");
+        }
+        let dir = TempDir::new();
+        let none = Attachments {
+            prover: None,
+            provider: None,
+        };
+        assert!(!testing::open(&dir, none, T0).prover_ready());
+
+        let dir = TempDir::new();
+        let mut core = testing::open(&dir, testing::isabelle(), T0);
+        core.set_prover_health(ProverStatus::Starting).unwrap();
+        assert!(!core.prover_ready());
+        core.set_prover_health(ProverStatus::Ready).unwrap();
+        assert!(core.prover_ready());
     }
 }

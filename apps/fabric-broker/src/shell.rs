@@ -102,7 +102,8 @@ pub enum Event {
 
 /// The prover the shell attaches (the table of `Plan::of`).
 pub enum ProverChoice {
-    /// No prover: every request ends `undecided` at once.
+    /// No prover: a call that would create a request is refused `prover_unavailable`, and a
+    /// request left open by an earlier run ends `undecided` at once.
     None,
     /// The synthetic classifier of a synthetic run without Isabelle.
     #[cfg(debug_assertions)]
@@ -601,17 +602,17 @@ impl<W: Write> Shell<W> {
         if let Some(status) = self.pending_health.take() {
             self.agent_health(status.health());
             let mut output = broker.handle(Input::ProverHealth(status), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         for done in std::mem::take(&mut self.pending_results) {
             let mut output = broker.handle(Input::ProofDone(done), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         for done in std::mem::take(&mut self.pending_system_results) {
             let mut output = broker.handle(Input::SystemProofDone(done), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         let input = match input {
@@ -622,7 +623,7 @@ impl<W: Write> Shell<W> {
             self.agent_health(status.health());
         }
         let mut output = broker.handle(input, now_ms);
-        self.agent_replies(&mut output);
+        self.agent_replies(&mut output, now_ms);
         self.emit(broker, output)?;
         let output = self.agent_tick(broker, now_ms);
         self.emit(broker, output)
@@ -631,7 +632,7 @@ impl<W: Write> Shell<W> {
     /// `broker.quit`, the agent's last replies, emit.
     pub fn quit(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
         let mut output = broker.quit(now_ms);
-        self.agent_replies(&mut output);
+        self.agent_replies(&mut output, now_ms);
         self.emit(broker, output)
     }
 
@@ -698,14 +699,14 @@ impl<W: Write> Shell<W> {
         let _ = health;
     }
 
-    /// Hands the synthetic agent its replies.
-    fn agent_replies(&mut self, output: &mut Output) {
+    /// Hands the synthetic agent its replies at `now_ms`, the turn's time.
+    fn agent_replies(&mut self, output: &mut Output, now_ms: u64) {
         #[cfg(debug_assertions)]
         if let Some(agent) = &mut self.agent {
-            agent.take_replies(output);
+            agent.take_replies(output, now_ms);
         }
         #[cfg(not(debug_assertions))]
-        let _ = output;
+        let _ = (output, now_ms);
     }
 
     /// The synthetic agent's due work.
@@ -1138,14 +1139,90 @@ mod tests {
         response["result"].clone()
     }
 
-    /// PW sh06: a request made while the Isabelle prover is down ends
-    /// `undecided` through the shell. The worker answers its proof job at once with no report;
-    /// no proof is recorded, nothing is authorized and nothing is dispatched. The agent here is
-    /// the synthetic agent without the practice script, which proposes whatever the prover's
-    /// health; the practice script waits for `ready`, so a process test cannot show this.
+    /// The refusal the broker sends a call that would create a request while the rule checker
+    /// is not ready (B.10).
+    #[cfg(debug_assertions)]
+    const NOT_READY: &str = "The rule checker is not ready. Nothing was recorded. Try again later.";
+
+    /// The synthetic agent's `last_tool_call_at` in a snapshot.
+    #[cfg(debug_assertions)]
+    fn last_call_of_the_agent(snapshot: &serde_json::Value) -> serde_json::Value {
+        snapshot["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["agent_id"] == crate::synthetic::AGENT_ID)
+            .map_or(serde_json::Value::Null, |a| a["last_tool_call_at"].clone())
+    }
+
+    /// After the synthetic agent called while the rule checker is not ready: the shell wrote no
+    /// request notice, and one more call that would create a request, sent on the agent's
+    /// connection, is answered at once with `prover_unavailable`, B.10's sentence and no detail,
+    /// and makes no proof job. Once the shell stopped, the caller checks the store.
+    #[cfg(debug_assertions)]
+    fn the_call_is_refused_and_nothing_is_recorded(
+        shell: &mut Shell<Vec<u8>>,
+        broker: &mut Broker,
+        call_id: &str,
+    ) {
+        let requests = shell
+            .stdout_mut()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok())
+            .filter(|v| v["change"]["kind"] == "request")
+            .count();
+        assert_eq!(requests, 0, "a request notice was written");
+        let line = serde_json::to_vec(&serde_json::json!({
+            "protocol": "fabric-desktop/1", "id": call_id,
+            "method": "fabric_calendar_list", "params": {}
+        }))
+        .unwrap();
+        let Ok(fabric_desktop_contracts::Frame::AgentRequest(request)) =
+            fabric_desktop_contracts::decode(fabric_desktop_contracts::Entry::AgentRequest, &line)
+        else {
+            panic!("not an agent request");
+        };
+        let output = broker.handle(
+            Input::Agent(fabric_broker_core::ports::AgentInput::Call {
+                connection: crate::synthetic::SyntheticAgent::CONNECTION,
+                request,
+            }),
+            now_ms(),
+        );
+        assert!(output.jobs.is_empty() && output.halt.is_none());
+        assert_eq!(output.agent.len(), 1, "{:?}", output.agent);
+        let reply = output.agent[0].frame.to_value();
+        assert_eq!(
+            reply["error"],
+            serde_json::json!({"code": "prover_unavailable", "message": NOT_READY,
+                "retryable": true, "recovery": "retry_later", "correlation_id": null,
+                "detail": null}),
+            "{reply}"
+        );
+    }
+
+    /// After the shell stopped: the store holds the synthetic agent and no request of it.
+    #[cfg(debug_assertions)]
+    fn no_request_is_stored(config: &Config) {
+        let now = i64::try_from(now_ms()).unwrap();
+        let store = (opener(config))(now).expect("the store opens");
+        let agent = fabric_desktop_contracts::scalar::Id::new(crate::synthetic::AGENT_ID).unwrap();
+        let (row, received) = store
+            .read(|r| Ok((r.agent(&agent)?, r.received_since(&agent, 0)?)))
+            .unwrap();
+        assert!(row.is_some(), "the synthetic agent was not seeded");
+        assert_eq!(received, Vec::<i64>::new(), "a request was stored");
+    }
+
+    /// PW sh06, B.10: while the Isabelle prover is down, the synthetic agent's proposal through
+    /// the shell is refused `prover_unavailable` and nothing is recorded: no request notice, no
+    /// proof job, no request in the store. The agent here is the synthetic agent without the
+    /// practice script, which proposes whatever the prover's health; the practice script waits
+    /// for `ready`, so a process test cannot show this. A request already open when the prover
+    /// goes down ends `undecided`: the core's tests and sh08 show that path.
     #[cfg(debug_assertions)]
     #[test]
-    fn a_request_while_the_isabelle_prover_is_down_ends_undecided() {
+    fn a_call_while_the_isabelle_prover_is_down_is_refused_and_records_nothing() {
         let dir = TempDir::new("down");
         // The repository's rules, so the pin passes and the start fails (PW I8: missing rules would
         // be `wrong_rules`).
@@ -1202,45 +1279,27 @@ mod tests {
             }
             pump(&mut shell, &mut broker);
         }
-        // The snapshot lists open requests only; an ended one is seen in its notices.
-        let request = loop {
-            let ended = shell
-                .stdout_mut()
-                .split(|b| *b == b'\n')
-                .filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok())
-                .filter(|v| v["change"]["kind"] == "request")
-                .map(|v| v["change"]["request"].clone())
-                .find(|r| r["status"]["state"] == "undecided");
-            if let Some(request) = ended {
-                break request;
+        loop {
+            let snapshot = ask(
+                &mut shell,
+                &mut broker,
+                "get_snapshot",
+                serde_json::json!({}),
+            );
+            if !last_call_of_the_agent(&snapshot).is_null() {
+                assert_eq!(snapshot["requests"], serde_json::json!([]), "{snapshot}");
+                assert_eq!(snapshot["health"]["prover"], "unavailable", "{snapshot}");
+                // No wait is left, so the worker will not try again.
+                assert_eq!(snapshot["health"]["prover_problem"], "failed", "{snapshot}");
+                break;
             }
             pump(&mut shell, &mut broker);
-        };
-        let snapshot = ask(
-            &mut shell,
-            &mut broker,
-            "get_snapshot",
-            serde_json::json!({}),
-        );
-        assert_eq!(snapshot["health"]["prover"], "unavailable", "{snapshot}");
-        // No wait is left, so the worker will not try again.
-        assert_eq!(snapshot["health"]["prover_problem"], "failed", "{snapshot}");
-        let details = ask(
-            &mut shell,
-            &mut broker,
-            "get_request_details",
-            serde_json::json!({"request_id": request["request_id"], "redaction": "redacted"}),
-        );
-        assert_eq!(details["proof_ids"], serde_json::json!([]), "{details}");
-        assert!(details["authorization"].is_null(), "{details}");
-        assert_eq!(details["attempts"], serde_json::json!([]), "{details}");
-        // The worker's `NOT_RUNNING` reaches the store as its cause.
-        assert_eq!(
-            details["undecided_reason"], "prover_unavailable",
-            "{details}"
-        );
+        }
+        the_call_is_refused_and_nothing_is_recorded(&mut shell, &mut broker, "sh06-call");
         assert!(matches!(shell.prover, ProverSlot::Isabelle(_)));
         assert!(shell.stop(&events));
+        drop(broker);
+        no_request_is_stored(&config);
     }
 
     /// PW sh03: a shell with no Isabelle worker, or one still waiting for the store, stops at once.
@@ -1457,13 +1516,15 @@ mod tests {
         assert!(!shell.stop(&events));
     }
 
-    /// PW sh07 (PW 2.2), end to end: the synthetic agent proposes with an Isabelle plan whose
-    /// worker is lost. Within a few turns the request is `undecided`, its redacted details read
-    /// `prover_unavailable`, and the health reads `unavailable` with `failed`. The worker here has
-    /// a main loop that takes no event, so its first status ends it with no stop sent.
+    /// PW sh07 (PW 2.2), B.10, end to end: the synthetic agent proposes with an Isabelle plan
+    /// whose worker is lost. The health reads `unavailable` with `failed`, the agent's proposal
+    /// is refused `prover_unavailable` and nothing is recorded: no request notice, no proof job,
+    /// no request in the store. The worker here has a main loop that takes no event, so its
+    /// first status ends it with no stop sent. A job handed to a worker that is then lost is
+    /// answered `NOT_RUNNING` with no report (sh04, `a_lost_worker_feeds_unavailable_once`).
     #[cfg(debug_assertions)]
     #[test]
-    fn a_request_while_the_isabelle_worker_is_lost_ends_undecided() {
+    fn a_call_while_the_isabelle_worker_is_lost_is_refused_and_records_nothing() {
         let dir = TempDir::new("lost-run");
         let config = config(&dir.data(), true, Some(pinned(&dir.0)));
         let options = || {
@@ -1508,16 +1569,20 @@ mod tests {
             "subscribe",
             serde_json::json!({"cursor": snapshot["cursor"].clone()}),
         );
-        let request = loop {
-            let ended = shell
-                .stdout_mut()
-                .split(|b| *b == b'\n')
-                .filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok())
-                .filter(|v| v["change"]["kind"] == "request")
-                .map(|v| v["change"]["request"].clone())
-                .find(|r| r["status"]["state"] == "undecided");
-            if let Some(request) = ended {
-                break request;
+        loop {
+            let snapshot = ask(
+                &mut shell,
+                &mut broker,
+                "get_snapshot",
+                serde_json::json!({}),
+            );
+            if !last_call_of_the_agent(&snapshot).is_null()
+                && snapshot["health"]["prover_problem"] == "failed"
+                && shell.prover_lost
+            {
+                assert_eq!(snapshot["requests"], serde_json::json!([]), "{snapshot}");
+                assert_eq!(snapshot["health"]["prover"], "unavailable", "{snapshot}");
+                break;
             }
             assert!(
                 Instant::now() < deadline,
@@ -1530,28 +1595,11 @@ mod tests {
                 Some(event) => input_of(event).expect("no end of input here"),
             };
             shell.turn(&mut broker, input, now_ms()).unwrap();
-        };
-        assert!(shell.prover_lost);
-        let snapshot = ask(
-            &mut shell,
-            &mut broker,
-            "get_snapshot",
-            serde_json::json!({}),
-        );
-        assert_eq!(snapshot["health"]["prover"], "unavailable", "{snapshot}");
-        assert_eq!(snapshot["health"]["prover_problem"], "failed", "{snapshot}");
-        let details = ask(
-            &mut shell,
-            &mut broker,
-            "get_request_details",
-            serde_json::json!({"request_id": request["request_id"], "redaction": "redacted"}),
-        );
-        assert_eq!(
-            details["undecided_reason"], "prover_unavailable",
-            "{details}"
-        );
-        assert_eq!(details["proof_ids"], serde_json::json!([]), "{details}");
+        }
+        the_call_is_refused_and_nothing_is_recorded(&mut shell, &mut broker, "lost-call");
         let _ = shell.stop(&events);
+        drop(broker);
+        no_request_is_stored(&config);
     }
 
     /// PW sh09 (PW 2.2): a failed `prove` send is a sign of loss on its own. With the worker
@@ -2036,6 +2084,167 @@ mod tests {
         assert_eq!(*sent, job, "the shell changed the job");
         assert!(shell.pending_results.is_empty());
         assert!(shell.stop(&events));
+    }
+
+    /// A scripted Isabelle `Permit` for `job`, resting on `grant`.
+    #[cfg(debug_assertions)]
+    fn permit(job: &ProofJob, grant: &Id) -> ProofDone {
+        let report = fabric_desktop_contracts::decode_record(
+            &serde_json::to_vec(&serde_json::json!({
+                "proof_id": format!("proof-{}", job.job_id),
+                "request_id": job.request_id,
+                "purpose": job.purpose,
+                "outcome": "permit",
+                "failing_rule": null,
+                "rule_verdicts": [],
+                "isabelle_version": "Isabelle2025",
+                "theory_hash": format!("sha256:{}", "a".repeat(64)),
+                "context_digest": format!("sha256:{}", "b".repeat(64)),
+                "action_digest": job.action_digest,
+                "started_at": fabric_broker_core::format_timestamp(job.started_at_ms),
+                "elapsed_ms": 10
+            }))
+            .expect("a JSON value serializes"),
+        )
+        .expect("a proof report");
+        ProofDone {
+            job_id: job.job_id,
+            request_id: job.request_id.clone(),
+            purpose: job.purpose,
+            report: Some(report),
+            ruling: None,
+            authorizing_grants: vec![grant.clone()],
+            undecided_reason: None,
+            check_theory_text: None,
+            cause: None,
+        }
+    }
+
+    /// e14 (E.1.12, B.4.2, BD2): in a practice run, a list by the seeded agent under its list
+    /// grant, proved by Isabelle, completes and its answer lists the seeded account's selected
+    /// calendar only, from the broker's records. No output holds an order for the provider. It
+    /// runs on a fixed clock.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e14_a_list_in_a_practice_run_completes_and_asks_the_provider_nothing() {
+        use crate::practice::{Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent};
+        use fabric_broker_core::ports::{AgentInput, ProverIdentity};
+
+        let dir = TempDir::new("e14");
+        let config = config(&dir.data(), true, None);
+        let attachments = Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            provider: Some(ProviderKind::Practice),
+        };
+        // One reading of the clock; each later input is one millisecond after the one before,
+        // so the release lands well inside the hold whatever the machine's load.
+        let t0 = now_ms();
+        let (mut broker, _) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            t0,
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let calendar = PracticeCalendar::new(t0 + 1, Faults::default());
+        let mut provider = calendar.provider();
+        let mut outputs = vec![broker.seed(&SyntheticAgent::seed(), t0 + 2)];
+        let connection = SyntheticAgent::CONNECTION;
+        outputs.push(broker.handle(
+            Input::Agent(AgentInput::Connect {
+                connection,
+                agent_id: Id::new(AGENT_ID).expect("an id"),
+            }),
+            t0 + 3,
+        ));
+        let request: fabric_desktop_contracts::agent::AgentRequest =
+            match fabric_desktop_contracts::decode(
+                fabric_desktop_contracts::Entry::AgentRequest,
+                br#"{"protocol":"fabric-desktop/1","id":"list-1","method":"fabric_calendar_list","params":{}}"#,
+            ) {
+                Ok(fabric_desktop_contracts::Frame::AgentRequest(request)) => request,
+                other => panic!("not an agent request: {other:?}"),
+            };
+        let called = broker.handle(
+            Input::Agent(AgentInput::Call {
+                connection,
+                request,
+            }),
+            t0 + 4,
+        );
+        let proof_jobs = |output: &Output| -> Vec<ProofJob> {
+            output
+                .jobs
+                .iter()
+                .filter_map(|j| match j {
+                    Job::Prove(job) => Some(job.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let classification = proof_jobs(&called);
+        assert_eq!(classification.len(), 1);
+        assert_eq!(classification[0].purpose, ProofPurpose::Classification);
+        let grant = classification[0]
+            .facts
+            .grants
+            .iter()
+            .find(|g| g.grant.origin.request_id().is_none())
+            .expect("the seeded agent's list grant is offered")
+            .grant
+            .grant_id
+            .clone();
+        outputs.push(called);
+        let allowed = broker.handle(Input::ProofDone(permit(&classification[0], &grant)), t0 + 5);
+        let fresh = proof_jobs(&allowed);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
+        outputs.push(allowed);
+        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), t0 + 6);
+        assert!(released.halt.is_none(), "{:?}", released.halt);
+        let answers: Vec<serde_json::Value> = released
+            .agent
+            .iter()
+            .filter(|r| r.connection == connection)
+            .map(|r| r.frame.to_value())
+            .collect();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0]["id"], serde_json::json!("list-1"));
+        assert_eq!(
+            answers[0]["result"]["request"]["status"]["state"],
+            serde_json::json!("completed")
+        );
+        assert_eq!(
+            answers[0]["result"]["result"],
+            serde_json::json!({
+                "kind": "calendars",
+                "accounts": [{
+                    "account_id": ACCOUNT_ID,
+                    "calendars": [{
+                        "calendar_id": CALENDAR_ID,
+                        "name": "Synthetic calendar (test build)",
+                        "access": "owner",
+                        "agent_drafts": false
+                    }]
+                }]
+            })
+        );
+        outputs.push(released);
+        // Every job the run handed out goes where the shell routes it: none is the provider's.
+        // The panic in this loop is the check that the practice calendar is never asked: the
+        // calendar is not wired to the broker, so its counters could only stay at zero.
+        for output in outputs {
+            for job in output.jobs {
+                if let Ok(order) = ProviderOrder::of(job) {
+                    let _ = carry_out(&mut provider, &order, Instant::now());
+                    panic!("a list handed out an order for the provider");
+                }
+            }
+        }
     }
 
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the

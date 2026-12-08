@@ -6,7 +6,7 @@ use fabric_desktop_contracts::agent::AgentRequest;
 use fabric_desktop_contracts::common::EventRef;
 use fabric_desktop_contracts::error::{ErrorCode, Fault};
 use fabric_desktop_contracts::owner::{
-    Account, Mode, OwnerResponse, ProfileRows, ProofReport, ProverProblem, Ruling,
+    Account, Mode, OwnerResponse, ProfileRows, ProofPurpose, ProofReport, ProverProblem, Ruling,
 };
 use fabric_desktop_contracts::scalar::{Id, Label, ProviderRef};
 use fabric_desktop_contracts::{
@@ -121,6 +121,30 @@ fn notices_before_response(output: &Output) -> Vec<Value> {
         .take_while(|f| matches!(f, Frame::OwnerNotice(_)))
         .map(Frame::to_value)
         .collect()
+}
+
+/// The request a proposal `call_id` made, from its own output: the reply when it left at once,
+/// otherwise the request of the one classification job the call's step started.
+fn request_of(output: &Output, call_id: &str) -> String {
+    let reply = output
+        .agent
+        .iter()
+        .map(|r| r.frame.to_value())
+        .find(|r| r["id"] == json!(call_id));
+    if let Some(reply) = reply {
+        return reply["result"]["request"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no request: {reply}"))
+            .to_owned();
+    }
+    let mut found: Vec<String> = jobs(output)
+        .into_iter()
+        .filter(|j| j.purpose == ProofPurpose::Classification)
+        .map(|j| j.request_id.as_str().to_owned())
+        .collect();
+    found.dedup();
+    assert_eq!(found.len(), 1, "expected the one request {call_id} made");
+    found.remove(0)
 }
 
 fn jobs(output: &Output) -> Vec<ProofJob> {
@@ -310,12 +334,7 @@ impl Run {
             connection: ConnectionId(1),
             request,
         }));
-        let reply = output.agent.last().expect("a reply").frame.to_value();
-        let request_id = reply["result"]["request"]["request_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no request: {reply}"))
-            .to_owned();
-        (request_id, output)
+        (request_of(&output, call_id), output)
     }
 
     fn prove(&mut self, job: &ProofJob, outcome: &str, proof_id: &str) -> Output {
@@ -518,7 +537,8 @@ fn a_duplicate_command_gets_the_same_bytes_and_changes_nothing() {
     after["cursor"] = before["cursor"].clone();
     after["requests"] = before["requests"].clone();
     assert_eq!(after, before);
-    assert_eq!(run.snapshot()["grants"].as_array().map(Vec::len), Some(1));
+    // The approval's grant, and the seeded agent's list grant.
+    assert_eq!(run.snapshot()["grants"].as_array().map(Vec::len), Some(2));
 
     // After a restart the stored answer is the same, byte for byte.
     run.restart();
@@ -606,7 +626,10 @@ fn stale_unknown_and_narrowed_decisions_are_refused() {
         );
     }
     assert_eq!(run.state(&request_id), "pending_approval");
-    assert_eq!(run.snapshot()["grants"], json!([]));
+    // Only the seeded agent's list grant.
+    let grants = run.snapshot()["grants"].clone();
+    assert_eq!(grants.as_array().map(Vec::len), Some(1));
+    assert_eq!(grants[0]["origin"], json!({"enrollment_id": AGENT}));
     // A request that is no longer pending is stale too.
     let _ = run.send("deny", "decide_request", base.clone());
     let output = run.send("deny-again", "decide_request", base);

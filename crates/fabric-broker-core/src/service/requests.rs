@@ -1,7 +1,7 @@
 //! Request moves: one lifecycle step, its revision and its owner notice.
 
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::{Addresses, CalendarRef, ToolName};
+use fabric_desktop_contracts::common::{Addresses, CalendarRef};
 use fabric_desktop_contracts::owner::{
     Change, GrantEndReason, GrantTerm, LifecycleStatus, RecipientRule, Scope,
 };
@@ -124,24 +124,14 @@ pub(crate) fn task_of(action: &Action) -> Option<Task> {
     }
 }
 
-/// True for a tool that changes a calendar: only these are dispatched to the provider.
-#[must_use]
-pub(crate) fn is_change(tool: ToolName) -> bool {
-    matches!(
-        tool,
-        ToolName::ProposeCreate
-            | ToolName::ProposeUpdate
-            | ToolName::ProposeInvitation
-            | ToolName::ProposeResponse
-            | ToolName::ProposeDelete
-    )
-}
-
 /// The scope an action needs: its calendars and, where they apply, its window, fields,
-/// recipients and who is notified. `None` for an action that names no calendar, which can never
-/// be put to the owner on a card.
+/// recipients and who is notified. A list's scope names no calendar (CD21). `None` for a result
+/// request, which can never be put to the owner on a card.
 #[must_use]
 pub(crate) fn scope_of(action: &Action) -> Option<Scope> {
+    if let Action::CalendarList(_) = action {
+        return grants::list_scope().ok();
+    }
     let (account_id, calendar_ids) = calendars_of(action)?;
     let calendars = List::new(
         calendar_ids
@@ -180,8 +170,8 @@ pub(crate) fn scope_of(action: &Action) -> Option<Scope> {
     Some(scope)
 }
 
-/// The request digest over the agent, the action and the scope it needs; a `null` scope for an
-/// action that names no calendar.
+/// The request digest over the agent, the action and the scope it needs; a `null` scope for a
+/// request with none (a result request, or a list stored before its scope named no calendar).
 #[must_use]
 pub(crate) fn request_digest_of(agent_id: &Id, action: &Action, scope: Option<&Scope>) -> Digest {
     match scope {

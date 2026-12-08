@@ -4,8 +4,9 @@
 //! transaction (idempotency `startup`/run id): a new run; every live session ends with its
 //! session grants (`broker_restart`); every issued authorization is voided; `queued` goes back
 //! to a fresh proof; `dispatching` becomes `outcome_unknown` with its open attempt finished so;
-//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); every other
-//! request the pipeline drives is due now. Quit is the matching transaction at the end of input.
+//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); a list or a
+//! release that no call can wait for any more is cancelled (BD4); every other request the
+//! pipeline drives is due now. Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
@@ -16,6 +17,7 @@ use fabric_storage::{
 
 use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS};
 use crate::service::core::Core;
+use crate::service::held::needs_its_call;
 use crate::service::requests::move_request;
 use crate::service::sessions::end_session;
 use crate::service::{Cx, plain};
@@ -105,6 +107,18 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
             RequestState::Applied => {
                 move_request(tx, cx, &request_id, plain(RequestState::Reconciled)?, None)?;
             }
+            // A held answer does not outlive its run, so no call waits for a list or a release
+            // any more: a plain move cancels it. One in `pending_approval` keeps its card.
+            RequestState::Received
+            | RequestState::Validating
+            | RequestState::ProvingClassification
+            | RequestState::ProvingFreshPermit
+            | RequestState::Allowed
+            | RequestState::Approved
+                if needs_its_call(record.row.request.tool) =>
+            {
+                move_request(tx, cx, &request_id, plain(RequestState::Cancelled)?, None)?;
+            }
             RequestState::Received
             | RequestState::Validating
             | RequestState::ProvingClassification
@@ -132,11 +146,14 @@ impl Core {
     }
 
     /// End of input (5.8): one `broker.quit` transaction ends the live sessions and their
-    /// session grants (`app_quit`), writes the open `busy` windows and ends the run cleanly. No
+    /// session grants (`app_quit`), writes the open `busy` windows and ends the run cleanly.
+    /// The held answers still valid before it are answered with their status once it returned,
+    /// before the connections close; a fault of the commit answers nothing (B.8.4). No
     /// job begins after it and no answer is matched: the agent and system proofs and the orders
     /// in flight are forgotten, and so are the observe tries, the failed reconcile reads and the
     /// system re-proof counts; `dispatching` effects are left for the next start.
     pub(crate) fn quit(&mut self) -> Result<(), StoreFault> {
+        let answers = self.take_held_for_quit()?;
         let windows = self.busy.take(self.now, true);
         let run_id = self.run_id;
         let meta = self.meta("broker.quit", Actor::broker(), None, None);
@@ -153,7 +170,11 @@ impl Core {
                 clean: true,
             })
         })?;
+        self.outbox.agent.extend(answers);
         let open: Vec<_> = self.connections.drain().map(|(c, _)| c).collect();
+        for connection in &open {
+            let _ = self.held.forget_connection(*connection);
+        }
         self.outbox.close.extend(open);
         self.in_flight.clear();
         self.system_in_flight.clear();

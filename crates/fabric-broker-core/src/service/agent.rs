@@ -1,16 +1,19 @@
-//! The agent inputs: connects, calls (proposals and `fabric_request_status`) and disconnects.
+//! The agent inputs: connects, calls (proposals, `fabric_request_status` and `agent_cancel`)
+//! and disconnects.
 //!
 //! The adapter authenticates an agent and hands its frames over as [`AgentInput`]s (CD-W06).
-//! A connect of an enrolled agent opens a session (5.5); a call on a connection whose session
-//! is the agent's live one is activity (D35); a proposal inserts a request in the only
-//! transaction with `agent_call` idempotency, after the limits (5.9); a repeated call returns
-//! its request and writes nothing (D25).
+//! A connect of an enrolled agent opens a session (5.5); a tool call on a connection whose
+//! session is the agent's live one is activity (D35); a proposal inserts a request in the only
+//! transaction with `agent_call` idempotency, after the limits (5.9), and its answer is held
+//! until the request settles or the hold passes (B.8); a repeated call returns its request at
+//! once and writes nothing (D25). A cancel drops the held answer of one call of its connection,
+//! which is then never answered, and is not activity (B.8.4).
 
 use fabric_desktop_contracts::Frame;
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::agent::{
-    Action, AgentCall, AgentDenial, AgentLifecycleStatus, AgentRequest, AgentResponse,
-    RequestStatus, ToolOutcome,
+    Action, AgentCall, AgentCancelResult, AgentDenial, AgentLifecycleStatus, AgentRequest,
+    AgentResponse,
 };
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::error::{AgentError, AgentFault, InvalidParams};
@@ -20,8 +23,10 @@ use fabric_storage::{
     Actor, AuditEntry, IdempotencyScope, Mutation, RequestRow, StoreFault, TxError,
 };
 
+use crate::broker::AGENT_ANSWER_HOLD_MS;
 use crate::ports::{AgentInput, AgentReply, ConnectionId};
 use crate::service::core::{Connection, Core};
+use crate::service::held::{HeldAnswer, answer_reply};
 use crate::service::limits::{Load, busy};
 use crate::service::requests::{record_of, request_digest_of, scope_of};
 use crate::service::sessions::{end_session, start_session};
@@ -50,7 +55,7 @@ pub(crate) fn agent_status(status: &LifecycleStatus) -> AgentLifecycleStatus {
     }
 }
 
-/// The answer to a call: the request's status and no result (W04 holds no results, D33).
+/// The answer to a call that carries the request's status and no result.
 #[must_use]
 pub(crate) fn status_reply(
     connection: ConnectionId,
@@ -58,21 +63,7 @@ pub(crate) fn status_reply(
     tool: ToolName,
     request: &Request,
 ) -> AgentReply {
-    AgentReply {
-        connection,
-        frame: Frame::AgentResponse(AgentResponse::Result {
-            id: call_id,
-            method: tool,
-            result: ToolOutcome {
-                request: RequestStatus {
-                    request_id: request.request_id.clone(),
-                    updated_at: request.updated_at.clone(),
-                    status: agent_status(&request.status),
-                },
-                result: None,
-            },
-        }),
-    }
+    answer_reply(connection, call_id, tool, request, None)
 }
 
 /// A refusal of a call.
@@ -115,10 +106,13 @@ impl Core {
         }
     }
 
-    /// A connect: a session for an enrolled agent (one commit, `agent.connect`); for an unknown
-    /// one the connection is closed and one audit row written, nothing else (5.5).
+    /// A connect: a session for an enrolled agent (one commit, `agent.connect`). For an unknown
+    /// one the connection is first treated as a disconnect (its held answers are forgotten, its
+    /// binding removed and its session ended when it is the live one; nothing for a connection
+    /// that is not bound, R5-135), then it is closed and one audit row written (5.5).
     fn connect(&mut self, connection: ConnectionId, agent_id: Id) -> Result<(), StoreFault> {
         if self.store.read(|r| r.agent(&agent_id))?.is_none() {
+            self.disconnect(connection)?;
             self.outbox.close.push(connection);
             return self.write_audit(vec![AuditEntry {
                 kind: "unknown_agent",
@@ -139,9 +133,10 @@ impl Core {
         Ok(())
     }
 
-    /// A disconnect ends the connection's session when it is the agent's live one
-    /// (`agent.disconnect`).
+    /// A disconnect drops the connection's held answers with no reply, then ends its session
+    /// when it is the agent's live one (`agent.disconnect`).
     fn disconnect(&mut self, connection: ConnectionId) -> Result<(), StoreFault> {
+        let _ = self.held.forget_connection(connection);
         let Some(bound) = self.connections.remove(&connection) else {
             return Ok(());
         };
@@ -170,26 +165,22 @@ impl Core {
         })
     }
 
-    /// One call. A connection with no live session of its agent is `not_permitted` (audited);
-    /// every other call is activity, then a status read or a proposal.
+    /// One call. A connection with no live session of its agent is `not_permitted` (audited).
+    /// On a bound connection a cancel is answered at once and is not activity; every other
+    /// call is activity, then a status read or a proposal.
     fn call(&mut self, connection: ConnectionId, request: AgentRequest) -> Result<(), StoreFault> {
-        let Some(tool) = request.call.tool() else {
-            // the handshake is not implemented in this build (contract schema version 3), and
-            // the cancel message is not implemented in this build (contract schema version 3)
-            let message = if matches!(request.call, AgentCall::Cancel(_)) {
-                "This broker does not take the cancel message."
-            } else {
-                "This broker does not take the agent handshake."
-            };
+        let method = request.call.method();
+        if matches!(request.call, AgentCall::Hello(_) | AgentCall::Prove(_)) {
+            // the handshake is not implemented in this build (contract schema version 3)
             self.outbox.agent.push(error_reply(
                 connection,
                 request.id,
-                request.call.method(),
+                method,
                 AgentFault::NotPermitted,
-                message,
+                "This broker does not take the agent handshake.",
             ));
             return Ok(());
-        };
+        }
         let bound = self.connections.get(&connection).cloned().filter(|c| {
             self.activity
                 .sessions
@@ -200,7 +191,7 @@ impl Core {
             self.outbox.agent.push(error_reply(
                 connection,
                 request.id.clone(),
-                tool.as_str(),
+                method,
                 AgentFault::NotPermitted,
                 "This connection has no live session of an enrolled agent.",
             ));
@@ -211,9 +202,26 @@ impl Core {
                 detail: serde_json::json!({
                     "connection": connection.0,
                     "call_id": request.id,
-                    "tool": tool,
+                    "tool": method,
                 }),
             }]);
+        };
+        let tool = match &request.call {
+            AgentCall::Cancel(params) => {
+                // A list or a release whose entry this drops is cancelled at the end of the step.
+                let held = self.held.cancel(connection, &params.call_id).is_some();
+                self.outbox.agent.push(AgentReply {
+                    connection,
+                    frame: Frame::AgentResponse(AgentResponse::Cancel {
+                        id: request.id,
+                        result: AgentCancelResult { held },
+                    }),
+                });
+                return Ok(());
+            }
+            call => call
+                .tool()
+                .ok_or(invariant("every other call names a tool"))?,
         };
         self.activity.record_call(&bound.agent_id, self.now);
         match request.call {
@@ -235,12 +243,17 @@ impl Core {
                 Ok(())
             }
             AgentCall::Action(action) => self.propose(connection, &bound, request.id, action),
-            // Refused above, before the session check.
+            // Answered above.
             AgentCall::Hello(_) | AgentCall::Prove(_) | AgentCall::Cancel(_) => Ok(()),
         }
     }
 
-    /// A proposal (5.7 `(new) -> received`, 5.9, D25).
+    /// A proposal (5.7 `(new) -> received`, 5.9, D25). The answer to an inserted request is
+    /// held until the request settles or `AGENT_ANSWER_HOLD_MS` passes; when the connection
+    /// holds the most answers it may, it is answered at once with its status (B.8.2). A repeated
+    /// call id and every refusal are answered at once. While the prover is not ready a call
+    /// that would create a request is refused `prover_unavailable` and nothing is recorded
+    /// (B.10).
     fn propose(
         &mut self,
         connection: ConnectionId,
@@ -268,6 +281,16 @@ impl Core {
                 )
             };
             self.outbox.agent.push(reply);
+            return Ok(());
+        }
+        if !self.prover_ready() {
+            self.outbox.agent.push(error_reply(
+                connection,
+                call_id,
+                tool.as_str(),
+                AgentFault::ProverUnavailable,
+                "The rule checker is not ready. Nothing was recorded. Try again later.",
+            ));
             return Ok(());
         }
         let limits = self.settings.limits;
@@ -318,9 +341,23 @@ impl Core {
         match written {
             Ok(committed) => {
                 self.outbox.notices.extend(committed.notices);
-                self.outbox
-                    .agent
-                    .push(status_reply(connection, call_id, tool, &committed.value));
+                let held = self.held.hold(HeldAnswer {
+                    seq: 0,
+                    connection,
+                    session_id: bound.session_id.clone(),
+                    call_id: call_id.clone(),
+                    tool,
+                    request_id,
+                    deadline_ms: now.saturating_add(AGENT_ANSWER_HOLD_MS),
+                });
+                if !held {
+                    self.outbox.agent.push(status_reply(
+                        connection,
+                        call_id,
+                        tool,
+                        &committed.value,
+                    ));
+                }
                 Ok(())
             }
             Err(TxError::Refused(refusal)) => {
@@ -349,32 +386,25 @@ impl Core {
 
     /// Creates the seed's agents and accounts that do not exist yet, in one `broker.seed`
     /// commit; a seed with nothing new writes nothing (debug builds; 5.10).
+    ///
+    /// A seeded agent counts as approved and holds the calendar list until revoked (V13): each
+    /// seed agent with no enrollment that never had the list grant gets it in the same commit,
+    /// after the agents and the accounts: a new agent, and an agent of an older store. An agent
+    /// whose list grant was revoked never gets it again from the seed (V22).
     #[cfg(debug_assertions)]
     pub(crate) fn seed(&mut self, seed: &crate::broker::Seed) -> Result<(), StoreFault> {
-        use fabric_storage::{AgentRow, Counter};
+        use fabric_desktop_contracts::owner::GrantOrigin;
+        use fabric_storage::Counter;
 
-        use crate::service::epochs;
-        use crate::service::sessions::agent_view;
+        use crate::service::{epochs, grants};
 
         let meta = self.meta("broker.seed", Actor::broker(), None, None);
         self.commit(meta, |tx, cx| {
             for agent in &seed.agents {
-                if tx.read().agent(&agent.agent_id)?.is_some() {
-                    continue;
+                let id = &agent.agent_id;
+                if tx.read().agent(id)?.is_none() {
+                    put_seed_agent(tx, cx, agent)?;
                 }
-                tx.apply(Mutation::AgentPut {
-                    agent: AgentRow {
-                        agent_id: agent.agent_id.clone(),
-                        revision: 1,
-                        registered_name: agent.registered_name.clone(),
-                        destination: agent.destination.clone(),
-                        paused: false,
-                        enrolled_at_ms: cx.now_ms,
-                    },
-                })?;
-                let view = agent_view(&tx.read(), cx.activity, &agent.agent_id)?
-                    .ok_or(invariant("a seeded agent exists"))?;
-                tx.notify(Change::Agent(view))?;
             }
             let mut added = false;
             for account in &seed.accounts {
@@ -394,7 +424,49 @@ impl Core {
             if added {
                 epochs::raise(tx, Counter::RevocationEpoch)?;
             }
+            // The list grants come last, so each carries the epoch this commit ends with.
+            for agent in &seed.agents {
+                let id = &agent.agent_id;
+                let unlisted = {
+                    let r = tx.read();
+                    let listed = r
+                        .grants_of_agent(id)?
+                        .iter()
+                        .any(|g| matches!(g.origin, GrantOrigin::Enrollment { .. }));
+                    !listed && r.enrollment(id)?.is_none()
+                };
+                if unlisted {
+                    grants::create_enrollment_grant(tx, cx, id)?;
+                }
+            }
             Ok(())
         })
     }
+}
+
+/// Writes a new seed agent's row and its notice (debug builds; 5.10).
+#[cfg(debug_assertions)]
+fn put_seed_agent(
+    tx: &mut fabric_storage::WriteTx<'_>,
+    cx: &mut crate::service::Cx<'_>,
+    agent: &crate::broker::SeedAgent,
+) -> Result<(), StoreFault> {
+    use fabric_storage::AgentRow;
+
+    use crate::service::sessions::agent_view;
+
+    tx.apply(Mutation::AgentPut {
+        agent: AgentRow {
+            agent_id: agent.agent_id.clone(),
+            revision: 1,
+            registered_name: agent.registered_name.clone(),
+            destination: agent.destination.clone(),
+            paused: false,
+            enrolled_at_ms: cx.now_ms,
+        },
+    })?;
+    let view = agent_view(&tx.read(), cx.activity, &agent.agent_id)?
+        .ok_or(invariant("a seeded agent exists"))?;
+    tx.notify(Change::Agent(view))?;
+    Ok(())
 }

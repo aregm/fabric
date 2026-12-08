@@ -25,8 +25,8 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS, PROVIDER_CALL_MS,
-    RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
+    AGENT_ANSWER_HOLD_MS, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS,
+    PROVIDER_CALL_MS, RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
@@ -93,7 +93,8 @@ impl Run {
         Outbox::default()
     }
 
-    /// One step as the broker runs it: the clock, due work, `f`, due work again.
+    /// One step as the broker runs it: the clock, due work, `f`, due work again, the end of
+    /// the step.
     fn step(&mut self, f: impl FnOnce(&mut Core)) -> Outbox {
         let now = self.now;
         let core = self.core();
@@ -101,6 +102,7 @@ impl Run {
         core.pump().unwrap();
         f(core);
         core.pump().unwrap();
+        core.wake_held().unwrap();
         core.take_outbox()
     }
 
@@ -182,11 +184,7 @@ impl Run {
                              "description": null, "location": null},
                    "task": "Plan the week."}),
         );
-        let reply = out.agent.last().expect("a reply").frame.to_value();
-        let request_id = reply["result"]["request"]["request_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no request: {reply}"));
-        (id(request_id), out)
+        (request_of(&out, &call_id), out)
     }
 
     fn propose(&mut self) -> (Id, Outbox) {
@@ -358,6 +356,40 @@ fn orders(out: &Outbox) -> Vec<DispatchOrder> {
             | Job::List(_) => None,
         })
         .collect()
+}
+
+/// The reply to `call_id` in an outbox, if it left in that step.
+fn reply_to(out: &Outbox, call_id: &str) -> Option<Value> {
+    out.agent
+        .iter()
+        .map(|r| r.frame.to_value())
+        .find(|r| r["id"] == json!(call_id))
+}
+
+/// The request a proposal `call_id` made, from its own step's outbox: the reply when it left
+/// at once, otherwise the request of the one classification job or the one system proof job
+/// the step started.
+fn request_of(out: &Outbox, call_id: &str) -> Id {
+    if let Some(reply) = reply_to(out, call_id) {
+        let request_id = reply["result"]["request"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no request: {reply}"));
+        return id(request_id);
+    }
+    let mut found: Vec<Id> = jobs(out)
+        .into_iter()
+        .filter(|j| j.purpose == ProofPurpose::Classification)
+        .map(|j| j.request_id)
+        .collect();
+    if found.is_empty() {
+        found = system_jobs(out)
+            .into_iter()
+            .filter_map(|j| j.serves)
+            .collect();
+    }
+    found.dedup();
+    assert_eq!(found.len(), 1, "expected the one request {call_id} made");
+    found.remove(0)
 }
 
 fn job(out: &Outbox, request_id: &Id, purpose: ProofPurpose) -> ProofJob {
@@ -740,7 +772,7 @@ fn a_repeated_call_returns_its_request_and_writes_nothing() {
                "task": "Plan."})
     };
     let out = run.call(1, "call-1", "fabric_calendar_propose_create", params("A"));
-    let first = out.agent[0].frame.to_value()["result"]["request"]["request_id"].clone();
+    let first = json!(request_of(&out, "call-1"));
     let head = run.ledger_head();
     let out = run.call(1, "call-1", "fabric_calendar_propose_create", params("A"));
     assert_eq!(
@@ -847,18 +879,13 @@ fn a_call_on_a_connection_without_a_session_is_not_permitted() {
 }
 
 #[test]
-fn the_handshake_and_the_cancel_message_are_refused_even_on_a_connection_with_a_session() {
+fn the_handshake_is_refused_even_on_a_connection_with_a_session() {
     let mut run = Run::new();
     run.setup();
     let hello = json!({"schema_version": 3, "enrollment_id": AGENT,
                        "public_key": format!("ed25519:{}", "0".repeat(64))});
     let prove = json!({"signature": "0".repeat(128)});
-    let cancel = json!({"call_id": "call-1"});
-    for (method, params) in [
-        ("agent_hello", hello),
-        ("agent_prove", prove),
-        ("agent_cancel", cancel),
-    ] {
+    for (method, params) in [("agent_hello", hello), ("agent_prove", prove)] {
         let out = run.call(1, "hello-1", method, params);
         assert_eq!(out.agent.len(), 1, "{method}");
         let reply = out.agent[0].frame.to_value();
@@ -1260,11 +1287,7 @@ fn propose_update(run: &mut Run) -> (Id, Outbox) {
                            "description": null, "location": null},
                "send_updates": "none", "task": "Rename the event."}),
     );
-    let reply = out.agent.last().expect("a reply").frame.to_value();
-    let request_id = reply["result"]["request"]["request_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no request: {reply}"));
-    (id(request_id), out)
+    (request_of(&out, &call_id), out)
 }
 
 /// The facts of `EVENT` observed at `revision`.
@@ -2897,4 +2920,271 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
             OwnerMethod::SelectCalendars,
         ]
     );
+}
+
+/// B.8.1: a held entry whose connection is still open is valid only while that connection is
+/// bound to the session it was held for and that session is the agent's live one. Each case
+/// changes memory by hand: the broker's disconnect, stale and quit paths drop the entries
+/// first, so this check is reached here directly. An entry whose session differs, or whose
+/// session is no longer live, is dropped by the end of a step with no reply and is not
+/// answered by quit.
+#[test]
+fn a_held_entry_whose_session_differs_or_is_not_live_is_dropped_with_no_reply() {
+    let mut run = Run::new();
+    run.setup();
+    let session = run.core().connections[&ConnectionId(1)].session_id.clone();
+    let rebind = |run: &mut Run, session: &Id| {
+        let connection = run.core().connections.get_mut(&ConnectionId(1)).unwrap();
+        connection.session_id = session.clone();
+    };
+    let other = id("session-other");
+
+    // The session differs: quit answers nothing.
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    rebind(&mut run, &other);
+    assert!(run.core().take_held_for_quit().unwrap().is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session differs: the end of a step drops the entry with no reply.
+    rebind(&mut run, &session);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    rebind(&mut run, &other);
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session is no longer live: the end of a step drops the entry with no reply.
+    rebind(&mut run, &session);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    let live = run.core().activity.sessions.remove(&id(AGENT)).unwrap();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+
+    // The session is no longer live: quit answers nothing.
+    let _ = run.core().activity.sessions.insert(id(AGENT), live);
+    let (_, out) = run.propose();
+    assert!(out.agent.is_empty(), "the answer is held");
+    let live = run.core().activity.sessions.remove(&id(AGENT)).unwrap();
+    assert!(run.core().take_held_for_quit().unwrap().is_empty());
+    assert!(run.core().held.is_empty());
+    let _ = run.core().activity.sessions.insert(id(AGENT), live);
+}
+
+/// A `fabric_calendar_list` call on connection 1; returns the request id and the outbox.
+fn list(run: &mut Run, call_id: &str) -> (Id, Outbox) {
+    let out = run.call(1, call_id, "fabric_calendar_list", json!({}));
+    (request_of(&out, call_id), out)
+}
+
+/// The hold in the raw clock's unit.
+const HOLD: u64 = AGENT_ANSWER_HOLD_MS.unsigned_abs();
+
+/// R5-102, BD4: the commit that cancels a list whose hold passed ends its work in memory: its
+/// classification job in flight is dropped, so a prover that never answers leaves nothing
+/// behind, and the job's late result matches nothing and changes nothing.
+#[test]
+fn a_cancelled_list_leaves_no_proof_job_in_flight() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    let job = job(&out, &request_id, ProofPurpose::Classification);
+    assert_eq!(run.core().in_flight[&job.job_id].request_id, request_id);
+
+    run.now += HOLD;
+    let out = run.tick();
+    assert_eq!(out.agent.len(), 1);
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    assert!(
+        run.core()
+            .in_flight
+            .values()
+            .all(|j| j.request_id != request_id)
+    );
+    assert!(run.core().held.is_empty());
+
+    let head = run.ledger_head();
+    let out = run.prove(done(&job, "permit", &[]));
+    assert!(out.agent.is_empty() && out.jobs.is_empty() && out.notices.is_empty());
+    assert_eq!(run.ledger_head(), head);
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    run.verify();
+}
+
+/// R5-98, BD4: a held list whose entry the end of a step finds invalid (its connection is bound
+/// to another session; memory is changed by hand, as in the test of B.8.1 above) is dropped
+/// with no reply, and its request is cancelled in that step.
+#[test]
+fn a_list_whose_held_entry_is_found_invalid_is_cancelled() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    run.core()
+        .connections
+        .get_mut(&ConnectionId(1))
+        .unwrap()
+        .session_id = id("session-other");
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert!(run.core().held.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Cancelled);
+    assert_eq!(run.ledger_head(), head + 1);
+    run.verify();
+}
+
+/// BD4, R5-100: a held list that settles in `pending_approval` is answered with that state in
+/// the step its card opens, and is not cancelled; when its hold passes nothing leaves and
+/// nothing is written.
+#[test]
+fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, out) = list(&mut run, "call-1");
+    assert!(out.agent.is_empty(), "the answer is held");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let head = run.ledger_head();
+    let out = run.prove(done(&classification, "need_approval", &[]));
+    assert_eq!(out.agent.len(), 1);
+    let reply = out.agent[0].frame.to_value();
+    assert_eq!(reply["id"], "call-1");
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        "pending_approval"
+    );
+    assert_eq!(run.ledger_head(), head + 1);
+
+    run.now += HOLD;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.agent.is_empty());
+    assert_eq!(run.ledger_head(), head);
+    assert_eq!(run.state(&request_id), RequestState::PendingApproval);
+    run.verify();
+}
+
+/// c33. README section 7: a proof that decided but could not be acted on stores its cause, and
+/// the details read null, since the contract has no value for it. Here a NeedApproval for a
+/// request with no scope a card can show: the row an earlier build stored for a list, before a
+/// list's scope named no calendar (CD21). A start cancels such a list, since no call waits for
+/// it, so the row is written in the run as `propose` writes one. `fabric_request_result`, the
+/// one tool with no scope, ends at validation (R5-96), so no agent's call reaches this cause.
+#[test]
+fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
+    use fabric_desktop_contracts::agent::Action;
+    use fabric_desktop_contracts::common::ToolName;
+    use fabric_desktop_contracts::owner::{
+        GetRequestDetailsParams, OwnerResponse, OwnerResult, Redaction, Request,
+    };
+    use fabric_desktop_contracts::scalar::PositiveCount;
+    use fabric_storage::{IdempotencyScope, RequestRow};
+
+    use super::plain;
+    use super::requests::request_digest_of;
+    use crate::owner::views::details;
+
+    let mut run = Run::new();
+    run.setup();
+    let request_id = id("request-stored-list");
+    let action = Action::from_parts::<serde_json::Error>(ToolName::CalendarList, json!({}))
+        .unwrap()
+        .unwrap();
+    let now = i64::try_from(run.now).unwrap();
+    let row = RequestRow {
+        request: Request {
+            request_id: request_id.clone(),
+            revision: PositiveCount::of(1),
+            agent_id: id(AGENT),
+            tool: ToolName::CalendarList,
+            account_id: None,
+            received_at: timestamp(now),
+            updated_at: timestamp(now),
+            request_digest: request_digest_of(&id(AGENT), &action, None),
+            status: plain(RequestState::Received).unwrap(),
+        },
+        action,
+        scope: None,
+        session_id: None,
+        call_id: id("call-stored"),
+    };
+    let core = run.core();
+    let mut meta = core.meta(
+        "agent.call",
+        Actor::agent(id(AGENT)),
+        Some(&request_id),
+        Some("call-stored".to_owned()),
+    );
+    meta.idempotency = Some((IdempotencyScope::AgentCall, format!("{AGENT}/call-stored")));
+    core.commit(meta, |tx, _| {
+        tx.apply(Mutation::RequestInserted {
+            row,
+            due_at_ms: Some(now),
+        })
+    })
+    .unwrap();
+    let out = run.tick();
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let out = run.prove(done(&classification, "need_approval", &[]));
+    assert!(out.agent.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Undecided);
+    let cause = run
+        .core()
+        .read(|r| r.undecided_cause_of(&request_id))
+        .unwrap();
+    assert_eq!(cause, Some(UndecidedCause::NoScope));
+    let params = GetRequestDetailsParams {
+        request_id: request_id.clone(),
+        redaction: Redaction::Redacted,
+    };
+    let frame = details(run.core(), id("frame-details"), &params).unwrap();
+    let Frame::OwnerResponse(OwnerResponse::Result {
+        result: OwnerResult::GetRequestDetails(read),
+        ..
+    }) = frame
+    else {
+        panic!("not request details: {frame:?}")
+    };
+    assert_eq!(read.request.status.state(), RequestState::Undecided);
+    assert_eq!(read.undecided_reason, None);
+    run.verify();
+}
+
+/// R5-118, B.2 R3: the release commit hands the list's result to the held answers once it
+/// returned; the wake at the end of the same step takes it for the answer, and no result is
+/// left in memory after the wake.
+#[test]
+fn a_released_result_lives_only_until_the_end_of_its_step() {
+    let mut run = Run::new();
+    run.setup();
+    let out = run.call(1, "call-1", "fabric_calendar_list", json!({}));
+    let request_id = request_of(&out, "call-1");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let grant = classification
+        .facts
+        .grants
+        .iter()
+        .find(|g| g.grant.origin.request_id().is_none())
+        .expect("the seeded list grant is offered")
+        .grant
+        .grant_id
+        .clone();
+    let out = run.prove(done(&classification, "permit", &[&grant]));
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    let permit = done(&fresh, "permit", &[&grant]);
+    let mut held_before_the_wake = None;
+    let out = run.step(|core| {
+        core.proof_done(permit).unwrap();
+        held_before_the_wake = Some(core.held.released.contains_key(&request_id));
+    });
+    assert_eq!(held_before_the_wake, Some(true));
+    assert!(run.core().held.released.is_empty());
+    assert_eq!(run.state(&request_id), RequestState::Completed);
+    let reply = reply_to(&out, "call-1").expect("the held answer leaves");
+    assert_eq!(reply["result"]["result"]["kind"], json!("calendars"));
+    run.verify();
 }

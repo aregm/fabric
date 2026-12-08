@@ -73,6 +73,10 @@ also sends the practice calendar a reconcile order, which exists only after an a
 `SystemAction::Reconcile` and changes nothing; a dispatch order is still the only order that changes it (phase 2
 design, D.7.2).
 
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A list's
+fresh permit is the one exception to "no provider": a list reads only the broker's own records, so the core
+releases it under an authorizing grant with no provider attached (phase 2 design, B.6.1; ruling R5-116).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. Decisions
@@ -94,7 +98,7 @@ design, D.7.2).
 | X13 | Agent script | Create, blocked delete of the foreign event, update, delete; lookup by the create's request id | The block appears without two more approvals; the lookup by request id is exact |
 | X14 | Agent API | `SyntheticAgent::practice(..)` and `set_prover_health(..)`; the proposal limit is a field (`PROPOSALS_PER_RUN` = 2 for `new`, `PRACTICE_PROPOSALS` = 4 for `practice`) | W04's callers and its pinned process tests are unchanged |
 | X15 | Live tests | One file, `apps/fabric-broker/tests/live.rs`; the tests of 7.3 | Every live test is in one place and runs by name |
-| X16 | Host forwarding | A debug host forwards the three Isabelle variables when all three are set and absolute, with any store; a release host ignores them and, since 2026-11-22, passes the installed layout, as a debug host does with none of the three (10.2); the packaged check unsets them in its launches | With a Keychain store no provider is attached, so a fresh permit ends `undecided`. Owner question O6 |
+| X16 | Host forwarding | A debug host forwards the three Isabelle variables when all three are set and absolute, with any store; a release host ignores them and, since 2026-11-22, passes the installed layout, as a debug host does with none of the three (10.2); the packaged check unsets them in its launches | With a Keychain store no provider is attached, so a fresh permit of a change or a read ends `undecided`; a list's fresh permit needs no provider and is released (phase 2 design, B.6.1). Owner question O6 |
 | X17 | Release broker | Reads the three variables in every build; only the host decides not to pass them in release. Since 2026-11-22 it also reads the two variables of the installed layout in every build, and a release host passes those (10.2) | Owner question O4 |
 | X18 | The broker's `PATH` | On Unix the relay gives the broker the fixed `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, never the host's; the harness does the same | Isabelle's scripts call system tools by name (`sysctl` in `/usr/sbin`), and with no `PATH` their shell's default lacks `/usr/sbin`, so the session start fails (L11). The broker cannot set it itself: the policy crate's server start sets only `USER_HOME`, and `set_var` is `unsafe`, which the workspace forbids |
 | P1 | Theory pin, shared shell, store first, stop | (a) Theory pin: the broker takes THY and the session's `ROOT` from the policy crate (`built_theory_sha256`, `theory::SESSION_ROOT`); before a gate starts, the worker compares the SHA-256 of `<RULES_DIR>/Fabric_Broker/Fabric_Broker.thy` with the built theory's, compares `<RULES_DIR>/Fabric_Broker/ROOT` byte for byte with the built one, and refuses any `<RULES_DIR>/Fabric_Broker/ROOTS`; `<RULES_DIR>/ROOTS` is not read (the gate loads `<RULES_DIR>/Fabric_Broker` alone); it also compares a started gate's `theory_sha256()` with the built hash; a mismatch leaves the prover `unavailable` for the run with one fixed stderr line, and nothing is proved; a `Check` whose `theory_sha256` differs yields no report (2.1 to 2.4). (b) `shell.rs` holds the routing that `main.rs` and `tests/live.rs` both use (2.2, 8). (c) The Isabelle worker starts only after the store is open and its lock is held (2.2). (d) Stopping removes the whole work directory in every state; without an acknowledgement within the bound the calling thread removes it itself (2.5) | Rust derives the outcome from the 18 rule results, which is sound only for the theory the Rust mirror was tested against; the session's `ROOT` and a `ROOTS` beside it decide which theory Isabelle loads, and the gate hashes only the theory. A mismatch is a prover failure, not a configuration error (exit 78) |
@@ -103,6 +107,11 @@ design, D.7.2).
 | P4 | Owner questions | O1 to O7 stay open (9.3); the code runs on their defaults. O1: the practice calendar is built (debug builds only, only with the synthetic agent, the test key and a configured Isabelle; state in memory), and the amendment of W4D D13 and D26 is proposed with this step's pull request. O5: the synthetic classifier stays for synthetic runs without Isabelle, so the W04 process tests and CI are unchanged | The owner decides |
 | P5 | Requests to other owners | T1 to T9 (theory and policy) and E1 to E4 (contract) are requests (9.2); T1 to T9 were answered by pull request 26 and T10 to T12 by pull request 30, as listed in 9.2; nothing under `crates/fabric-broker-policy`, `isabelle` or the contract changes | One owner per area |
 | P6 | Live proofs | Never run by CI (PLAN RD-7). Each is `#[ignore]` with a reason and runs by name; `sh scripts/verify-desktop.sh --live-proofs` runs them on a developer's Mac. They take the Isabelle location from the same three variables, with the repository's development layout as the default when all three are absent | RM keeps Isabelle out of CI; PLAN 14 names the flag |
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Row X16
+changed: its last cell read "With a Keychain store no provider is attached, so a fresh permit ends `undecided`." A
+list reads only the broker's own records, so its fresh permit under an authorizing grant is released with no
+provider (rulings R5-113 and R5-116).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -120,6 +129,11 @@ by a script into the application's folder is in, section 10, and how a released 
 change to `contracts/`, `isabelle/`, `crates/fabric-broker-policy`, `crates/fabric-desktop-contracts`,
 `crates/fabric-broker-core`, `crates/fabric-storage`, `apps/fabric-demo`, `docs/PRD.md`, `docs/architecture.md`,
 `docs/calendar.md`.
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Item (2)
+no longer holds for a new call: without a ready rule checker, a call that would make a request is refused
+`prover_unavailable` and nothing is recorded (phase 2 design, B.10). A request left open by an earlier run ends
+`undecided` at a start with no prover, as before.
 
 Practice run (the debug application, from the checkout's root, Isabelle installed beforehand by hand with
 `sh scripts/setup-demo.sh`; one new scratch directory per run, 4.2). `apps/fabric-desktop/README.md`, "The practice
@@ -621,10 +635,17 @@ support folder, finds no Isabelle there, and the run stays synthetic (10.5).
 
 | Configuration | `Attachments.prover` | `Attachments.provider` | Requests |
 |---|---|---|---|
-| no Isabelle, no synthetic agent | `None`: the core's status is `unavailable` with `not_configured` | `None` | `undecided` at once, no report (W4D D14), reason `prover_unavailable` |
+| no Isabelle, no synthetic agent | `None`: the core's status is `unavailable` with `not_configured` | `None` | refused `prover_unavailable` at entry, nothing recorded (phase 2 design, B.10); a request left open by an earlier run ends `undecided` at once, no report (W4D D14), reason `prover_unavailable` |
 | no Isabelle, synthetic agent (debug) | `SyntheticClassifier` (O5), status `unavailable` with `not_configured` | `None` | card, then `undecided` (W04), reason `prover_unavailable` |
-| Isabelle, no synthetic agent | `{Isabelle, Starting}` | `None` | proved; a fresh Permit ends `undecided` (no provider) |
+| Isabelle, no synthetic agent | `{Isabelle, Starting}` | `None` | refused `prover_unavailable` at entry, nothing recorded, while the status is not `Ready` (phase 2 design, B.10); once `Ready`, proved; a fresh Permit of a change or a read ends `undecided` (no provider), and a list's fresh Permit under an authorizing grant is released and completes (phase 2 design, B.6.1) |
 | Isabelle and the synthetic agent (debug): practice | `{Isabelle, Starting}` | `Practice` | the whole path |
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Rows 1
+and 3 changed in the column Requests. Row 1 read "`undecided` at once, no report (W4D D14), reason
+`prover_unavailable`", and row 3 read "proved; a fresh Permit ends `undecided` (no provider)". A call that would
+make a request is now refused while the rule checker is not ready (phase 2 design, B.10), and a list needs no
+provider (ruling R5-116). Row 2 stays: the synthetic classifier of a debug build counts as ready. The eight rows of
+phase 2 design E.1.2 replace this table in step P6.
 
 Since 2026-11-22 (10.3), "Isabelle" in this table also means an installed Isabelle that the broker found, and "no
 Isabelle" also an installed layout whose Isabelle is missing, another version or unreadable: that run shows
@@ -635,6 +656,17 @@ ready but need not (CR 8; CR 14 item 40). This step does not send it; whether to
 decision. Until then each call ends `undecided` within one turn of the main loop, and its details give the reason
 `prover_unavailable`. The build label in `hello` is `<version> CD-W04`, with ` synthetic` or
 ` synthetic practice` after it.
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). The
+wording of phase 2 design E.1.9 for this paragraph applies:
+"While the prover is not ready a call that would create a request is refused `prover_unavailable` (phase 2, P8)".
+The refusal carries the sentence "The rule checker is not ready. Nothing was recorded. Try again later.", and
+nothing is recorded (phase 2 design, B.10; ruling R5-109). Not ready means no prover attached, or one whose status
+is not `Ready`; in a debug build the synthetic classifier counts as ready. The check comes after the check for a
+repeated call and before the limits; it never refuses a status call, a repeat or a cancel. So the sentences "This
+step does not send it" and "Until then each call ends `undecided` within one turn of the main loop" no longer hold.
+A request already open when its proof is due while the checker is not ready still ends `undecided`, and its
+details give the reason `prover_unavailable`.
 
 ### 3.4 Data directory
 
@@ -834,7 +866,19 @@ when CD-W05 adds the core's observation port.
   checker is not Isabelle, where nothing reads it back; `applied`, `reconciling` and the other open states keep the
   script waiting (rulings R5-77 and R5-90).
 - Seed: `SyntheticAgent::seed()` is unchanged (the agent and the synthetic account).
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  The core's seed now also gives the synthetic agent its list permission when it never had one: a grant of
+  `fabric_calendar_list` until revoked whose scope names no calendar (phase 2 design, C.4.1; ruling R5-111). The
+  script makes no list, and since ruling R5-144 that grant is not offered to the script's proofs.
 - The agent remembers A's request id (from the reply) and A's start (it computed it for the proposal).
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  The reply to a proposal is now held: it arrives when the request settles (a terminal state, `pending_approval`,
+  `applied`, `outcome_unknown` or `needs_owner_resolution`) or after 20 s, whichever comes first (phase 2 design,
+  B.8). The one second before the next poll or proposal is counted from the moment an answer arrives, not from the
+  agent's last turn (ruling R5-140). If the rule checker stops being ready between the script's own check of the
+  health and the core's check, the proposal is refused `prover_unavailable` and nothing is recorded; that step ends
+  with no request, and the script goes on as for any step that made no request: a refused A skips C and D (ruling
+  R5-127).
 
 | Step | Proposal | Expected | Owner |
 |---|---|---|---|
@@ -992,12 +1036,18 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | sh03 | `stop_without_an_isabelle_worker_returns_at_once` | 2.5 | - |
 | sh04 | `a_lost_worker_feeds_unavailable_once` | pending status and results of 2.2: a worker lost inside a check past its deadline, noticed through `lost()` at the start of a turn, sets `failed` once; the job whose result is that turn's input leaves `handed` first, and the other handed jobs are answered `NOT_RUNNING`; the deadline is set once the worker is ready; one turn feeds them, answers its owner line and leaves no due time in the past; neither the poll nor a `ready` queued before the loss replaces `failed`; later jobs are answered at once; a second loss sets nothing | S1 |
 | sh05 | `a_left_check_theory_goes_once_the_store_is_open_in_every_configuration` | X10, and kept while another holder has the store | R13 |
-| sh06 | `a_request_while_the_isabelle_prover_is_down_ends_undecided` | a down prover: undecided, no proof, no authorization, no attempt; the problem `failed` (no wait) and the reason `prover_unavailable` | R06 |
-| sh07 | `a_request_while_the_isabelle_worker_is_lost_ends_undecided` | 2.2 end to end: the synthetic agent's request on a lost worker ends `undecided` within a few turns, its redacted details read `prover_unavailable`, the health `unavailable` with `failed` | S1 |
+| sh06 | `a_call_while_the_isabelle_prover_is_down_is_refused_and_records_nothing` (`a_request_while_the_isabelle_prover_is_down_ends_undecided` until 2026-12-07) | a down prover, the problem `failed` (no wait): the synthetic agent's proposal is refused `prover_unavailable` and nothing is recorded (no request notice, no proof job, no request in the store); one more call on its connection is answered at once with `prover_unavailable`, the sentence of phase 2 design B.10 and no detail, and makes no proof job | R06 |
+| sh07 | `a_call_while_the_isabelle_worker_is_lost_is_refused_and_records_nothing` (`a_request_while_the_isabelle_worker_is_lost_ends_undecided` until 2026-12-07) | 2.2 end to end: on a lost worker the health reads `unavailable` with `failed`, the synthetic agent's proposal is refused `prover_unavailable`, and nothing is recorded, as in sh06 | S1 |
 | sh08 | `a_job_no_prover_can_take_is_answered_not_running` | 2.2: a closed classifier channel and the slots `None` and `Waiting` answer a job at once with `NOT_RUNNING` and leave the status as it is | R06 |
 | sh09 | `a_failed_prove_send_is_a_sign_of_loss` | 2.2: with the worker ended and its loss not yet noticed, a failed `prove` send sets `failed` once and answers the jobs handed earlier, then its own job, with `NOT_RUNNING` | S1 |
 | sh10 | `a_job_out_bounds_the_next_due_time` | 2.2: with a job out and the loss not known, `next_due_ms` is the minimum of the other due times and the last turn's time plus `LOSS_LOOK_MS`; with no job out, or once the loss is known, it is the minimum of the other due times | S1 |
 | sh11 | `a_worker_lost_with_a_job_out_is_noticed_within_a_look` | 2.2 end to end: a worker that panics inside a check whose deadline is 30 s ahead, with no other event; the loop of `main.rs` (bounded only by the test's 5 s) answers the job `NOT_RUNNING` (cause `NotRunning`) and sets `failed` in less than 5 s | S1 |
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Rows
+sh06 and sh07 changed: their tests asserted that the request ended `undecided` with the reason
+`prover_unavailable`. A call is now refused while the rule checker is not ready, and nothing is recorded (phase 2
+design, B.10; ruling R5-110). A request already open when the prover goes down still ends `undecided`: the core's
+tests and sh08 show that path.
 
 `apps/fabric-broker/src/practice.rs`:
 
@@ -1331,6 +1381,10 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   approval proposes `one_request`, so at most one such grant is left per request. The live test W4D p10
   (`the_proposed_duration_agrees_with_the_rule_theory`) is the oracle: it checks every cell of the table against
   Isabelle and prints the table, and W4D p09 checks the shape of the real lasting grant in CI.
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  A list's card now proposes `until_revoked` when the active profile's row `list_and_availability` is allow and the
+  prover's kind is Isabelle, and `one_request` otherwise; no provider is asked for, since a list reads only the
+  broker's own records (phase 2 design, C.4.2; ruling R5-113). W4D p10 gained the two list cells.
 - K15 The gate's stop is bounded at 1.2 s (`GATE_STOP_BOUND`) and the gate kills the server after it, so an idle stop is
   acknowledged within about 1.3 s (the bound and the kill) against `QUIT_BOUND` of 1.5 s; a quit whose stop takes longer
   than the bound now ends in a kill, where before it ran on. With the gate before pull request 26, whose stop had no
@@ -1362,6 +1416,13 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
 - K17 The live test L14 `checks_are_timed` fails the live mode when the mean check exceeds 1.5 s, and its margin is
   thin too: idle means were 1.22 s to 1.29 s, and one run on a loaded Mac (load average 6 to 10) failed at 1,529 ms
   and passed when repeated. Like the stop bound (K15), it needs an otherwise idle Mac.
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  Measured on 2026-12-07 on the same Mac under the same load, runs taken in turn: the mean of the practice script's
+  seven checks was 1.23 s to 1.27 s on main and with the seeded list permission revoked, and 1.40 s to 1.57 s
+  with that permission offered to every proof. So the cause was the one more grant in each check,
+  not the load. The core now offers a grant that names only the list tool and carries no recipient rule to a list
+  request only; a relied grant is offered as before (ruling R5-144). The bound of L14 is unchanged; K28 says what
+  each grant costs a check.
 - K18 Only the rule theory and `Fabric_Broker/ROOT` are pinned, and no `ROOTS` may stand beside them (2.1): by the
   worker before each start; since pull request 30 the gate checks `ROOT` and `ROOTS` too, before and after
   `session_start` (T11). The Isabelle distribution (`bin/isabelle` and what it loads) and the Isabelle user home (its
@@ -1389,9 +1450,18 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   `prover_starting`, read `prover_unavailable`: the worker answers STARTING (2.2). The page's sentence for a starting
   prover, "Requests wait until it is ready.", is not true until proofs are held while the prover starts. Since
   2026-11-22 every owner meets it on the first start after an installation (10.8).
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  A call that would make a request while Isabelle starts is now refused at once with `prover_unavailable`, and
+  nothing is recorded (phase 2 design, B.10). Only a request already open when its proof is due, such as one proved
+  again after a restart, still ends `undecided` with `prover_starting`. The page's sentence "Requests wait until it
+  is ready." stays untrue: a new call is refused, not held; the screens session is asked to change it (ruling R5-122).
 - K25 A proof that decided but was not acted on (no provider, a paused agent, a tool that changes no calendar, no scope)
   stores its cause but reads `undecided_reason` null, since the contract has no value for it (W4D 5.7); the page then
   says that the broker did not record why. A paused agent is defensive here: a correct gate already blocks it.
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  A list's fresh Permit under an authorizing grant is now acted on: the list is released (phase 2 design, B.4). Of
+  the tools that change no calendar only a read is still not acted on (`read_tool`). A list with no authorizing
+  grant ends `undecided` with `release_not_authorizable`, which reads `failed` (ruling R5-116).
 - K26 A result the worker sent before its loss but that is still queued in the event channel when the shell notices the
   loss is superseded: the shell answers its job `NOT_RUNNING` first, the request ends `undecided` with
   `prover_not_running`, and the core ignores the real result by job id. Only the result that is the turn's own input is
@@ -1400,6 +1470,16 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   command, a new request, a due time): only a job out bounds the main loop's sleep (2.2). Until then health keeps the
   last status it had (`ready`, or `failed` with a retry that will not come), and the first request after it is
   answered at once with not running.
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  While the last status is `failed`, a new call that would make a request is refused at once with
+  `prover_unavailable`, and nothing is recorded (phase 2 design, B.10). Only a proof of a request already open is
+  answered with not running. While it is `ready`, the first new request is still answered at once with not running.
+- K28 Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  Each live grant offered to a check costs about 0.3 s on the Mac of K17's measurement: a classification took 0.84 s
+  to 1.04 s with no grant and 1.00 s to 1.32 s with one; a fresh permit took 1.47 s to 1.84 s with one grant and
+  1.62 s to 2.19 s with two. So an agent that holds lasting permissions for changes has checks over PLAN 5's mean of
+  1.5 s already. PLAN says W03 reopens the proof timeout in that case (L14); that question is open for the owner
+  (ruling R5-145).
 
 ### 9.2 Requests to other owners
 
@@ -1451,6 +1531,10 @@ Contract schema version 2 (pull request 28) answered E1 with `health.prover_prob
 `get_request_details.undecided_reason` and E4 with the agent error `prover_unavailable`. The broker fills the first two
 since the update of 2026-11-17 (2.2, 2.4); it does not send the third (3.3).
 
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+The broker sends the third since step P5b (phase 2 design, B.10): a call that would make a request while the rule
+checker is not ready is refused `prover_unavailable`, and nothing is written (3.3).
+
 ### 9.3 Questions that are the product owner's
 
 Each with the default the code runs on today:
@@ -1466,6 +1550,9 @@ Each with the default the code runs on today:
 - O6 Does a debug host forward the Isabelle paths with a Keychain store (X16)? Default: yes; with no provider a fresh
   permit ends `undecided`. Since 2026-11-22 a debug host with none of the three passes the installed layout, with any
   store too (10.2).
+  Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+  With no provider a list's fresh permit is released all the same: a list reads only the broker's own records
+  (phase 2 design, B.6.1; ruling R5-116).
 - O7 Confirm PLAN RD-7 (live proofs by hand, `--live-proofs`) and RD-8 for this step; no later record was found.
   Default: live proofs by hand only.
 
@@ -1686,15 +1773,24 @@ layout, which does not set `FABRIC_BROKER_RULES_DIR` (2.2).
 
 | The installed layout | Health | The strip on the page today |
 |---|---|---|
-| Isabelle `Found` | `starting`, then `ready` | "The rule checker is starting." with "Requests wait until it is ready." until it is ready; the first start after an installation builds the session heap (K4) and requests made meanwhile end not done (K24) |
+| Isabelle `Found` | `starting`, then `ready` | "The rule checker is starting." with "Requests wait until it is ready." until it is ready; the first start after an installation builds the session heap (K4) and a call that would make a request meanwhile is refused `prover_unavailable`, with nothing recorded (K24) |
 | `Missing`, `OtherVersion` or unreadable | `unavailable`, `not_configured` | "The rule checker is not running." with the sentence for `not_configured`, "This run has no rule checker. Nothing can be done about it in this run." |
 | a rule file missing from the bundle | `unavailable`, `wrong_rules` | the sentence for `wrong_rules`, which ends "Install Fabric Calendar again." |
 | the resources folder not found | no broker | "Fabric Calendar is not installed correctly.", with `NO_RESOURCES` as the host's reason |
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request).
+The first row changed: it ended "and requests made meanwhile end not done (K24)". A call that would make a request
+while the rule checker starts is now refused, and nothing is recorded (phase 2 design, B.10). The strip's texts are
+quoted as the page shows them.
 
 The sentence for `not_configured` is the wrong advice here, since running the installer helps; that is the follow-up
 with `not_installed` (I5). With Isabelle found and the synthetic agent (a debug build with the test key and a scratch
 folder) the run is a practice run (X2); without it, as in the product, requests are proved and a fresh permit ends
 `undecided`, since no provider is attached before CD-W05 (3.3).
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Without
+a provider a list's fresh permit under an authorizing grant is released all the same: a list needs no provider
+(phase 2 design, B.6.1).
 
 ### 10.5 The bundle's rule files
 
@@ -1785,6 +1881,10 @@ The scripts: the sources mode of `verify-desktop.sh` has a new first step, "[1/6
 archives (version, URL, size or SHA-256)."; the mode still needs Node, whose check comes first, and CI runs it on
 macOS. `build-desktop.sh` and `--packaged` check the rule files (10.5). The repository has no harness
 for shell scripts, so the installer has no CI test.
+
+Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). The test
+of sh06 named above is now `a_call_while_the_isabelle_prover_is_down_is_refused_and_records_nothing` (7.1); it
+still uses the repository's rules.
 
 Live, with the real Isabelle and never in CI (`#[ignore]`; `--live-proofs` runs it with a stand-in of the installed
 layout, `--installed-proofs` in its step 7 with the scratch installation and the bundle copy):

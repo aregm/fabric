@@ -3,13 +3,17 @@
 //! Every test runs the broker in process with the public test key, in its own temporary
 //! directory, and moves its clock by hand. It drives the broker through `Broker::handle`, plays
 //! the prover and the provider from `Output.jobs`, and reads the store through the public API of
-//! `fabric-storage` once the broker is stopped. A call that names an event is observed before
-//! its classification: the test plays the system proof and the provider's observe answer by
-//! hand (`Harness::observe`), as it plays the prover. A change whose outcome is unknown is read
-//! back the same way: the test plays the reconcile's system proof (`system_done`) and finds its
-//! order in the output (`reconcile_orders`). A second SQLite connection, keyed with
-//! the test key, injects faults (design 7.2) and reads the ledger and audit tables of section
-//! 3.5. No test touches the Keychain or the network.
+//! `fabric-storage` once the broker is stopped. The answer to a call that inserts a request is
+//! held until the request settles or the hold passes, so a test learns the request's id from the
+//! call's own output (`Harness::propose_call`): the reply when it left in that step, otherwise
+//! the request of the classification proof job or the request a system proof job serves. A
+//! later reply is found in whichever output carries it (`reply_to`). A call that names an event
+//! is observed before its classification: the test plays the system proof and the provider's
+//! observe answer by hand (`Harness::observe`), as it plays the prover. A change whose outcome
+//! is unknown is read back the same way: the test plays the reconcile's system proof
+//! (`system_done`) and finds its order in the output (`reconcile_orders`). A second SQLite
+//! connection, keyed with the test key, injects faults (design 7.2) and reads the ledger and
+//! audit tables of section 3.5. No test touches the Keychain or the network.
 
 #![allow(
     dead_code,
@@ -21,15 +25,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fabric_broker_core::ports::{
     AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, Notification,
-    ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofDone, ProofJob,
-    ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadBack, ReconcileDone, ReconcileOrder,
-    ReturnedEvent, SystemProofDone, SystemProofJob,
+    ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofAction, ProofDone,
+    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadBack, ReconcileDone,
+    ReconcileOrder, ReturnedEvent, SystemProofDone, SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
     format_timestamp,
 };
-use fabric_desktop_contracts::agent::{Action, EventView, ResponseTarget};
+use fabric_desktop_contracts::agent::{Action, AgentCall, AgentRequest, EventView, ResponseTarget};
 use fabric_desktop_contracts::common::{EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
     Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
@@ -138,6 +142,18 @@ pub fn isabelle_starting() -> Attachments {
         prover: Some(ProverIdentity {
             kind: ProverKind::Isabelle,
             health: ProverStatus::Starting,
+        }),
+        provider: Some(ProviderKind::Practice),
+    }
+}
+
+/// An Isabelle prover that is unavailable with no known problem, and the practice provider.
+#[must_use]
+pub fn isabelle_unavailable() -> Attachments {
+    Attachments {
+        prover: Some(ProverIdentity {
+            kind: ProverKind::Isabelle,
+            health: ProverStatus::Unavailable(None),
         }),
         provider: Some(ProviderKind::Practice),
     }
@@ -395,6 +411,14 @@ pub fn agent_replies(output: &Output, connection: u64) -> Vec<Value> {
         .collect()
 }
 
+/// The reply to `call_id` on `connection` in `output`, if it left in that step.
+#[must_use]
+pub fn reply_to(output: &Output, connection: u64, call_id: &str) -> Option<Value> {
+    agent_replies(output, connection)
+        .into_iter()
+        .find(|r| r["id"] == json!(call_id))
+}
+
 /// The request id an agent reply names; panics on an error.
 #[must_use]
 pub fn request_id_of(reply: &Value) -> String {
@@ -402,6 +426,57 @@ pub fn request_id_of(reply: &Value) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("the reply names no request: {reply}"))
         .to_owned()
+}
+
+/// One agent request frame from its parts.
+#[must_use]
+pub fn agent_request(call_id: &str, method: &str, params: Value) -> AgentRequest {
+    let line = serde_json::to_vec(&json!({
+        "protocol": "fabric-desktop/1",
+        "id": call_id,
+        "method": method,
+        "params": params
+    }))
+    .expect("a JSON value serializes");
+    match decode(Entry::AgentRequest, &line) {
+        Ok(Frame::AgentRequest(request)) => request,
+        other => panic!("not an agent request: {other:?}"),
+    }
+}
+
+/// The request the call `call_id` made, from the call's own output: the reply when it left in
+/// that step; otherwise the request of the classification proof job of `action`, or the request
+/// the one system proof job serves. Panics when the output names no such request or more than
+/// one.
+#[must_use]
+pub fn request_made(
+    output: &Output,
+    connection: u64,
+    call_id: &str,
+    action: Option<&Action>,
+) -> String {
+    if let Some(reply) = reply_to(output, connection, call_id) {
+        return request_id_of(&reply);
+    }
+    let mut found: Vec<String> = proof_jobs(output)
+        .into_iter()
+        .filter(|j| j.purpose == ProofPurpose::Classification)
+        .filter(|j| action.is_none_or(|a| j.action == ProofAction::Agent(a.clone())))
+        .map(|j| j.request_id.as_str().to_owned())
+        .collect();
+    if found.is_empty() {
+        found = system_jobs(output)
+            .into_iter()
+            .filter_map(|j| j.serves.map(|s| s.as_str().to_owned()))
+            .collect();
+    }
+    found.dedup();
+    assert_eq!(
+        found.len(),
+        1,
+        "the output of {call_id} names no single request: {found:?}"
+    );
+    found.remove(0)
 }
 
 /// The proof jobs in `output`.
@@ -827,6 +902,8 @@ pub struct Harness {
     tmp: TempDir,
     pub data_dir: PathBuf,
     pub attachments: Attachments,
+    /// The settings every start of this harness uses.
+    pub settings: Settings,
     broker: Option<Broker>,
     /// The raw wall clock passed to the broker.
     pub now: u64,
@@ -838,12 +915,19 @@ impl Harness {
     /// broker started on it at `T0`.
     #[must_use]
     pub fn new(label: &str, attachments: Attachments) -> Harness {
+        Harness::with_settings(label, attachments, Harness::settings())
+    }
+
+    /// `new` with `settings` in place of `Harness::settings()`.
+    #[must_use]
+    pub fn with_settings(label: &str, attachments: Attachments, settings: Settings) -> Harness {
         let tmp = TempDir::new(label);
         let data_dir = tmp.path().join("data");
         let mut h = Harness {
             tmp,
             data_dir,
             attachments,
+            settings,
             broker: None,
             now: T0,
             counter: 0,
@@ -870,6 +954,7 @@ impl Harness {
             tmp,
             data_dir,
             attachments,
+            settings: Harness::settings(),
             broker: None,
             now,
             counter: 0,
@@ -889,7 +974,7 @@ impl Harness {
         assert!(self.broker.is_none(), "a broker is already running");
         let (broker, output) = Broker::start(
             opener(self.data_dir.clone()),
-            Harness::settings(),
+            self.settings.clone(),
             self.attachments.clone(),
             self.now,
         )
@@ -1042,14 +1127,26 @@ impl Harness {
             .unwrap_or_else(|| panic!("no agent {agent_id} in the snapshot"))
     }
 
-    /// The live grants in the snapshot.
+    /// The live grants in the snapshot whose origin is not an enrollment: a seeded agent's
+    /// list grant is left out.
     pub fn live_grants(&mut self) -> Vec<String> {
         self.snapshot()["grants"]
             .as_array()
             .expect("grants")
             .iter()
+            .filter(|g| g["origin"]["enrollment_id"].is_null())
             .map(|g| g["grant_id"].as_str().expect("a grant id").to_owned())
             .collect()
+    }
+
+    /// The live list grant from the enrollment of `agent_id`, if any.
+    pub fn list_grant(&mut self, agent_id: &str) -> Option<String> {
+        self.snapshot()["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| g["origin"]["enrollment_id"] == json!(agent_id))
+            .map(|g| g["grant_id"].as_str().expect("a grant id").to_owned())
     }
 
     /// Revokes a live grant at its current revision; returns the result.
@@ -1146,7 +1243,8 @@ impl Harness {
         }))
     }
 
-    /// One agent call; returns the reply to it and the whole output.
+    /// One agent call answered in its own step; returns the reply to it and the whole output.
+    /// Panics when the reply did not leave in that step.
     pub fn call(
         &mut self,
         connection: u64,
@@ -1155,11 +1253,31 @@ impl Harness {
         params: Value,
     ) -> (Value, Output) {
         let output = self.send_call(connection, call_id, method, params);
-        let reply = agent_replies(&output, connection)
-            .into_iter()
-            .find(|r| r["id"] == json!(call_id))
+        let reply = reply_to(&output, connection, call_id)
             .unwrap_or_else(|| panic!("no reply to {call_id}"));
         (reply, output)
+    }
+
+    /// One agent call that inserts a request, whether its answer leaves in its step or is
+    /// held; returns the request's id, learned from the call's own output, and the output.
+    pub fn propose_call(
+        &mut self,
+        connection: u64,
+        call_id: &str,
+        method: &str,
+        params: Value,
+    ) -> (String, Output) {
+        let request = agent_request(call_id, method, params);
+        let action = match &request.call {
+            AgentCall::Action(action) => Some(action.clone()),
+            _ => None,
+        };
+        let output = self.handle(Input::Agent(AgentInput::Call {
+            connection: ConnectionId(connection),
+            request,
+        }));
+        let request_id = request_made(&output, connection, call_id, action.as_ref());
+        (request_id, output)
     }
 
     /// One agent call, whether or not it is answered.
@@ -1170,17 +1288,7 @@ impl Harness {
         method: &str,
         params: Value,
     ) -> Output {
-        let line = serde_json::to_vec(&json!({
-            "protocol": "fabric-desktop/1",
-            "id": call_id,
-            "method": method,
-            "params": params
-        }))
-        .expect("a JSON value serializes");
-        let request = match decode(Entry::AgentRequest, &line) {
-            Ok(Frame::AgentRequest(request)) => request,
-            other => panic!("not an agent request: {other:?}"),
-        };
+        let request = agent_request(call_id, method, params);
         self.handle(Input::Agent(AgentInput::Call {
             connection: ConnectionId(connection),
             request,
@@ -1195,13 +1303,12 @@ impl Harness {
         account: &str,
         calendar: &str,
     ) -> (String, Output) {
-        let (reply, output) = self.call(
+        self.propose_call(
             connection,
             call_id,
             CREATE,
             create_params(account, calendar, call_id),
-        );
-        (request_id_of(&reply), output)
+        )
     }
 
     /// A `propose_create` on `ACCOUNT` and `CALENDAR`.

@@ -1,0 +1,1114 @@
+//! Held answers (phase 2 design B.8, 0.5.1, BD4; rulings R5-98 to R5-107): the answer to a call
+//! that inserted a request leaves at the end of the step in which the request settles, or once
+//! the hold of `AGENT_ANSWER_HOLD_MS` passed on the core clock, with the status of that moment
+//! and no result. A repeated call id, a status poll, a refusal and a call past the most answers
+//! a connection may hold are answered at once. A disconnect, a replaced or idle session and a
+//! cancel drop held answers with no reply; quit answers each held call that is still valid with
+//! its status before the connections close. A list whose call no longer waits (its answer left
+//! before the list settled, or its entry left with no answer) is cancelled in the same step,
+//! and recovery cancels every open list.
+
+#![cfg(debug_assertions)]
+
+mod common;
+
+use common::*;
+use fabric_broker_core::ports::{ConnectionId, DispatchOrder, ReturnedEvent};
+use fabric_broker_core::{
+    AGENT_ANSWER_HOLD_MS, ORDER_WATCHDOG_MARGIN_MS, Output, SESSION_IDLE_MS, Settings,
+};
+use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::owner::{
+    ApprovalCard, GrantEndReason, LifecycleStatus, ProofPurpose, Request,
+};
+use fabric_desktop_contracts::scalar::{PositiveCount, Timestamp};
+use fabric_desktop_contracts::{Limits, canonical};
+use fabric_storage::Mutation;
+use serde_json::{Value, json};
+
+/// The hold in the raw clock's unit.
+const HOLD: u64 = AGENT_ANSWER_HOLD_MS as u64;
+
+/// The list tool.
+const LIST: &str = "fabric_calendar_list";
+
+/// Every agent reply in `output`, with its connection.
+fn replies(output: &Output) -> Vec<(u64, Value)> {
+    output
+        .agent
+        .iter()
+        .map(|r| (r.connection.0, r.frame.to_value()))
+        .collect()
+}
+
+/// The line an answer with the request's status of now and no result is written as.
+fn answer_line(h: &mut Harness, call_id: &str, tool: &str, request_id: &str) -> String {
+    let request = h.details(request_id)["request"].clone();
+    let state = request["status"]["state"].clone();
+    let mut status = json!({"state": state});
+    if state == json!("pending_approval") {
+        status["approval_expires_at"] = request["status"]["approval_expires_at"].clone();
+    }
+    let mut line = canonical(&json!({
+        "protocol": "fabric-desktop/1",
+        "id": call_id,
+        "method": tool,
+        "result": {
+            "request": {
+                "request_id": request_id,
+                "updated_at": request["updated_at"],
+                "status": status
+            },
+            "result": null
+        }
+    }));
+    line.push('\n');
+    line
+}
+
+/// A `fabric_calendar_list` call on `connection`; returns the request id and the output.
+fn list(h: &mut Harness, connection: u64, call_id: &str) -> (String, Output) {
+    h.propose_call(connection, call_id, LIST, json!({}))
+}
+
+/// The ledger rows after `head`, as (operation type, correlation, operations).
+fn rows_after(h: &Harness, head: i64) -> Vec<(String, Option<String>, Vec<String>)> {
+    h.ledger()
+        .into_iter()
+        .filter(|r| r.seq > head)
+        .map(|r| (r.operation_type, r.correlation_id, h.operations(r.seq)))
+        .collect()
+}
+
+/// The row of the commit that cancels `request_id` because its call no longer waits.
+fn cancel_row(request_id: &str) -> (String, Option<String>, Vec<String>) {
+    (
+        "request.advance".to_owned(),
+        Some(request_id.to_owned()),
+        vec!["request_moved".to_owned()],
+    )
+}
+
+/// The line of the answer to the cancel `id`.
+fn cancel_line(id: &str, held: bool) -> String {
+    let mut line = canonical(&json!({
+        "protocol": "fabric-desktop/1",
+        "id": id,
+        "method": "agent_cancel",
+        "result": {"held": held}
+    }));
+    line.push('\n');
+    line
+}
+
+/// The one reply in `output`: it is on `connection` and its line is `line`.
+fn the_one_answer(output: &Output, connection: u64, line: &str) {
+    assert_eq!(output.agent.len(), 1, "{:?}", replies(output));
+    assert_eq!(output.agent[0].connection, ConnectionId(connection));
+    assert_eq!(output.agent[0].frame.to_line(), line);
+}
+
+/// h01. B.8.2: the answer to a call that inserted a request is not sent at `received`; it
+/// leaves in the step in which the request settles (`pending_approval`), once, with that
+/// status and no result.
+#[test]
+fn an_action_is_first_answered_when_it_settles_not_at_received() {
+    let mut h = Harness::new("h01", isabelle());
+    h.setup();
+    let (request_id, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert_eq!(h.state(&request_id), "proving_classification");
+
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&request_id), "pending_approval");
+    let line = answer_line(&mut h, "call-1", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "answered twice");
+    h.verify();
+}
+
+/// h03. B.8.3, R5-103: a held answer whose request does not settle leaves when the hold passes
+/// on the core clock, with the state of that moment; a raw clock that went back moves the
+/// deadline on the raw clock, not on the core clock.
+#[test]
+fn a_held_answer_leaves_at_20_s_on_the_core_clock_with_the_state_of_that_moment() {
+    let mut h = Harness::new("h03", isabelle());
+    h.setup();
+    let (request_id, proposed) = h.propose(1, "call-1");
+    assert!(proposed.agent.is_empty());
+
+    // The raw clock goes back 10 s: the core clock stays, so the hold ends 10 s later on the
+    // raw clock.
+    h.now = T0 - 10_000;
+    let output = h.tick();
+    assert!(output.agent.is_empty());
+    assert_eq!(h.broker().next_due_ms(), Some(T0 + HOLD - 10_000));
+
+    h.now = T0 + HOLD - 10_000 - 1;
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "left before its hold passed");
+
+    h.now = T0 + HOLD - 10_000;
+    let output = h.tick();
+    assert_eq!(h.state(&request_id), "proving_classification");
+    let line = answer_line(&mut h, "call-1", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+
+    // The request settles later: its call was answered and nothing more leaves.
+    let job = job_for(&proposed, &request_id, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.agent.is_empty());
+    h.verify();
+}
+
+/// h04. B.8.3, R5-103: the broker's next due time is the earliest of the hold deadline and an
+/// order's deadline, so the main loop ticks for each. It covers the hold deadline and an
+/// order's deadline; no held result is stored, so no purge deadline exists to cover.
+#[test]
+fn next_due_includes_the_earliest_hold_order_and_purge_deadline() {
+    let mut h = Harness::new("h04", isabelle());
+    h.setup();
+    let (_, grant, fresh) = h.approved(1, "call-1", "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let order_due = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    assert_eq!(h.broker().next_due_ms(), Some(order_due));
+
+    h.advance(10_000);
+    let (request_id, output) = h.propose(1, "call-2");
+    assert!(output.agent.is_empty());
+    let hold_due = h.now + HOLD;
+    assert!(hold_due < order_due);
+    assert_eq!(h.broker().next_due_ms(), Some(hold_due));
+
+    h.now = hold_due;
+    let output = h.tick();
+    let line = answer_line(&mut h, "call-2", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+    assert_eq!(h.broker().next_due_ms(), Some(order_due));
+    h.verify();
+}
+
+/// h08. B.8.4, R5-106: quit answers each held call still valid with its status and no result,
+/// in the output that closes its connection.
+#[test]
+fn quit_answers_each_held_call_with_its_status_before_its_close() {
+    let mut h = Harness::new("h08", isabelle());
+    let _ = h.seed(
+        &[AGENT, OTHER],
+        vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)],
+    );
+    let _ = h.connect(1, AGENT);
+    let _ = h.connect(2, OTHER);
+    let (first, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty());
+    let (second, output) = h.propose(2, "call-2");
+    assert!(output.agent.is_empty());
+    let lines = [
+        (1, answer_line(&mut h, "call-1", CREATE, &first)),
+        (2, answer_line(&mut h, "call-2", CREATE, &second)),
+    ];
+
+    let output = h.quit();
+    assert!(output.halt.is_none());
+    let mut sent: Vec<(u64, String)> = output
+        .agent
+        .iter()
+        .map(|r| (r.connection.0, r.frame.to_line()))
+        .collect();
+    sent.sort();
+    assert_eq!(sent, lines.to_vec());
+    let mut closed = output.close.clone();
+    closed.sort_by_key(|c| c.0);
+    assert_eq!(closed, vec![ConnectionId(1), ConnectionId(2)]);
+    h.verify();
+}
+
+/// B.8.4, R5-106: a quit whose commit faults answers no held call.
+#[test]
+fn a_quit_whose_commit_faults_answers_no_held_call() {
+    let mut h = Harness::new("held-quit-fault", isabelle());
+    h.setup();
+    let (_, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty());
+    h.inject_fault("broker.quit");
+    let output = h.quit();
+    assert!(output.halt.is_some());
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+}
+
+/// h09. B.8.2, R5-105: a repeated call id is answered at once with its request's status and
+/// no result, also while its original is held, and is never held; the held original is
+/// answered later, once, under the same call id.
+#[test]
+fn a_repeated_call_id_is_answered_at_once_and_never_held() {
+    let mut h = Harness::new("h09", isabelle());
+    h.setup();
+    let (request_id, proposed) = h.propose(1, "call-1");
+    assert!(proposed.agent.is_empty());
+
+    let (_, output) = h.propose(1, "call-1");
+    let line = answer_line(&mut h, "call-1", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+
+    let job = job_for(&proposed, &request_id, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    let line = answer_line(&mut h, "call-1", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+
+    // Once its original was answered, a repeat is answered at once and nothing leaves later.
+    let (_, output) = h.propose(1, "call-1");
+    the_one_answer(&output, 1, &line);
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// h10. B.8.5, R5-99: a connection holds at most 16 answers; the seventeenth call that inserts
+/// a request is answered at once with its status. The test's limit is above 16 requests per
+/// minute.
+#[test]
+fn the_seventeenth_held_call_on_a_connection_is_answered_at_once() {
+    let settings = Settings {
+        limits: Limits {
+            requests_per_minute_per_agent: PositiveCount::of(30),
+            ..Limits::CD_G0
+        },
+        ..Harness::settings()
+    };
+    let mut h = Harness::with_settings("h10", isabelle(), settings);
+    h.setup();
+    for n in 1..=16 {
+        let (_, output) = h.propose(1, &format!("call-{n}"));
+        assert!(output.agent.is_empty(), "call {n} was answered at once");
+    }
+    let (_, output) = h.propose(1, "call-17");
+    let reply = reply_to(&output, 1, "call-17").expect("the seventeenth call is answered");
+    assert_eq!(output.agent.len(), 1);
+    let classified: Vec<String> = proof_jobs(&output)
+        .into_iter()
+        .filter(|j| j.purpose == ProofPurpose::Classification)
+        .map(|j| j.request_id.as_str().to_owned())
+        .collect();
+    assert_eq!(classified, vec![request_id_of(&reply)]);
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        json!("received")
+    );
+    assert_eq!(reply["result"]["result"], Value::Null);
+
+    // The sixteen held answers leave when their hold passes; the seventeenth never again.
+    h.advance(HOLD);
+    let output = h.tick();
+    let mut answered: Vec<String> = replies(&output)
+        .into_iter()
+        .map(|(_, r)| r["id"].as_str().expect("an id").to_owned())
+        .collect();
+    answered.sort();
+    let mut expected: Vec<String> = (1..=16).map(|n| format!("call-{n}")).collect();
+    expected.sort();
+    assert_eq!(answered, expected);
+    h.verify();
+}
+
+/// The practice provider's canonical text of a created event at `revision`.
+fn practice_raw(event_id: &str, revision: &str) -> String {
+    canonical(&json!({
+        "event_id": event_id,
+        "revision": revision,
+        "title": "Design review",
+        "start": {"date_time": "2026-11-27T10:00:00+01:00", "zone": "Europe/Berlin"},
+        "end": {"date_time": "2026-11-27T11:00:00+01:00", "zone": "Europe/Berlin"},
+        "description": null,
+        "location": null
+    }))
+}
+
+/// The one dispatch order in `output`.
+fn the_order(output: &Output) -> DispatchOrder {
+    let orders = dispatches(output);
+    assert_eq!(orders.len(), 1, "expected one dispatch order");
+    orders.into_iter().next().expect("one order")
+}
+
+/// h17. B.8.1, X3-19: a change allowed with no card under a lasting grant is held through
+/// `allowed`, its fresh permit and `dispatching`; an answer from the provider that fits but
+/// differs (V23) moves it `dispatching -> needs_owner_resolution`, and its held answer leaves in
+/// that step, not at 20 s.
+#[test]
+fn a_held_change_that_v23_moves_to_needs_owner_resolution_is_answered_in_that_step() {
+    let mut h = Harness::new("h17", isabelle());
+    h.setup();
+    let (first, grant, fresh) = h.approved(1, "call-1", "until_revoked");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let _ = h.attempt(&order, applied_as_approved(&order));
+    assert_eq!(h.state(&first), "reconciled");
+
+    let (request_id, output) = h.propose_on(1, "call-2", ACCOUNT, DRAFTS);
+    assert!(output.agent.is_empty());
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+    let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let order = the_order(&output);
+    assert_eq!(h.state(&request_id), "dispatching");
+
+    let reserved = order_event_id(&order);
+    let raw = practice_raw(&reserved, "1");
+    let answer = applied_report(
+        Some((&reserved, "1")),
+        false,
+        Some(ReturnedEvent {
+            raw: raw.into_bytes(),
+            differs: vec!["practice_fault"],
+        }),
+    );
+    let output = h.attempt(&order, answer);
+    assert_eq!(h.state(&request_id), "needs_owner_resolution");
+    let line = answer_line(&mut h, "call-2", CREATE, &request_id);
+    the_one_answer(&output, 1, &line);
+    h.verify();
+}
+
+/// B.8.4: a disconnect drops the connection's held answers with no reply; the request goes on
+/// and its later settling answers nobody.
+#[test]
+fn a_disconnect_drops_held_answers_with_no_reply() {
+    let mut h = Harness::new("held-disconnect", isabelle());
+    h.setup();
+    let (request_id, output) = h.propose(1, "call-1");
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let output = h.disconnect(1);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&request_id), "pending_approval");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// B.8.4: a session replaced by a connect of the same agent drops the held answers of the old
+/// connection with no reply, and none reaches the new connection.
+#[test]
+fn a_replaced_session_drops_held_answers_with_no_reply() {
+    let mut h = Harness::new("held-replaced", isabelle());
+    h.setup();
+    let (request_id, output) = h.propose(1, "call-1");
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let output = h.connect(2, AGENT);
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&request_id), "pending_approval");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// B.8.3, B.8.4: a session that went idle while its call was held (the broker did not tick for
+/// longer than `SESSION_IDLE_MS`) ends in the step's first pump; its connection closes and its
+/// held answer is dropped with no reply.
+#[test]
+fn an_idle_session_drops_held_answers_with_no_reply() {
+    let mut h = Harness::new("held-idle", isabelle());
+    h.setup();
+    let (_, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty());
+    h.advance(SESSION_IDLE_MS as u64 + 1);
+    let output = h.tick();
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// B.8.1: a held answer leaves only on the connection of its call: not on another agent's
+/// connection, and not on a connection that took the same connection id for a new session.
+#[test]
+fn a_held_answer_is_never_sent_to_another_connection() {
+    let mut h = Harness::new("held-other", isabelle());
+    let _ = h.seed(
+        &[AGENT, OTHER],
+        vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)],
+    );
+    let _ = h.connect(1, AGENT);
+    let _ = h.connect(2, OTHER);
+    let (first, output) = h.propose(1, "call-1");
+    let first_job = job_for(&output, &first, ProofPurpose::Classification);
+    let (second, output) = h.propose(2, "call-2");
+    let second_job = job_for(&output, &second, ProofPurpose::Classification);
+
+    let output = h.prove(&second_job, Outcome::NeedApproval, &[]);
+    let line = answer_line(&mut h, "call-2", CREATE, &second);
+    the_one_answer(&output, 2, &line);
+
+    // The agent of connection 1 connects again on the same connection id: a new session, so
+    // the answer held for the old one is dropped.
+    let output = h.connect(1, AGENT);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let output = h.prove(&first_job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&first), "pending_approval");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// True when `output` carries nothing and the store's ledger is still at `head`: an input that
+/// changed nothing, as a Tick at the same time.
+fn changes_nothing(h: &mut Harness, output: &Output, head: i64) {
+    assert!(output.halt.is_none());
+    assert!(output.agent.is_empty(), "{:?}", replies(output));
+    assert!(output.jobs.is_empty());
+    assert!(output.owner.is_empty());
+    assert!(output.close.is_empty());
+    assert_eq!(h.ledger_head(), head);
+    let tick = h.tick();
+    assert!(tick.agent.is_empty() && tick.jobs.is_empty() && tick.close.is_empty());
+    assert_eq!(h.ledger_head(), head);
+}
+
+/// h06. B.8.4, BD4, R5-98, R5-100, R5-102: a disconnect drops the connection's held answers
+/// with no reply. A list among them is cancelled in the same step, in one `request.advance`
+/// commit after the disconnect's that holds only its move; a change goes on and its settling
+/// answers nobody. The list's late classification changes nothing.
+#[test]
+fn a_disconnect_drops_held_answers_and_cancels_a_waiting_list() {
+    let mut h = Harness::new("h06", isabelle());
+    h.setup();
+    let (change, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let change_job = job_for(&output, &change, ProofPurpose::Classification);
+    let (listed, output) = list(&mut h, 1, "call-2");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let list_job = job_for(&output, &listed, ProofPurpose::Classification);
+    assert_eq!(h.state(&listed), "proving_classification");
+
+    let head = h.ledger_head();
+    let output = h.disconnect(1);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "agent.disconnect");
+    assert_eq!(rows[1], cancel_row(&listed));
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(h.state(&change), "proving_classification");
+
+    let head = h.ledger_head();
+    let output = h.prove(&list_job, Outcome::Permit, &[]);
+    changes_nothing(&mut h, &output, head);
+    assert_eq!(h.state(&listed), "cancelled");
+
+    let output = h.prove(&change_job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&change), "pending_approval");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// B.8.4, BD4: a session replaced by a connect of the same agent drops the old connection's
+/// held answers; a list among them is cancelled in the connect's step, after its commit.
+#[test]
+fn a_replaced_session_cancels_its_waiting_list() {
+    let mut h = Harness::new("held-replaced-list", isabelle());
+    h.setup();
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let head = h.ledger_head();
+    let output = h.connect(2, AGENT);
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "agent.connect");
+    assert_eq!(rows[1], cancel_row(&listed));
+    assert_eq!(h.state(&listed), "cancelled");
+    h.verify();
+}
+
+/// R5-135, B.8.4, BD4: a connect of an unknown agent on a bound connection id first does what a
+/// disconnect does: the held answers of the connection are dropped with no reply, its binding
+/// removed and its live session ended (`agent.disconnect`), and a held list is cancelled in
+/// that step in one `request.advance` commit; then the connection closes and the
+/// `unknown_agent` audit row is written. The list's later fresh Permit releases nothing.
+#[test]
+fn an_unknown_agent_on_a_bound_connection_ends_it_as_a_disconnect_and_cancels_its_list() {
+    let mut h = Harness::new("held-unknown-bound", isabelle());
+    h.setup();
+    let grant = h
+        .list_grant(AGENT)
+        .expect("the seeded agent holds the list grant");
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let fresh = job_for(&output, &listed, ProofPurpose::FreshPermit);
+    assert_eq!(h.state(&listed), "proving_fresh_permit");
+    assert_ne!(h.agent_view(AGENT)["session"], Value::Null);
+
+    let head = h.ledger_head();
+    let audited = h.audit().len();
+    let output = h.connect(1, "agent-unknown");
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "agent.disconnect");
+    assert_eq!(rows[1], cancel_row(&listed));
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(h.agent_view(AGENT)["session"], Value::Null);
+    let audit = h.audit();
+    assert_eq!(audit.len(), audited + 1);
+    assert_eq!(audit[audited].kind, "unknown_agent");
+    assert_eq!(
+        audit[audited].detail,
+        json!({"agent_id": "agent-unknown", "connection": 1})
+    );
+
+    let head = h.ledger_head();
+    let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    changes_nothing(&mut h, &output, head);
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(
+        h.raw()
+            .query_row("SELECT COUNT(*) FROM releases", [], |row| row
+                .get::<_, i64>(0))
+            .expect("count releases"),
+        0
+    );
+    assert_eq!(h.list_grant(AGENT), Some(grant));
+    h.verify();
+}
+
+/// R5-135, 5.5: a connect of an unknown agent on a connection id that is not bound writes what
+/// it wrote before: the connection closes, one `unknown_agent` audit row is written, and no
+/// ledger row, reply or job follows; the bound connection of another agent is untouched.
+#[test]
+fn an_unknown_agent_on_an_unbound_connection_is_closed_and_audited_only() {
+    let mut h = Harness::new("held-unknown-unbound", isabelle());
+    h.setup();
+    let head = h.ledger_head();
+    let audited = h.audit().len();
+    let session = h.agent_view(AGENT)["session"].clone();
+    let output = h.connect(9, "agent-unknown");
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert!(output.jobs.is_empty());
+    assert_eq!(output.close, vec![ConnectionId(9)]);
+    assert_eq!(h.ledger_head(), head);
+    let audit = h.audit();
+    assert_eq!(audit.len(), audited + 1);
+    assert_eq!(audit[audited].kind, "unknown_agent");
+    assert_eq!(audit[audited].actor_agent_id, None);
+    assert_eq!(audit[audited].request_id, None);
+    assert_eq!(
+        audit[audited].detail,
+        json!({"agent_id": "agent-unknown", "connection": 9})
+    );
+    assert_eq!(h.agent_view(AGENT)["session"], session);
+    h.verify();
+}
+
+/// h10, BD4, R5-99: when the seventeenth held call on a connection is a list, it is answered at
+/// once with its status at insert, and its request is cancelled in that step: the call, the
+/// step that starts its classification, then one `request.advance` commit that holds only its
+/// move. Its late classification changes nothing, and it is never answered again.
+#[test]
+fn the_seventeenth_held_call_that_is_a_list_is_answered_at_once_and_cancelled() {
+    let settings = Settings {
+        limits: Limits {
+            requests_per_minute_per_agent: PositiveCount::of(30),
+            ..Limits::CD_G0
+        },
+        ..Harness::settings()
+    };
+    let mut h = Harness::with_settings("h10-list", isabelle(), settings);
+    h.setup();
+    for n in 1..=16 {
+        let (_, output) = h.propose(1, &format!("call-{n}"));
+        assert!(output.agent.is_empty(), "call {n} was answered at once");
+    }
+    let head = h.ledger_head();
+    let (listed, output) = list(&mut h, 1, "call-17");
+    let reply = reply_to(&output, 1, "call-17").expect("the seventeenth call is answered");
+    assert_eq!(output.agent.len(), 1);
+    assert_eq!(request_id_of(&reply), listed);
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        json!("received")
+    );
+    assert_eq!(reply["result"]["result"], Value::Null);
+    let rows = rows_after(&h, head);
+    let kinds: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(kinds, ["agent.call", "request.advance", "request.advance"]);
+    assert_eq!(rows[2], cancel_row(&listed));
+    assert_eq!(h.state(&listed), "cancelled");
+
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let head = h.ledger_head();
+    let output = h.prove(&job, Outcome::Permit, &[]);
+    changes_nothing(&mut h, &output, head);
+
+    h.advance(HOLD);
+    let output = h.tick();
+    assert_eq!(output.agent.len(), 16);
+    assert!(reply_to(&output, 1, "call-17").is_none());
+    h.verify();
+}
+
+/// BD4, B.8.3, R5-100 (K-20): a list whose hold passes while it is in
+/// `proving_classification` is answered with that state and no result, and is cancelled in the
+/// same step after its answer, in one `request.advance` commit that holds only its move. Its
+/// late classification changes nothing.
+#[test]
+fn a_list_whose_hold_passes_is_answered_with_its_state_and_cancelled_in_that_step() {
+    let mut h = Harness::new("held-list-deadline", isabelle());
+    h.setup();
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let line = answer_line(&mut h, "call-1", LIST, &listed);
+    assert!(line.contains("\"proving_classification\""));
+
+    h.advance(HOLD);
+    let head = h.ledger_head();
+    let output = h.tick();
+    the_one_answer(&output, 1, &line);
+    assert_eq!(rows_after(&h, head), vec![cancel_row(&listed)]);
+    assert_eq!(h.state(&listed), "cancelled");
+
+    let head = h.ledger_head();
+    let output = h.prove(&job, Outcome::Permit, &[]);
+    changes_nothing(&mut h, &output, head);
+    assert_eq!(h.state(&listed), "cancelled");
+    h.verify();
+}
+
+/// BD4: only a list or a release is cancelled when its call no longer waits. A change whose
+/// hold passes is answered with its state, nothing is written in that step, and it goes on to
+/// its card.
+#[test]
+fn a_change_whose_hold_passes_is_answered_and_goes_on() {
+    let mut h = Harness::new("held-change-deadline", isabelle());
+    h.setup();
+    let (change, output) = h.propose(1, "call-1");
+    let job = job_for(&output, &change, ProofPurpose::Classification);
+    let line = answer_line(&mut h, "call-1", CREATE, &change);
+
+    h.advance(HOLD);
+    let head = h.ledger_head();
+    let output = h.tick();
+    the_one_answer(&output, 1, &line);
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.state(&change), "proving_classification");
+
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert_eq!(h.state(&change), "pending_approval");
+    h.verify();
+}
+
+/// B.8.4, R5-104, X3-16: a cancel on a bound connection is answered at once `{held: true}` when
+/// it dropped the held answer of that call, and is not activity. The list's request is then
+/// cancelled in the same step, in one `request.advance` commit that holds only its move, and
+/// the cancelled call is never answered. A second cancel of the same call, and a cancel of a
+/// call id that is not held, are answered `{held: false}` and change nothing.
+#[test]
+fn a_cancel_drops_the_held_answer_and_cancels_its_list() {
+    let mut h = Harness::new("held-cancel-list", isabelle());
+    h.setup();
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let before = h.agent_view(AGENT);
+
+    h.advance(1_000);
+    let head = h.ledger_head();
+    let output = h.send_call(1, "cancel-1", "agent_cancel", json!({"call_id": "call-1"}));
+    the_one_answer(&output, 1, &cancel_line("cancel-1", true));
+    assert_eq!(rows_after(&h, head), vec![cancel_row(&listed)]);
+    assert_eq!(h.state(&listed), "cancelled");
+    let after = h.agent_view(AGENT);
+    assert_eq!(after["last_tool_call_at"], before["last_tool_call_at"]);
+    assert_eq!(
+        after["session"]["last_active_at"],
+        before["session"]["last_active_at"]
+    );
+
+    for (cancel, call) in [("cancel-2", "call-1"), ("cancel-3", "call-9")] {
+        let head = h.ledger_head();
+        let output = h.send_call(1, cancel, "agent_cancel", json!({"call_id": call}));
+        the_one_answer(&output, 1, &cancel_line(cancel, false));
+        assert_eq!(h.ledger_head(), head);
+    }
+
+    let head = h.ledger_head();
+    let output = h.prove(&job, Outcome::Permit, &[]);
+    changes_nothing(&mut h, &output, head);
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// B.8.4, R5-104: a cancel names a call of its own connection only. A cancel of a held change
+/// drops its answer and the change goes on: its settling answers nobody. A cancel on another
+/// connection of a call id held on this one drops nothing.
+#[test]
+fn a_cancelled_change_goes_on_and_is_never_answered() {
+    let mut h = Harness::new("held-cancel-change", isabelle());
+    let _ = h.seed(
+        &[AGENT, OTHER],
+        vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)],
+    );
+    let _ = h.connect(1, AGENT);
+    let _ = h.connect(2, OTHER);
+    let (change, output) = h.propose(1, "call-1");
+    let job = job_for(&output, &change, ProofPurpose::Classification);
+
+    let output = h.send_call(2, "cancel-1", "agent_cancel", json!({"call_id": "call-1"}));
+    the_one_answer(&output, 2, &cancel_line("cancel-1", false));
+    let output = h.send_call(1, "cancel-2", "agent_cancel", json!({"call_id": "call-1"}));
+    the_one_answer(&output, 1, &cancel_line("cancel-2", true));
+    assert_eq!(h.state(&change), "proving_classification");
+
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert_eq!(h.state(&change), "pending_approval");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    h.verify();
+}
+
+/// R5-104: a cancel on a connection with no live session is refused `not_permitted` with the
+/// audit row of any such call.
+#[test]
+fn a_cancel_on_a_connection_with_no_live_session_is_not_permitted() {
+    let mut h = Harness::new("held-cancel-unbound", isabelle());
+    h.setup();
+    let output = h.send_call(9, "cancel-1", "agent_cancel", json!({"call_id": "call-1"}));
+    let reply = reply_to(&output, 9, "cancel-1").expect("the cancel is answered");
+    assert_eq!(output.agent.len(), 1);
+    assert_eq!(reply["method"], json!("agent_cancel"));
+    assert_eq!(reply["error"]["code"], json!("not_permitted"));
+    let audit = h.audit();
+    let row = audit.last().expect("an audit row");
+    assert_eq!(row.kind, "not_permitted");
+    assert_eq!(
+        row.detail,
+        json!({"connection": 9, "call_id": "cancel-1", "tool": "agent_cancel"})
+    );
+    h.verify();
+}
+
+/// R5-100: when a cancel commit of a step faults, the broker halts and the answers that step
+/// woke do not leave.
+#[test]
+fn a_cancel_whose_commit_faults_sends_no_answer_of_its_step() {
+    let mut h = Harness::new("held-cancel-fault", isabelle());
+    h.setup();
+    let (_, output) = h.propose(1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let (_, output) = list(&mut h, 1, "call-2");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+
+    h.advance(HOLD);
+    h.inject_fault("request.advance");
+    let output = h.tick();
+    assert!(output.halt.is_some());
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+}
+
+/// BD4, R5-99, R5-100: a list or release that has no call left to wait for is cancelled only
+/// while `CallGone` moves it. A `fabric_request_result` that is the seventeenth held call is
+/// answered at once, its validation ends it `terminal_failure` in that step, and its cancel
+/// then writes nothing.
+#[test]
+fn a_request_result_past_the_cap_that_ends_at_validation_is_not_cancelled() {
+    let settings = Settings {
+        limits: Limits {
+            requests_per_minute_per_agent: PositiveCount::of(30),
+            ..Limits::CD_G0
+        },
+        ..Harness::settings()
+    };
+    let mut h = Harness::with_settings("held-result-cap", isabelle(), settings);
+    h.setup();
+    let mut first = String::new();
+    for n in 1..=16 {
+        let (request_id, output) = h.propose(1, &format!("call-{n}"));
+        assert!(output.agent.is_empty(), "call {n} was answered at once");
+        if n == 1 {
+            first = request_id;
+        }
+    }
+    let head = h.ledger_head();
+    let (result, output) = h.propose_call(
+        1,
+        "call-17",
+        "fabric_request_result",
+        json!({"request_id": first}),
+    );
+    let reply = reply_to(&output, 1, "call-17").expect("the seventeenth call is answered");
+    assert_eq!(output.agent.len(), 1);
+    assert_eq!(request_id_of(&reply), result);
+    assert!(output.halt.is_none());
+    assert_eq!(h.state(&result), "terminal_failure");
+    let moved = vec!["request_moved".to_owned(), "request_moved".to_owned()];
+    assert_eq!(
+        rows_after(&h, head),
+        vec![
+            (
+                "agent.call".to_owned(),
+                Some(result.clone()),
+                vec!["request_inserted".to_owned()]
+            ),
+            ("request.advance".to_owned(), Some(result.clone()), moved),
+        ]
+    );
+
+    let head = h.ledger_head();
+    let tick = h.tick();
+    assert!(tick.agent.is_empty() && tick.jobs.is_empty());
+    assert_eq!(h.ledger_head(), head);
+    h.verify();
+}
+
+/// The plain status of `state`.
+fn plain_status(state: RequestState) -> LifecycleStatus {
+    LifecycleStatus::Plain(state.plain().expect("a plain state"))
+}
+
+/// BD4, R5-107: recovery cancels every open list in `received`, `validating`,
+/// `proving_classification`, `allowed`, `approved` and `proving_fresh_permit` with a plain move
+/// inside `broker.started`, and a list in `pending_approval` keeps its card. The list in
+/// `proving_classification` and the list in `pending_approval` (a real `NeedApproval`
+/// classification) are the broker's own, left by a kill. The others are written by hand from
+/// the first list's row; each models the state a kill between two commits leaves: `received`,
+/// `validating` and `allowed` a kill between two commits of the pipeline before the proof that
+/// follows was started; `proving_fresh_permit` a kill while the fresh proof ran; `approved` a
+/// kill after the owner's approval of the card and before the pump's BD5 cancel.
+/// The hand-written `approved` row carries no grant; an approved list with its live
+/// one-request grant, as a real approval leaves it, is covered by
+/// `recovery_cancels_an_approved_list_and_consumes_its_one_request_grant`.
+#[test]
+fn recovery_cancels_every_open_list_and_a_list_keeps_its_card() {
+    let mut h = Harness::new("held-recovery", isabelle());
+    h.setup();
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let (waiting, output) = list(&mut h, 1, "call-pending");
+    let job = job_for(&output, &waiting, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&waiting), "pending_approval");
+    h.kill();
+    let template = h.read(|r| r.request(&id(&listed))).expect("the list").row;
+
+    h.advance(1_000);
+    let at_ms = i64::try_from(h.now).expect("a time fits");
+    let expires_ms = at_ms + 86_400_000;
+    let instant =
+        |ms: u64| -> Timestamp { serde_json::from_value(timestamp(ms)).expect("a timestamp") };
+    let expires_at = instant(u64::try_from(expires_ms).expect("a time fits"));
+    let pending = LifecycleStatus::PendingApproval {
+        approval_expires_at: expires_at.clone(),
+    };
+    let card: ApprovalCard = record(&json!({
+        "scope": {"calendars": [], "window": null, "fields": null, "recipients": null,
+                  "send_updates": null},
+        "proposed_duration": {"kind": "one_request"},
+        "insufficiency": {"rule": RULE, "explanation": "Because.", "proof_id": "proof-card"},
+        "expires_at": expires_at
+    }));
+    use RequestState as S;
+    let paths: [(&str, Vec<RequestState>); 5] = [
+        ("received", vec![]),
+        ("validating", vec![S::Validating]),
+        (
+            "allowed",
+            vec![S::Validating, S::ProvingClassification, S::Allowed],
+        ),
+        (
+            "fresh",
+            vec![
+                S::Validating,
+                S::ProvingClassification,
+                S::Allowed,
+                S::ProvingFreshPermit,
+            ],
+        ),
+        (
+            "approved",
+            vec![
+                S::Validating,
+                S::ProvingClassification,
+                S::PendingApproval,
+                S::Approved,
+            ],
+        ),
+    ];
+    let mut mutations = Vec::new();
+    let mut written = Vec::new();
+    for (name, path) in paths {
+        let request_id = id(&format!("request-list-{name}"));
+        let mut row = template.clone();
+        row.call_id = id(&format!("call-{name}"));
+        row.request = Request {
+            request_id: request_id.clone(),
+            revision: PositiveCount::of(1),
+            received_at: instant(h.now),
+            updated_at: instant(h.now),
+            status: plain_status(S::Received),
+            ..template.request.clone()
+        };
+        mutations.push(Mutation::RequestInserted {
+            row,
+            due_at_ms: Some(at_ms),
+        });
+        for (n, state) in path.into_iter().enumerate() {
+            let status = if state == S::PendingApproval {
+                mutations.push(Mutation::CardOpened {
+                    request_id: request_id.clone(),
+                    card: card.clone(),
+                    opened_at_ms: at_ms,
+                });
+                pending.clone()
+            } else {
+                plain_status(state)
+            };
+            mutations.push(Mutation::RequestMoved {
+                request_id: request_id.clone(),
+                revision: n as u64 + 2,
+                status,
+                at_ms,
+                due_at_ms: Some(if state == S::PendingApproval {
+                    expires_ms
+                } else {
+                    at_ms
+                }),
+                undecided_cause: None,
+            });
+        }
+        written.push((name, request_id.as_str().to_owned()));
+    }
+    h.write(mutations);
+
+    h.advance(1_000);
+    let head = h.ledger_head();
+    let output = h.start();
+    assert!(output.halt.is_none(), "the start halted: {:?}", output.halt);
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "broker.started");
+    assert_eq!(
+        rows[0].2,
+        [
+            "run_started",
+            "session_ended",
+            "agent_put",
+            "request_moved",
+            "request_moved",
+            "request_moved",
+            "request_moved",
+            "request_moved",
+            "request_moved",
+        ]
+    );
+
+    assert_eq!(h.state(&listed), "cancelled");
+    for (name, request_id) in &written {
+        assert_eq!(h.state(request_id), "cancelled", "{name}");
+    }
+    assert_eq!(h.state(&waiting), "pending_approval");
+    let details = h.details(&waiting);
+    assert_eq!(details["card"]["scope"]["calendars"], json!([]));
+    h.verify();
+}
+
+/// R5-138, BD5, R5-107: a list card approved for one request whose BD5 cancel commit fails
+/// halts the broker with the list `approved` and its one-request grant live, the state a kill
+/// between the approval's commit and the pump's cancel leaves. The next start cancels the list
+/// inside `broker.started`, ending the grant `consumed` (with its epoch raise) before the move;
+/// no release is written.
+#[test]
+fn recovery_cancels_an_approved_list_and_consumes_its_one_request_grant() {
+    let mut h = Harness::new("held-recovery-approved", isabelle());
+    h.setup();
+    let seeded = h
+        .list_grant(AGENT)
+        .expect("the seeded agent holds the list grant");
+    let _ = h.revoke(&seeded);
+    let (listed, output) = list(&mut h, 1, "call-1");
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&listed), "pending_approval");
+
+    h.inject_fault("request.advance");
+    let (response, output) = h.decide(&listed, "approve", json!({"kind": "one_request"}));
+    assert!(output.halt.is_some(), "the failed cancel did not halt");
+    assert!(output.jobs.is_empty());
+    let grant = result(&response)["approval"]["grant_id"]
+        .as_str()
+        .expect("the approval names its grant")
+        .to_owned();
+    h.kill();
+    h.clear_faults();
+    let stored = h.read(|r| r.request(&id(&listed))).expect("the list");
+    assert_eq!(stored.row.request.status.state(), RequestState::Approved);
+    let live = h.read(|r| r.grant(&id(&grant))).expect("the grant");
+    assert!(live.ended.is_none(), "the grant ended before the start");
+
+    h.advance(1_000);
+    let head = h.ledger_head();
+    let output = h.start();
+    assert!(output.halt.is_none(), "the start halted: {:?}", output.halt);
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "broker.started");
+    assert_eq!(
+        rows[0].2,
+        [
+            "run_started",
+            "session_ended",
+            "agent_put",
+            "grant_ended",
+            "counter_raised",
+            "request_moved",
+        ]
+    );
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(
+        h.raw()
+            .query_row("SELECT COUNT(*) FROM releases", [], |row| row
+                .get::<_, i64>(0))
+            .expect("count releases"),
+        0
+    );
+    h.kill();
+    let ended = h
+        .read(|r| r.grant(&id(&grant)))
+        .expect("the grant")
+        .ended
+        .map(|e| e.reason);
+    assert_eq!(ended, Some(GrantEndReason::Consumed));
+    h.verify();
+}

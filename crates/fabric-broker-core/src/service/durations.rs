@@ -2,10 +2,11 @@
 //! duration the owner may choose for it. `decide_request` refuses a longer one.
 //!
 //! The ceiling is `until_revoked` only where a lasting grant made by `create_grant` would serve
-//! the request in the fresh proof that follows the approval; everywhere else it is
-//! `one_request`, which always serves through `exact` (isabelle/Fabric_Broker/Fabric_Broker.thy,
+//! the request in the fresh proof that follows the approval, or, for a list, the agent's later
+//! lists (a list approved through a card is cancelled with no fresh proof); everywhere else it
+//! is `one_request`, which always serves through `exact` (isabelle/Fabric_Broker/Fabric_Broker.thy,
 //! `exact` and `authorizes`). It is never `session`: a session is offered below `until_revoked`.
-//! The function reads stored facts and two facts of this run, never a prover (D40).
+//! The function reads stored facts and facts of this run, never a prover (D40).
 //!
 //! The table, by tool and row mode:
 //! - `fabric_calendar_propose_create` whose row is allow: `until_revoked`, when the four
@@ -13,14 +14,19 @@
 //!   has Agent Drafts, as the theory's `drafts` reads it, else `create_in_existing_calendar`.
 //! - A create whose row asks or blocks: `one_request`. Under asks the theory serves no lasting
 //!   grant of a create (`standing_serves`).
-//! - Availability and reads: `one_request`, a deliberate under-proposal while no read finishes
-//!   in this build (a fresh Permit of a read is `undecided`, `read_tool`). Lifted with CD-W05
-//!   and CD-W06, when a read's result is held and released.
+//! - Availability and reads: `one_request`, a deliberate under-proposal: no read finishes
+//!   (a fresh Permit of a read is `undecided`, `read_tool`).
 //! - Updates, invitations and responses: `one_request`, a deliberate under-proposal while the
 //!   core holds no observed event and cannot tell the rows or the attendees apart. Lifted with
 //!   CD-W05 and a theory statement of when a lasting grant serves (PW K14).
 //! - Deletes: `one_request`, always; no lasting grant covers a delete (`scope_covers`).
-//! - The list tool and a result request: no card ever opens; `one_request`, defensively.
+//! - The list tool whose row `list_and_availability` is allow: `until_revoked` when the
+//!   prover's kind is Isabelle, else `one_request`. The theory serves a lasting grant of the
+//!   list under allow (`standing_serves`, and `scope_covers` with no calendar to cover). A list
+//!   reads only the broker's own records, so no provider is asked for. A list whose row asks or
+//!   blocks: `one_request`. The grant's origin is no input: a list approved through a card is
+//!   cancelled right after the approval and never reaches a second card.
+//! - A result request: no card ever opens; `one_request`, defensively.
 //!
 //! The `until_revoked` cell rests on these block rules of the theory, each implied by an input:
 //! - `Actor`: the request is an agent's; every card is.
@@ -47,7 +53,9 @@ use fabric_desktop_contracts::owner::{DurationKind, Mode, PolicyRow, ProfileRows
 
 use crate::ports::CalendarFact;
 
-/// The duration a card proposes for `action` (D40): `until_revoked` only when
+/// The duration a card proposes for `action` (D40). For a list, `until_revoked` exactly when
+/// its row `list_and_availability` in `profile` is allow and `isabelle` (the prover's kind is
+/// Isabelle). For any other action, `until_revoked` only when
 /// 1. the action is a create whose row in `profile` is allow;
 /// 2. its calendar is among `calendars` (selected, of a connected account) and writable;
 /// 3. `can_change`: this run can carry out a change, the prover's kind is Isabelle and the
@@ -64,8 +72,16 @@ pub(crate) fn proposed_duration(
     profile: &ProfileRows,
     calendars: &[CalendarFact],
     can_change: bool,
+    isabelle: bool,
     lasting_origin: bool,
 ) -> DurationKind {
+    if let Action::CalendarList(_) = action {
+        return if isabelle && profile.mode(PolicyRow::ListAndAvailability) == Mode::Allow {
+            DurationKind::UntilRevoked
+        } else {
+            DurationKind::OneRequest
+        };
+    }
     if !can_change || lasting_origin {
         return DurationKind::OneRequest;
     }
@@ -272,15 +288,23 @@ mod tests {
                         &profile,
                         &calendars,
                         true,
+                        true,
                         false
                     ),
                     expected(&profile, kind),
                     "a create on a {kind} calendar under {profile:?}"
                 );
                 for other in other_actions() {
+                    let ceiling = if other.tool() == ToolName::CalendarList
+                        && profile.mode(PolicyRow::ListAndAvailability) == Mode::Allow
+                    {
+                        DurationKind::UntilRevoked
+                    } else {
+                        DurationKind::OneRequest
+                    };
                     assert_eq!(
-                        proposed_duration(&other, &profile, &calendars, true, false),
-                        DurationKind::OneRequest,
+                        proposed_duration(&other, &profile, &calendars, true, true, false),
+                        ceiling,
                         "{:?} on a {kind} calendar under {profile:?}",
                         other.tool()
                     );
@@ -294,15 +318,15 @@ mod tests {
         let careful = ProfileRows::CAREFUL;
         let flexible = ProfileRows::FLEXIBLE;
         assert_eq!(
-            proposed_duration(&create, &careful, &drafts, true, false),
+            proposed_duration(&create, &careful, &drafts, true, true, false),
             DurationKind::UntilRevoked
         );
         assert_eq!(
-            proposed_duration(&create, &careful, &plain, true, false),
+            proposed_duration(&create, &careful, &plain, true, true, false),
             DurationKind::OneRequest
         );
         assert_eq!(
-            proposed_duration(&create, &flexible, &plain, true, false),
+            proposed_duration(&create, &flexible, &plain, true, true, false),
             DurationKind::UntilRevoked
         );
     }
@@ -319,11 +343,11 @@ mod tests {
             ..ProfileRows::CAREFUL
         };
         assert_eq!(
-            proposed_duration(&create, &existing_only, &plain, true, false),
+            proposed_duration(&create, &existing_only, &plain, true, true, false),
             DurationKind::UntilRevoked
         );
         assert_eq!(
-            proposed_duration(&create, &existing_only, &drafts, true, false),
+            proposed_duration(&create, &existing_only, &drafts, true, true, false),
             DurationKind::OneRequest
         );
         let drafts_blocked = ProfileRows {
@@ -331,7 +355,7 @@ mod tests {
             ..ProfileRows::FLEXIBLE
         };
         assert_eq!(
-            proposed_duration(&create, &drafts_blocked, &drafts, true, false),
+            proposed_duration(&create, &drafts_blocked, &drafts, true, true, false),
             DurationKind::OneRequest
         );
     }
@@ -351,7 +375,7 @@ mod tests {
             ..ProfileRows::CAREFUL
         };
         assert_eq!(
-            proposed_duration(&create, &drafts_only, &duplicated, true, false),
+            proposed_duration(&create, &drafts_only, &duplicated, true, true, false),
             DurationKind::UntilRevoked
         );
         let existing_only = ProfileRows {
@@ -360,7 +384,7 @@ mod tests {
             ..ProfileRows::CAREFUL
         };
         assert_eq!(
-            proposed_duration(&create, &existing_only, &duplicated, true, false),
+            proposed_duration(&create, &existing_only, &duplicated, true, true, false),
             DurationKind::OneRequest
         );
         // Two read-only entries are still read-only.
@@ -369,7 +393,14 @@ mod tests {
             fact(ACCOUNT, CALENDAR, false, false),
         ];
         assert_eq!(
-            proposed_duration(&create, &ProfileRows::FLEXIBLE, &read_only, true, false),
+            proposed_duration(
+                &create,
+                &ProfileRows::FLEXIBLE,
+                &read_only,
+                true,
+                true,
+                false
+            ),
             DurationKind::OneRequest
         );
     }
@@ -385,7 +416,14 @@ mod tests {
             vec![fact(ACCOUNT, "cal-other", true, true)],
         ] {
             assert_eq!(
-                proposed_duration(&create, &ProfileRows::FLEXIBLE, &calendars, true, false),
+                proposed_duration(
+                    &create,
+                    &ProfileRows::FLEXIBLE,
+                    &calendars,
+                    true,
+                    true,
+                    false
+                ),
                 DurationKind::OneRequest,
                 "{calendars:?}"
             );
@@ -404,6 +442,7 @@ mod tests {
                     &profile,
                     &drafts,
                     false,
+                    false,
                     false
                 ),
                 DurationKind::OneRequest
@@ -418,11 +457,11 @@ mod tests {
         let drafts = [fact(ACCOUNT, CALENDAR, true, true)];
         let create = create_on(ACCOUNT, CALENDAR);
         assert_eq!(
-            proposed_duration(&create, &ProfileRows::CAREFUL, &drafts, true, true),
+            proposed_duration(&create, &ProfileRows::CAREFUL, &drafts, true, true, true),
             DurationKind::OneRequest
         );
         assert_eq!(
-            proposed_duration(&create, &ProfileRows::CAREFUL, &drafts, true, false),
+            proposed_duration(&create, &ProfileRows::CAREFUL, &drafts, true, true, false),
             DurationKind::UntilRevoked
         );
     }
@@ -438,20 +477,75 @@ mod tests {
         for profile in profiles() {
             for action in &actions {
                 for can_change in [true, false] {
-                    for lasting_origin in [true, false] {
-                        assert_ne!(
+                    for isabelle in [true, false] {
+                        for lasting_origin in [true, false] {
+                            assert_ne!(
+                                proposed_duration(
+                                    action,
+                                    &profile,
+                                    &calendars,
+                                    can_change,
+                                    isabelle,
+                                    lasting_origin
+                                ),
+                                DurationKind::Session
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_proposes_until_revoked_under_allow_with_the_isabelle_kind() {
+        // The list cell: the row list_and_availability and the prover's kind decide it. No
+        // provider, calendar or origin is read.
+        let list = action(ToolName::CalendarList, json!({}));
+        let calendars = [fact(ACCOUNT, CALENDAR, true, true)];
+        for profile in profiles() {
+            let allow = profile.mode(PolicyRow::ListAndAvailability) == Mode::Allow;
+            for can_change in [true, false] {
+                for lasting_origin in [true, false] {
+                    for facts in [&calendars[..], &[]] {
+                        assert_eq!(
                             proposed_duration(
-                                action,
+                                &list,
                                 &profile,
-                                &calendars,
+                                facts,
                                 can_change,
+                                true,
                                 lasting_origin
                             ),
-                            DurationKind::Session
+                            if allow {
+                                DurationKind::UntilRevoked
+                            } else {
+                                DurationKind::OneRequest
+                            },
+                            "Isabelle under {profile:?}"
+                        );
+                        assert_eq!(
+                            proposed_duration(
+                                &list,
+                                &profile,
+                                facts,
+                                can_change,
+                                false,
+                                lasting_origin
+                            ),
+                            DurationKind::OneRequest,
+                            "another kind under {profile:?}"
                         );
                     }
                 }
             }
+        }
+        // Both built-in profiles allow the list.
+        for profile in [ProfileRows::CAREFUL, ProfileRows::FLEXIBLE] {
+            assert_eq!(
+                proposed_duration(&list, &profile, &[], false, true, false),
+                DurationKind::UntilRevoked
+            );
         }
     }
 

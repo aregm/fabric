@@ -42,6 +42,15 @@ fn open_request(h: &mut Harness, connection: u64, call_id: &str, grant: &str) ->
     request_id
 }
 
+/// A request of `call_id` on connection 1 that the classifier leaves undecided, so it does not
+/// count as open.
+fn settled(h: &mut Harness, call_id: &str) {
+    let (request_id, output) = h.propose(1, call_id);
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let _ = h.prove_with(undecided_done(&job, None));
+    assert_eq!(h.state(&request_id), "undecided");
+}
+
 /// Gives the agent on `connection` an until-revoked grant and 25 open requests, at most 14
 /// calls a minute.
 fn fill_agent(h: &mut Harness, connection: u64) {
@@ -63,16 +72,15 @@ fn fill_agent(h: &mut Harness, connection: u64) {
 #[test]
 fn busy_limits_create_no_request() {
     // Requests per minute per agent: 15 in the last 60 s.
-    let mut h = Harness::new("c20a-rate", no_prover());
+    let mut h = Harness::new("c20a-rate", synthetic());
     h.setup();
     for n in 0..15 {
-        let (reply, _) = h.call(
+        let _ = h.propose_call(
             1,
             &format!("call-{n}"),
             CREATE,
             create_params(ACCOUNT, CALENDAR, "x"),
         );
-        let _ = request_id_of(&reply);
     }
     h.advance(1_000);
     let head = h.ledger_head();
@@ -138,7 +146,7 @@ fn busy_limits_create_no_request() {
 /// at quit, never as a ledger row.
 #[test]
 fn busy_refusals_are_audited_once_per_agent_per_minute() {
-    let mut h = Harness::new("c20b", no_prover());
+    let mut h = Harness::new("c20b", synthetic());
     h.setup();
     let busy = |h: &mut Harness, call: &str| {
         let (reply, _) = h.call(1, call, CREATE, create_params(ACCOUNT, CALENDAR, "x"));
@@ -146,7 +154,7 @@ fn busy_refusals_are_audited_once_per_agent_per_minute() {
     };
 
     for n in 0..15 {
-        let _ = h.propose(1, &format!("call-a{n}"));
+        settled(&mut h, &format!("call-a{n}"));
     }
     h.advance(1_000);
     let first_busy = h.now;
@@ -175,7 +183,7 @@ fn busy_refusals_are_audited_once_per_agent_per_minute() {
 
     // A second window, written at quit.
     for n in 0..15 {
-        let _ = h.propose(1, &format!("call-b{n}"));
+        settled(&mut h, &format!("call-b{n}"));
     }
     for n in 0..2 {
         busy(&mut h, &format!("busy-b{n}"));
@@ -349,7 +357,16 @@ fn the_owner_records_are_bounded_so_a_snapshot_fits_in_one_frame() {
     let snapshot = result(&response);
     assert!(longest_owner_frame(&output) <= MAX_FRAME_BYTES);
     assert!(snapshot["recipient_sets"].as_array().map_or(0, Vec::len) >= 1);
-    assert!(snapshot["grants"].as_array().is_some_and(Vec::is_empty));
+    // Only the seeded agent's list grant.
+    assert_eq!(
+        snapshot["grants"].as_array().map(Vec::len),
+        Some(1),
+        "an approval's grant was stored"
+    );
+    assert_eq!(
+        snapshot["grants"][0]["origin"],
+        json!({"enrollment_id": AGENT})
+    );
 
     // A command that adds nothing still goes through.
     let (response, _) = h.decide(&pending, "deny", Value::Null);

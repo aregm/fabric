@@ -18,8 +18,8 @@
 # Isabelle archive (version, URL, size and SHA-256), installs the pinned npm development packages,
 # typechecks the TypeScript, runs
 # its tests, builds the webview files, and on macOS builds the debug broker, compiles the release
-# broker (it is not run) and runs its configuration tests in release, and formats, lints and tests
-# the Tauri host. The host's tests start the
+# broker (it is not run), runs its library tests and the authority core's library tests in
+# release, and formats, lints and tests the Tauri host. The host's tests start the
 # debug broker with the test key in temporary directories.
 #
 # With --packaged it copies the bundle to a directory whose path contains spaces, checks that the
@@ -165,9 +165,13 @@ sources() {
     # The release broker, which drops the test key and the synthetic agent, must compile too, and
     # its configuration must refuse them. The library tests parse variables, build plans and run
     # the prover worker's unit tests against test doubles: they open no store, start no Isabelle
+    # and never reach the Keychain. The core's library tests run in release too, so the release
+    # half of its table of a ready rule checker runs (the synthetic classifier counts as ready
+    # only in a debug build); they open stores in temporary directories with the public test key
     # and never reach the Keychain.
     sh "$RUN" cargo check --release --locked -p fabric-broker
     sh "$RUN" cargo test --release --locked -p fabric-broker --lib
+    sh "$RUN" cargo test --release --locked -p fabric-broker-core --lib
     sh "$RUN" cargo fmt --manifest-path "$HOST_MANIFEST" -- --check
     sh "$RUN" cargo clippy --manifest-path "$HOST_MANIFEST" --all-targets --locked -- -D warnings
     sh "$RUN" cargo test --manifest-path "$HOST_MANIFEST" --all-targets --locked

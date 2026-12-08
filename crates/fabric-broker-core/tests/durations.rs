@@ -75,8 +75,7 @@ fn decide_params(h: &mut Harness, request_id: &str, decision: &str, duration: Va
 /// One agent call of `tool` that is asked of the owner: the request waits in
 /// `pending_approval` with a card.
 fn pending_call(h: &mut Harness, call_id: &str, tool: &str, params: Value) -> String {
-    let (reply, output) = h.call(1, call_id, tool, params);
-    let request_id = request_id_of(&reply);
+    let (request_id, output) = h.propose_call(1, call_id, tool, params);
     // An action that names an event is observed first; `event()` is found at its revision.
     let output = if system_jobs(&output).is_empty() {
         output
@@ -169,7 +168,7 @@ fn careful_create_in_an_existing_calendar_proposes_one_request_and_refuses_longe
     );
     assert_eq!(details["request"]["revision"], revision);
     assert_eq!(details["approval"], Value::Null);
-    assert_eq!(h.snapshot()["grants"], json!([]));
+    assert!(h.live_grants().is_empty());
 
     let (grant, _) = h.approve(&request_id, "one_request");
     assert_eq!(term_of(&mut h, &grant)["kind"], json!("one_request"));
@@ -336,7 +335,7 @@ fn a_google_run_cannot_carry_out_a_change_on_an_account_without_a_provider_accou
 }
 
 /// c37. Reads and availability propose one_request under Careful and Flexible, a deliberate
-/// under-proposal while no read finishes in this build; until_revoked is refused.
+/// under-proposal while no read finishes; until_revoked is refused.
 #[test]
 fn reads_and_availability_propose_one_request() {
     let mut h = Harness::new("dur-i4", isabelle());

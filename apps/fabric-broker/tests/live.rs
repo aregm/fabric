@@ -2166,6 +2166,8 @@ enum Observed {
 /// lasting columns are the worked cases of `isabelle/Fabric_Broker_Examples/Broker_Examples.thy`,
 /// "What a lasting approval is worth". That section has no one-request grant: the one-request
 /// column is read from `exact` and `No_strangers` in `isabelle/Fabric_Broker/Fabric_Broker.thy`.
+/// The list's cells are read from `standing_serves` and `scope_covers` there: a lasting grant
+/// of the list serves under allow only, and its scope names no calendar to cover.
 struct Cell {
     name: &'static str,
     tool: &'static str,
@@ -2178,6 +2180,7 @@ struct Cell {
     one_request: Outcome,
 }
 
+const LIST: &str = "fabric_calendar_list";
 const AVAILABILITY: &str = "fabric_calendar_availability";
 const READ: &str = "fabric_calendar_read";
 const CREATE: &str = "fabric_calendar_propose_create";
@@ -2190,6 +2193,8 @@ const DELETE: &str = "fabric_calendar_propose_delete";
 /// is a deliberate under-proposal (D40; PW K14 names the condition that lifts each).
 #[rustfmt::skip]
 const CELLS: &[Cell] = &[
+    Cell { name: "list, allow", tool: LIST, profile: "careful", changes: &[], calendar: support::CALENDAR, observed: Observed::Nothing, proposed: "until_revoked", lasting: Outcome::Permit, one_request: Outcome::Permit },
+    Cell { name: "list, ask", tool: LIST, profile: "careful", changes: &[("list_and_availability", "ask")], calendar: support::CALENDAR, observed: Observed::Nothing, proposed: "one_request", lasting: Outcome::NeedApproval, one_request: Outcome::Permit },
     Cell { name: "availability, allow", tool: AVAILABILITY, profile: "careful", changes: &[], calendar: support::CALENDAR, observed: Observed::Nothing, proposed: "one_request", lasting: Outcome::Permit, one_request: Outcome::Permit },
     Cell { name: "availability, ask", tool: AVAILABILITY, profile: "careful", changes: &[("list_and_availability", "ask")], calendar: support::CALENDAR, observed: Observed::Nothing, proposed: "one_request", lasting: Outcome::NeedApproval, one_request: Outcome::Permit },
     Cell { name: "read, allow", tool: READ, profile: "flexible", changes: &[], calendar: support::CALENDAR, observed: Observed::Nothing, proposed: "one_request", lasting: Outcome::Permit, one_request: Outcome::Permit },
@@ -2225,6 +2230,7 @@ fn arguments(cell: &Cell) -> Value {
     let window = json!({"start": "2026-11-27T06:00:00.000Z", "end": "2026-11-28T06:00:00.000Z"});
     let event = json!({"event_id": EVENT_ID, "revision": EVENT_REVISION});
     match cell.tool {
+        LIST => json!({}),
         AVAILABILITY => json!({"account_id": account, "calendar_ids": [calendar],
                                "window": window, "task": "Find a free hour."}),
         READ => json!({"account_id": account, "calendar_ids": [calendar], "window": window,
@@ -2308,7 +2314,9 @@ fn gate_answer(gate: &mut BrokerGate, job: &ProofJob, grant_id: &str) -> (Option
 /// table agrees with the rule theory. For each cell a core in its own data directory proposes
 /// the cell's call under the cell's profile; the classification is scripted to ask, so the real
 /// `open_card` opens the card. The owner approves the proposed duration (`one_request` where the
-/// card proposes no more); the fresh-permit job the core hands out carries the real grant. Where
+/// card proposes no more); the fresh-permit job the core hands out carries the real grant. A
+/// list approved through a card has no fresh proof, so its cell checks the classification job
+/// of the agent's next list, with the real grant among its grants. Where
 /// the cell names an event, the driver plays its observation before the classification and again
 /// before the fresh permit, the request records both system proofs, and the job carries the
 /// event the core observed, at the revision the call names; the test then sets the cell's event
@@ -2350,7 +2358,13 @@ fn the_proposed_duration_agrees_with_the_rule_theory() {
         } else {
             "one_request"
         };
-        let (grant_id, mut job) = core.approve(&request_id, duration);
+        // A list approved through a card is cancelled with no fresh proof: its grant is
+        // checked on the classification of the agent's next list.
+        let (grant_id, mut job) = if cell.tool == LIST {
+            core.approve_list(&request_id, duration)
+        } else {
+            core.approve(&request_id, duration)
+        };
         let expected = observation(cell);
         let details = core.details(&request_id);
         let system_proofs = details["system_proofs"]

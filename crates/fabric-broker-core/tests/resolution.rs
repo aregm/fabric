@@ -74,8 +74,7 @@ fn dispatched_change_with(
     call_id: &str,
     before: &Value,
 ) -> (String, String, DispatchOrder) {
-    let (reply, output) = h.call(1, call_id, tool, params(tool));
-    let request_id = request_id_of(&reply);
+    let (request_id, output) = h.propose_call(1, call_id, tool, params(tool));
     let output = observe_with(h, &output, before);
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);

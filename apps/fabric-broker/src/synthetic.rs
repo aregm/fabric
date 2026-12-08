@@ -288,7 +288,8 @@ pub struct SyntheticAgent {
     limit: u32,
     /// The practice script, in a practice run.
     practice: Option<Practice>,
-    /// The time of the last tick, for what a reply schedules.
+    /// The time of the turn that last ticked the agent or handed it its replies, for what a
+    /// reply schedules.
     now_ms: u64,
 }
 
@@ -426,7 +427,7 @@ impl SyntheticAgent {
             merge(&mut out, broker.handle(Input::Agent(connect), now_ms));
             self.next_proposal_ms = Some(now_ms + PACE_MS);
         }
-        self.take_replies(&mut out);
+        self.take_replies(&mut out, now_ms);
         if out.halt.is_some() || !self.connected {
             return out;
         }
@@ -446,7 +447,7 @@ impl SyntheticAgent {
             }
             _ => {}
         }
-        self.take_replies(&mut out);
+        self.take_replies(&mut out, now_ms);
         out
     }
 
@@ -537,8 +538,11 @@ impl SyntheticAgent {
         })
     }
 
-    /// Takes the replies on `CONNECTION` out of `output.agent` (request ids, statuses).
-    pub fn take_replies(&mut self, output: &mut Output) {
+    /// Takes the replies on `CONNECTION` out of `output.agent` (request ids, statuses), at
+    /// `now_ms`, the time of the turn they arrived in: the next poll or proposal a reply
+    /// schedules is one pace after it.
+    pub fn take_replies(&mut self, output: &mut Output, now_ms: u64) {
+        self.now_ms = now_ms;
         if output.close.contains(&SyntheticAgent::CONNECTION) {
             output.close.retain(|c| *c != SyntheticAgent::CONNECTION);
             self.connected = false;
@@ -563,9 +567,9 @@ impl SyntheticAgent {
         let (call_id, status) = match response {
             AgentResponse::Result { id, result, .. } => (Some(id), Some(&result.request)),
             AgentResponse::Error { id, .. } => (id.as_ref(), None),
-            // the handshake and the cancel message are not implemented in this build (contract
-            // schema version 3); the synthetic agent sends none, so an answer to one is taken as
-            // a refusal
+            // the handshake is not implemented in this build (contract schema version 3); the
+            // synthetic agent sends neither a handshake nor a cancel, so an answer to one is
+            // taken as a refusal
             AgentResponse::Hello { id, .. }
             | AgentResponse::Prove { id, .. }
             | AgentResponse::Cancel { id, .. } => (Some(id), None),
@@ -925,6 +929,53 @@ mod tests {
             matches!(report, AttemptReport::Applied { .. }),
             "{report:?}"
         );
+    }
+
+    /// The broker's held answer to `call` (request `request_id` in `state`), handed to the agent
+    /// as the shell does, in a turn at `now_ms`.
+    fn held_answer(
+        agent: &mut SyntheticAgent,
+        call: &AgentRequest,
+        request_id: &str,
+        state: Value,
+        now_ms: u64,
+    ) {
+        let mut output = Output::default();
+        output.agent.push(fabric_broker_core::ports::AgentReply {
+            connection: SyntheticAgent::CONNECTION,
+            frame: response(&call.id, call.call.method(), request_id, state),
+        });
+        agent.take_replies(&mut output, now_ms);
+        assert!(output.agent.is_empty());
+    }
+
+    /// R5-140: a held answer with an open state that arrives 20 s after the proposal schedules
+    /// the next poll one pace after it arrived, not after the tick that proposed.
+    #[test]
+    fn a_held_open_answer_schedules_the_next_poll_one_pace_after_it_arrived() {
+        let mut agent = started(SyntheticAgent::new());
+        let call = proposed(&mut agent);
+        assert_eq!(agent.now_ms, NOW_MS);
+        held_answer(&mut agent, &call, "request-1", pending(), NOW_MS + 20_000);
+        assert!(matches!(&agent.waiting, Waiting::Request(r) if r.as_str() == "request-1"));
+        assert_eq!(agent.next_due_ms(), Some(NOW_MS + 20_000 + PACE_MS));
+    }
+
+    /// R5-140: a held answer with a terminal state that arrives 20 s after the proposal
+    /// schedules the next proposal one pace after it arrived.
+    #[test]
+    fn a_held_terminal_answer_schedules_the_next_proposal_one_pace_after_it_arrived() {
+        let mut agent = started(SyntheticAgent::new());
+        let call = proposed(&mut agent);
+        held_answer(
+            &mut agent,
+            &call,
+            "request-1",
+            state("undecided"),
+            NOW_MS + 20_000,
+        );
+        assert!(matches!(agent.waiting, Waiting::Nothing));
+        assert_eq!(agent.next_due_ms(), Some(NOW_MS + 20_000 + PACE_MS));
     }
 
     #[test]
