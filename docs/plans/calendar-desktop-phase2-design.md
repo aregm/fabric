@@ -707,6 +707,8 @@ It returns `None` for a list, a result request, an unknown request and another a
 `holds_result(tool)` (CORE `service/requests.rs`) is true for `fabric_calendar_availability` and
 `fabric_calendar_read` only. `grants::origin_terms(r, grant) -> Result<(bool, bool), StoreFault>` says whether a
 grant's origin keeps a one-request grant open and whether the grant is `used` (B.7.1, B.7.2).
+`result_digest(result)` returns `Result<Digest, StoreFault>` and is `pub(crate)` in CORE `service/results.rs`; it
+fails only with an invariant fault, when the result does not serialize or its hex is not a `Digest`.
 
 #### 0.5.4 Jobs and inputs (CORE `broker.rs`; the order types in `ports.rs`)
 
@@ -1434,6 +1436,9 @@ that reaches that line, so the store's lock covers the stop of the Isabelle work
 line to stderr and leaves the exit code as it is. Two branches are checked by reading only (ruling R5-185): a
 checkpoint fault other than busy, since the store offers no way to make `wal_checkpoint` fail, and a purge at
 `disconnect_google` that ends a grant itself, since the disconnect's own step ends the read's grant first. The
+call of the close in BR `main.rs` and its place after `shell.stop` are checked by reading too, because a process
+test of a normal quit shows only that no `-wal` is left, which the drop of the broker at the end of `main` would
+also give (ruling R5-160). The
 byte scan of the close test means something only where the store is not encrypted, so the Linux and Windows runs of
 CI first exercise it.
 
@@ -3373,7 +3378,7 @@ On 2026-11-30 the owner answered OD3, OD15, OD16 and OD17, each with the default
 |---|---|---|---|
 | BOP1 | A list approved through a card ends `cancelled` right after the approval, in the pump's next step, with no fresh proof (BD5); under a one-request approval the next list asks again, so under `ask` no list completes. The owner accepted that for version 1 on 2026-11-18 (OD24) | If he does not accept it: keep an unused one-request list grant live when its origin was cancelled by `CallGone`, and offer it to the agent's next list (the list action has no arguments, so the digest is the same); one disclosure still happens; built in step P5b. Default: not in version 1. Ruled 2026-11-17 by the lead: accepted for version 1, with the card's text (SR-7) and P2-29; the owner accepted it on 2026-11-18 (OD24) | owner (OD24), lead for the build |
 | BOP2 | The cancellation of BD4 at 20 s also cancels a release that a slow prover queue delayed | Accept: the agent calls again; the held result and its grant are untouched. Ruled 2026-11-17: accepted | lead |
-| BOP3 | The `still_allowed` flag and the storing check use the global fence, so any grant end anywhere stops reads in flight (REV-core "one read order") | Keep V6 in version 1; measure restarts on the practice calendar (OP4). Ruled 2026-11-17: the whole fence in version 1, measured on the practice calendar in step P5. Measured 2026-12-08: figures in OP4 (ruling R5-192). | lead |
+| BOP3 | The `still_allowed` flag and the storing check use the global fence, so any grant end anywhere stops reads in flight (REV-core "one read order") | Keep V6 in version 1; measure restarts on the practice calendar (OP4). Ruled 2026-11-17: the whole fence in version 1, measured on the practice calendar in step P5. Measured 2026-12-08 (ruling R5-192): one restart costs a fresh proof of about 1.5 s and BD8's wait; figures in OP4; how often restarts happen is measured against Google in step P7b. | lead |
 
 #### B.19.2 Changes to section 0 made by this section
 
