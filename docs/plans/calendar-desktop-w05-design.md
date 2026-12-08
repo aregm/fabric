@@ -599,7 +599,11 @@ name)" when empty); `primary`; `timeZone`; the access role:
 | anything else | the entry is left out | |
 
 An entry is also left out when it is marked deleted, when its `timeZone` is missing or not a zone the contract can
-hold, or when its id is the word `primary` (PD22).
+hold, or when its id is the word `primary` (PD22). An entry that is left out still counts toward the 250.
+
+Both bounds are on one listing: on what Google lists at one time. They are not bounds on the rows the store keeps,
+which also hold the calendars Google no longer lists (section 11, "ST1 and ST2 as built"). The adapter does not
+check that a listing names each Google id only once (RK27).
 
 The core turns the list into the account's calendars, issues ids (section 8), keeps `selected` and `agent_drafts`
 as the owner set them, and treats a lost entry or a lower role as a reduction of authority (CO7).
@@ -1070,6 +1074,30 @@ lives in ST1, beside the contract's `Account` record, not inside it.
 | ST10 | Budget of the snapshot | Accounts are not in W04's D38 budget (R24). An account with 250 calendars is about 60 KiB of snapshot. How many accounts fit is the lead's arithmetic; the owner decided that only the space limits it (OQ14, answered by OD4): each account reserves 96 KiB of the 720 KiB budget, about 250 calendars |
 | ST11 | Rehearsal | The migration run on an encrypted fixture of the version before it, with a verified backup, as W04 s08 does for its rehearsal (PLAN 14 "upgrade encrypted fixture database"). W04 R22 (replay is not version-aware) must be settled first; ST1 to ST5 only add |
 
+**ST1 and ST2 as built** (added 2026-12-08). Store migration 3 is the lead's step P7a, pull request 80, read here
+at `d1ea787` before it was merged; the lead's phase 2 design records it in A.5 and in rulings R7-5, R7-7, R7-8,
+R7-11 and R7-12. Rows ST1 and ST2 above are the request as it was sent. They name as columns what the store keeps
+as members of a record.
+
+- `provider_accounts` has three columns of its own: the account id, the revision and the subject, with a unique
+  index on the subject. Everything else is a member of the record `ProviderAccountRow`. It has sixteen members:
+  the ten of ST1, with `revocation_state` named `revocation`, and `revision`, `connect_generation`,
+  `state_before_connect`, `auth_lost`, `last_list_problem` and `missing_scope`.
+- `missing_scope` is one Google scope name, or null. It is stored and not worked out from `granted_scopes`: a
+  partial grant stores no token, so the stored scopes cannot say what was missing (this session's answer to the
+  lead's question W5-7, 2026-12-06). The link gives one label for each missing scope (18.8); the core is to store
+  the first of them as Google's name, in step P7b. The store does not check the text.
+- The store refuses a put that changes or removes a stored subject, and a `token_ref` that is not exactly
+  `refresh-token-v1.` followed by the account id (section 4). A subject that another account holds is refused by
+  the index. So ST1's "one record per subject, for good" is now the store's rule too.
+- `provider_calendars` has four columns of its own: the account id, the calendar id, Google's id and the revision,
+  with the two keys of ST2. Everything else is a member of the record `ProviderCalendarRow`, which has ten: the
+  nine of ST2 and `revision`. It holds no name: a calendar's name is in the account's record. The store refuses a
+  put that changes Google's id of a stored row.
+- ST2's "at most 250 per account" is a bound on one listing (6.2), and so on the calendars listed at one time. It
+  is not a bound on the rows. Rows are never deleted: the row of a calendar that Google no longer lists stays, with
+  `listed` false, and a calendar that Google lists again is the same row with the same id (section 8).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 12. What the core must do (request to the lead)
@@ -1518,6 +1546,12 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   redirect; closing that needs a socket option the workspace's no-`unsafe` rule keeps out of reach. The broker is a
   macOS product and Windows only runs its tests. On every platform a local program can also hold the listener's
   eight places and delay a sign-in until its 300 s end (3.3).
+- RK27 A listing that names one Google calendar id twice is passed on as two entries: the adapter does not check
+  for it (6.2). No such listing is expected, but nothing this design has read says that Google's pages cannot
+  repeat an entry while the list changes. The store keeps one row for each pair of account and Google id
+  (section 11). A core that made a row for each entry would have its commit refused, and a refused commit halts
+  the run. Either the adapter fails such a listing as a whole, or the core checks first, as it does for a subject
+  (the lead's phase 2 design, D.8.2). Proposed to the lead on 2026-12-08; not built.
 - RK26 A token whose delete the Keychain refuses or fails stays stored (18.8). Nothing of this run uses it,
   and the core's unlink at the next start deletes again; until then the Keychain holds a sign-in of an account
   the owner disconnected. The port's `unlink` and `forget` cannot say so.
@@ -1720,6 +1754,8 @@ built in phase 2 of the crate (18.8).
 
 Also ruled: the missing permissions of a partial grant are stored as a list of named permissions (`address`,
 `calendar_list`, `availability`, `events`); for a new account the core sets "already an account" itself.
+(Changed on 2026-12-08 by ruling R7-7 of the lead's phase 2 design: the port carries the list of labels, and the
+store keeps one Google scope name; section 11, "ST1 and ST2 as built".)
 
 ---------------------------------------------------------------------------------------------------------------------
 
