@@ -146,7 +146,13 @@ pub(crate) fn fabric_created(
     let Some(request_id) = r.created_event(calendar, event_id)? else {
         return Ok(false);
     };
-    Ok(r.request(&request_id)?.is_some_and(|q| {
+    created_by(r, &request_id)
+}
+
+/// DD12's state test: true when `request_id`, a create that reserved an event id, reached
+/// `applied`, `reconciled`, `resolved_as_applied`, `absence_confirmed` or `resolved_as_absent`.
+pub(crate) fn created_by(r: &ReadTx<'_>, request_id: &Id) -> Result<bool, StoreFault> {
+    Ok(r.request(request_id)?.is_some_and(|q| {
         matches!(
             q.row.request.status.state(),
             RequestState::Applied

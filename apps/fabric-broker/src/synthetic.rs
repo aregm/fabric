@@ -226,7 +226,7 @@ enum Ended {
 #[derive(Debug)]
 struct Practice {
     /// The practice calendar; the agent reads the ids and revisions of its events from it
-    /// (test-build knowledge: no read result reaches an agent, D33).
+    /// (test-build knowledge: the script makes no read, so no read result tells it, D33).
     calendar: PracticeCalendar,
     /// The last prover health; proposals wait for `Ready`.
     health: ProverHealth,

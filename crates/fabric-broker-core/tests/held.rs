@@ -13,11 +13,15 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::ports::{ConnectionId, DispatchOrder, ReturnedEvent};
+use fabric_broker_core::ports::{
+    AttemptReport, ConnectionId, DispatchOrder, ReadAnswer, ReadBack, ReadFailure, ReturnedEvent,
+};
 use fabric_broker_core::{
-    AGENT_ANSWER_HOLD_MS, ORDER_WATCHDOG_MARGIN_MS, Output, SESSION_IDLE_MS, Settings,
+    AGENT_ANSWER_HOLD_MS, ORDER_WATCHDOG_MARGIN_MS, Output, RECONCILE_FIRST_READ_DELAY_MS,
+    RECONCILE_SECOND_READ_MS, SESSION_IDLE_MS, Settings,
 };
 use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::common::FailureCode;
 use fabric_desktop_contracts::owner::{
     ApprovalCard, GrantEndReason, LifecycleStatus, ProofPurpose, Request,
 };
@@ -165,9 +169,10 @@ fn a_held_answer_leaves_at_20_s_on_the_core_clock_with_the_state_of_that_moment(
     h.verify();
 }
 
-/// h04. B.8.3, R5-103: the broker's next due time is the earliest of the hold deadline and an
-/// order's deadline, so the main loop ticks for each. It covers the hold deadline and an
-/// order's deadline; no held result is stored, so no purge deadline exists to cover.
+/// h04. B.8.3, R5-103, B.9 and R5-162: the broker's next due time is the earliest of the hold
+/// deadline, an order's deadline and a held result's purge deadline, so the main loop ticks for
+/// each. Once the purge deadline is the earliest, the next due time names it; once the tick at
+/// that time purged the result, nothing is due.
 #[test]
 fn next_due_includes_the_earliest_hold_order_and_purge_deadline() {
     let mut h = Harness::new("h04", isabelle());
@@ -189,6 +194,41 @@ fn next_due_includes_the_earliest_hold_order_and_purge_deadline() {
     let line = answer_line(&mut h, "call-2", CREATE, &request_id);
     the_one_answer(&output, 1, &line);
     assert_eq!(h.broker().next_due_ms(), Some(order_due));
+    h.verify();
+
+    // The purge deadline of a held read result.
+    let mut h = Harness::new("h04-purge", isabelle());
+    h.setup();
+    let answer = events_answer(
+        vec![event_view(
+            CALENDAR,
+            "event-1",
+            &[("title", json!("Lunch"))],
+        )],
+        vec![timed_span(
+            WINDOW_START_MS + 10 * HOUR_MS,
+            WINDOW_START_MS + 11 * HOUR_MS,
+        )],
+    );
+    let (request_id, _, _, _) = h.read_held(
+        1,
+        "call-1",
+        READ,
+        read_params(&[CALENDAR], &["title"]),
+        answer,
+    );
+    let purge_due = h.held_row(&request_id).expect("a held result").3;
+    let purge_due = u64::try_from(purge_due).expect("a time after 1970");
+    let idle_due = h.broker().next_due_ms().expect("the idle session is due");
+    assert!(idle_due < purge_due);
+    h.now = idle_due;
+    let _ = h.tick();
+    assert_eq!(h.broker().next_due_ms(), Some(purge_due));
+    h.now = purge_due;
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert_eq!(h.broker().next_due_ms(), None);
+    assert_eq!(h.held_payload(&request_id), None);
     h.verify();
 }
 
@@ -1111,4 +1151,532 @@ fn recovery_cancels_an_approved_list_and_consumes_its_one_request_grant() {
         .map(|e| e.reason);
     assert_eq!(ended, Some(GrantEndReason::Consumed));
     h.verify();
+}
+
+// h11 over the rows a running broker stores.
+
+/// The states a request passes within one step: no step ends with a request in one of them.
+const PASSED: [&str; 5] = ["received", "allowed", "approved", "queued", "applied"];
+
+/// The update tool, and the event and revision it names.
+const UPDATE: &str = "fabric_calendar_propose_update";
+const EVENT: &str = "evt-fabric-0042";
+const NAMED: &str = "3181161799000000";
+
+/// The result request tool.
+const RESULT: &str = "fabric_request_result";
+
+/// The arguments of an update of `EVENT` at `NAMED` on `CALENDAR`, notifying nobody.
+fn update_params() -> Value {
+    json!({"account_id": ACCOUNT, "calendar_id": CALENDAR,
+           "event": {"event_id": EVENT, "revision": NAMED},
+           "changes": {"title": "Design review", "start": null, "end": null,
+                       "description": null, "location": null},
+           "send_updates": "none", "task": "Rename the event."})
+}
+
+/// The kinds of request h11 polls, and the states each is polled in.
+#[derive(Default)]
+struct Rests {
+    /// Every (kind, state) a status call was answered in.
+    seen: std::collections::BTreeSet<(&'static str, String)>,
+    /// The status calls made so far.
+    calls: u64,
+}
+
+impl Rests {
+    /// A status call of `AGENT` on connection 1 on `request_id`, of `kind`: its one frame is
+    /// the request's status as the owner reads it now, in the agent's form, and a null result,
+    /// the bytes checked. Records the state, and checks that no stored request rests in a state
+    /// of `PASSED`.
+    fn poll(&mut self, h: &mut Harness, kind: &'static str, request_id: &str) {
+        self.calls += 1;
+        let call_id = format!("status-{}", self.calls);
+        let (_, output) = h.poll(1, &call_id, request_id);
+        let request = h.details(request_id)["request"].clone();
+        let state = request["status"]["state"]
+            .as_str()
+            .expect("a state")
+            .to_owned();
+        let status = match state.as_str() {
+            "pending_approval" => json!({
+                "state": state,
+                "approval_expires_at": request["status"]["approval_expires_at"]
+            }),
+            "blocked" => json!({
+                "state": state,
+                "denial": {
+                    "rule": request["status"]["denial"]["rule"],
+                    "explanation": request["status"]["denial"]["explanation"]
+                }
+            }),
+            "terminal_failure" => json!({
+                "state": state,
+                "failure_code": request["status"]["failure"]["code"]
+            }),
+            _ => json!({"state": state}),
+        };
+        let mut line = canonical(&json!({
+            "protocol": "fabric-desktop/1",
+            "id": call_id,
+            "method": "fabric_request_status",
+            "result": {
+                "request": {
+                    "request_id": request_id,
+                    "updated_at": request["updated_at"],
+                    "status": status
+                },
+                "result": null
+            }
+        }));
+        line.push('\n');
+        the_one_answer(&output, 1, &line);
+        let stored: Vec<String> = {
+            let connection = h.raw();
+            let mut statement = connection
+                .prepare("SELECT state FROM requests")
+                .expect("read the states");
+            statement
+                .query_map([], |row| row.get(0))
+                .expect("query the states")
+                .collect::<Result<_, _>>()
+                .expect("read the state rows")
+        };
+        for passed in PASSED {
+            assert!(
+                !stored.iter().any(|s| s == passed),
+                "a request rests in {passed}"
+            );
+        }
+        self.seen.insert((kind, state));
+    }
+
+    /// The states `kind` was polled in.
+    fn of(&self, kind: &str) -> Vec<String> {
+        self.seen
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+}
+
+/// The answer to a read of `CALENDAR`'s titles: one event.
+fn titles() -> ReadAnswer {
+    events_answer(
+        vec![event_view(
+            CALENDAR,
+            "event-1",
+            &[("title", json!("Design review"))],
+        )],
+        vec![timed_span(
+            WINDOW_START_MS + 9 * HOUR_MS,
+            WINDOW_START_MS + 10 * HOUR_MS,
+        )],
+    )
+}
+
+/// The one system job of `output` permitted by Isabelle; returns the output of its result.
+fn permit_system(h: &mut Harness, output: &Output) -> Output {
+    let jobs = system_jobs(output);
+    assert_eq!(jobs.len(), 1, "expected one system job");
+    h.prove_system(system_done(&jobs[0], Outcome::Permit))
+}
+
+/// Moves the clock on by `ms` and ticks.
+fn tick_after(h: &mut Harness, ms: i64) -> Output {
+    h.advance(ms.unsigned_abs());
+    h.tick()
+}
+
+/// `select_calendars` on `ACCOUNT` at its revision now, keeping only the Agent Drafts calendar
+/// selected: the cards that name `CALENDAR` go stale.
+fn untick_calendar(h: &mut Harness) {
+    let revision = h.snapshot()["accounts"][0]["revision"].clone();
+    let _ = h.ok(
+        "select_calendars",
+        json!({"account_id": ACCOUNT, "expected_revision": revision,
+               "selected": [DRAFTS], "agent_drafts": DRAFTS}),
+    );
+}
+
+/// A change in each state a change can rest in, polled there: an update while its event is
+/// observed (`validating`), classified, waiting for its card and denied; creates that are
+/// blocked, undecided, waiting for their fresh proof, handed off, waiting to retry, settled,
+/// refused by the provider and staled by an unticked calendar; and, after lost answers, a create
+/// whose outcome is unknown, read back and confirmed absent, and two updates found gone that
+/// wait for the owner and are resolved as applied and as absent.
+fn change_states(rests: &mut Rests) {
+    let mut h = Harness::new("h11-changes", isabelle());
+    h.setup();
+    let (update, output) = h.propose_call(1, "call-update", UPDATE, update_params());
+    rests.poll(&mut h, "change", &update);
+    let output = h.observe(&output, NAMED);
+    rests.poll(&mut h, "change", &update);
+    let job = job_for(&output, &update, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    rests.poll(&mut h, "change", &update);
+    let _ = h.decide(&update, "deny", Value::Null);
+    rests.poll(&mut h, "change", &update);
+
+    for (call_id, outcome) in [
+        ("call-block", Outcome::Block),
+        ("call-undecided", Outcome::Undecided),
+    ] {
+        let (create, output) = h.propose(1, call_id);
+        let job = job_for(&output, &create, ProofPurpose::Classification);
+        let _ = h.prove(&job, outcome, &[]);
+        rests.poll(&mut h, "change", &create);
+    }
+
+    let (create, grant, fresh) = h.approved(1, "call-retry", "one_request");
+    rests.poll(&mut h, "change", &create);
+    let order = h.dispatch(&fresh, &[&grant]);
+    rests.poll(&mut h, "change", &create);
+    let _ = h.attempt(
+        &order,
+        AttemptReport::Transient {
+            retry_after_ms: None,
+        },
+    );
+    rests.poll(&mut h, "change", &create);
+    for (call_id, settled) in [("call-applied", true), ("call-refused", false)] {
+        let (create, grant, fresh) = h.approved(1, call_id, "one_request");
+        let order = h.dispatch(&fresh, &[&grant]);
+        let report = if settled {
+            applied_as_approved(&order)
+        } else {
+            rejected()
+        };
+        let _ = h.attempt(&order, report);
+        rests.poll(&mut h, "change", &create);
+    }
+    let pending = h.pending(1, "call-stale");
+    untick_calendar(&mut h);
+    rests.poll(&mut h, "change", &pending);
+    h.verify();
+
+    let mut h = Harness::new("h11-outcomes", isabelle());
+    h.setup();
+    let (create, grant, fresh) = h.approved(1, "call-lost", "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let _ = h.attempt(&order, AttemptReport::NoAnswer);
+    rests.poll(&mut h, "change", &create);
+    let output = tick_after(&mut h, RECONCILE_FIRST_READ_DELAY_MS);
+    rests.poll(&mut h, "change", &create);
+    let read = permit_system(&mut h, &output);
+    let _ = h.answer_reconcile(&reconcile_orders(&read)[0], ReadBack::NotFound);
+    let output = tick_after(&mut h, RECONCILE_SECOND_READ_MS);
+    let read = permit_system(&mut h, &output);
+    let _ = h.answer_reconcile(&reconcile_orders(&read)[0], ReadBack::NotFound);
+    rests.poll(&mut h, "change", &create);
+
+    for (n, resolution) in ["applied", "absent"].into_iter().enumerate() {
+        let (update, output) =
+            h.propose_call(1, &format!("call-gone-{n}"), UPDATE, update_params());
+        let output = h.observe(&output, NAMED);
+        let job = job_for(&output, &update, ProofPurpose::Classification);
+        let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+        let (response, output) = h.decide(&update, "approve", json!({"kind": "one_request"}));
+        let grant = result(&response)["approval"]["grant_id"]
+            .as_str()
+            .expect("the approval names its grant")
+            .to_owned();
+        let output = h.observe(&output, NAMED);
+        let fresh = job_for(&output, &update, ProofPurpose::FreshPermit);
+        let order = h.dispatch(&fresh, &[&grant]);
+        let _ = h.attempt(&order, AttemptReport::NoAnswer);
+        let output = tick_after(&mut h, RECONCILE_FIRST_READ_DELAY_MS);
+        let read = permit_system(&mut h, &output);
+        let _ = h.answer_reconcile(&reconcile_orders(&read)[0], ReadBack::NotFound);
+        rests.poll(&mut h, "change", &update);
+        let revision = h.details(&update)["request"]["revision"].clone();
+        let _ = h.ok(
+            "resolve_outcome",
+            json!({"request_id": update, "expected_revision": revision,
+                   "resolution": resolution}),
+        );
+        rests.poll(&mut h, "change", &update);
+    }
+    h.verify();
+}
+
+/// A read in each state a read can rest in, polled there: classified, waiting for its card and
+/// denied; blocked; undecided; waiting for its fresh proof, handed off and waiting to retry after
+/// `Stopped`; stored with its result held; refused by the provider; staled by an unticked
+/// calendar.
+fn read_states(rests: &mut Rests) {
+    let mut h = Harness::new("h11-reads", isabelle());
+    h.setup();
+    let params = || read_params(&[CALENDAR], &["title"]);
+    let (read, output) = h.propose_call(1, "call-denied", READ, params());
+    rests.poll(&mut h, "read", &read);
+    let job = job_for(&output, &read, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    rests.poll(&mut h, "read", &read);
+    let _ = h.decide(&read, "deny", Value::Null);
+    rests.poll(&mut h, "read", &read);
+    for (call_id, outcome) in [
+        ("call-block", Outcome::Block),
+        ("call-undecided", Outcome::Undecided),
+    ] {
+        let (read, output) = h.propose_call(1, call_id, READ, params());
+        let job = job_for(&output, &read, ProofPurpose::Classification);
+        let _ = h.prove(&job, outcome, &[]);
+        rests.poll(&mut h, "read", &read);
+    }
+    let (read, grant, fresh) = h.approved_read(1, "call-retry", READ, params());
+    rests.poll(&mut h, "read", &read);
+    let order = h.read_order(&fresh, &[&grant]);
+    rests.poll(&mut h, "read", &read);
+    let _ = h.answer_read(&order, ReadAnswer::Stopped);
+    rests.poll(&mut h, "read", &read);
+    let (read, _, _, _) = h.read_held(1, "call-held", READ, params(), titles());
+    rests.poll(&mut h, "read", &read);
+    let (read, _, order) = h.dispatched_read(1, "call-refused", READ, params());
+    let _ = h.answer_read(
+        &order,
+        ReadAnswer::Failed(ReadFailure::Rejected {
+            code: FailureCode::ProviderRejected,
+        }),
+    );
+    rests.poll(&mut h, "read", &read);
+    let (read, output) = h.propose_call(1, "call-stale", READ, params());
+    let job = job_for(&output, &read, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    untick_calendar(&mut h);
+    rests.poll(&mut h, "read", &read);
+    h.verify();
+}
+
+/// A list in each state a list can rest in, polled there: classified, waiting for its fresh
+/// proof and completed on the list grant; blocked; undecided; waiting for its card and denied;
+/// cancelled once its hold passed.
+fn list_states(rests: &mut Rests) {
+    let mut h = Harness::new("h11-lists", isabelle());
+    h.setup();
+    let grant = h.list_grant(AGENT).expect("the list grant");
+    let (listed, output) = list(&mut h, 1, "call-completed");
+    rests.poll(&mut h, "list", &listed);
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    rests.poll(&mut h, "list", &listed);
+    let fresh = job_for(&output, &listed, ProofPurpose::FreshPermit);
+    let _ = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    rests.poll(&mut h, "list", &listed);
+    for (call_id, outcome) in [
+        ("call-block", Outcome::Block),
+        ("call-undecided", Outcome::Undecided),
+    ] {
+        let (listed, output) = list(&mut h, 1, call_id);
+        let job = job_for(&output, &listed, ProofPurpose::Classification);
+        let _ = h.prove(&job, outcome, &[]);
+        rests.poll(&mut h, "list", &listed);
+    }
+    let (listed, output) = list(&mut h, 1, "call-denied");
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    rests.poll(&mut h, "list", &listed);
+    let _ = h.decide(&listed, "deny", Value::Null);
+    rests.poll(&mut h, "list", &listed);
+    let (listed, _) = list(&mut h, 1, "call-left");
+    h.advance(HOLD);
+    let _ = h.tick();
+    rests.poll(&mut h, "list", &listed);
+    h.verify();
+}
+
+/// A result request of `kind` for `target`, which holds a result, in each state one can rest in
+/// before a release, polled there: one blocked; one undecided; one classified and waiting for
+/// its fresh proof, permitted on `grants`, then cancelled once its hold passed; and one for
+/// `refused`, which holds no result, refused at validation. Nothing is released.
+fn release_states(
+    rests: &mut Rests,
+    h: &mut Harness,
+    kind: &'static str,
+    target: &str,
+    grants: &[&str],
+    refused: &str,
+) {
+    for (call_id, outcome) in [
+        ("call-block", Outcome::Block),
+        ("call-undecided", Outcome::Undecided),
+    ] {
+        let (release, output) = h.propose_call(1, call_id, RESULT, json!({"request_id": target}));
+        let job = job_for(&output, &release, ProofPurpose::Classification);
+        let _ = h.prove(&job, outcome, &[]);
+        rests.poll(h, kind, &release);
+    }
+    let (release, output) = h.propose_call(1, "call-left", RESULT, json!({"request_id": target}));
+    rests.poll(h, kind, &release);
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::Permit, grants);
+    rests.poll(h, kind, &release);
+    h.advance(HOLD);
+    let _ = h.tick();
+    rests.poll(h, kind, &release);
+    let (release, _) = h.propose_call(1, "call-refused", RESULT, json!({"request_id": refused}));
+    rests.poll(h, kind, &release);
+}
+
+/// h11. B.2 R5: the answer to `fabric_request_status` never carries a result, over the rows a
+/// running broker stores. A request of each kind (a change, a read, a list, the release of a
+/// read's result and the release of a change's outcome) is brought into each state that kind
+/// can rest in between two steps, and a status call is made there: its one frame is the
+/// request's status and a null result, the bytes checked. The read whose result-request states
+/// are polled keeps its result held throughout. Together the kinds rest in 21 of the 26 states;
+/// at no poll is a stored request found in the other five, which a request passes within one
+/// step (`received`, `allowed`, `approved`, `queued` and `applied`). The core's unit test of the
+/// same name checks the frame of every state.
+#[test]
+fn fabric_request_status_never_carries_a_result_in_any_of_26_states() {
+    let mut rests = Rests::default();
+    change_states(&mut rests);
+    read_states(&mut rests);
+    list_states(&mut rests);
+
+    let mut h = Harness::new("h11-read-releases", isabelle());
+    h.setup();
+    let params = || read_params(&[CALENDAR], &["title"]);
+    let (released, grant, _, _) = h.read_held(1, "call-released", READ, params(), titles());
+    let (held, kept, _, _) = h.read_held(1, "call-held", READ, params(), titles());
+    let (release, output) =
+        h.propose_call(1, "call-release", RESULT, json!({"request_id": released}));
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    let fresh = job_for(&output, &release, ProofPurpose::FreshPermit);
+    let _ = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    rests.poll(&mut h, "release of a read", &release);
+    release_states(
+        &mut rests,
+        &mut h,
+        "release of a read",
+        &held,
+        &[&kept],
+        &released,
+    );
+    assert_eq!(h.state(&held), "reconciled");
+    assert!(h.held_payload(&held).is_some(), "the result was released");
+    h.verify();
+
+    let mut h = Harness::new("h11-change-releases", isabelle());
+    h.setup();
+    let (change, grant, fresh) = h.approved(1, "call-change", "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let _ = h.attempt(&order, applied_as_approved(&order));
+    let (release, output) =
+        h.propose_call(1, "call-release", RESULT, json!({"request_id": change}));
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[]);
+    let fresh = job_for(&output, &release, ProofPurpose::FreshPermit);
+    let _ = h.prove(&fresh, Outcome::Permit, &[]);
+    rests.poll(&mut h, "release of a change", &release);
+    let pending = h.pending(1, "call-pending");
+    release_states(
+        &mut rests,
+        &mut h,
+        "release of a change",
+        &change,
+        &[],
+        &pending,
+    );
+    h.verify();
+
+    let mut h = Harness::new("h11-expired", isabelle());
+    h.setup();
+    let change = h.pending(1, "call-change");
+    let (read, output) = h.propose_call(1, "call-read", READ, read_params(&[CALENDAR], &["title"]));
+    let job = job_for(&output, &read, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let (listed, output) = list(&mut h, 1, "call-list");
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    h.advance(86_400_000);
+    let _ = h.tick();
+    let _ = h.connect(1, AGENT);
+    for (kind, request_id) in [("change", &change), ("read", &read), ("list", &listed)] {
+        rests.poll(&mut h, kind, request_id);
+    }
+    h.verify();
+
+    let states = |names: &[&str]| -> Vec<String> {
+        let mut names: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        rests.of("change"),
+        states(&[
+            "validating",
+            "proving_classification",
+            "pending_approval",
+            "denied",
+            "blocked",
+            "undecided",
+            "expired",
+            "stale",
+            "proving_fresh_permit",
+            "dispatching",
+            "retry_wait",
+            "reconciled",
+            "terminal_failure",
+            "outcome_unknown",
+            "reconciling",
+            "absence_confirmed",
+            "needs_owner_resolution",
+            "resolved_as_applied",
+            "resolved_as_absent",
+        ])
+    );
+    assert_eq!(
+        rests.of("read"),
+        states(&[
+            "proving_classification",
+            "pending_approval",
+            "denied",
+            "blocked",
+            "undecided",
+            "expired",
+            "stale",
+            "proving_fresh_permit",
+            "dispatching",
+            "retry_wait",
+            "reconciled",
+            "terminal_failure",
+        ])
+    );
+    assert_eq!(
+        rests.of("list"),
+        states(&[
+            "proving_classification",
+            "proving_fresh_permit",
+            "completed",
+            "blocked",
+            "undecided",
+            "pending_approval",
+            "denied",
+            "expired",
+            "cancelled",
+        ])
+    );
+    let releases = states(&[
+        "proving_classification",
+        "proving_fresh_permit",
+        "completed",
+        "blocked",
+        "undecided",
+        "cancelled",
+        "terminal_failure",
+    ]);
+    assert_eq!(rests.of("release of a read"), releases);
+    assert_eq!(rests.of("release of a change"), releases);
+    let rested: std::collections::BTreeSet<String> =
+        rests.seen.iter().map(|(_, s)| s.clone()).collect();
+    let every: std::collections::BTreeSet<String> = RequestState::ALL
+        .iter()
+        .map(|s| s.as_str().to_owned())
+        .filter(|s| !PASSED.contains(&s.as_str()))
+        .collect();
+    assert_eq!(rested, every);
+    assert_eq!(rested.len(), 21);
 }

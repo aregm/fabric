@@ -67,6 +67,8 @@ struct Run {
     core: Option<Core>,
     now: u64,
     calls: u64,
+    /// Every agent frame and every owner notice the steps of this run returned, as JSON.
+    said: Vec<Value>,
 }
 
 impl Run {
@@ -78,6 +80,7 @@ impl Run {
             core: Some(core),
             now: T0,
             calls: 0,
+            said: Vec::new(),
         }
     }
 
@@ -103,7 +106,20 @@ impl Run {
         f(core);
         core.pump().unwrap();
         core.wake_held().unwrap();
-        core.take_outbox()
+        let out = core.take_outbox();
+        self.hear(&out);
+        out
+    }
+
+    /// Keeps the agent frames and the owner notices of `out` in `said`.
+    fn hear(&mut self, out: &Outbox) {
+        self.said
+            .extend(out.agent.iter().map(|r| r.frame.to_value()));
+        self.said.extend(
+            out.notices
+                .iter()
+                .map(|n| serde_json::to_value(n).expect("a notice is JSON")),
+        );
     }
 
     /// Stops the core and checks the ledger chain and the replay of everything it wrote.
@@ -1113,6 +1129,18 @@ fn handoff_at(run: &mut Run, request_id: &Id, raw_now: u64) -> Option<VoidReason
 /// The reason the store holds for the voided authorization `authorization_id`, read on a
 /// second connection because no reader of the store returns it.
 fn stored_void_reason(run: &Run, authorization_id: &Id) -> VoidReason {
+    let reason: String = raw_connection(run)
+        .query_row(
+            "SELECT void_reason FROM authorizations WHERE authorization_id = ?1",
+            [authorization_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_value(json!(reason)).unwrap()
+}
+
+/// A second connection to the store of `run`, for what no reader of the store returns.
+fn raw_connection(run: &Run) -> rusqlite::Connection {
     let connection =
         rusqlite::Connection::open(run.dir.data().join(fabric_storage::DATABASE_FILE)).unwrap();
     #[cfg(target_os = "macos")]
@@ -1128,14 +1156,26 @@ fn stored_void_reason(run: &Run, authorization_id: &Id) -> VoidReason {
     connection
         .busy_timeout(std::time::Duration::from_secs(10))
         .unwrap();
-    let reason: String = connection
+    connection
+}
+
+/// The operation type of the ledger row `seq` and the `op` of each of its mutations, in order.
+fn ledger_row(run: &Run, seq: u64) -> (String, Vec<String>) {
+    let (operation_type, payload): (String, String) = raw_connection(run)
         .query_row(
-            "SELECT void_reason FROM authorizations WHERE authorization_id = ?1",
-            [authorization_id.as_str()],
-            |row| row.get(0),
+            "SELECT operation_type, payload FROM ledger WHERE seq = ?1",
+            [i64::try_from(seq).unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    serde_json::from_value(json!(reason)).unwrap()
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let ops = payload["mutations"]
+        .as_array()
+        .expect("the row's mutations")
+        .iter()
+        .map(|m| m["op"].as_str().expect("an op").to_owned())
+        .collect();
+    (operation_type, ops)
 }
 
 /// One commit of `operation_type` by the owner, with no pump around it.
@@ -3072,8 +3112,9 @@ fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
 /// the details read null, since the contract has no value for it. Here a NeedApproval for a
 /// request with no scope a card can show: the row an earlier build stored for a list, before a
 /// list's scope named no calendar (CD21). A start cancels such a list, since no call waits for
-/// it, so the row is written in the run as `propose` writes one. `fabric_request_result`, the
-/// one tool with no scope, ends at validation (R5-96), so no agent's call reaches this cause.
+/// it, so the row is written in the run as `propose` writes one. An agent's call reaches the
+/// same cause through `fabric_request_result`, the one tool with no scope: CORE
+/// `tests/results.rs` runs this test on such a request.
 #[test]
 fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
     use fabric_desktop_contracts::agent::Action;
@@ -3187,4 +3228,1092 @@ fn a_released_result_lives_only_until_the_end_of_its_step() {
     let reply = reply_to(&out, "call-1").expect("the held answer leaves");
     assert_eq!(reply["result"]["result"]["kind"], json!("calendars"));
     run.verify();
+}
+
+/// A read order of `request_id` on the test calendar, as the `request.dispatch` commit of an
+/// authorized read builds it: numbered 0, with its flag set.
+fn read_order(request_id: &Id) -> crate::ports::ReadOrder {
+    let action = fabric_desktop_contracts::agent::Action::CalendarRead(record(&json!({
+        "account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+        "window": {"start": "2026-11-20T00:00:00.000Z", "end": "2026-11-21T00:00:00.000Z"},
+        "fields": ["time"], "task": "Read the day."
+    })));
+    crate::ports::ReadOrder {
+        order_id: 0,
+        request_id: request_id.clone(),
+        targets: vec![CalendarTarget {
+            calendar: CalendarRef {
+                account_id: id(ACCOUNT),
+                calendar_id: id(CALENDAR),
+            },
+            provider_calendar_id: CALENDAR.to_owned(),
+            time_zone: IanaZone::new("Etc/UTC").unwrap(),
+            is_primary: true,
+        }],
+        action,
+        fabric_created: Vec::new(),
+        proof: OrderProof::System {
+            proof_id: id("proof-read"),
+            action_digest: fabric_desktop_contracts::scalar::Digest::new(format!(
+                "sha256:{}",
+                "0".repeat(64)
+            ))
+            .unwrap(),
+        },
+        still_allowed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        deadline_ms: T0 + PROVIDER_CALL_MS,
+    }
+}
+
+/// Hands out a read order of `request_id` from one commit of `operation_type`, which raises
+/// the pause epoch first when `raise` is set; returns the flag the order in flight keeps. No
+/// stored request backs this order and the commit writes no read intent: the `request.dispatch`
+/// commit of an authorized read hands out its order the same way, with the read intent and the
+/// agent's consumed authorization as its proof (`tests/reads.rs` drives that commit). What
+/// `after_commit` keeps for a read order does not depend on the proof or the request.
+fn hand_out_read(
+    run: &mut Run,
+    operation_type: &'static str,
+    request_id: &Id,
+    raise: bool,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let order = read_order(request_id);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    let actor = if raise {
+        Actor::owner()
+    } else {
+        Actor::broker()
+    };
+    let meta = core.meta(operation_type, actor, None, None);
+    core.commit(meta, |tx, cx| {
+        if raise {
+            let _ = super::epochs::raise(tx, fabric_storage::Counter::PauseEpoch)?;
+        }
+        cx.after.order(
+            Job::Read(order),
+            fabric_desktop_contracts::RequestState::Dispatching,
+        );
+        Ok(())
+    })
+    .unwrap();
+    let in_flight: Vec<_> = core
+        .orders
+        .values()
+        .filter(|o| o.kind == super::core::OrderKind::Read && &o.request_id == request_id)
+        .collect();
+    assert_eq!(in_flight.len(), 1, "the read order is kept in flight");
+    let order = in_flight[0];
+    assert_eq!(order.expects, RequestState::Dispatching);
+    assert_eq!(order.account_id, id(ACCOUNT));
+    assert_eq!(order.proof_id, None);
+    assert_eq!(
+        order.read_targets,
+        vec![id(CALENDAR)],
+        "the order keeps its targets"
+    );
+    std::sync::Arc::clone(order.still_allowed.as_ref().expect("a read keeps its flag"))
+}
+
+/// B.13 and R5-153: a commit that raises an epoch stores `false` into the flag of every read
+/// order in flight, here the owner's pause of the agent. The order stays in flight: the flag is
+/// a hint, and the storing check is the guard.
+#[test]
+fn a_commit_that_raises_an_epoch_clears_the_flag_of_a_read_order_in_flight() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let flag = hand_out_read(&mut run, "request.dispatch", &id("request-read"), false);
+    assert!(flag.load(Ordering::SeqCst));
+    commit_now(&mut run, "owner.pause_agent", |tx| {
+        let _ = super::epochs::raise(tx, fabric_storage::Counter::PauseEpoch)?;
+        let mut agent = tx.read().agent(&id(AGENT))?.expect("the agent");
+        agent.paused = true;
+        agent.revision += 1;
+        tx.apply(Mutation::AgentPut { agent })
+    });
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(
+        run.core()
+            .orders
+            .values()
+            .any(|o| o.kind == super::core::OrderKind::Read),
+        "the order stays in flight"
+    );
+    run.verify();
+}
+
+/// B.13 and R5-153: a commit that raises no epoch leaves the flag of a read order in flight
+/// set, here a proposal that inserts a request and starts its classification.
+#[test]
+fn a_commit_that_raises_no_epoch_leaves_the_flag_of_a_read_order_in_flight() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let flag = hand_out_read(&mut run, "request.dispatch", &id("request-read"), false);
+    let head = run.ledger_head();
+    let counters = run.core().read(|r| r.counters()).unwrap();
+    let _ = run.propose();
+    assert!(run.ledger_head() > head, "the proposal committed");
+    assert_eq!(run.core().read(|r| r.counters()).unwrap(), counters);
+    assert!(flag.load(Ordering::SeqCst));
+    run.verify();
+}
+
+/// B.13 and R5-153: the flags are cleared before the jobs of the commit are registered, so a
+/// read order handed out by the very commit that raised the epoch keeps its flag, while one
+/// already in flight loses it. No command both raises an epoch and hands out a read order: the
+/// test pins the order of `after_commit`'s work.
+#[test]
+fn a_read_order_handed_out_by_the_commit_that_raised_the_epoch_keeps_its_flag() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let earlier = hand_out_read(&mut run, "request.dispatch", &id("request-earlier"), false);
+    let counters = run.core().read(|r| r.counters()).unwrap();
+    let flag = hand_out_read(&mut run, "owner.pause_agent", &id("request-read"), true);
+    let raised = run.core().read(|r| r.counters()).unwrap();
+    assert_eq!(raised.pause_epoch, counters.pause_epoch + 1);
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(!earlier.load(Ordering::SeqCst));
+    run.verify();
+}
+
+/// The read orders in an outbox.
+fn read_orders(out: &Outbox) -> Vec<crate::ports::ReadOrder> {
+    out.jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Read(o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A read of the day on `CALENDAR`, showing the title, asked to the owner and approved for one
+/// request; returns the request, its grant and the fresh proof the approval started.
+fn approved_read(run: &mut Run) -> (Id, Id, ProofJob) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_calendar_read",
+        json!({"account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+               "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+               "fields": ["title"], "task": "See what is on Friday."}),
+    );
+    let request_id = request_of(&out, &call_id);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let (grant, fresh) = run.approve(&request_id, DurationKind::OneRequest);
+    (request_id, grant, fresh)
+}
+
+/// A read of the day on `CALENDAR`, showing the title, asked to the owner, approved for one
+/// request and dispatched; returns the request, its grant and its order.
+fn dispatched_read(run: &mut Run) -> (Id, Id, crate::ports::ReadOrder) {
+    let (request_id, grant, fresh) = approved_read(run);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = read_orders(&out).remove(0);
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    (request_id, grant, order)
+}
+
+/// A read approved for one request and authorized, left in `queued` without the pump that hands
+/// it off in the same step, as `queued` leaves a change; returns the request and its grant. No
+/// public input stops there.
+fn queued_read(run: &mut Run) -> (Id, Id) {
+    let (request_id, grant, fresh) = approved_read(run);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.pump().unwrap();
+    core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+    let _ = core.take_outbox();
+    assert_eq!(run.state(&request_id), RequestState::Queued);
+    (request_id, grant)
+}
+
+/// B.3.3 and 5.7: a read whose authorization fails the dispatch check is handed to no provider.
+/// The `request.dispatch` commit voids the authorization `fence_changed`, moves the read back to
+/// `proving_fresh_permit` and starts its fresh proof at once: a read names no event to observe.
+#[test]
+fn a_read_whose_handoff_fails_voids_its_authorization_and_proves_afresh() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, _) = queued_read(&mut run);
+    let authorization = run
+        .core()
+        .read(|r| r.latest_authorization_of(&request_id))
+        .unwrap()
+        .unwrap();
+    commit_now(&mut run, "owner.save_group", |tx| {
+        super::epochs::raise(tx, fabric_storage::Counter::RevocationEpoch).map(|_| ())
+    });
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(read_orders(&out).is_empty(), "a voided read was handed off");
+    assert!(
+        !out.jobs.iter().any(|j| matches!(j, Job::Observe(_))),
+        "a read observed an event"
+    );
+    let _ = job(&out, &request_id, ProofPurpose::FreshPermit);
+    assert_eq!(run.state(&request_id), RequestState::ProvingFreshPermit);
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(
+        ledger_row(&run, head + 1),
+        (
+            "request.dispatch".to_owned(),
+            vec![
+                "authorization_voided".to_owned(),
+                "request_moved".to_owned(),
+                "request_scheduled".to_owned(),
+            ]
+        )
+    );
+    assert_eq!(
+        stored_void_reason(&run, &authorization.authorization.authorization_id),
+        VoidReason::FenceChanged
+    );
+    run.verify();
+}
+
+/// The provider's answer to the read `order`.
+fn read_answer(
+    run: &mut Run,
+    order: &crate::ports::ReadOrder,
+    answer: crate::ports::ReadAnswer,
+) -> Outbox {
+    let done = crate::ports::ReadDone {
+        order_id: order.order_id,
+        answer,
+        finished_at_ms: run.now,
+        account_signal: None,
+    };
+    run.step(|core| core.read_done(done).unwrap())
+}
+
+/// The outcomes of the read attempts of `request_id`, in order.
+fn read_outcomes(run: &mut Run, request_id: &Id) -> Vec<Option<fabric_storage::ReadOutcome>> {
+    run.core()
+        .read(|r| r.read_attempts(request_id))
+        .unwrap()
+        .into_iter()
+        .map(|a| a.finished.map(|(_, outcome)| outcome))
+        .collect()
+}
+
+/// R5-154: a read in `dispatching` that falls due with no order in flight (here, the orders of
+/// this run were forgotten) is ended as its watchdog ends it, in one `request.read` commit: the
+/// attempt finishes `no_answer_in_time` and the read waits in `retry_wait` for its first
+/// backoff. Its order's answer then names no order in flight and writes nothing. No command
+/// makes a dispatching read due with no order in flight in a run, so the test forgets the
+/// orders by hand to drive this defensive branch.
+#[test]
+fn a_due_read_with_no_order_in_flight_ends_as_its_watchdog() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, _, order) = dispatched_read(&mut run);
+    run.core().orders.clear();
+    run.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(run.state(&request_id), RequestState::RetryWait);
+    assert_eq!(
+        due_of(&mut run, &request_id),
+        Some(i64::try_from(run.now + RetryPolicy::PLAN.backoff_ms[0]).unwrap())
+    );
+    assert_eq!(
+        read_outcomes(&mut run, &request_id),
+        vec![Some(fabric_storage::ReadOutcome::NoAnswerInTime)]
+    );
+    let answer = crate::ports::ReadAnswer::Stopped;
+    let _ = read_answer(&mut run, &order, answer);
+    assert_eq!(
+        run.ledger_head(),
+        head + 1,
+        "an answer of no order was recorded"
+    );
+    run.verify();
+}
+
+/// B.13 and R5-154: a read in `dispatching` that falls due before its order is overdue is made
+/// due again at the order's watchdog, in one `request.advance` row; the order stays in flight
+/// and its answer still finishes the attempt. No command makes a dispatching read due before
+/// its order's watchdog, since `request.dispatch` schedules it at the watchdog and the core's
+/// clock does not go back, so the test writes the early due time by hand.
+#[test]
+fn an_early_due_read_is_rescheduled_to_its_watchdog() {
+    let mut run = Run::new();
+    run.setup();
+    let (request_id, _, order) = dispatched_read(&mut run);
+    let watchdog = i64::try_from(order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS).unwrap();
+    let reproofs = run
+        .core()
+        .read(|r| r.request(&request_id))
+        .unwrap()
+        .expect("the request")
+        .reproofs;
+    let early = i64::try_from(run.now).unwrap();
+    commit_as(
+        &mut run,
+        "request.advance",
+        Actor::broker(),
+        Some(&request_id),
+        |tx| {
+            tx.apply(Mutation::RequestScheduled {
+                request_id: request_id.clone(),
+                due_at_ms: Some(early),
+                reproofs,
+            })
+        },
+    );
+    let head = run.ledger_head();
+    let out = run.tick();
+    assert!(out.jobs.is_empty());
+    assert_eq!(run.ledger_head(), head + 1, "one reschedule writes one row");
+    assert_eq!(due_of(&mut run, &request_id), Some(watchdog));
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    assert_eq!(
+        run.core().orders.len(),
+        1,
+        "the reschedule dropped the order"
+    );
+    let _ = run.tick();
+    assert_eq!(run.ledger_head(), head + 1, "the reschedule repeated");
+
+    let _ = read_answer(&mut run, &order, crate::ports::ReadAnswer::Stopped);
+    assert_eq!(run.state(&request_id), RequestState::RetryWait);
+    assert_eq!(
+        read_outcomes(&mut run, &request_id),
+        vec![Some(fabric_storage::ReadOutcome::Stopped)]
+    );
+    run.verify();
+}
+
+/// The grant facts a proof of the agent would get of `grant_id` now: (`used`, `ended`).
+fn fact_of(run: &mut Run, grant_id: &Id) -> (bool, bool) {
+    let now = i64::try_from(run.now).unwrap();
+    let core = run.core();
+    let activity = &core.activity;
+    let facts = core
+        .read(|r| {
+            let grant = r.grant(grant_id)?.expect("the grant");
+            super::facts::grant_facts(r, activity, now, vec![grant])
+        })
+        .unwrap();
+    (facts[0].used, facts[0].ended)
+}
+
+/// Writes a one-request grant `grant_id` of the agent whose origin is `origin`, as an
+/// approval of `origin` would.
+fn one_request_grant_of(run: &mut Run, grant_id: &str, origin: &Id) {
+    let epoch = run.core().read(|r| r.counters()).unwrap().revocation_epoch;
+    let now = i64::try_from(run.now).unwrap();
+    let grant = record(&json!({
+        "grant_id": grant_id, "revision": 1, "agent_id": AGENT, "purpose": "",
+        "tools": ["fabric_calendar_list"],
+        "scope": {"calendars": [], "window": null, "fields": null, "recipients": null,
+                  "send_updates": null},
+        "term": {"kind": "one_request", "action_digest": format!("sha256:{}", "d".repeat(64))},
+        "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
+        "policy": {"profile_id": "careful", "version": 1},
+        "revocation_epoch": epoch,
+        "created_at": timestamp(now),
+        "ended": null
+    }));
+    commit_now(run, "owner.decide_request", |tx| {
+        tx.apply(Mutation::GrantInserted { grant })
+    });
+}
+
+/// Writes the release of the held result of the read `read_id` by a new result request of the
+/// agent, resting on `grant_id`, as the release commit of `fabric_request_result` writes it:
+/// the request, its moves to its fresh proof, the proof, the release and the move to
+/// `completed`. That commit also purges the result and ends the read's grant `consumed`; this
+/// one leaves both, a state no command makes, so the facts show what the release row alone
+/// makes of the grant.
+fn release_by_hand(run: &mut Run, read_id: &Id, grant_id: &Id) {
+    use fabric_desktop_contracts::agent::Action;
+    use fabric_desktop_contracts::common::ToolName;
+    use fabric_desktop_contracts::owner::Request;
+    use fabric_desktop_contracts::scalar::PositiveCount;
+    use fabric_storage::{
+        Fence, IdempotencyScope, ProofRecord, ReleaseKind, ReleaseRow, RequestRow,
+    };
+
+    use super::plain;
+    use super::requests::request_digest_of;
+
+    let release_id = id("request-release");
+    let action = Action::from_parts::<serde_json::Error>(
+        ToolName::RequestResult,
+        json!({"request_id": read_id}),
+    )
+    .unwrap()
+    .unwrap();
+    let now = i64::try_from(run.now).unwrap();
+    let row = RequestRow {
+        request: Request {
+            request_id: release_id.clone(),
+            revision: PositiveCount::of(1),
+            agent_id: id(AGENT),
+            tool: ToolName::RequestResult,
+            account_id: None,
+            received_at: timestamp(now),
+            updated_at: timestamp(now),
+            request_digest: request_digest_of(&id(AGENT), &action, None),
+            status: plain(RequestState::Received).unwrap(),
+        },
+        action: action.clone(),
+        scope: None,
+        session_id: None,
+        call_id: id("call-release"),
+    };
+    let core = run.core();
+    let mut meta = core.meta(
+        "agent.call",
+        Actor::agent(id(AGENT)),
+        Some(&release_id),
+        Some("call-release".to_owned()),
+    );
+    meta.idempotency = Some((IdempotencyScope::AgentCall, format!("{AGENT}/call-release")));
+    core.commit(meta, |tx, _| {
+        tx.apply(Mutation::RequestInserted {
+            row,
+            due_at_ms: None,
+        })
+    })
+    .unwrap();
+    let held = core
+        .read(|r| r.held_result_of(read_id))
+        .unwrap()
+        .expect("the read holds its result");
+    let meta = core.meta("request.release", Actor::broker(), Some(&release_id), None);
+    core.commit(meta, |tx, cx| {
+        for state in [
+            RequestState::Validating,
+            RequestState::ProvingClassification,
+            RequestState::Allowed,
+            RequestState::ProvingFreshPermit,
+        ] {
+            let _ = move_request(tx, cx, &release_id, plain(state)?, None)?;
+        }
+        let counters = tx.read().counters()?;
+        let report: ProofReport = record(&json!({
+            "proof_id": "proof-release", "request_id": release_id,
+            "purpose": "fresh_permit", "outcome": "permit", "failing_rule": null,
+            "rule_verdicts": [], "isabelle_version": "Isabelle2025",
+            "theory_hash": format!("sha256:{}", "a".repeat(64)),
+            "context_digest": format!("sha256:{}", "b".repeat(64)),
+            "action_digest": action.digest(),
+            "started_at": timestamp(now), "elapsed_ms": 10
+        }));
+        tx.apply(Mutation::ProofRecorded {
+            proof: ProofRecord {
+                report,
+                prover: ProverKind::Isabelle,
+                ruling: None,
+                authorizing_grants: vec![grant_id.clone()],
+                undecided_reason: None,
+                fence: Fence {
+                    pause_epoch: counters.pause_epoch,
+                    revocation_epoch: counters.revocation_epoch,
+                    event_revision: None,
+                },
+                check_theory_text: None,
+            },
+            at_ms: now,
+        })?;
+        tx.apply(Mutation::ResultReleased {
+            release: ReleaseRow {
+                release_id: id("release-1"),
+                request_id: release_id.clone(),
+                subject_request_id: read_id.clone(),
+                agent_id: id(AGENT),
+                kind: ReleaseKind::Events,
+                proof_id: id("proof-release"),
+                grant_ids: vec![grant_id.clone()],
+                held_result_id: Some(held.row.held_result_id.clone()),
+                result_digest: None,
+                released_at_ms: now,
+            },
+        })?;
+        let _ = move_request(tx, cx, &release_id, plain(RequestState::Completed)?, None)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// B.7.1, B.7.2 and R5-158: `grant_facts` says `used` and `ended` of a one-request grant by its
+/// origin. A read's grant is neither while the read is in flight, and neither once the read is
+/// `reconciled` with its held result; a `releases` row that names the read makes it both. A
+/// change's grant is neither while the change is dispatched, and both once it is applied and
+/// settled. A list's grant is neither while the list is proved, and both once it completed.
+/// No command makes a one-request grant whose list completes (a list approved through a card is
+/// cancelled, BD5), so that grant is written by hand. The read's release is written by
+/// `release_by_hand` without its purge and grant end, a state no command makes, so `used` is
+/// shown to come from the releases row alone.
+#[test]
+fn grant_facts_say_used_for_a_read_a_change_and_a_list() {
+    let mut run = Run::new();
+    run.setup();
+
+    // A read.
+    let (read_id, read_grant, order) = dispatched_read(&mut run);
+    assert_eq!(fact_of(&mut run, &read_grant), (false, false));
+    let events = record(
+        &json!({"kind": "events", "observed_at": "2026-11-27T00:00:00.000Z",
+                                "events": []}),
+    );
+    let answer = crate::ports::ReadAnswer::Done {
+        result: events,
+        spans: Vec::new(),
+    };
+    let _ = read_answer(&mut run, &order, answer);
+    assert_eq!(run.state(&read_id), RequestState::Reconciled);
+    assert_eq!(fact_of(&mut run, &read_grant), (false, false));
+    release_by_hand(&mut run, &read_id, &read_grant);
+    assert_eq!(fact_of(&mut run, &read_grant), (true, true));
+
+    // A change.
+    let change_id = run.pending();
+    let (change_grant, fresh) = run.approve(&change_id, DurationKind::OneRequest);
+    let out = run.prove(done(&fresh, "permit", &[&change_grant]));
+    let dispatch = orders(&out).remove(0);
+    assert_eq!(fact_of(&mut run, &change_grant), (false, false));
+    let _ = run.attempt(&dispatch, applied(&dispatch));
+    assert_eq!(run.state(&change_id), RequestState::Reconciled);
+    assert_eq!(fact_of(&mut run, &change_grant), (true, true));
+
+    // A list.
+    let out = run.call(1, "call-list", "fabric_calendar_list", json!({}));
+    let list_id = request_of(&out, "call-list");
+    let classification = job(&out, &list_id, ProofPurpose::Classification);
+    let enrollment = classification
+        .facts
+        .grants
+        .iter()
+        .find(|g| g.grant.origin.request_id().is_none())
+        .expect("the seeded list grant is offered")
+        .grant
+        .grant_id
+        .clone();
+    let out = run.prove(done(&classification, "permit", &[&enrollment]));
+    let fresh = job(&out, &list_id, ProofPurpose::FreshPermit);
+    one_request_grant_of(&mut run, "grant-list", &list_id);
+    let list_grant = id("grant-list");
+    assert_eq!(fact_of(&mut run, &list_grant), (false, false));
+    let _ = run.prove(done(&fresh, "permit", &[&enrollment]));
+    assert_eq!(run.state(&list_id), RequestState::Completed);
+    assert_eq!(fact_of(&mut run, &list_grant), (true, true));
+    run.verify();
+}
+
+/// A `fabric_calendar_availability` of the day on `CALENDAR`, asked to the owner, approved for
+/// one request and dispatched; returns the request, its grant and its order.
+fn dispatched_availability(run: &mut Run) -> (Id, Id, crate::ports::ReadOrder) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_calendar_availability",
+        json!({"account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+               "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+               "task": "Find a free hour."}),
+    );
+    let request_id = request_of(&out, &call_id);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let (grant, fresh) = run.approve(&request_id, DurationKind::OneRequest);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = read_orders(&out).remove(0);
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    (request_id, grant, order)
+}
+
+/// Writes the storing commit of the dispatched read `read_id` by hand, as `request.read` writes
+/// it for a fitting answer (B.3.4): the attempt finished `held`, the held result of `kind` with
+/// `content` as its payload, and the two moves to `reconciled`; the read's work in memory, its
+/// order in flight included, ends with it. The caller chooses a payload no provider answer can
+/// make.
+fn store_by_hand(run: &mut Run, read_id: &Id, kind: fabric_storage::ReleaseKind, content: &str) {
+    use fabric_storage::{HeldResultRow, ReadOutcome};
+
+    use super::observe::evidence_digest;
+    use super::reads::finish_read;
+
+    let raw_now = run.now;
+    let now = i64::try_from(raw_now).unwrap();
+    let core = run.core();
+    let _ = core.now_ms(raw_now);
+    let meta = core.meta("request.read", Actor::broker(), Some(read_id), None);
+    core.commit(meta, |tx, cx| {
+        let _ = finish_read(tx, cx, read_id, ReadOutcome::Held)?;
+        let held_result_id = id("held-planted");
+        tx.apply(Mutation::HeldResultStored {
+            held: HeldResultRow {
+                held_result_id: held_result_id.clone(),
+                request_id: read_id.clone(),
+                agent_id: id(AGENT),
+                account_id: id(ACCOUNT),
+                kind,
+                bytes: u64::try_from(content.len()).unwrap(),
+                stored_at_ms: now,
+                purge_due_at_ms: now + crate::broker::HELD_RESULT_LIFETIME_MS,
+            },
+        })?;
+        tx.put_held_payload(
+            &held_result_id,
+            &evidence_digest(content)?,
+            content.as_bytes(),
+        )?;
+        advance(tx, cx, read_id, Event::ReadStored, None, None)?;
+        advance(tx, cx, read_id, Event::ReadStored, None, None)?;
+        cx.after.end(read_id.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(run.state(read_id), RequestState::Reconciled);
+}
+
+/// A result request for `target` whose classification Isabelle permits on `grant`; returns the
+/// request and its fresh proof. The call waits.
+fn permitted_release(run: &mut Run, target: &Id, grant: &Id) -> (Id, ProofJob) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_request_result",
+        json!({"request_id": target}),
+    );
+    let request_id = request_of(&out, &call_id);
+    assert!(out.agent.is_empty(), "the call waits");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let out = run.prove(done(&classification, "permit", &[grant]));
+    assert!(out.agent.is_empty(), "the call waits");
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    (request_id, fresh)
+}
+
+/// The undecided cause stored on the request's latest move.
+fn undecided_cause_of(run: &Run, request_id: &Id) -> String {
+    raw_connection(run)
+        .query_row(
+            "SELECT json_extract(m.value, '$.undecided_cause') \
+             FROM ledger AS l, json_each(l.payload, '$.mutations') AS m \
+             WHERE l.correlation_id = ?1 AND json_extract(m.value, '$.op') = 'request_moved' \
+             AND json_extract(m.value, '$.status.state') = 'undecided' \
+             ORDER BY l.seq DESC LIMIT 1",
+            [request_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Asserts that the release `request_id` ended `undecided` with `cause` in one `request.release`
+/// commit after `head` that writes the proof, the relied grants and the move, and that nothing
+/// was released, purged or ended: the read `read_id` keeps its payload and `grant` is live.
+fn assert_released_nothing(
+    run: &mut Run,
+    head: u64,
+    request_id: &Id,
+    cause: &str,
+    read_id: &Id,
+    grant: &Id,
+) {
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(
+        ledger_row(run, head + 1),
+        (
+            "request.release".to_owned(),
+            vec![
+                "proof_recorded".to_owned(),
+                "relied_grant_set".to_owned(),
+                "request_moved".to_owned(),
+            ]
+        )
+    );
+    assert_eq!(run.state(request_id), RequestState::Undecided);
+    assert_eq!(undecided_cause_of(run, request_id), cause);
+    let releases: i64 = raw_connection(run)
+        .query_row("SELECT COUNT(*) FROM releases", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(releases, 0);
+    let held = run
+        .core()
+        .read(|r| r.held_result_of(read_id))
+        .unwrap()
+        .unwrap();
+    assert!(held.purged.is_none());
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&held.row.held_result_id))
+        .unwrap();
+    assert!(payload.is_some());
+    let live = run.core().read(|r| r.grant(grant)).unwrap().unwrap();
+    assert!(live.ended.is_none());
+}
+
+/// R5-170, K-22: a held result whose answer would pass the frame bound is not released. The
+/// release request's fresh Permit is handled in a `request.release` commit that writes the
+/// proof, the relied grants and the move to `undecided` (`result_too_large`), and no release
+/// row: nothing is purged and the read's grant stays live. Its call is answered with that
+/// state and no result. No provider answer can make such a result: the storing check refuses a
+/// read past `MAX_READ_RESULT_BYTES`, which leaves room for the largest answer in a frame. So
+/// the read is dispatched through the core and its storing commit is written by hand with a
+/// payload past the frame bound.
+#[test]
+fn a_held_result_too_large_for_one_frame_is_not_released() {
+    let mut run = Run::new();
+    run.setup();
+    let (read_id, grant, _) = dispatched_availability(&mut run);
+    let interval = json!({"calendar_id": CALENDAR, "start": "2026-11-27T09:00:00.000Z",
+                          "end": "2026-11-27T10:00:00.000Z"});
+    let busy: Vec<Value> = (0..13_000).map(|_| interval.clone()).collect();
+    let content = fabric_desktop_contracts::canonical(&json!({
+        "kind": "availability", "observed_at": "2026-11-27T00:00:00.000Z", "busy": busy
+    }));
+    assert!(content.len() > fabric_desktop_contracts::MAX_FRAME_BYTES);
+    store_by_hand(
+        &mut run,
+        &read_id,
+        fabric_storage::ReleaseKind::Availability,
+        &content,
+    );
+    let (release, fresh) = permitted_release(&mut run, &read_id, &grant);
+    let head = run.ledger_head();
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_released_nothing(
+        &mut run,
+        head,
+        &release,
+        "result_too_large",
+        &read_id,
+        &grant,
+    );
+    assert_eq!(out.agent.len(), 1);
+    let reply = out.agent[0].frame.to_value();
+    assert_eq!(reply["result"]["request"]["status"]["state"], "undecided");
+    assert_eq!(reply["result"]["result"], Value::Null);
+    run.verify();
+}
+
+/// R5-169, N-10: a held payload that decodes to a result of another kind than its held row's is
+/// not held. The release request's fresh Permit is handled in a `request.release` commit that
+/// ends it `undecided` (`result_not_held`) with no release row; nothing is purged and the read's
+/// grant stays live. No provider answer can make such a payload: the storing check refuses a
+/// result of another kind than the read's tool (B.3.4 step 2.1), so the read is dispatched
+/// through the core and its storing commit is written by hand with an events payload for an
+/// availability read.
+#[test]
+fn a_held_payload_of_another_kind_is_not_held() {
+    let mut run = Run::new();
+    run.setup();
+    let (read_id, grant, _) = dispatched_availability(&mut run);
+    let content = fabric_desktop_contracts::canonical(&json!({
+        "kind": "events", "observed_at": "2026-11-27T00:00:00.000Z", "events": []
+    }));
+    store_by_hand(
+        &mut run,
+        &read_id,
+        fabric_storage::ReleaseKind::Availability,
+        &content,
+    );
+    let (release, fresh) = permitted_release(&mut run, &read_id, &grant);
+    let head = run.ledger_head();
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_released_nothing(
+        &mut run,
+        head,
+        &release,
+        "result_not_held",
+        &read_id,
+        &grant,
+    );
+    assert_eq!(out.agent.len(), 1);
+    assert_eq!(
+        out.agent[0].frame.to_value()["result"]["result"],
+        Value::Null
+    );
+    run.verify();
+}
+
+/// How the session of Q4 ends.
+#[derive(Clone, Copy, Debug)]
+enum SessionEnd {
+    /// The agent's connection closes.
+    Disconnect,
+    /// The session is idle for `SESSION_IDLE_MS`: a tick one millisecond earlier ends nothing.
+    IdleTimeout,
+    /// The broker quits and starts again.
+    QuitAndRestart,
+}
+
+/// Q4 of B.16.1 in the three ways its row names, `end` each time. No command makes a session
+/// grant for a read: a read's card proposes `one_request` and `decide_request` refuses a longer
+/// duration (R5-157). A grant written with the broker stopped can never be valid either: a
+/// session id is made only by a connect in a running broker, and every start ends every live
+/// session and its grants. So this test writes the grant in one commit of its own in a running
+/// core, naming the live session (R5-187). The grant's window contains the read's, because a
+/// grant with no window covers no read. The scan of the whole store for the other rows of
+/// B.16.1 is in `tests/q10.rs`.
+///
+/// The read of a random title rests on the session grant, its proofs answered as the theory
+/// would with that grant as the authorizing grant, until it is `reconciled` with its result
+/// held. Then the session ends, which ends the grant with the session's reason. On a new
+/// session the result request's classification is offered no live grant, so the theory needs
+/// approval and the request ends `undecided` with no card, and a status call on it carries a
+/// null result. No `releases` row names the read, the held result is kept with its payload, and
+/// no agent frame or owner notice of any step carries a result or the title.
+fn q04_session_ended(end: SessionEnd) {
+    let title = crate::ids::new_id("q04").as_str().to_owned();
+    let mut run = Run::new();
+    run.setup();
+    let origin = run.pending();
+    let session = run
+        .core()
+        .read(|r| r.live_session(&id(AGENT)))
+        .unwrap()
+        .expect("the agent's live session")
+        .session_id;
+    let epoch = run.core().read(|r| r.counters()).unwrap().revocation_epoch;
+    let now = i64::try_from(run.now).unwrap();
+    let grant_id = id("grant-session");
+    let grant = record(&json!({
+        "grant_id": grant_id, "revision": 1, "agent_id": AGENT,
+        "purpose": "See what is on Friday.",
+        "tools": ["fabric_calendar_read"],
+        "scope": {"calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
+                  "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+                  "fields": ["title"], "recipients": null, "send_updates": null},
+        "term": {"kind": "session", "session_id": session},
+        "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
+        "policy": {"profile_id": "careful", "version": 1},
+        "revocation_epoch": epoch,
+        "created_at": timestamp(now),
+        "ended": null
+    }));
+    let head = run.ledger_head();
+    commit_now(&mut run, "owner.decide_request", |tx| {
+        tx.apply(Mutation::GrantInserted { grant })
+    });
+    assert_eq!(
+        ledger_row(&run, head + 1),
+        (
+            "owner.decide_request".to_owned(),
+            vec!["grant_inserted".to_owned()]
+        )
+    );
+
+    // The read rests on the session grant.
+    let out = run.call(
+        1,
+        "call-read",
+        "fabric_calendar_read",
+        json!({"account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+               "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+               "fields": ["title"], "task": "See what is on Friday."}),
+    );
+    let read_id = request_of(&out, "call-read");
+    let classification = job(&out, &read_id, ProofPurpose::Classification);
+    assert!(offered(&classification).contains(&(grant_id.as_str().to_owned(), false)));
+    let out = run.prove(done(&classification, "permit", &[&grant_id]));
+    let fresh = job(&out, &read_id, ProofPurpose::FreshPermit);
+    assert!(offered(&fresh).contains(&(grant_id.as_str().to_owned(), false)));
+    let out = run.prove(done(&fresh, "permit", &[&grant_id]));
+    let order = read_orders(&out).remove(0);
+    let events = record(&json!({
+        "kind": "events", "observed_at": "2026-11-27T00:00:00.000Z",
+        "events": [{
+            "event_id": "event-q04", "revision": "1", "calendar_id": CALENDAR,
+            "fabric_created": false, "occurrence": null, "time": null, "title": title,
+            "location": null, "description": null, "attendees": null, "organizer": null,
+            "own_response": null
+        }]
+    }));
+    let nine = 1_795_770_000_000;
+    let answer = crate::ports::ReadAnswer::Done {
+        result: events,
+        spans: vec![crate::ports::ReadSpan::Timed {
+            start_ms: nine,
+            end_ms: nine + 3_600_000,
+        }],
+    };
+    let _ = read_answer(&mut run, &order, answer);
+    assert_eq!(run.state(&read_id), RequestState::Reconciled);
+    let held = run
+        .core()
+        .read(|r| r.held_result_of(&read_id))
+        .unwrap()
+        .expect("the read holds its result");
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&held.row.held_result_id))
+        .unwrap()
+        .expect("the held payload");
+    assert!(String::from_utf8_lossy(&payload).contains(&title));
+
+    // The session ends.
+    let reason = match end {
+        SessionEnd::Disconnect => {
+            let input = AgentInput::Disconnect {
+                connection: ConnectionId(1),
+            };
+            let _ = run.step(|core| core.agent(input).unwrap());
+            GrantEndReason::SessionDisconnected
+        }
+        SessionEnd::IdleTimeout => {
+            // The agent's last call was at the current clock. One millisecond short of the
+            // idle time the session and its grant stay; at the idle time one tick ends both.
+            let idle = crate::broker::SESSION_IDLE_MS.unsigned_abs();
+            run.now += idle - 1;
+            let _ = run.tick();
+            assert_eq!(
+                run.core()
+                    .read(|r| r.grant(&grant_id))
+                    .unwrap()
+                    .unwrap()
+                    .ended,
+                None
+            );
+            assert_eq!(run.core().read(|r| r.live_sessions()).unwrap().len(), 1);
+            run.now += 1;
+            let _ = run.tick();
+            GrantEndReason::SessionIdleTimeout
+        }
+        SessionEnd::QuitAndRestart => {
+            run.core().quit().unwrap();
+            let out = run.core().take_outbox();
+            run.hear(&out);
+            run.core = None;
+            let (core, opened) = Core::open(
+                &mut testing::opener(&run.dir),
+                crate::broker::Settings::cd_w04("test".to_owned()),
+                testing::isabelle(),
+                run.now,
+            )
+            .unwrap_or_else(|_| panic!("the core opens again"));
+            run.core = Some(core);
+            let out = Outbox {
+                notices: opened.notices,
+                ..Outbox::default()
+            };
+            run.hear(&out);
+            GrantEndReason::AppQuit
+        }
+    };
+    let ended = run
+        .core()
+        .read(|r| r.grant(&grant_id))
+        .unwrap()
+        .unwrap()
+        .ended;
+    assert_eq!(ended.map(|e| e.reason), Some(reason), "{end:?}");
+    assert!(run.core().read(|r| r.live_sessions()).unwrap().is_empty());
+
+    // A new session asks for the result.
+    let _ = run.connect(2, AGENT);
+    let out = run.call(
+        2,
+        "call-result",
+        "fabric_request_result",
+        json!({"request_id": read_id}),
+    );
+    let release = request_of(&out, "call-result");
+    let classification = job(&out, &release, ProofPurpose::Classification);
+    // No block rule fires, so need_approval is what the theory answers.
+    assert!(classification.facts.result_held, "{end:?}");
+    assert!(!classification.facts.paused, "{end:?}");
+    assert!(
+        classification.facts.connected.contains(&id(ACCOUNT)),
+        "{end:?}"
+    );
+    assert!(
+        offered(&classification).iter().all(|(_, ended)| *ended),
+        "{end:?}: a live grant was offered: {:?}",
+        offered(&classification)
+    );
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    assert_eq!(run.state(&release), RequestState::Undecided, "{end:?}");
+    let card = run
+        .core()
+        .read(|r| r.request(&release))
+        .unwrap()
+        .expect("the result request")
+        .card;
+    assert!(card.is_none(), "{end:?}: the result request has a card");
+    let out = run.call(
+        2,
+        "status-after",
+        "fabric_request_status",
+        json!({"request_id": release}),
+    );
+    assert_eq!(out.agent.len(), 1, "{end:?}");
+    let status = out.agent[0].frame.to_value();
+    assert_eq!(
+        status["result"]["request"]["status"]["state"],
+        json!("undecided"),
+        "{end:?}"
+    );
+    assert!(
+        status["result"]
+            .as_object()
+            .is_some_and(|answer| answer.get("result") == Some(&Value::Null)),
+        "{end:?}: the status answer carries a result: {status}"
+    );
+    let releases: i64 = raw_connection(&run)
+        .query_row(
+            "SELECT COUNT(*) FROM releases WHERE subject_request_id = ?1",
+            [read_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(releases, 0, "{end:?}");
+    let kept = run
+        .core()
+        .read(|r| r.held_result_of(&read_id))
+        .unwrap()
+        .expect("the held result");
+    assert!(kept.purged.is_none(), "{end:?}");
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&kept.row.held_result_id))
+        .unwrap();
+    assert!(payload.is_some(), "{end:?}");
+    assert!(
+        run.said.iter().any(|f| f["id"] == json!("call-result")),
+        "{end:?}: the result call was answered"
+    );
+    for frame in &run.said {
+        assert!(
+            frame["result"].get("result").is_none_or(Value::is_null),
+            "{end:?}: a frame carries a result: {frame}"
+        );
+        assert!(
+            !frame.to_string().contains(&title),
+            "{end:?}: a frame holds the title: {frame}"
+        );
+    }
+    run.verify();
+}
+
+/// Q4 of B.16.1, a read under a session grant: once the session ended by a disconnect, by the
+/// idle timeout, or by a quit and a restart, the result request releases nothing
+/// (`q04_session_ended`).
+#[test]
+fn q04_a_read_under_a_session_grant_releases_nothing_once_the_session_ended() {
+    for end in [
+        SessionEnd::Disconnect,
+        SessionEnd::IdleTimeout,
+        SessionEnd::QuitAndRestart,
+    ] {
+        q04_session_ended(end);
+    }
 }

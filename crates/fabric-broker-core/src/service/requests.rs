@@ -1,7 +1,7 @@
 //! Request moves: one lifecycle step, its revision and its owner notice.
 
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::{Addresses, CalendarRef};
+use fabric_desktop_contracts::common::{Addresses, CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
     Change, GrantEndReason, GrantTerm, LifecycleStatus, RecipientRule, Scope,
 };
@@ -37,7 +37,10 @@ pub(crate) fn move_request(
 ///
 /// A move to a terminal state clears the request's due time and, in the same commit, ends every
 /// live one-request grant whose origin is the request with `consumed` (D18); the grant notices
-/// come before the request notice.
+/// come before the request notice. A read's move to `reconciled` with an unpurged held result in
+/// this transaction ends none: its grant stays live until the release or the purge of that
+/// result, or an owner action that ends grants (AM-D18, B.7.1). A read that reaches `reconciled`
+/// with no such result ends it as any other move.
 pub(crate) fn move_request_with(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -58,7 +61,13 @@ pub(crate) fn move_request_with(
         _ => {}
     }
     let terminal = target.is_terminal();
-    if terminal {
+    let keeps_grant = target == RequestState::Reconciled
+        && holds_result(record.row.request.tool)
+        && tx
+            .read()
+            .held_result_of(request_id)?
+            .is_some_and(|held| held.purged.is_none());
+    if terminal && !keeps_grant {
         let origin_grants: Vec<Id> = tx
             .read()
             .grants_of_agent(&record.row.request.agent_id)?
@@ -91,6 +100,16 @@ pub(crate) fn move_request_with(
 #[must_use]
 pub(crate) fn decided(from: RequestState, approve: bool) -> Option<LifecycleStatus> {
     next(from, Event::Decide { approve }).and_then(|to| to.plain().map(LifecycleStatus::Plain))
+}
+
+/// True for a tool whose request holds its result for a later release: an availability or an
+/// event read (B.7.1). A list releases its result at once and a change holds none.
+#[must_use]
+pub(crate) fn holds_result(tool: ToolName) -> bool {
+    matches!(
+        tool,
+        ToolName::CalendarAvailability | ToolName::CalendarRead
+    )
 }
 
 /// The account and calendars an action names; `None` for the list tool and a result request,

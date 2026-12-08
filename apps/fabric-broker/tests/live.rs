@@ -11,11 +11,12 @@
 //! touches the Keychain. One test, `a_request_is_proved_through_the_installed_layout`, proves
 //! through the installed layout instead: its two folders, or a stand-in of them (PW 10.7).
 //!
-//! The in-process tests run the same code as the executable: `Plan`, `Shell::new`,
-//! `shell::next_event`, `shell::input_of`, `Shell::turn` and `Shell::stop`, with the practice
-//! calendar and the synthetic agent's practice script. The test plays the owner: it writes owner
-//! frames as `Input::OwnerLine` and reads the frames the shell wrote. Other tests run the built
-//! broker. Every test is a top-level function of this file, so its name is its full test path.
+//! The in-process tests, except the four named below, run the same code as the executable:
+//! `Plan`, `Shell::new`, `shell::next_event`, `shell::input_of`, `Shell::turn` and `Shell::stop`,
+//! with the practice calendar and the synthetic agent's practice script. The test plays the
+//! owner: it writes owner frames as `Input::OwnerLine` and reads the frames the shell wrote.
+//! Other tests run the built broker. Every test is a top-level function of this file, so its
+//! name is its full test path.
 //!
 //! Apart from p10, no test here gives the core a proof it did not get from Isabelle.
 //!
@@ -28,9 +29,25 @@
 //! L1 to L7; a bare DEF-n, D40 or p10 cites the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`).
 //!
-//! One test, p10, drives the authority core in process through `tests/support` and asks the
-//! gate itself, with no shell: the duration a card proposes against the rule theory. Its driver
-//! plays the classification, the system proof and the observe answer by hand.
+//! Four tests drive the authority core in process through `tests/support` and ask the gate
+//! itself, with no shell:
+//! - p10, `the_proposed_duration_agrees_with_the_rule_theory`: the duration a card proposes
+//!   against the rule theory. Its driver plays the classification, the system proof and the
+//!   observe answer by hand.
+//! - the live Q2 and Q8 of question 10 (phase 2 design, B.16.1 and E.1.12 e16):
+//!   `q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calendar` and
+//!   `q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practice_calendar`.
+//!   The built-in agent reads the practice calendar's seeded event; every proof is the gate's,
+//!   and the practice provider carries out the read. Each scans every agent frame, owner frame
+//!   and stderr line the core wrote for the event's title; the scan of the stored rows is the
+//!   core's own (`crates/fabric-broker-core/tests/q10.rs`).
+//! - the BOP3 measurement, `bop3_a_read_in_flight_restarts_when_an_unrelated_grant_ends`: what
+//!   a restart of a read in flight costs when an unrelated grant ends. It prints one line that
+//!   starts with `BOP3:`.
+//!
+//! These four use a gate and a data directory of their own and the core's own clock, which the
+//! test moves, and share no state with another test. Each checks every owner frame its core
+//! wrote against the two rules of PW p48, as the other tests check the owner lines they read.
 
 #![cfg(all(unix, debug_assertions))]
 
@@ -51,14 +68,16 @@ use fabric_broker::config::{
     Installation, IsabelleSettings, KEY_SOURCE, KeySource, RULES_DIR, SYNTHETIC_AGENT, config_from,
 };
 use fabric_broker::practice::{FOREIGN_EVENT_ID, FOREIGN_TITLE, Faults, PracticeCalendar};
-use fabric_broker::prover::map::context_of;
+use fabric_broker::prover::map::{Lateness, context_of, done_of};
 use fabric_broker::prover::{
     ProverOptions, QUIT_BOUND, built_theory_sha256, gate_config, server_name,
 };
 use fabric_broker::shell::{self, Event, Plan, ProverChoice, QUEUED_EVENTS, Shell, now_ms};
 use fabric_broker::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent, TITLE};
-use fabric_broker_core::ports::{ObservedEvent, ProofJob};
-use fabric_broker_core::{Broker, Input, Settings};
+use fabric_broker_core::ports::{
+    ObservedEvent, OrderProof, ProofDone, ProofJob, ReadAnswer, ReadOrder,
+};
+use fabric_broker_core::{Broker, Input, Output, RetryPolicy, Settings};
 use fabric_broker_policy::gate::{
     INSTALLED_ISABELLE_DIR, INSTALLED_RULES_DIR, INSTALLED_USER_HOME_DIR,
 };
@@ -66,7 +85,7 @@ use fabric_broker_policy::{BrokerGate, GateConfig, Outcome};
 use fabric_desktop_contracts::common::CalendarRef;
 use fabric_desktop_contracts::owner::{
     Change, GrantTerm, Health, LifecycleStatus, OwnerNotice, OwnerResponse, OwnerResult,
-    ProfileRows, ProverHealth, ProverProblem, Request,
+    ProfileRows, ProofOutcome, ProofPurpose, ProverHealth, ProverProblem, Request,
 };
 use fabric_desktop_contracts::{Entry, Frame, RequestState, canonical, decode};
 use fabric_desktop_relay::{BrokerConfig, ENVIRONMENT_ALLOWLIST};
@@ -315,6 +334,14 @@ fn assert_cross_member_rules(frame: &Frame, value: &Value) {
             health.prover == ProverHealth::Unavailable || health.prover_problem.is_none(),
             "a problem while the prover is not unavailable: {value}"
         );
+    }
+}
+
+/// Checks every owner frame the driver's core wrote against the two rules of
+/// [`assert_cross_member_rules`], as every owner line a live test reads is (PW 7.3).
+fn assert_owner_lines_keep_the_rules(core: &support::Core) {
+    for line in &core.owner_lines {
+        let _ = decode_line(line.as_bytes());
     }
 }
 
@@ -2444,6 +2471,7 @@ fn the_proposed_duration_agrees_with_the_rule_theory() {
             wrong.push(row.clone());
         }
         rows.push(row);
+        assert_owner_lines_keep_the_rules(&core);
     }
     println!("LIVE the duration table against the rule theory:");
     for row in &rows {
@@ -2452,6 +2480,445 @@ fn the_proposed_duration_agrees_with_the_rule_theory() {
     gate.stop_within(Duration::from_secs(20))
         .expect("the gate stops");
     assert!(wrong.is_empty(), "cells that disagree: {wrong:#?}");
+}
+
+/// The result tool.
+const RESULT: &str = "fabric_request_result";
+
+/// The gate's verdict on `job`, as the prover worker maps it (`context_of`, then `done_of` on
+/// the built rule theory), and how long the check took.
+fn checked(gate: &mut BrokerGate, job: &ProofJob) -> (ProofDone, Duration) {
+    let (context, action) = context_of(job).expect("the job maps");
+    let began = Instant::now();
+    let result = gate.check(&context, &action);
+    let took = began.elapsed();
+    let (done, _) = done_of(
+        job,
+        &context,
+        built_theory_sha256(),
+        result,
+        Lateness::InTime,
+    );
+    (done, took)
+}
+
+/// The outcome of a proof result: the one its report names, or `None` with no report.
+fn outcome_of(done: &ProofDone) -> Option<ProofOutcome> {
+    done.report.as_ref().map(|r| r.outcome)
+}
+
+/// Asks the gate for `job` and gives its result to `core`; returns the outcome, how long the
+/// check took and the output of the core's step.
+fn proved(
+    core: &mut support::Core,
+    gate: &mut BrokerGate,
+    job: &ProofJob,
+) -> (Option<ProofOutcome>, Duration, Output) {
+    let (done, took) = checked(gate, job);
+    let outcome = outcome_of(&done);
+    let output = core.handle(Input::ProofDone(done));
+    (outcome, took, output)
+}
+
+/// The grants offered to `job` that are live and unused.
+fn live_offered(job: &ProofJob) -> Vec<String> {
+    job.facts
+        .grants
+        .iter()
+        .filter(|g| !g.ended && !g.used)
+        .map(|g| g.grant.grant_id.as_str().to_owned())
+        .collect()
+}
+
+/// A gate of its own on a new data directory, for a test that drives the core in process.
+fn own_gate(dir: &TempDir) -> BrokerGate {
+    std::fs::create_dir_all(dir.data()).expect("the data directory");
+    BrokerGate::start(gate_config(
+        &isabelle(),
+        &Installation::NotAsked,
+        &dir.data(),
+    ))
+    .expect("the gate starts")
+}
+
+/// A read of the practice calendar's titles and times by the built-in agent, each proof asked
+/// of the gate: the classification needs approval, so a card opens; the owner approves it for
+/// one request; the fresh proof is permitted on the new grant; the order is carried out by the
+/// practice provider. Returns the read, its grant and its order, still in flight.
+fn dispatched_read(core: &mut support::Core, gate: &mut BrokerGate) -> (String, String, ReadOrder) {
+    let (_, read, output) = core.propose(READ, support::practice_read_params());
+    let job = support::job_for(&output, &read, ProofPurpose::Classification);
+    let (outcome, _, _) = proved(core, gate, &job);
+    assert_eq!(
+        outcome,
+        Some(ProofOutcome::NeedApproval),
+        "the read's classification"
+    );
+    assert_eq!(core.state(&read), "pending_approval");
+    let (grant, output) = core.approve_card(&read, "one_request");
+    let fresh = support::job_for(&output, &read, ProofPurpose::FreshPermit);
+    let (outcome, _, output) = proved(core, gate, &fresh);
+    assert_eq!(
+        outcome,
+        Some(ProofOutcome::Permit),
+        "the read's fresh proof"
+    );
+    let order = support::read_order(&output);
+    assert_eq!(core.state(&read), "dispatching");
+    (read, grant, order)
+}
+
+/// [`dispatched_read`], its order carried out and its result stored. The positive control: the
+/// practice provider's answer holds the seeded event's title, so the plant worked, and the read
+/// ends `reconciled`. Returns the read and its grant.
+fn held_read(core: &mut support::Core, gate: &mut BrokerGate) -> (String, String) {
+    let (read, grant, order) = dispatched_read(core, gate);
+    let (done, _) = core.carry_out(&order);
+    match &done.answer {
+        ReadAnswer::Done { result, .. } => {
+            let text = serde_json::to_string(result).expect("a result serializes");
+            assert!(
+                text.contains(FOREIGN_TITLE),
+                "the plant is not in the result"
+            );
+        }
+        other => panic!("the practice provider answered {other:?}"),
+    }
+    assert_eq!(core.state(&read), "reconciled");
+    (read, grant)
+}
+
+/// Checks that a status call on `request_id` carries `state` and a null result.
+fn status_is(core: &mut support::Core, request_id: &str, state: &str) {
+    let reply = core.status(request_id);
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        json!(state),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["result"], Value::Null, "{reply}");
+}
+
+/// The end of a result request `release` for `read` whose classification `job` is offered no
+/// live grant of the read: Isabelle needs approval, so the request ends `undecided` with no
+/// card and no fresh proof; its call `call_id` is answered on the agent's connection with that
+/// state and a null result, the one agent frame of the step, its bytes checked, and a later
+/// status call carries null too. The read's details list no release, and `used` is defined by
+/// a release that names the read (it is never stored or shown), so its grant is not `used`.
+/// The result is still held: a new result request on the read is classified on facts that
+/// say so.
+fn asks_and_releases_nothing(
+    core: &mut support::Core,
+    gate: &mut BrokerGate,
+    call_id: &str,
+    release: &str,
+    job: &ProofJob,
+    read: &str,
+) {
+    assert!(job.facts.result_held, "the read's result is not held");
+    let (outcome, _, output) = proved(core, gate, job);
+    assert_eq!(
+        outcome,
+        Some(ProofOutcome::NeedApproval),
+        "the release's classification"
+    );
+    assert!(
+        support::proof_jobs(&output).is_empty(),
+        "a fresh proof started"
+    );
+    assert_eq!(core.state(release), "undecided");
+    assert_eq!(core.details(release)["card"], Value::Null);
+    let updated_at = core.details(release)["request"]["updated_at"].clone();
+    let mut line = canonical(&json!({
+        "protocol": "fabric-desktop/1",
+        "id": call_id,
+        "method": RESULT,
+        "result": {
+            "request": {
+                "request_id": release,
+                "updated_at": updated_at,
+                "status": {"state": "undecided"}
+            },
+            "result": null
+        }
+    }));
+    line.push('\n');
+    let frames: Vec<(u64, String)> = output
+        .agent
+        .iter()
+        .map(|r| (r.connection.0, r.frame.to_line()))
+        .collect();
+    assert_eq!(frames, vec![(support::CONNECTION, line)]);
+    status_is(core, release, "undecided");
+    assert_eq!(core.details(read)["releases"], json!([]));
+
+    let (_, again, output) = core.propose(RESULT, json!({"request_id": read}));
+    let job = support::job_for(&output, &again, ProofPurpose::Classification);
+    assert!(job.facts.result_held, "the read's result is no longer held");
+}
+
+/// The scan of the live question 10 cases. First the control: some transcript line holds the
+/// result request `release` and its call `call_id`, an agent frame of that call, so agent
+/// frames reach the transcript. Then no agent frame, owner frame (answers and, once the test subscribed,
+/// notices) or stderr line the core wrote holds the seeded event's title. The scan of the
+/// stored rows is the core's (`crates/fabric-broker-core/tests/q10.rs`).
+fn assert_title_nowhere(core: &support::Core, release: &str, call_id: &str) {
+    let answers: Vec<String> = core
+        .transcript_holding(release)
+        .into_iter()
+        .filter(|line| line.contains(call_id))
+        .collect();
+    assert!(
+        !answers.is_empty(),
+        "no transcript line holds an agent frame of the result request's call"
+    );
+    let found = core.transcript_holding(FOREIGN_TITLE);
+    assert!(
+        found.is_empty(),
+        "the event's title left the broker: {found:#?}"
+    );
+}
+
+/// Q2 of question 10 (B.16.1, e16), live on the practice calendar (R5-178): the built-in agent
+/// reads the titles of the practice calendar, approved for one request; Isabelle proves each
+/// step, and the practice provider carries out the read, whose result holds the seeded event's
+/// title. The owner revokes the read's grant before any release. A status call on the read
+/// carries `reconciled` and a null result. `fabric_request_result` on it is offered no live
+/// grant of the read, Isabelle needs approval, and the request ends `undecided` with no card;
+/// its answer and its status calls carry null, and no release of the read is recorded. The
+/// owner is subscribed from the start, so the transcript holds every agent frame, every owner
+/// answer and notice and every stderr line; it holds an agent frame of the result request's
+/// call, and no line holds the title.
+#[test]
+#[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
+fn q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calendar() {
+    let _live = live_lock();
+    let dir = TempDir::new("q02");
+    let mut gate = own_gate(&dir);
+    let mut core = support::Core::practice("q02-live");
+    core.subscribe();
+    let (read, grant) = held_read(&mut core, &mut gate);
+    core.revoke(&grant);
+    status_is(&mut core, &read, "reconciled");
+
+    let (call_id, release, output) = core.propose(RESULT, json!({"request_id": read}));
+    let job = support::job_for(&output, &release, ProofPurpose::Classification);
+    status_is(&mut core, &release, "proving_classification");
+    assert!(
+        !live_offered(&job).contains(&grant),
+        "the revoked grant is offered"
+    );
+    asks_and_releases_nothing(&mut core, &mut gate, &call_id, &release, &job, &read);
+    assert_eq!(core.provider_calls(), (1, 0));
+
+    assert_title_nowhere(&core, &release, &call_id);
+    assert_owner_lines_keep_the_rules(&core);
+    gate.stop_within(Duration::from_secs(20))
+        .expect("the gate stops");
+}
+
+/// Q8 of question 10 (B.16.1, e16), live on the practice calendar (R5-178, R5-188): the read of
+/// Q2 is held under its one-request grant; `fabric_request_result` on it is classified, and
+/// Isabelle permits the classification on the read's grant. The owner revokes the grant before
+/// that Permit reaches the core, so the core discards it (the fence) and proves the
+/// classification again on facts that offer no live grant of the read: Isabelle needs
+/// approval, the request ends `undecided` with no card, its answer and status calls carry
+/// null, and no release of the read is recorded. The owner is subscribed from the start, so
+/// the transcript holds every agent frame, every owner answer and notice and every stderr line;
+/// it holds an agent frame of the result request's call, and no line holds the title.
+#[test]
+#[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
+fn q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practice_calendar() {
+    let _live = live_lock();
+    let dir = TempDir::new("q08");
+    let mut gate = own_gate(&dir);
+    let mut core = support::Core::practice("q08-live");
+    core.subscribe();
+    let (read, grant) = held_read(&mut core, &mut gate);
+
+    let (call_id, release, output) = core.propose(RESULT, json!({"request_id": read}));
+    let job = support::job_for(&output, &release, ProofPurpose::Classification);
+    assert!(
+        live_offered(&job).contains(&grant),
+        "the read's grant is not offered"
+    );
+    let (done, _) = checked(&mut gate, &job);
+    assert_eq!(
+        outcome_of(&done),
+        Some(ProofOutcome::Permit),
+        "the classification"
+    );
+    core.revoke(&grant);
+    let output = core.handle(Input::ProofDone(done));
+    assert!(output.agent.is_empty(), "the discarded Permit was answered");
+    assert_eq!(core.state(&release), "proving_classification");
+    let again = support::job_for(&output, &release, ProofPurpose::Classification);
+    assert!(
+        !live_offered(&again).contains(&grant),
+        "the revoked grant is offered"
+    );
+    asks_and_releases_nothing(&mut core, &mut gate, &call_id, &release, &again, &read);
+    assert_eq!(core.provider_calls(), (1, 0));
+
+    assert_title_nowhere(&core, &release, &call_id);
+    assert_owner_lines_keep_the_rules(&core);
+    gate.stop_within(Duration::from_secs(20))
+        .expect("the gate stops");
+}
+
+/// The BOP3 measurement (OP4, V6, R5-179): what the whole fence costs a read in flight. The
+/// built-in agent holds three grants that have nothing to do with the read measured: the list
+/// grant of its seed and the one-request grants of two earlier reads whose results are held.
+/// While the measured read's order is in flight, one of them ends; the order's flag goes
+/// false, the practice provider answers `Stopped`, and the read waits for its retry. At its due
+/// time, and not a millisecond earlier, the read is proved afresh by Isabelle and a new order
+/// goes out. This is done three times, once per grant, which spends the retry budget's three
+/// retries; the fourth order is carried out and the read ends `reconciled`. BD8's bounds are
+/// asserted at each restart: no proof a millisecond before the policy's due time (2, 4 and
+/// 8 s), exactly one fresh proof at it, offered the read's own grant only. The attempts are the
+/// read orders the core handed out for the read, each resting on its own fresh proof: one and
+/// `max_retries` more, all distinct, all on the read's grant. That a further attempt is refused
+/// (`retry_budget_exhausted`) is the core's r22. One line starting with `BOP3:` prints, for each
+/// restart, the attempts started, the fresh proofs made and how long that restart's fresh proof
+/// took.
+/// The practice provider answers at once, so this measures the cost of a restart, not how often
+/// one happens under real traffic, which only a run against Google can show.
+#[test]
+#[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
+fn bop3_a_read_in_flight_restarts_when_an_unrelated_grant_ends() {
+    let _live = live_lock();
+    let dir = TempDir::new("bop3");
+    let mut gate = own_gate(&dir);
+    let mut core = support::Core::practice("bop3-live");
+    let policy = RetryPolicy::PLAN;
+    let mut unrelated = vec![("the seed's list grant", core.list_grant())];
+    for name in ["an earlier read's grant", "another earlier read's grant"] {
+        let (_, grant) = held_read(&mut core, &mut gate);
+        unrelated.push((name, grant));
+    }
+    assert_eq!(unrelated.len(), policy.max_retries as usize);
+
+    let (read, grant, mut order) = dispatched_read(&mut core, &mut gate);
+    let first_attempt_ms = core.now;
+    let mut orders = vec![order_of(&order, &read, &grant)];
+    let mut line = String::from("BOP3:");
+    for (index, (name, ended)) in unrelated.iter().enumerate() {
+        core.revoke(ended);
+        assert!(
+            !order.still_allowed.load(Ordering::SeqCst),
+            "the order is still allowed after {name} ended"
+        );
+        let (done, output) = core.carry_out(&order);
+        assert!(
+            matches!(done.answer, ReadAnswer::Stopped),
+            "{:?}",
+            done.answer
+        );
+        assert!(
+            support::proof_jobs(&output).is_empty(),
+            "a proof started at once"
+        );
+        assert_eq!(core.state(&read), "retry_wait");
+
+        let wait = policy.backoff_ms[index];
+        let early = core.tick_after(wait - 1);
+        assert!(
+            support::proof_jobs(&early).is_empty(),
+            "a retry before its due time"
+        );
+        assert_eq!(core.state(&read), "retry_wait");
+        let due = core.tick_after(1);
+        let fresh = support::job_for(&due, &read, ProofPurpose::FreshPermit);
+        let offered = live_offered(&fresh);
+        assert_eq!(
+            offered,
+            vec![grant.clone()],
+            "the retry is offered other grants"
+        );
+        let (outcome, took, output) = proved(&mut core, &mut gate, &fresh);
+        assert_eq!(
+            outcome,
+            Some(ProofOutcome::Permit),
+            "the retry's fresh proof"
+        );
+        order = support::read_order(&output);
+        orders.push(order_of(&order, &read, &grant));
+        let attempts = orders.len();
+        let fresh_proofs = distinct(orders.iter().map(|(_, proof)| proof.clone()));
+        line.push_str(&format!(
+            " restart {} ({name} ended): attempts {attempts}, fresh proofs {fresh_proofs}, fresh proof {} ms, {} grant offered, waited {wait} ms;",
+            index + 1,
+            took.as_millis(),
+            offered.len()
+        ));
+    }
+    let (done, _) = core.carry_out(&order);
+    assert!(
+        matches!(done.answer, ReadAnswer::Done { .. }),
+        "{:?}",
+        done.answer
+    );
+    assert_eq!(core.state(&read), "reconciled");
+    let attempts = orders.len();
+    let spent = core.now - first_attempt_ms;
+    line.push_str(&format!(
+        " the read reconciled after {attempts} attempts, {spent} ms after its first (budget {} ms)",
+        policy.budget_ms
+    ));
+    println!("{line}");
+
+    assert_eq!(
+        distinct(orders.iter().map(|(id, _)| id.to_string())),
+        attempts,
+        "an order was handed out twice: {orders:?}"
+    );
+    assert_eq!(
+        distinct(orders.iter().map(|(_, proof)| proof.clone())),
+        attempts,
+        "two attempts rest on one proof: {orders:?}"
+    );
+    let proved = core.details(&read)["proof_ids"].clone();
+    for (_, proof) in &orders {
+        assert!(
+            proved
+                .as_array()
+                .is_some_and(|ids| ids.contains(&json!(proof))),
+            "the read's details do not list the proof {proof}: {proved}"
+        );
+    }
+    assert!(spent <= policy.budget_ms, "the retries left the budget");
+    let carried_out = u32::try_from(attempts).expect("a small count");
+    assert_eq!(core.provider_calls(), (2 + carried_out, 0));
+    assert_owner_lines_keep_the_rules(&core);
+    gate.stop_within(Duration::from_secs(20))
+        .expect("the gate stops");
+}
+
+/// The order id and the proof id of `order`, a read order of `read` the core handed out; checks
+/// that it rests on an agent's authorization of `read` under `grant`.
+fn order_of(order: &ReadOrder, read: &str, grant: &str) -> (u64, String) {
+    assert_eq!(
+        order.request_id.as_str(),
+        read,
+        "an order of another request"
+    );
+    match &order.proof {
+        OrderProof::Agent(authorization) => {
+            assert_eq!(authorization.request_id.as_str(), read);
+            assert_eq!(
+                authorization.grant_id.as_str(),
+                grant,
+                "an order on another grant"
+            );
+            (order.order_id, authorization.proof_id.as_str().to_owned())
+        }
+        OrderProof::System { .. } => panic!("a read order on a system proof"),
+    }
+}
+
+/// How many distinct values `values` holds.
+fn distinct(values: impl Iterator<Item = String>) -> usize {
+    values.collect::<std::collections::BTreeSet<_>>().len()
 }
 
 /// The resources folder of the installed layout that

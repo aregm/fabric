@@ -2247,6 +2247,401 @@ mod tests {
         }
     }
 
+    /// A scripted Isabelle `NeedApproval` for `job`, as a classification that asks the owner.
+    #[cfg(debug_assertions)]
+    fn need_approval(job: &ProofJob) -> ProofDone {
+        let proof_id = format!("proof-{}", job.job_id);
+        let report = fabric_desktop_contracts::decode_record(
+            &serde_json::to_vec(&serde_json::json!({
+                "proof_id": proof_id,
+                "request_id": job.request_id,
+                "purpose": job.purpose,
+                "outcome": "need_approval",
+                "failing_rule": "test_rule",
+                "rule_verdicts": [],
+                "isabelle_version": "Isabelle2025",
+                "theory_hash": format!("sha256:{}", "a".repeat(64)),
+                "context_digest": format!("sha256:{}", "b".repeat(64)),
+                "action_digest": job.action_digest,
+                "started_at": fabric_broker_core::format_timestamp(job.started_at_ms),
+                "elapsed_ms": 10
+            }))
+            .expect("a JSON value serializes"),
+        )
+        .expect("a proof report");
+        let ruling = fabric_desktop_contracts::decode_record(
+            &serde_json::to_vec(&serde_json::json!({
+                "rule": "test_rule",
+                "explanation": "The test classification asks the owner.",
+                "proof_id": proof_id
+            }))
+            .expect("a JSON value serializes"),
+        )
+        .expect("a ruling");
+        ProofDone {
+            job_id: job.job_id,
+            request_id: job.request_id.clone(),
+            purpose: job.purpose,
+            report: Some(report),
+            ruling: Some(ruling),
+            authorizing_grants: Vec::new(),
+            undecided_reason: None,
+            check_theory_text: None,
+            cause: None,
+        }
+    }
+
+    /// The broker of e15, on a fixed clock: each input is one millisecond after the one before.
+    #[cfg(debug_assertions)]
+    struct Fixed {
+        broker: Broker,
+        now: u64,
+        owner_ids: u64,
+    }
+
+    #[cfg(debug_assertions)]
+    impl Fixed {
+        /// One input, one millisecond after the last.
+        fn handle(&mut self, input: Input) -> Output {
+            self.now += 1;
+            let output = self.broker.handle(input, self.now);
+            assert!(output.halt.is_none(), "{:?}", output.halt);
+            output
+        }
+
+        /// One owner request that must succeed; returns its result and the output of its step.
+        fn owner(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> (serde_json::Value, Output) {
+            self.owner_ids += 1;
+            let id = format!("owner-{}", self.owner_ids);
+            let line = serde_json::to_vec(&serde_json::json!({
+                "protocol": "fabric-desktop/1",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .expect("a JSON value serializes");
+            let output = self.handle(Input::OwnerLine(line));
+            let response = output
+                .owner
+                .iter()
+                .map(fabric_desktop_contracts::Frame::to_value)
+                .find(|f| f["id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("no answer to {method}"));
+            let result = response
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| panic!("{method} was refused: {response}"));
+            (result, output)
+        }
+
+        /// The redacted details of `request_id`.
+        fn details(&mut self, request_id: &str) -> serde_json::Value {
+            self.owner(
+                "get_request_details",
+                serde_json::json!({"request_id": request_id, "redaction": "redacted"}),
+            )
+            .0
+        }
+
+        /// One call of the built-in agent on its connection; returns the output of its step.
+        fn call(&mut self, call_id: &str, method: &str, params: serde_json::Value) -> Output {
+            let line = serde_json::to_vec(&serde_json::json!({
+                "protocol": "fabric-desktop/1",
+                "id": call_id,
+                "method": method,
+                "params": params
+            }))
+            .expect("a JSON value serializes");
+            let request = match fabric_desktop_contracts::decode(
+                fabric_desktop_contracts::Entry::AgentRequest,
+                &line,
+            ) {
+                Ok(fabric_desktop_contracts::Frame::AgentRequest(request)) => request,
+                other => panic!("not an agent request: {other:?}"),
+            };
+            self.handle(Input::Agent(fabric_broker_core::ports::AgentInput::Call {
+                connection: crate::synthetic::SyntheticAgent::CONNECTION,
+                request,
+            }))
+        }
+
+        /// The bytes of the answer to `call_id` of `method` for `request_id` as the request is
+        /// now, with the agent's status and `result`.
+        fn answer_line(
+            &mut self,
+            call_id: &str,
+            method: &str,
+            request_id: &str,
+            result: &serde_json::Value,
+        ) -> String {
+            let request = self.details(request_id)["request"].clone();
+            let status = match request["status"]["state"].as_str() {
+                Some("terminal_failure") => serde_json::json!({
+                    "state": "terminal_failure",
+                    "failure_code": request["status"]["failure"]["code"]
+                }),
+                Some("pending_approval") => serde_json::json!({
+                    "state": "pending_approval",
+                    "approval_expires_at": request["status"]["approval_expires_at"]
+                }),
+                _ => serde_json::json!({"state": request["status"]["state"]}),
+            };
+            let mut line = fabric_desktop_contracts::canonical(&serde_json::json!({
+                "protocol": "fabric-desktop/1",
+                "id": call_id,
+                "method": method,
+                "result": {
+                    "request": {
+                        "request_id": request_id,
+                        "updated_at": request["updated_at"],
+                        "status": status
+                    },
+                    "result": result
+                }
+            }));
+            line.push('\n');
+            line
+        }
+    }
+
+    /// The lines of the agent frames in `output`, each with its connection.
+    #[cfg(debug_assertions)]
+    fn agent_lines(output: &Output) -> Vec<(u64, String)> {
+        output
+            .agent
+            .iter()
+            .map(|r| (r.connection.0, r.frame.to_line()))
+            .collect()
+    }
+
+    /// The proof jobs in `output`.
+    #[cfg(debug_assertions)]
+    fn proof_jobs_of(output: &Output) -> Vec<ProofJob> {
+        output
+            .jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Prove(job) => Some(job.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// e15 (E.1.12, E.1.4, B.4, B.5): in a practice run, an availability read of the practice
+    /// calendar by the built-in agent, asked, approved for one request and proved by Isabelle
+    /// (both scripted), is carried out by the practice provider and ends `reconciled`; its call
+    /// and a status call carry a null result. `fabric_request_result` on it is proved on the
+    /// read's grant and answered `completed` with the `Availability` result in its held answer:
+    /// one busy interval, the seeded foreign event. A second `fabric_request_result` ends
+    /// `terminal_failure` (`invalid_arguments`) with VC4's sentence and a null result. The
+    /// frames' bytes are checked; the release's `observed_at` is taken from its frame, since
+    /// the practice provider stamps it with the wall clock. The provider is asked once and
+    /// dispatches nothing. It runs on a fixed clock.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e15_an_availability_read_in_a_practice_run_is_released_once() {
+        use crate::practice::{Faults, PracticeCalendar};
+        use crate::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent};
+        use fabric_broker_core::ports::{AgentInput, ProverIdentity};
+        use serde_json::{Value, json};
+
+        const AVAILABILITY: &str = "fabric_calendar_availability";
+        const RESULT: &str = "fabric_request_result";
+        const STATUS: &str = "fabric_request_status";
+        const DAY_MS: u64 = 86_400_000;
+        const HOUR_MS: u64 = 3_600_000;
+        let connection = SyntheticAgent::CONNECTION.0;
+
+        let dir = TempDir::new("e15");
+        let config = config(&dir.data(), true, None);
+        let attachments = Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            provider: Some(ProviderKind::Practice),
+        };
+        // One reading of the clock; each later input is one millisecond after the one before.
+        let t0 = now_ms();
+        let (broker, _) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            t0,
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let mut run = Fixed {
+            broker,
+            now: t0,
+            owner_ids: 0,
+        };
+        let calendar = PracticeCalendar::new(t0, Faults::default());
+        let mut provider = calendar.provider();
+        run.now += 1;
+        let seeded = run.broker.seed(&SyntheticAgent::seed(), run.now);
+        assert!(seeded.halt.is_none(), "{:?}", seeded.halt);
+        let _ = run.handle(Input::Agent(AgentInput::Connect {
+            connection: SyntheticAgent::CONNECTION,
+            agent_id: Id::new(AGENT_ID).expect("an id"),
+        }));
+
+        // The day of the seeded foreign event: seven days after t0, from 09:00 to 10:00 UTC.
+        let day = (t0 / DAY_MS + 7) * DAY_MS;
+        let stamp = |ms: u64| json!(fabric_broker_core::format_timestamp(ms));
+        let params = json!({
+            "account_id": ACCOUNT_ID,
+            "calendar_ids": [CALENDAR_ID],
+            "window": {"start": stamp(day), "end": stamp(day + DAY_MS)},
+            "task": "Find a free hour."
+        });
+
+        // The read asks the owner: its call is answered with the card's state.
+        let called = run.call("read-1", AVAILABILITY, params);
+        let classification = proof_jobs_of(&called);
+        assert_eq!(classification.len(), 1);
+        assert_eq!(classification[0].purpose, ProofPurpose::Classification);
+        let read = classification[0].request_id.as_str().to_owned();
+        let asked = run.handle(Input::ProofDone(need_approval(&classification[0])));
+        let line = run.answer_line("read-1", AVAILABILITY, &read, &Value::Null);
+        assert!(line.contains("\"pending_approval\""), "{line}");
+        assert_eq!(agent_lines(&asked), vec![(connection, line)]);
+
+        // The owner approves it for one request; Isabelle permits it on the new grant.
+        let request = run.details(&read)["request"].clone();
+        let (approval, approved) = run.owner(
+            "decide_request",
+            json!({
+                "request_id": read,
+                "request_digest": request["request_digest"],
+                "expected_revision": request["revision"],
+                "decision": "approve",
+                "selected": null,
+                "duration": {"kind": "one_request"}
+            }),
+        );
+        let grant = Id::new(
+            approval["approval"]["grant_id"]
+                .as_str()
+                .expect("the approval names its grant"),
+        )
+        .expect("an id");
+        let fresh = proof_jobs_of(&approved);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
+        let permitted = run.handle(Input::ProofDone(permit(&fresh[0], &grant)));
+        assert!(
+            permitted.agent.is_empty(),
+            "the read's call was answered twice"
+        );
+
+        // The practice provider carries out the one read order; the read ends `reconciled`.
+        let mut orders = Vec::new();
+        for job in permitted.jobs {
+            match ProviderOrder::of(job) {
+                Ok(order @ ProviderOrder::Read(_)) => orders.push(order),
+                Ok(_) => panic!("an order for the provider that is not a read"),
+                Err(_) => panic!("a proof started after the read's fresh permit"),
+            }
+        }
+        assert_eq!(orders.len(), 1, "expected one read order");
+        let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
+        let answer = input_of(carry_out(&mut provider, &orders[0], until)).expect("an input");
+        assert!(matches!(answer, Input::ReadDone(_)), "not a read's answer");
+        let stored = run.handle(answer);
+        assert!(
+            stored.agent.is_empty(),
+            "the read's call was answered twice"
+        );
+        assert!(stored.jobs.is_empty(), "the stored read started a job");
+        assert_eq!(
+            run.details(&read)["request"]["status"]["state"],
+            json!("reconciled")
+        );
+        assert_eq!((calendar.calls(), calendar.dispatches()), (1, 0));
+
+        // A status call on the read carries `reconciled` and a null result.
+        let polled = run.call("status-1", STATUS, json!({"request_id": read}));
+        let line = run.answer_line("status-1", STATUS, &read, &Value::Null);
+        assert!(line.contains("\"reconciled\""), "{line}");
+        assert_eq!(agent_lines(&polled), vec![(connection, line)]);
+
+        // The release: proved on the read's grant, answered `completed` with the result.
+        let called = run.call("result-1", RESULT, json!({"request_id": read}));
+        assert!(
+            called.agent.is_empty(),
+            "the result request was answered early"
+        );
+        let classification = proof_jobs_of(&called);
+        assert_eq!(classification.len(), 1);
+        assert_eq!(classification[0].purpose, ProofPurpose::Classification);
+        assert!(classification[0].facts.result_held);
+        assert!(
+            classification[0]
+                .facts
+                .grants
+                .iter()
+                .any(|g| g.grant.grant_id == grant && !g.ended && !g.used),
+            "the read's grant is not offered to its release"
+        );
+        let release = classification[0].request_id.as_str().to_owned();
+        let allowed = run.handle(Input::ProofDone(permit(&classification[0], &grant)));
+        assert!(
+            allowed.agent.is_empty(),
+            "the result request was answered early"
+        );
+        let fresh = proof_jobs_of(&allowed);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
+        let released = run.handle(Input::ProofDone(permit(&fresh[0], &grant)));
+        assert!(released.jobs.is_empty(), "the release started a job");
+        assert_eq!(released.agent.len(), 1, "{:?}", agent_lines(&released));
+        let frame = released.agent[0].frame.to_value();
+        let observed_at = frame["result"]["result"]["observed_at"].clone();
+        assert!(observed_at.is_string(), "{frame}");
+        let result = json!({
+            "kind": "availability",
+            "observed_at": observed_at,
+            "busy": [{
+                "calendar_id": CALENDAR_ID,
+                "start": stamp(day + 9 * HOUR_MS),
+                "end": stamp(day + 10 * HOUR_MS)
+            }]
+        });
+        let line = run.answer_line("result-1", RESULT, &release, &result);
+        assert!(line.contains("\"completed\""), "{line}");
+        assert_eq!(agent_lines(&released), vec![(connection, line)]);
+        assert_eq!(
+            run.details(&read)["releases"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        // A second release ends `terminal_failure` at validation with VC4's sentence.
+        let again = run.call("result-2", RESULT, json!({"request_id": read}));
+        assert!(
+            proof_jobs_of(&again).is_empty(),
+            "a refused request was proved"
+        );
+        assert_eq!(again.agent.len(), 1, "{:?}", agent_lines(&again));
+        let second = again.agent[0].frame.to_value()["result"]["request"]["request_id"]
+            .as_str()
+            .expect("the answer names its request")
+            .to_owned();
+        let line = run.answer_line("result-2", RESULT, &second, &Value::Null);
+        assert!(line.contains("\"terminal_failure\""), "{line}");
+        assert_eq!(agent_lines(&again), vec![(connection, line)]);
+        let status = run.details(&second)["request"]["status"].clone();
+        assert_eq!(status["failure"]["code"], json!("invalid_arguments"));
+        assert_eq!(
+            status["failure"]["explanation"],
+            json!("No result is held for that request.")
+        );
+        assert_eq!((calendar.calls(), calendar.dispatches()), (1, 0));
+    }
+
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the
     /// `until` the worker gets lies between the stamps around the call plus `PROVIDER_CALL_MS`.
     /// An order whose `until` has passed when the worker takes it is not started; one in time

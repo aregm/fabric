@@ -26,20 +26,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fabric_broker_core::ports::{
     AgentInput, AttemptDone, AttemptReport, ConnectionId, DispatchOrder, Notification,
     ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent, OrderProof, ProofAction, ProofDone,
-    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadBack, ReconcileDone,
-    ReconcileOrder, ReturnedEvent, SystemProofDone, SystemProofJob,
+    ProofJob, ProverCause, ProverIdentity, ProverKind, ProverStatus, ReadAnswer, ReadBack,
+    ReadDone, ReadOrder, ReadSpan, ReconcileDone, ReconcileOrder, ReturnedEvent, SystemProofDone,
+    SystemProofJob,
 };
 use fabric_broker_core::{
     Attachments, Broker, Input, Job, Opener, Output, ProviderKind, Seed, SeedAgent, Settings,
     format_timestamp,
 };
+use fabric_desktop_contracts::agent::ToolResult;
 use fabric_desktop_contracts::agent::{Action, AgentCall, AgentRequest, EventView, ResponseTarget};
 use fabric_desktop_contracts::common::{EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
     Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
     Ruling,
 };
-use fabric_desktop_contracts::scalar::{Digest, Explanation, Id, Label, ProviderRef};
+use fabric_desktop_contracts::scalar::{Date, Digest, Explanation, Id, Label, ProviderRef};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
 use fabric_storage::{
     Actor, DATABASE_FILE, Mutation, OpMeta, OpenOptions, ReadTx, Store, StoreFault, TEST_KEY,
@@ -122,7 +124,9 @@ pub fn timestamp(unix_ms: u64) -> Value {
     serde_json::to_value(format_timestamp(unix_ms)).expect("a timestamp serializes")
 }
 
-/// An Isabelle prover and the practice provider are attached.
+/// An Isabelle prover and the practice provider are attached. The practice provider can carry
+/// out a dispatch or a read on `ACCOUNT`, which has no provider account (V17, R5-151), so a
+/// read of the test account is authorized for no reason but its proof.
 #[must_use]
 pub fn isabelle() -> Attachments {
     Attachments {
@@ -445,9 +449,9 @@ pub fn agent_request(call_id: &str, method: &str, params: Value) -> AgentRequest
 }
 
 /// The request the call `call_id` made, from the call's own output: the reply when it left in
-/// that step; otherwise the request of the classification proof job of `action`, or the request
-/// the one system proof job serves. Panics when the output names no such request or more than
-/// one.
+/// that step; otherwise the request of the classification proof job of `action` (for a result
+/// request, the job that proves a disclosure), or the request the one system proof job serves.
+/// Panics when the output names no such request or more than one.
 #[must_use]
 pub fn request_made(
     output: &Output,
@@ -461,7 +465,12 @@ pub fn request_made(
     let mut found: Vec<String> = proof_jobs(output)
         .into_iter()
         .filter(|j| j.purpose == ProofPurpose::Classification)
-        .filter(|j| action.is_none_or(|a| j.action == ProofAction::Agent(a.clone())))
+        .filter(|j| {
+            action.is_none_or(|a| match a {
+                Action::RequestResult(_) => matches!(j.action, ProofAction::Disclose(_)),
+                _ => j.action == ProofAction::Agent(a.clone()),
+            })
+        })
         .map(|j| j.request_id.as_str().to_owned())
         .collect();
     if found.is_empty() {
@@ -531,6 +540,159 @@ pub fn observe_orders(output: &Output) -> Vec<ObserveOrder> {
             | Job::List(_) => None,
         })
         .collect()
+}
+
+/// The availability tool.
+pub const AVAILABILITY: &str = "fabric_calendar_availability";
+
+/// The event read tool.
+pub const READ: &str = "fabric_calendar_read";
+
+/// The start of the window of every read of the harness: 2026-11-27T00:00:00.000Z.
+pub const WINDOW_START: &str = "2026-11-27T00:00:00.000Z";
+
+/// The end of that window: 2026-11-28T00:00:00.000Z.
+pub const WINDOW_END: &str = "2026-11-28T00:00:00.000Z";
+
+/// `WINDOW_START` in milliseconds.
+pub const WINDOW_START_MS: i64 = 1_795_737_600_000;
+
+/// `WINDOW_END` in milliseconds.
+pub const WINDOW_END_MS: i64 = 1_795_824_000_000;
+
+/// One hour in milliseconds.
+pub const HOUR_MS: i64 = 3_600_000;
+
+/// The arguments of a `fabric_calendar_read` of `calendars` on `ACCOUNT` over the harness's
+/// window, showing `fields`.
+#[must_use]
+pub fn read_params(calendars: &[&str], fields: &[&str]) -> Value {
+    read_params_in(calendars, fields, WINDOW_START, WINDOW_END)
+}
+
+/// `read_params` over the window from `start` to `end`.
+#[must_use]
+pub fn read_params_in(calendars: &[&str], fields: &[&str], start: &str, end: &str) -> Value {
+    json!({
+        "account_id": ACCOUNT,
+        "calendar_ids": calendars,
+        "window": {"start": start, "end": end},
+        "fields": fields,
+        "task": "See what is on Friday."
+    })
+}
+
+/// The arguments of a `fabric_calendar_availability` of `calendars` on `ACCOUNT` over the
+/// harness's window.
+#[must_use]
+pub fn availability_params(calendars: &[&str]) -> Value {
+    json!({
+        "account_id": ACCOUNT,
+        "calendar_ids": calendars,
+        "window": {"start": WINDOW_START, "end": WINDOW_END},
+        "task": "Find a free hour."
+    })
+}
+
+/// The read orders in `output`.
+#[must_use]
+pub fn read_orders(output: &Output) -> Vec<ReadOrder> {
+    output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Read(o) => Some(o.clone()),
+            Job::Prove(_)
+            | Job::ProveSystem(_)
+            | Job::Dispatch(_)
+            | Job::Observe(_)
+            | Job::Reconcile(_)
+            | Job::List(_) => None,
+        })
+        .collect()
+}
+
+/// The text of the instant `ms` as the contract writes a timestamp.
+#[must_use]
+pub fn instant(ms: i64) -> String {
+    format_timestamp(u64::try_from(ms).expect("an instant after 1970"))
+        .as_str()
+        .to_owned()
+}
+
+/// An availability answer: one busy interval on each `(calendar, start_ms, end_ms)`, no span.
+#[must_use]
+pub fn busy_answer(intervals: &[(&str, i64, i64)]) -> ReadAnswer {
+    let busy: Vec<Value> = intervals
+        .iter()
+        .map(|(calendar, start, end)| {
+            json!({"calendar_id": calendar, "start": instant(*start), "end": instant(*end)})
+        })
+        .collect();
+    let result: ToolResult = record(&json!({
+        "kind": "availability",
+        "observed_at": WINDOW_START,
+        "busy": busy
+    }));
+    ReadAnswer::Done {
+        result,
+        spans: Vec::new(),
+    }
+}
+
+/// An event as a read shows it, on `calendar` with `event_id`: every content member null, then
+/// each `(member, value)` of `members` set.
+#[must_use]
+pub fn event_view(calendar: &str, event_id: &str, members: &[(&str, Value)]) -> Value {
+    let mut view = json!({
+        "event_id": event_id, "revision": "1", "calendar_id": calendar,
+        "fabric_created": false, "occurrence": null, "time": null, "title": null,
+        "location": null, "description": null, "attendees": null, "organizer": null,
+        "own_response": null
+    });
+    for (member, value) in members {
+        view[*member] = value.clone();
+    }
+    view
+}
+
+/// The `time` member of a timed event from `start` to `end`, offset date-times in UTC.
+#[must_use]
+pub fn timed_time(start: &str, end: &str) -> Value {
+    json!({"kind": "timed", "start": {"date_time": start, "zone": "Etc/UTC"},
+           "end": {"date_time": end, "zone": "Etc/UTC"}})
+}
+
+/// The `time` member of an all-day event from `start` to `end`, the end date exclusive.
+#[must_use]
+pub fn all_day_time(start: &str, end: &str) -> Value {
+    json!({"kind": "all_day", "start_date": start, "end_date": end})
+}
+
+/// The span of a timed event.
+#[must_use]
+pub fn timed_span(start_ms: i64, end_ms: i64) -> ReadSpan {
+    ReadSpan::Timed { start_ms, end_ms }
+}
+
+/// The span of an all-day event, the end date exclusive.
+#[must_use]
+pub fn all_day_span(start: &str, end: &str) -> ReadSpan {
+    ReadSpan::AllDay {
+        start_date: Date::new(start).expect("a date"),
+        end_date: Date::new(end).expect("a date"),
+    }
+}
+
+/// An events answer of `views` with `spans`, one for each event in order.
+#[must_use]
+pub fn events_answer(views: Vec<Value>, spans: Vec<ReadSpan>) -> ReadAnswer {
+    let result: ToolResult = record(&json!({
+        "kind": "events",
+        "observed_at": WINDOW_START,
+        "events": views
+    }));
+    ReadAnswer::Done { result, spans }
 }
 
 /// The reconcile orders in `output`.
@@ -897,6 +1059,245 @@ pub struct AuditRow {
     pub detail: Value,
 }
 
+/// One entry of a harness's transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// A frame sent to an agent connection, as the line the shell writes.
+    Agent { connection: u64, line: String },
+    /// A frame sent on the owner channel, as the line the shell writes.
+    Owner(String),
+    /// A line for stderr.
+    Stderr(String),
+}
+
+/// A place the scan of B.16.1 looks in.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// The agent frame at this index of the transcript.
+    AgentFrame(usize),
+    /// The owner frame at this index of the transcript.
+    OwnerFrame(usize),
+    /// The stderr line at this index of the transcript.
+    Stderr(usize),
+    /// The answer to `get_request_details` for the request, with the redaction named.
+    Details(String, String),
+    /// The payload of the ledger row with this sequence.
+    Ledger(i64),
+    /// The audit row with this id.
+    Audit(i64),
+    /// A projection table of the store, dumped as text.
+    Table(String),
+    /// The table `held_result_payloads`.
+    HeldPayloads,
+    /// A file of a backup.
+    Backup(PathBuf),
+}
+
+/// The tables the scan reports under a place of their own.
+const SCANNED_APART: [&str; 3] = ["ledger", "audit", "held_result_payloads"];
+
+/// The text of one stored value: text and blobs as UTF-8 (lossy), numbers in decimal.
+fn value_text(value: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(x) => x.to_string(),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+}
+
+/// Every row of `table` in `connection`, each as its first column's text and the text of all
+/// its columns.
+fn dump_rows(connection: &rusqlite::Connection, table: &str) -> Vec<(String, String)> {
+    let mut statement = connection
+        .prepare(&format!("SELECT * FROM \"{table}\""))
+        .unwrap_or_else(|e| panic!("read {table}: {e}"));
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query([])
+        .unwrap_or_else(|e| panic!("query {table}: {e}"));
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .unwrap_or_else(|e| panic!("a row of {table}: {e}"))
+    {
+        let cells: Vec<String> = (0..columns)
+            .map(|i| value_text(row.get_ref(i).expect("a column")))
+            .collect();
+        out.push((cells[0].clone(), cells.join("\u{1f}")));
+    }
+    out
+}
+
+/// The names of the tables of `connection`, SQLite's own left out.
+fn table_names(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+         ORDER BY name",
+    )?;
+    let names = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(names)
+}
+
+/// True when `file` is a database file of a backup: its name ends in `.db`, or it starts with
+/// SQLite's header (a plain database; on macOS a keyed one shows no header).
+fn looks_like_database(file: &Path, bytes: &[u8]) -> bool {
+    file.extension().is_some_and(|e| e == "db") || bytes.starts_with(b"SQLite format 3\0")
+}
+
+/// Every file under `dir`, recursively, in name order.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    let mut files = Vec::new();
+    for entry in entries {
+        if entry.is_dir() {
+            files.extend(files_under(&entry));
+        } else {
+            files.push(entry);
+        }
+    }
+    files
+}
+
+/// True when `text` holds one of `needles`.
+fn holds(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| text.contains(n))
+}
+
+/// The scan of B.16.1: every place that holds one of `needles`, in order. It looks at the
+/// transcript (every agent frame, owner frame and stderr line), at the answers to
+/// `get_request_details` for every stored request, redacted and full (while the broker runs;
+/// those answers are added to the transcript after it was scanned), at every ledger row's
+/// payload, every audit row, every other table of the store dumped as text,
+/// `held_result_payloads`, and, when `backup` names a directory, every file under it: its bytes,
+/// and the tables of each database file, opened with the test key. A database file of a backup
+/// whose tables cannot be read fails the scan.
+pub fn scan(h: &mut Harness, needles: &[&str], backup: Option<&Path>) -> Vec<Place> {
+    let mut found = Vec::new();
+    for (i, said) in h.transcript.iter().enumerate() {
+        match said {
+            Said::Agent { line, .. } if holds(line, needles) => found.push(Place::AgentFrame(i)),
+            Said::Owner(line) if holds(line, needles) => found.push(Place::OwnerFrame(i)),
+            Said::Stderr(line) if holds(line, needles) => found.push(Place::Stderr(i)),
+            _ => {}
+        }
+    }
+    let connection = h.raw();
+    if h.running() {
+        let requests: Vec<String> = dump_rows(&connection, "requests")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for request_id in requests {
+            for redaction in ["redacted", "full"] {
+                let answer = h.ok(
+                    "get_request_details",
+                    json!({"request_id": request_id, "redaction": redaction}),
+                );
+                if holds(&answer.to_string(), needles) {
+                    found.push(Place::Details(request_id.clone(), redaction.to_owned()));
+                }
+            }
+        }
+    }
+    let ledger: Vec<(i64, String)> = {
+        let mut statement = connection
+            .prepare("SELECT seq, payload FROM ledger ORDER BY seq")
+            .expect("read the ledger");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query the ledger")
+            .collect::<Result<_, _>>()
+            .expect("read the ledger payloads")
+    };
+    for (seq, payload) in ledger {
+        if holds(&payload, needles) {
+            found.push(Place::Ledger(seq));
+        }
+    }
+    for (audit_id, row) in dump_rows(&connection, "audit") {
+        if holds(&row, needles) {
+            found.push(Place::Audit(audit_id.parse().expect("an audit id")));
+        }
+    }
+    for table in table_names(&connection).expect("read the tables of the store") {
+        if SCANNED_APART.contains(&table.as_str()) {
+            continue;
+        }
+        if dump_rows(&connection, &table)
+            .iter()
+            .any(|(_, row)| holds(row, needles))
+        {
+            found.push(Place::Table(table));
+        }
+    }
+    if dump_rows(&connection, "held_result_payloads")
+        .iter()
+        .any(|(_, row)| holds(row, needles))
+    {
+        found.push(Place::HeldPayloads);
+    }
+    if let Some(dir) = backup {
+        for file in files_under(dir) {
+            let bytes =
+                std::fs::read(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            let mut seen = holds(&String::from_utf8_lossy(&bytes), needles);
+            if looks_like_database(&file, &bytes) {
+                let copy = open_keyed(&file);
+                let tables = table_names(&copy)
+                    .unwrap_or_else(|e| panic!("read the tables of {}: {e}", file.display()));
+                assert!(!tables.is_empty(), "no table in {}", file.display());
+                seen = seen
+                    || tables.iter().any(|t| {
+                        dump_rows(&copy, t)
+                            .iter()
+                            .any(|(_, row)| holds(row, needles))
+                    });
+            }
+            if seen {
+                found.push(Place::Backup(file));
+            }
+        }
+    }
+    found
+}
+
+/// `file` opened read only as a database keyed with the test key on macOS.
+pub fn open_keyed(file: &Path) -> rusqlite::Connection {
+    let connection =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|e| panic!("open {}: {e}", file.display()));
+    key_with_test_key(&connection);
+    connection
+}
+
+/// `assert_marker_only_where_allowed` of B.16.1: scans as `scan` does and asserts that every
+/// place holding one of `needles` is in `allowed`. Returns the places found, so a case can also
+/// assert where the marker must be.
+pub fn assert_marker_only_where_allowed(
+    h: &mut Harness,
+    needles: &[&str],
+    allowed: &[Place],
+    backup: Option<&Path>,
+) -> Vec<Place> {
+    let found = scan(h, needles, backup);
+    let outside: Vec<&Place> = found.iter().filter(|p| !allowed.contains(p)).collect();
+    assert!(
+        outside.is_empty(),
+        "the marker is where it may not be: {outside:?} (allowed: {allowed:?})"
+    );
+    found
+}
+
 /// One broker in one data directory, with a clock the test moves.
 pub struct Harness {
     tmp: TempDir,
@@ -908,6 +1309,9 @@ pub struct Harness {
     /// The raw wall clock passed to the broker.
     pub now: u64,
     counter: u64,
+    /// Every agent frame, owner frame and stderr line that `start`, `handle`, `seed` and `quit`
+    /// returned, in order (R5-176).
+    pub transcript: Vec<Said>,
 }
 
 impl Harness {
@@ -931,6 +1335,7 @@ impl Harness {
             broker: None,
             now: T0,
             counter: 0,
+            transcript: Vec::new(),
         };
         let _ = h.start();
         h
@@ -958,6 +1363,7 @@ impl Harness {
             broker: None,
             now,
             counter: 0,
+            transcript: Vec::new(),
         };
         let output = h.start();
         (h, output)
@@ -980,6 +1386,7 @@ impl Harness {
         )
         .unwrap_or_else(|e| panic!("the broker does not start: {e}"));
         self.broker = Some(broker);
+        self.keep(&output);
         output
     }
 
@@ -999,7 +1406,30 @@ impl Harness {
         let now = self.now;
         let output = self.broker_mut().quit(now);
         self.broker = None;
+        self.keep(&output);
         output
+    }
+
+    /// End of input, then the close of the store as the shell does it once its workers stopped
+    /// (R5-160); returns the quit's output. The broker is gone after it.
+    pub fn quit_and_close(&mut self) -> Output {
+        let now = self.now;
+        let output = self.broker_mut().quit(now);
+        self.keep(&output);
+        self.close().expect("the store closes");
+        output
+    }
+
+    /// Closes the broker's store as the shell does once its workers stopped (R5-160); the
+    /// broker is gone after it.
+    pub fn close(&mut self) -> Result<(), StoreFault> {
+        self.broker.take().expect("the broker is running").close()
+    }
+
+    /// The length of the store's `-wal` file; 0 when it is absent.
+    #[must_use]
+    pub fn wal_len(&self) -> u64 {
+        std::fs::metadata(self.data_dir.join(format!("{DATABASE_FILE}-wal"))).map_or(0, |m| m.len())
     }
 
     #[must_use]
@@ -1027,7 +1457,25 @@ impl Harness {
 
     pub fn handle(&mut self, input: Input) -> Output {
         let now = self.now;
-        self.broker_mut().handle(input, now)
+        let output = self.broker_mut().handle(input, now);
+        self.keep(&output);
+        output
+    }
+
+    /// Adds the frames and stderr lines of `output` to the transcript.
+    fn keep(&mut self, output: &Output) {
+        for reply in &output.agent {
+            self.transcript.push(Said::Agent {
+                connection: reply.connection.0,
+                line: reply.frame.to_line(),
+            });
+        }
+        for frame in &output.owner {
+            self.transcript.push(Said::Owner(frame.to_line()));
+        }
+        for line in &output.stderr {
+            self.transcript.push(Said::Stderr(line.clone()));
+        }
     }
 
     pub fn tick(&mut self) -> Output {
@@ -1050,7 +1498,9 @@ impl Harness {
             accounts,
         };
         let now = self.now;
-        self.broker_mut().seed(&seed, now)
+        let output = self.broker_mut().seed(&seed, now);
+        self.keep(&output);
+        output
     }
 
     /// Seeds `AGENT` and `ACCOUNT` with `CALENDAR` and the Agent Drafts calendar `DRAFTS`, and
@@ -1386,6 +1836,17 @@ impl Harness {
         self.answer_observe(&orders[0], found(&orders[0], revision))
     }
 
+    /// The provider's answer `answer` to the read `order`.
+    pub fn answer_read(&mut self, order: &ReadOrder, answer: ReadAnswer) -> Output {
+        let done = ReadDone {
+            order_id: order.order_id,
+            answer,
+            finished_at_ms: self.now,
+            account_signal: None,
+        };
+        self.handle(Input::ReadDone(done))
+    }
+
     pub fn attempt(&mut self, order: &DispatchOrder, report: AttemptReport) -> Output {
         self.attempt_with_view(order, report, None)
     }
@@ -1490,6 +1951,134 @@ impl Harness {
         let order = orders.into_iter().next().expect("one order");
         assert_eq!(order.request_id, job.request_id);
         order
+    }
+
+    /// A read call of `tool` with `params` asked to the owner and approved for `one_request`;
+    /// returns the request and its grant. Its call was answered when the card opened.
+    pub fn approved_read(
+        &mut self,
+        connection: u64,
+        call_id: &str,
+        tool: &str,
+        params: Value,
+    ) -> (String, String, ProofJob) {
+        let (request_id, output) = self.propose_call(connection, call_id, tool, params);
+        let job = job_for(&output, &request_id, ProofPurpose::Classification);
+        let _ = self.prove(&job, Outcome::NeedApproval, &[]);
+        assert_eq!(self.state(&request_id), "pending_approval");
+        let (grant, fresh) = self.approve(&request_id, "one_request");
+        (request_id, grant, fresh)
+    }
+
+    /// Feeds a read's fresh Permit naming `grants`; returns the one read order that follows.
+    pub fn read_order(&mut self, job: &ProofJob, grants: &[&str]) -> ReadOrder {
+        let output = self.prove(job, Outcome::Permit, grants);
+        assert!(output.halt.is_none(), "the permit halted the broker");
+        let orders = read_orders(&output);
+        assert_eq!(orders.len(), 1, "expected one read order");
+        let order = orders.into_iter().next().expect("one order");
+        assert_eq!(order.request_id, job.request_id);
+        order
+    }
+
+    /// A read call of `tool` with `params` approved for `one_request` and dispatched; returns
+    /// the request, its grant and its read order.
+    pub fn dispatched_read(
+        &mut self,
+        connection: u64,
+        call_id: &str,
+        tool: &str,
+        params: Value,
+    ) -> (String, String, ReadOrder) {
+        let (request_id, grant, fresh) = self.approved_read(connection, call_id, tool, params);
+        let order = self.read_order(&fresh, &[&grant]);
+        assert_eq!(self.state(&request_id), "dispatching");
+        (request_id, grant, order)
+    }
+
+    /// A read call of `tool` with `params` brought to `reconciled` with a held result: proposed,
+    /// asked to the owner, approved for `one_request`, permitted, dispatched and answered with
+    /// `answer`, which must fit the order. Returns the request, its grant, its order and the
+    /// output of the answer.
+    pub fn read_held(
+        &mut self,
+        connection: u64,
+        call_id: &str,
+        tool: &str,
+        params: Value,
+        answer: ReadAnswer,
+    ) -> (String, String, ReadOrder, Output) {
+        let (request_id, grant, order) = self.dispatched_read(connection, call_id, tool, params);
+        let output = self.answer_read(&order, answer);
+        assert!(output.halt.is_none(), "the answer halted the broker");
+        assert_eq!(self.state(&request_id), "reconciled");
+        (request_id, grant, order, output)
+    }
+
+    /// The outcomes of the read attempts of `request_id`, in order; `None` for an open one.
+    #[must_use]
+    pub fn read_outcomes(&self, request_id: &str) -> Vec<Option<String>> {
+        let connection = self.raw();
+        let mut statement = connection
+            .prepare("SELECT outcome FROM read_attempts WHERE request_id = ?1 ORDER BY number")
+            .expect("read the read attempts");
+        statement
+            .query_map([request_id], |row| row.get(0))
+            .expect("query the read attempts")
+            .collect::<Result<_, _>>()
+            .expect("read the read attempt rows")
+    }
+
+    /// The held result of `request_id` as (kind, bytes, stored at, purge due, purged), and
+    /// whether its payload is kept; `None` when it holds none.
+    #[must_use]
+    pub fn held_row(&self, request_id: &str) -> Option<(String, i64, i64, i64, bool, bool)> {
+        let connection = self.raw();
+        connection
+            .query_row(
+                "SELECT kind, bytes, stored_at_ms, purge_due_at_ms, purged_at_ms IS NOT NULL, \
+                 EXISTS (SELECT 1 FROM held_result_payloads p \
+                 WHERE p.held_result_id = h.held_result_id) \
+                 FROM held_results h WHERE request_id = ?1",
+                [request_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .map_or_else(
+                |e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => None,
+                    e => panic!("read the held result: {e}"),
+                },
+                Some,
+            )
+    }
+
+    /// The stored payload of the held result of `request_id`, as text.
+    #[must_use]
+    pub fn held_payload(&self, request_id: &str) -> Option<String> {
+        let connection = self.raw();
+        connection
+            .query_row(
+                "SELECT p.content FROM held_result_payloads p JOIN held_results h \
+                 ON h.held_result_id = p.held_result_id WHERE h.request_id = ?1",
+                [request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_or_else(
+                |e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => None,
+                    e => panic!("read the held payload: {e}"),
+                },
+                |bytes| Some(String::from_utf8(bytes).expect("a payload is text")),
+            )
     }
 
     // Store.

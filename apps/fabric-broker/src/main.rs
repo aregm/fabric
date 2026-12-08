@@ -8,7 +8,7 @@
 //! time. stdout carries frames only; diagnostics go to stderr. End of input on stdin is the order
 //! to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write to the
 //! store ends the run with exit 75. Every exit after the shell exists first stops the Isabelle
-//! worker within its bound.
+//! worker within its bound, then closes the store.
 
 use std::io;
 use std::process::ExitCode;
@@ -97,8 +97,13 @@ fn main() -> ExitCode {
     let mut shell = Shell::new(io::stdout().lock(), plan, sender.clone());
     spawn_reader(sender);
     let code = run(&mut shell, &mut broker, started, &events);
-    // After the last frames: the Isabelle worker stops and its work directory goes.
+    // After the last frames: the Isabelle worker stops and its work directory goes. Then the
+    // store closes, so its lock covered that stop; a fault of the close is said on stderr and
+    // leaves the exit code as it is.
     shell.stop(&events);
+    if let Err(fault) = broker.close() {
+        eprintln!("fabric-broker: the store did not close cleanly: {fault}");
+    }
     code
 }
 

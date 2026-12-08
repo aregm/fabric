@@ -1,6 +1,6 @@
 //! The broker facade the process shell calls (design 10.4): start, one input at a time, due
-//! work, quit; the unavailable mode while the store cannot be opened, its reopen, and the halt
-//! after a failed write.
+//! work, quit, the close of the store; the unavailable mode while the store cannot be opened,
+//! its reopen, and the halt after a failed write.
 
 use fabric_desktop_contracts::agent::EventView;
 #[cfg(debug_assertions)]
@@ -47,6 +47,16 @@ pub const RECONCILE_FIRST_READ_DELAY_MS: i64 = 10_000;
 /// The least time between the first reconcile read-back that does not find the change as
 /// approved and the read that may conclude the change is absent.
 pub const RECONCILE_SECOND_READ_MS: i64 = 60_000;
+/// The most bytes a read's result may take in canonical form. A read answer past it does not
+/// fit its order: nothing is stored and the read fails.
+pub const MAX_READ_RESULT_BYTES: usize = 786_432;
+/// How long a read's held result is kept: the storing commit sets its purge time to the
+/// commit's time plus this.
+pub const HELD_RESULT_LIFETIME_MS: i64 = 86_400_000;
+/// How far the storing check of a read widens an all-day event's span on each side before it
+/// tests the overlap with the read's window (14 hours, the widest UTC offset). The widened span
+/// exists only inside that check.
+pub const ZONE_SLACK_MS: i64 = 50_400_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
@@ -171,7 +181,7 @@ pub enum Input {
     Tick,
     /// A provider worker's answer to an observe order.
     Observed(ObserveDone),
-    /// A provider worker's answer to a read order; the core ignores it.
+    /// A provider worker's answer to a read order.
     ReadDone(ReadDone),
     /// A provider worker's answer to a reconcile order, with the provider's view of the event
     /// it found for a create whose content differs from the approval.
@@ -315,8 +325,9 @@ fn step_ready(
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
         Input::Reconciled(done, view) => core.reconciled(done, view)?,
-        // The core does not read the answers of read and list orders: they change nothing.
-        Input::ReadDone(_) | Input::Listed(_) | Input::Tick => {}
+        Input::ReadDone(done) => core.read_done(done)?,
+        // The core does not read the answers of list orders: they change nothing.
+        Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -494,8 +505,8 @@ impl Broker {
         self.halted = Some(fault);
     }
 
-    /// Earliest of the store's due requests, live sessions' idle deadlines, proof watchdogs,
-    /// `busy` windows and held answers' deadlines.
+    /// Earliest of the store's due requests and held results' purge times, live sessions' idle
+    /// deadlines, proof watchdogs, `busy` windows and held answers' deadlines.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {
@@ -530,6 +541,22 @@ impl Broker {
         }
         out.owner = self.owner.fit_frames(std::mem::take(&mut out.owner));
         out
+    }
+
+    /// Closes the store of a ready broker (R5-160): it runs one WAL checkpoint when a purge has
+    /// committed that no checkpoint followed, then closes the connection and releases the
+    /// store's lock, after a quit or a halt alike. A broker whose store is unavailable closes
+    /// nothing. The shell calls it once the prover's worker has stopped, so the lock covers that
+    /// stop.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreFault`] when that checkpoint or the close fails; a busy checkpoint is none.
+    pub fn close(self) -> Result<(), StoreFault> {
+        match self.state {
+            State::Ready(core) => core.close(),
+            State::Unavailable { .. } => Ok(()),
+        }
     }
 
     /// Creates the seed's records if absent. Debug builds only.

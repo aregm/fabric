@@ -28,14 +28,15 @@ use crate::ports::{
     AttemptDone, AttemptReport, DispatchOrder, OrderProof, ProofDone, ProverCause, ReturnedEvent,
 };
 use crate::service::core::{Core, InFlight, OrderKind};
-use crate::service::grants::grant_is_valid;
+use crate::service::grants::{grant_is_valid, origin_terms};
 use crate::service::held::HeldAnswer;
 use crate::service::observe::{evidence_digest, fabric_created, named_event, put_new_evidence};
 use crate::service::provider::{can_carry_out, has_provider_account, resolve_target};
+use crate::service::reads::dispatch_read;
 use crate::service::reconcile::outcome_unknown;
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
-use crate::service::requests::{calendars_of, move_request_with, record_of};
+use crate::service::requests::{calendars_of, holds_result, move_request_with, record_of};
 use crate::service::results;
 use crate::service::system::{Attached, begin_fresh_permit, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
@@ -214,8 +215,9 @@ pub(crate) enum Accepted {
     Allow,
     /// Fresh Permit that can authorize: an authorization, then `queued`.
     Authorize,
-    /// Fresh Permit of a list that can release: its result goes to the call that waits for it,
-    /// and the list is `completed` (B.4.1); with no call waiting it is `cancelled` (BD3).
+    /// Fresh Permit of a list or a result request that can release: its result goes to the
+    /// call that waits for it, and the request is `completed` (B.4.1); with no call waiting it
+    /// is `cancelled` (BD3).
     Release,
     /// NeedApproval with a ruling: a card.
     Ask(Ruling),
@@ -234,11 +236,18 @@ pub(crate) enum RequestKind {
     Read,
     /// A calendar list: released to the call that waits for it.
     List,
+    /// A result request that names a read: the read's held result, released to the call that
+    /// waits for it.
+    ReleaseOfRead,
+    /// A result request that names a change: the change's outcome, released to the call that
+    /// waits for it with no grant (lift c of D17).
+    ReleaseOfChange,
 }
 
 impl RequestKind {
     /// The kind of a request of `tool`; `None` for a result request (`fabric_request_result`),
-    /// which validation ends before any proof, and for a status call, which makes no request.
+    /// whose kind is its target's ([`RequestKind::of_release`]), and for a status call, which
+    /// makes no request.
     #[must_use]
     pub(crate) fn of(tool: ToolName) -> Option<RequestKind> {
         match tool {
@@ -251,6 +260,28 @@ impl RequestKind {
             | ToolName::ProposeResponse
             | ToolName::ProposeDelete => Some(RequestKind::Change),
         }
+    }
+
+    /// The kind of a result request whose target is a request of `target`'s tool (B.6.1):
+    /// the release of a read or of a change. `None` for any other target (a list, a result
+    /// request), which validation refuses before any proof.
+    #[must_use]
+    pub(crate) fn of_release(target: ToolName) -> Option<RequestKind> {
+        match RequestKind::of(target)? {
+            RequestKind::Read => Some(RequestKind::ReleaseOfRead),
+            RequestKind::Change => Some(RequestKind::ReleaseOfChange),
+            RequestKind::List | RequestKind::ReleaseOfRead | RequestKind::ReleaseOfChange => None,
+        }
+    }
+
+    /// True for a kind whose accepted fresh Permit releases a result rather than authorizing an
+    /// order: a list and both releases.
+    #[must_use]
+    pub(crate) const fn releases(self) -> bool {
+        matches!(
+            self,
+            RequestKind::List | RequestKind::ReleaseOfRead | RequestKind::ReleaseOfChange
+        )
     }
 }
 
@@ -272,12 +303,14 @@ pub(crate) struct Context {
 ///
 /// Every `undecided` names its cause. For a kind that is not Isabelle it is `no_prover`, whatever
 /// the result states (D13). For a fresh Permit the checks run in a fixed order (R4-11, B.6.1):
-/// no authorizing grant (`no_grant` for a change or a read, `release_not_authorizable` for a
-/// list), then a read, which is not carried out (`read_tool`), then a paused agent, then, for a
-/// change only, no provider that can carry out an order on the request's account, then a prover
-/// that is not Isabelle: the report's own defect first, then the request, the agent and the
-/// run. A list needs no provider: its result is the broker's own records. A change is then
-/// authorized and a list released.
+/// the grants first (no authorizing grant: `no_grant` for a change or a read,
+/// `release_not_authorizable` for a list or the release of a read; an authorizing grant for the
+/// release of a change's outcome, which rests on none: `release_not_authorizable`), then a
+/// paused agent, then, for a change or a read, no provider that can carry out an order on the
+/// request's account, then a prover that is not Isabelle: the report's own defect first, then
+/// the request, the agent and the run. A list and a release need no provider: their result is
+/// the broker's own records. A change or a read is then authorized, and a list or a release
+/// released.
 #[must_use]
 pub(crate) fn accepted(
     purpose: ProofPurpose,
@@ -301,20 +334,25 @@ pub(crate) fn accepted(
             ProofPurpose::Classification => undecided(UndecidedCause::NoProver),
             ProofPurpose::FreshPermit => {
                 let kind = context.kind_of_request;
-                if authorizing.is_empty() {
+                let grants_fit = if kind == RequestKind::ReleaseOfChange {
+                    authorizing.is_empty()
+                } else {
+                    !authorizing.is_empty()
+                };
+                if !grants_fit {
                     undecided(match kind {
-                        RequestKind::List => UndecidedCause::ReleaseNotAuthorizable,
                         RequestKind::Change | RequestKind::Read => UndecidedCause::NoGrant,
+                        RequestKind::List
+                        | RequestKind::ReleaseOfRead
+                        | RequestKind::ReleaseOfChange => UndecidedCause::ReleaseNotAuthorizable,
                     })
-                } else if kind == RequestKind::Read {
-                    undecided(UndecidedCause::ReadTool)
                 } else if context.agent_paused {
                     undecided(UndecidedCause::AgentPaused)
-                } else if kind == RequestKind::Change && !context.can_carry_out {
+                } else if !kind.releases() && !context.can_carry_out {
                     undecided(UndecidedCause::NoProvider)
                 } else if !isabelle {
                     undecided(UndecidedCause::NoProver)
-                } else if kind == RequestKind::List {
+                } else if kind.releases() {
                     Accepted::Release
                 } else {
                     Accepted::Authorize
@@ -378,11 +416,26 @@ pub(crate) fn carries_out(
     Ok(can_carry_out(attachments, &account, provider_account))
 }
 
+/// A judged proof result and what the commit that handles it needs of the same read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Judged {
+    /// The judgement.
+    judgement: Judgement,
+    /// Whether this run can carry out an order on the request's account (`carries_out`): the
+    /// value `accepted` used, and false for a judgement that is not `Accept`, which opens no card.
+    can_carry_out: bool,
+    /// True for a result request released by this judgement whose target holds no result for
+    /// the agent now (`result_source`, B.4.1): nothing can be released.
+    source_absent: bool,
+}
+
 /// Judges a result in one read (5.7): the report's binding to its job first, then the grant
-/// check, the report, the fence, the validity of a fresh Permit's grants, and the verdict. `None` when the request is no longer
-/// in the job's proving state, so the result is ignored. Beside the judgement, whether this run
-/// can carry out an order on the request's account (`carries_out`): the value `accepted` used,
-/// and false for a judgement that is not `Accept`, which opens no card.
+/// check, the report, the fence, the validity of a fresh Permit's grants, and the verdict.
+/// `None` when the request is no longer in the job's proving state, so the result is ignored.
+/// A result request takes its kind from its target's tool (B.6.1); one whose target is neither
+/// a read nor a change ends `undecided` (`release_not_authorizable`), which no validated request
+/// reaches. For a result request the judgement releases, the source of its result is read in
+/// the same read.
 fn judge(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -391,7 +444,12 @@ fn judge(
     done: &ProofDone,
     kind: ProverKind,
     attachments: &Attachments,
-) -> Result<Option<(Judgement, bool)>, StoreFault> {
+) -> Result<Option<Judged>, StoreFault> {
+    let judged = |judgement| Judged {
+        judgement,
+        can_carry_out: false,
+        source_absent: false,
+    };
     let Some(record) = r.request(&job.request_id)? else {
         return Ok(None);
     };
@@ -403,37 +461,49 @@ fn judge(
         .as_ref()
         .is_some_and(|report| !bound_to(report, job))
     {
-        return Ok(Some((Judgement::Unbound, false)));
+        return Ok(Some(judged(Judgement::Unbound)));
     }
     if !grant_check(&done.authorizing_grants, &job.grant_ids) {
-        return Ok(Some((Judgement::OutsideFacts, false)));
+        return Ok(Some(judged(Judgement::OutsideFacts)));
     }
     let Some(report) = &done.report else {
-        return Ok(Some((Judgement::NoReport, false)));
+        return Ok(Some(judged(Judgement::NoReport)));
     };
     let now = epochs::fence_now(
         r.counters()?,
         epochs::observed_revision(r, &job.request_id)?,
     );
     if !epochs::fence_holds(&job.fence, &now) {
-        return Ok(Some((Judgement::Discard, false)));
+        return Ok(Some(judged(Judgement::Discard)));
     }
     if job.purpose == ProofPurpose::FreshPermit && report.outcome == ProofOutcome::Permit {
         for grant_id in &done.authorizing_grants {
             if !grant_valid_now(r, activity, now_ms, grant_id)? {
-                return Ok(Some((Judgement::Discard, false)));
+                return Ok(Some(judged(Judgement::Discard)));
             }
         }
     }
-    let agent = r
-        .agent(&record.row.request.agent_id)?
-        .ok_or(invariant("the agent exists"))?;
+    let agent_id = &record.row.request.agent_id;
+    let agent = r.agent(agent_id)?.ok_or(invariant("the agent exists"))?;
     let can_carry_out = carries_out(r, attachments, &record.row.action)?;
-    let Some(kind_of_request) = RequestKind::of(record.row.action.tool()) else {
-        // A request with no kind is never proved: validation ends it before any proof.
-        // If one were proved, it would end undecided with release_not_authorizable.
+    let target = match &record.row.action {
+        fabric_desktop_contracts::agent::Action::RequestResult(arguments) => {
+            Some(&arguments.request_id)
+        }
+        _ => None,
+    };
+    let kind_of_request = match target {
+        Some(target) => match r.request(target)? {
+            Some(named) => RequestKind::of_release(named.row.request.tool),
+            None => None,
+        },
+        None => RequestKind::of(record.row.action.tool()),
+    };
+    let Some(kind_of_request) = kind_of_request else {
+        // Validation refuses a result request whose target is not a read or a change, and a
+        // status call makes no request. Such a request ends undecided, and is no fault.
         let refused = Accepted::Undecided(UndecidedCause::ReleaseNotAuthorizable);
-        return Ok(Some((Judgement::Accept(refused), false)));
+        return Ok(Some(judged(Judgement::Accept(refused))));
     };
     let context = Context {
         kind,
@@ -450,11 +520,22 @@ fn judge(
         done.cause.map(stored_cause),
         context,
     ));
-    Ok(Some((judgement, can_carry_out)))
+    let source_absent = match target {
+        Some(target) if judgement == Judgement::Accept(Accepted::Release) => {
+            results::result_source(r, agent_id, target, now_ms)?.is_none()
+        }
+        _ => false,
+    };
+    Ok(Some(Judged {
+        judgement,
+        can_carry_out,
+        source_absent,
+    }))
 }
 
-/// The validity predicate (5.5) of one grant now, from the store and this run's activity.
-fn grant_valid_now(
+/// The validity predicate (5.5, B.7.1) of one grant now, from the store and this run's
+/// activity.
+pub(in crate::service) fn grant_valid_now(
     r: &ReadTx<'_>,
     activity: &Activity,
     now_ms: i64,
@@ -463,13 +544,7 @@ fn grant_valid_now(
     let Some(grant) = r.grant(grant_id)? else {
         return Ok(false);
     };
-    // A grant with no origin request (an enrollment approval's) has no open origin.
-    let origin_open = match grant.origin.request_id() {
-        Some(origin) => r
-            .request(origin)?
-            .is_some_and(|o| !o.row.request.status.state().is_terminal()),
-        None => false,
-    };
+    let (origin_open, _) = origin_terms(r, &grant)?;
     Ok(grant_is_valid(
         &grant,
         activity.sessions.get(&grant.agent_id),
@@ -537,18 +612,56 @@ fn prove_again(
     }
 }
 
-/// Why the arguments of a request name nothing the broker can act on, or `None` when the world
-/// checks pass (5.7): the account is connected, every calendar exists and is selected, a window
+/// The sentence of VC1: the same for another agent's request and an unknown id, so a request's
+/// existence never leaks (B.5.1).
+pub(crate) const NO_SUCH_REQUEST: &str = "No request of this agent has that id.";
+/// The sentence of VC2.
+pub(crate) const LIST_KEEPS_NO_RESULT: &str =
+    "A list keeps no result; call fabric_calendar_list again.";
+/// The sentence of VC3.
+pub(crate) const RESULT_OF_A_RESULT: &str = "A result request has no result of its own.";
+/// The sentence of VC4.
+pub(crate) const NO_RESULT_HELD: &str = "No result is held for that request.";
+
+/// Why a result request of `agent_id` naming `target` names nothing to release at `now_ms`, or
+/// `None` (B.5.1, in order): VC1 the target is a request of this agent; VC2 it is not a list;
+/// VC3 it is not a result request; VC4 it holds a result for the agent now (`result_source`).
+/// VC4 is a fast refusal only: the proof's facts and the release commit read the source again.
+fn release_refusal(
+    r: &ReadTx<'_>,
+    agent_id: &Id,
+    target: &Id,
+    now_ms: i64,
+) -> Result<Option<&'static str>, StoreFault> {
+    let tool = match r.request(target)? {
+        Some(named) if &named.row.request.agent_id == agent_id => named.row.request.tool,
+        _ => return Ok(Some(NO_SUCH_REQUEST)),
+    };
+    if tool == ToolName::CalendarList {
+        return Ok(Some(LIST_KEEPS_NO_RESULT));
+    }
+    if tool == ToolName::RequestResult {
+        return Ok(Some(RESULT_OF_A_RESULT));
+    }
+    if results::result_source(r, agent_id, target, now_ms)?.is_none() {
+        return Ok(Some(NO_RESULT_HELD));
+    }
+    Ok(None)
+}
+
+/// Why the arguments of a request of `agent_id` name nothing the broker can act on at `now_ms`,
+/// or `None` when the world checks pass (5.7): a result request names a result held for the
+/// agent (B.5.1); the account is connected, every calendar exists and is selected, a window
 /// starts before it ends. Zones are CD-W09's.
 fn invalid_arguments(
     r: &ReadTx<'_>,
+    agent_id: &Id,
+    now_ms: i64,
     action: &fabric_desktop_contracts::agent::Action,
 ) -> Result<Option<&'static str>, StoreFault> {
     use fabric_desktop_contracts::agent::Action;
-    if matches!(action, Action::RequestResult(_)) {
-        return Ok(Some(
-            "No result is held for this request; this build keeps no read results.",
-        ));
+    if let Action::RequestResult(arguments) = action {
+        return release_refusal(r, agent_id, &arguments.request_id, now_ms);
     }
     if let Some((account_id, calendar_ids)) = calendars_of(action) {
         let Some(account) = r.account(&account_id)? else {
@@ -599,7 +712,12 @@ fn classify(
     if record.row.request.status.state() == RequestState::Received {
         advance(tx, cx, request_id, Event::Advance, None, None)?;
     }
-    match invalid_arguments(&tx.read(), &record.row.action)? {
+    match invalid_arguments(
+        &tx.read(),
+        &record.row.request.agent_id,
+        cx.now_ms,
+        &record.row.action,
+    )? {
         Some(reason) => {
             let failure = LifecycleStatus::TerminalFailure {
                 failure: Failure {
@@ -825,6 +943,10 @@ impl Core {
                 })
             }
             RequestState::Queued => self.dispatch(&record),
+            // A read changes nothing at the provider: it never reaches `no_answer`.
+            RequestState::Dispatching if holds_result(record.row.request.tool) => {
+                self.step_read(&record)
+            }
             RequestState::Dispatching => {
                 let order = self
                     .orders
@@ -879,8 +1001,10 @@ impl Core {
     /// The handoff (PLAN 8 step 7) in one commit (`request.dispatch`): the authorization is
     /// consumed, the dispatch intent written, the order's target resolved (D.3) and the request
     /// made due at the order's watchdog; only after commit does `Job::Dispatch` leave, numbered
-    /// and kept in flight then. A failed check voids the authorization and starts the fresh
-    /// permit again, through the observation of the event the action names (5.7, D.6.1).
+    /// and kept in flight then. A read writes its read intent in place of the dispatch intent
+    /// and hands out `Job::Read` (B.3.3, `reads::dispatch_read`). A failed check voids the
+    /// authorization and starts the fresh permit again, through the observation of the event
+    /// the action names (5.7, D.6.1).
     fn dispatch(&mut self, record: &RequestRecord) -> Result<(), StoreFault> {
         let request_id = record.row.request.request_id.clone();
         let now = self.now;
@@ -902,6 +1026,9 @@ impl Core {
                     authorization_id: authorization_id.clone(),
                     at_ms: cx.now_ms,
                 })?;
+                if holds_result(record.row.request.tool) {
+                    return dispatch_read(tx, cx, record, &authorization_id, &attachments);
+                }
                 let effect = tx
                     .read()
                     .effect_of(&request_id)?
@@ -964,9 +1091,12 @@ impl Core {
 
     /// A prover's result (5.7). A result for an unknown or expired job, or for a request no
     /// longer in the job's proving state, is ignored and not recorded; every other is recorded
-    /// (when it has a report) in the commit that handles it. A list's fresh Permit that can
-    /// release is released only while its call still waits, in this step (BD3): the commit is
-    /// then `request.release`; with no call waiting it is `request.proof` and cancels the list.
+    /// (when it has a report) in the commit that handles it. A fresh Permit of a list or a
+    /// result request that can release is released only while its call still waits, in this
+    /// step (BD3), and for a result request only while its target still holds the result
+    /// (B.4.1): the commit is then `request.release`. With no call waiting it is `request.proof`
+    /// and cancels the request; with a call waiting and no result held it is `request.proof` and
+    /// ends the request `undecided` (`result_not_held`).
     pub(crate) fn proof_done(&mut self, done: ProofDone) -> Result<(), StoreFault> {
         let Some(job) = self.in_flight.get(&done.job_id).cloned() else {
             return Ok(());
@@ -986,7 +1116,12 @@ impl Core {
         let judged = self
             .store
             .read(|r| judge(r, &self.activity, now, &job, &done, kind, attachments))?;
-        let Some((judgement, can_carry_out)) = judged else {
+        let Some(Judged {
+            judgement,
+            can_carry_out,
+            source_absent,
+        }) = judged
+        else {
             return Ok(());
         };
         if judgement == Judgement::Discard {
@@ -1002,7 +1137,7 @@ impl Core {
         };
         let operation_type = match (&judgement, &call) {
             (Judgement::Accept(Accepted::Authorize), _) => "request.authorize",
-            (Judgement::Accept(Accepted::Release), Some(_)) => "request.release",
+            (Judgement::Accept(Accepted::Release), Some(_)) if !source_absent => "request.release",
             _ => "request.proof",
         };
         let causation = done.report.as_ref().map(|r| r.proof_id.as_str().to_owned());
@@ -1024,6 +1159,7 @@ impl Core {
             },
             attached,
             call,
+            source_absent,
         };
         self.commit(meta, |tx, cx| settle(tx, cx, &job, done, judgement, &terms))
     }
@@ -1108,9 +1244,13 @@ struct Terms {
     card: CardTerms,
     /// What this run attached, for a proof started again.
     attached: Attached,
-    /// The held answer of the call that waits for a list to release, read in the step of the
-    /// commit (BD3); `None` when no call waits or the result releases nothing.
+    /// The held answer of the call that waits for a list or a result request to release, read
+    /// in the step of the commit (BD3); `None` when no call waits or the result releases
+    /// nothing.
     call: Option<HeldAnswer>,
+    /// True when the result a released result request names is not held for its agent now,
+    /// read in the judgement's read (B.4.1).
+    source_absent: bool,
 }
 
 /// Applies a judgement in the commit that handles the result (5.7, D36).
@@ -1172,9 +1312,13 @@ fn settle(
                 }
                 Accepted::Authorize => authorize(tx, cx, job, &done),
                 Accepted::Release => match &terms.call {
+                    Some(_) if terms.source_absent => {
+                        // The result is no longer held: nothing is released (B.4.1).
+                        undecide(tx, cx, request_id, UndecidedCause::ResultNotHeld)
+                    }
                     Some(call) => results::release(tx, cx, job, &done, call),
                     None => {
-                        // No call waits for the list any more: nothing is released (BD3).
+                        // No call waits for the request any more: nothing is released (BD3).
                         advance(tx, cx, request_id, Event::CallGone, None, None)?;
                         cx.after.end(request_id.clone());
                         Ok(())
@@ -1196,8 +1340,8 @@ fn settle(
 }
 
 /// `proving_fresh_permit -> queued`: the authorization (60 s; `grant_id` the first authorizing
-/// grant, the store keeping the list, L7(c)) and, the first time, the effect with a create's
-/// provider event id reserved before any call.
+/// grant, the store keeping the list, L7(c)) and, the first time for a change, the effect with
+/// a create's provider event id reserved before any call. A read never gets an effect (I19).
 fn authorize(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -1245,7 +1389,7 @@ fn authorize(
             state: AuthorizationState::Issued,
         },
     })?;
-    if tx.read().effect_of(request_id)?.is_none() {
+    if !holds_result(action.tool()) && tx.read().effect_of(request_id)?.is_none() {
         let (account_id, calendar_ids) =
             calendars_of(action).ok_or(invariant("a change names its calendar"))?;
         let calendar_id = calendar_ids
@@ -1701,14 +1845,21 @@ mod tests {
             permit(&grants, paused),
             Accepted::Undecided(UndecidedCause::AgentPaused)
         );
-        // A read is not dispatched in W04 (D33).
+        // A read is authorized as a change is, and needs a provider too (B.6.1, R5-151).
         let read = Context {
             kind_of_request: RequestKind::Read,
             ..ISABELLE
         };
+        assert_eq!(permit(&grants, read), Accepted::Authorize);
         assert_eq!(
-            permit(&grants, read),
-            Accepted::Undecided(UndecidedCause::ReadTool)
+            permit(
+                &grants,
+                Context {
+                    can_carry_out: false,
+                    ..read
+                }
+            ),
+            Accepted::Undecided(UndecidedCause::NoProvider)
         );
     }
 
@@ -1833,7 +1984,18 @@ mod tests {
                 C::NoProver,
             ),
             ("no grant", permit(fresh, &[], ISABELLE), C::NoGrant),
-            ("read tool", permit(fresh, &grants, read), C::ReadTool),
+            (
+                "a read without a provider",
+                permit(
+                    fresh,
+                    &grants,
+                    Context {
+                        can_carry_out: false,
+                        ..read
+                    },
+                ),
+                C::NoProvider,
+            ),
             ("paused", permit(fresh, &grants, paused), C::AgentPaused),
             (
                 "no provider",
@@ -1841,22 +2003,19 @@ mod tests {
                 C::NoProvider,
             ),
             // The fresh-permit order of 5.7, one row for each neighbouring pair.
+            ("no grant on a read", permit(fresh, &[], read), C::NoGrant),
             (
-                "no grant and a read tool",
-                permit(fresh, &[], read),
-                C::NoGrant,
-            ),
-            (
-                "a read tool and paused",
+                "a paused read without a provider",
                 permit(
                     fresh,
                     &grants,
                     Context {
                         agent_paused: true,
+                        can_carry_out: false,
                         ..read
                     },
                 ),
-                C::ReadTool,
+                C::AgentPaused,
             ),
             (
                 "paused and no provider",
@@ -1976,29 +2135,82 @@ mod tests {
         );
     }
 
-    /// r05, the row `Read` of B.6.1 (R5-96, R5-116): a read's fresh Permit
-    /// is never authorized; with no grant it is `no_grant`, otherwise `read_tool`, before a
-    /// paused agent and a missing provider.
+    /// r05, the row `Read` of B.6.1 (R5-151): authorized with Isabelle, a provider that can
+    /// carry it out, an agent not paused and an authorizing grant; otherwise `undecided`, in the
+    /// order no grant, paused, no provider, no prover.
     #[test]
     fn the_accepted_table_of_b6_read() {
         use UndecidedCause as C;
         let grants = [id("grant-1")];
         let read = RequestKind::Read;
         let undecided = |cause| Accepted::Undecided(cause);
-        assert_eq!(
-            fresh_permit(read, &grants, ISABELLE),
-            undecided(C::ReadTool)
-        );
+        assert_eq!(fresh_permit(read, &grants, ISABELLE), Accepted::Authorize);
         assert_eq!(fresh_permit(read, &[], ISABELLE), undecided(C::NoGrant));
-        let paused_without_provider = Context {
+        let paused = Context {
             agent_paused: true,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(read, &grants, paused),
+            undecided(C::AgentPaused)
+        );
+        let no_provider = Context {
             can_carry_out: false,
             ..ISABELLE
         };
         assert_eq!(
-            fresh_permit(read, &grants, paused_without_provider),
-            undecided(C::ReadTool)
+            fresh_permit(read, &grants, no_provider),
+            undecided(C::NoProvider)
         );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(read, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+        // Neighbouring causes: the earlier one wins.
+        assert_eq!(fresh_permit(read, &[], paused), undecided(C::NoGrant));
+        assert_eq!(
+            fresh_permit(
+                read,
+                &grants,
+                Context {
+                    can_carry_out: false,
+                    ..paused
+                }
+            ),
+            undecided(C::AgentPaused)
+        );
+        assert_eq!(
+            fresh_permit(
+                read,
+                &grants,
+                Context {
+                    kind: ProverKind::Synthetic,
+                    ..no_provider
+                }
+            ),
+            undecided(C::NoProver)
+        );
+        // No fresh Permit produces `read_tool`; the store keeps the cause.
+        for kind in [
+            RequestKind::Change,
+            RequestKind::Read,
+            RequestKind::List,
+            RequestKind::ReleaseOfRead,
+            RequestKind::ReleaseOfChange,
+        ] {
+            for authorizing in [&grants[..], &[]] {
+                for context in [ISABELLE, paused, no_provider, synthetic] {
+                    assert_ne!(
+                        fresh_permit(kind, authorizing, context),
+                        undecided(C::ReadTool)
+                    );
+                }
+            }
+        }
     }
 
     /// r05, the row `List` of B.6.1 (R5-116): released with Isabelle, an agent not paused and
@@ -2058,7 +2270,125 @@ mod tests {
         );
     }
 
-    /// The kind of each tool: a result request and a status call have none.
+    /// r05, the row `ReleaseOfRead` of B.6.1 (lift b, R5-168): released with Isabelle, an
+    /// agent not paused and an authorizing grant, whether or not a provider could carry out an
+    /// order; with no authorizing grant `release_not_authorizable`, then paused, then no prover.
+    #[test]
+    fn the_accepted_table_of_b6_release_of_read() {
+        use UndecidedCause as C;
+        let grants = [id("grant-1")];
+        let release = RequestKind::ReleaseOfRead;
+        let undecided = |cause| Accepted::Undecided(cause);
+        assert_eq!(fresh_permit(release, &grants, ISABELLE), Accepted::Release);
+        let no_provider = Context {
+            can_carry_out: false,
+            ..ISABELLE
+        };
+        assert_eq!(
+            fresh_permit(release, &grants, no_provider),
+            Accepted::Release
+        );
+        assert_eq!(
+            fresh_permit(release, &[], no_provider),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let paused = Context {
+            agent_paused: true,
+            ..no_provider
+        };
+        assert_eq!(
+            fresh_permit(release, &grants, paused),
+            undecided(C::AgentPaused)
+        );
+        assert_eq!(
+            fresh_permit(release, &[], paused),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..no_provider
+        };
+        assert_eq!(
+            fresh_permit(release, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+        assert_eq!(
+            fresh_permit(release, &[], synthetic),
+            undecided(C::NoProver)
+        );
+        // A classification Permit is allowed; a NeedApproval asks no one: a release has no
+        // scope (BD12).
+        let classified = |outcome| {
+            accepted(
+                ProofPurpose::Classification,
+                outcome,
+                Some(ruling()),
+                &grants,
+                None,
+                Context {
+                    kind_of_request: release,
+                    scoped: false,
+                    ..no_provider
+                },
+            )
+        };
+        assert_eq!(classified(ProofOutcome::Permit), Accepted::Allow);
+        assert_eq!(
+            classified(ProofOutcome::NeedApproval),
+            undecided(C::NoScope)
+        );
+        assert_eq!(classified(ProofOutcome::Block), Accepted::Block(ruling()));
+    }
+
+    /// r05, the row `ReleaseOfChange` of B.6.1 (lift c, R5-168): released with Isabelle, an
+    /// agent not paused and no authorizing grant, whether or not a provider could carry out an
+    /// order; a Permit that names a grant contradicts the theory and ends
+    /// `release_not_authorizable`, then paused, then no prover.
+    #[test]
+    fn the_accepted_table_of_b6_release_of_change() {
+        use UndecidedCause as C;
+        let grants = [id("grant-1")];
+        let release = RequestKind::ReleaseOfChange;
+        let undecided = |cause| Accepted::Undecided(cause);
+        assert_eq!(fresh_permit(release, &[], ISABELLE), Accepted::Release);
+        let no_provider = Context {
+            can_carry_out: false,
+            ..ISABELLE
+        };
+        assert_eq!(fresh_permit(release, &[], no_provider), Accepted::Release);
+        assert_eq!(
+            fresh_permit(release, &grants, no_provider),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let paused = Context {
+            agent_paused: true,
+            ..no_provider
+        };
+        assert_eq!(
+            fresh_permit(release, &[], paused),
+            undecided(C::AgentPaused)
+        );
+        assert_eq!(
+            fresh_permit(release, &grants, paused),
+            undecided(C::ReleaseNotAuthorizable)
+        );
+        let synthetic = Context {
+            kind: ProverKind::Synthetic,
+            ..no_provider
+        };
+        assert_eq!(
+            fresh_permit(release, &[], synthetic),
+            undecided(C::NoProver)
+        );
+        assert_eq!(
+            fresh_permit(release, &grants, synthetic),
+            undecided(C::NoProver)
+        );
+    }
+
+    /// The kind of each tool: a result request and a status call have none; a result request
+    /// takes its kind from its target's tool, and a target that is not a read or a change gives
+    /// none.
     #[test]
     fn each_tool_has_its_kind() {
         for tool in ToolName::ALL {
@@ -2069,6 +2399,14 @@ mod tests {
                 _ => Some(RequestKind::Change),
             };
             assert_eq!(RequestKind::of(tool), expected, "{tool:?}");
+            let released = match tool {
+                ToolName::CalendarAvailability | ToolName::CalendarRead => {
+                    Some(RequestKind::ReleaseOfRead)
+                }
+                ToolName::CalendarList | ToolName::RequestResult | ToolName::RequestStatus => None,
+                _ => Some(RequestKind::ReleaseOfChange),
+            };
+            assert_eq!(RequestKind::of_release(tool), released, "{tool:?}");
         }
     }
 

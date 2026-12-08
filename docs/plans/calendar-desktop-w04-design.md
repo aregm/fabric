@@ -58,18 +58,18 @@ Abbreviations (paths relative to the repository root):
 | D4 | Tables for CD-W05/W06 data | None now; they come by their migrations | No speculative schema; W04 owns and rehearses the migration runner. |
 | D5 | Notice durability | Sequence counter durable in `meta`; bodies in a 256-entry in-memory ring whose base is `meta.notice_sequence` at run start; no `notices` table | Gap-free durable sequences; `snapshot_required` for history not kept; a cursor equal to the run's base is accepted. |
 | D6 | Subscriber bound | Synchronous stdout writes; one step producing more than 256 notices sends one `snapshot_required` change and ends the subscription | No memory growth (PLAN 9.1), no writer thread. |
-| D7 | Write failure mid-run | Answer the frame in hand (`store_unavailable` owner, `internal` agent), one stderr line, exit 75. The jobs of the halted step are dropped, also those an earlier commit of the same step queued; a committed `dispatching` becomes `outcome_unknown` at the next start. After a halt every call answers the halt again | No in-memory state the store lacks; deterministic. |
+| D7 | Write failure mid-run | Answer the frame in hand (`store_unavailable` owner, `internal` agent), one stderr line, exit 75. The jobs of the halted step are dropped, also those an earlier commit of the same step queued; a committed `dispatching` becomes `outcome_unknown` at the next start. After a halt every call answers the halt again. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A committed `dispatching` change becomes `outcome_unknown` at the next start; a committed `dispatching` read has its attempt finished `no_answer_in_time`, and BD8 decides between `retry_wait` and `terminal_failure` (`retry_budget_exhausted`) (section 5.8; phase 2 design, ruling R5-155). After a halt main stops the shell and then closes the store; a fault of the close writes one more stderr line (section 10.6; ruling R5-160) | No in-memory state the store lacks; deterministic. |
 | D8 | Store unavailable at start | Stay up; `hello` answers; every other owner method `store_unavailable` with a message naming cause and recovery; an agent connect is closed and an agent call answered `internal` | The page ignores `health` and shows error text (`model.ts` 323-341). |
 | D9 | Retrying the open | Only `InUse`, `KeychainLocked` (which includes `KeyError::Failed`), `KeyGeneration` (the system random source failed, `KeyError::Random`) and `Io` (a passing I/O condition: SQLite `CANTOPEN`, `IOERR`, `FULL` or `NOMEM`, or an unreadable store file), at most once per 5 s, when an owner frame needing the store arrives. A successful reopen goes through `Core::open`, the only constructor, which runs the 5.8 recovery and the first pump before the broker leaves the unavailable mode | A retry after `KeychainRefused` re-prompts. A reopen without recovery would let a dead run's authority live on. A passing I/O failure is not an integrity failure, whose recovery is to move the store aside. |
 | D10 | Key sources | `FABRIC_BROKER_KEY_SOURCE` required: `keychain` (macOS) or `test` (debug builds only; public constant key; SQLCipher on macOS, plaintext elsewhere). No key file. `key_kind` in `meta`; a mismatch refuses | Explicit (DEF-2), no silent plaintext (PLAN 11), a test-key store never becomes a Keychain store. |
 | D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR` | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
 | D12 | Fault injection | No product hooks: SQL triggers and a held `BEGIN IMMEDIATE` from a second test connection; a crash child that re-executes its test binary; in-process drop of `Broker` for "killed after commit" | Nothing test-only ships. |
-| D13 | Prover kind | Fixed at start from `Attachments.prover.kind`, never taken from a result. Only an `Isabelle` permit can lead to an authorization. No prover or provider double in product code; tests read `Output.jobs` and feed `Input::ProofDone` / `Input::Attempt`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: one debug-only exception, the practice calendar (`apps/fabric-broker/src/practice.rs`), an in-memory provider on the synthetic account, compiled only in debug builds and attached only with the synthetic agent (so the test key) and a configured Isabelle; it carries out only dispatch orders the core makes after a consumed authorization resting on an Isabelle permit, and never counts as evidence for a Google gate (`docs/plans/calendar-desktop-prover-wiring-design.md`, sections 4.1 and 9.3 O1) | A port result could claim any kind; a synthetic proof never authorizes (PLAN 1 C05, PLAN 14). |
+| D13 | Prover kind | Fixed at start from `Attachments.prover.kind`, never taken from a result. Only an `Isabelle` permit can lead to an authorization. No prover or provider double in product code; tests read `Output.jobs` and feed `Input::ProofDone` / `Input::Attempt`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: one debug-only exception, the practice calendar (`apps/fabric-broker/src/practice.rs`), an in-memory provider on the synthetic account, compiled only in debug builds and attached only with the synthetic agent (so the test key) and a configured Isabelle; it carries out only dispatch orders the core makes after a consumed authorization resting on an Isabelle permit, and never counts as evidence for a Google gate (`docs/plans/calendar-desktop-prover-wiring-design.md`, sections 4.1 and 9.3 O1). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The practice calendar also carries out read orders, each after a consumed authorization resting on an Isabelle permit (phase 2 design, ruling R5-151), and observe and reconcile orders, each after a system proof that Isabelle permits. Only a dispatch order changes it. | A port result could claim any kind; a synthetic proof never authorizes (PLAN 1 C05, PLAN 14). |
 | D14 | No prover attached | Request goes `undecided` with no proof report. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). With no prover attached, or while its status is not Ready (the synthetic classifier of a debug build counts as ready), a call that would create a request is refused `prover_unavailable` and nothing is recorded (phase 2, P8). A request already open when a proof is due and no prover is attached ends `undecided` at once with no report, as before. With no prover attached such a request is one left open by an earlier run. The check comes after the check of a repeated call id and before the limits; a repeat, a status call and `agent_cancel` are answered as before (phase 2 design B.10, rulings R5-109 and R5-110) | Inventing a report would be a fake proof. |
 | D15 | Fence | `{pause_epoch, revocation_epoch, event_revision}`; broad rule for raising `revocation_epoch` (5.6) | Coarse is fail-closed and cheap. |
 | D16 | Re-proofs, watchdog, retries | `MAX_REPROOFS = 3` per purpose (classification, fresh permit), counted over the request's life and never reset by a retry; then `stale` (fresh permit) or `undecided` (classification). Watchdog 35 s. Retries 3, backoff 2/4/8 s or the provider's hint if longer, budget 120 s, decided at `dispatching` | PLAN 5 values; the contract has no `retry_wait -> terminal_failure` edge. |
-| D17 | Permit that cannot authorize | `proving_fresh_permit -> undecided`, no authorization, when there is no provider, the prover is not Isabelle, the agent is paused, the tool changes no calendar, or `authorizing_grants` is empty (L7). A result is first checked for its binding to its job (D39); then a result whose `authorizing_grants` names an id outside the job's `facts.grants` is refused before the fence or the verdict is looked at, whatever its purpose and verdict: recorded, relied list unchanged, request `undecided` (5.7); it is never a store fault. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A fresh Permit of a calendar list (`fabric_calendar_list`) now releases the list instead (phase 2 design B.3.2, B.4.1 and B.6.1, rulings R5-116 and R5-117). It needs an authorizing grant (with none it ends `undecided` with `release_not_authorizable`), an agent that is not paused and an Isabelle prover; it needs no provider. Only a read still ends `undecided` with `read_tool`, until the second pull request of step P5b | Fail-closed; no authorization exists that nothing can use or that rests on no grant. A wrong adapter cannot halt the broker, which would recur after every restart. |
-| D18 | One-request grant | Offered only to its origin request; ends `consumed` in the commit that makes the origin request terminal; stays live until then, also while `applied` or `outcome_unknown`; the desktop README says so (L2) | Retries of the same effect need it; a second request cannot reuse it. |
+| D17 | Permit that cannot authorize | `proving_fresh_permit -> undecided`, no authorization, when there is no provider, the prover is not Isabelle, the agent is paused, the tool changes no calendar, or `authorizing_grants` is empty (L7). A result is first checked for its binding to its job (D39); then a result whose `authorizing_grants` names an id outside the job's `facts.grants` is refused before the fence or the verdict is looked at, whatever its purpose and verdict: recorded, relied list unchanged, request `undecided` (5.7); it is never a store fault. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A fresh Permit of a calendar list (`fabric_calendar_list`) now releases the list instead (phase 2 design B.3.2, B.4.1 and B.6.1, rulings R5-116 and R5-117). It needs an authorizing grant (with none it ends `undecided` with `release_not_authorizable`), an agent that is not paused and an Isabelle prover; it needs no provider. Only a read still ends `undecided` with `read_tool`, until the second pull request of step P5b. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A fresh Permit of a read is now authorized as a change's is. It needs an authorizing grant (`no_grant`), an agent that is not paused (`agent_paused`), a run that can carry out an order on the read's account (`no_provider`) and an Isabelle prover (`no_prover`), tried in that order; the core no longer produces `read_tool` (phase 2 design B.3.3 and B.6.1, ruling R5-151). A fresh Permit of a `fabric_request_result` request releases the result it names and needs no provider. The release of a read's held result needs an authorizing grant (with none it ends `undecided` with `release_not_authorizable`). The release of a change's outcome rests on no grant: a Permit that names one ends `undecided` with `release_not_authorizable` (phase 2 design B.3.5 and B.6.1, ruling R5-168) | Fail-closed; no authorization exists that nothing can use or that rests on no grant. A wrong adapter cannot halt the broker, which would recur after every restart. |
+| D18 | One-request grant | Offered only to its origin request; ends `consumed` in the commit that makes the origin request terminal; stays live until then, also while `applied` or `outcome_unknown`; the desktop README says so (L2). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The phase 2 design's B.7.1 gives the text that replaces this decision: A one-request grant is offered to its origin request. When the origin is a read (availability or event details), it is also offered to a `fabric_request_result` request of the same agent that names that read, and to no other. A one-request grant ends `consumed` in the commit that makes its origin terminal, except a read's grant when the read ends `reconciled` with a held result: that grant stays live until the release of the result (`consumed`), the purge of the result (with the purge's reason), or any owner action that ends grants. It is live meanwhile, also while its origin is `applied` or `outcome_unknown`. As built: `grants::origin_terms` reads from a grant's origin whether the grant is still open and whether it is `used`; a read keeps its one-request grant open until a release row names the read, and the grant is then `used` (B.7.2). `move_request` keeps a read's grant live at the move to `reconciled` only when an unpurged held result of that read exists in the same transaction; otherwise it ends the grant `consumed` (ruling R5-158). The grant is offered to the release only while the read's result is held for the agent now (ruling R5-186). A purge ends it `consumed` at a release, `account_disconnected` at a disconnect, and `result_expired` after 24 hours and at a start (ruling R5-159). A read's card keeps the ceiling `one_request`, so every read asks the owner (D40, ruling R5-157) | Retries of the same effect need it; a second request cannot reuse it. |
 | D19 | Recipient-set edits | Narrowing applies at once; adding a member or domain, or a delete, ends live grants naming the set (`authority_reduced`) | PLAN 7: expansion needs owner acceptance at grant level. Open: Q6. |
 | D20 | Profile changes | Activation ends no grant and stales no card; expansion baseline: previous version, Careful for a new profile. Every `save_profile` commit applies exactly one `ProfileStateSet` with revision + 1; `ProfileVersionAdded` never touches the revision. A card keeps the duration it proposed (D40) across a profile change and a restart. After a narrowing its `until_revoked` ceiling is stale: an approval within it is accepted and its lasting grant made; the fresh proof under the new profile then either asks again (the row now asks; the new card proposes `one_request`) or blocks (the row now blocks, the agent was paused, or another block rule fails). A card stored in a run that can carry out a change and decided in a later run that cannot is accepted within its stored ceiling as well; its fresh Permit ends `undecided` (`no_provider`, or `no_prover` without the Isabelle kind). The lasting grant stays in all three ends (Q7's default, no grant ends; c38). It serves nothing under the narrower profile and serves again if the profile is widened back. The commands CD-W05 adds that change what D40 reads (selecting calendars, naming the Agent Drafts calendar, a sync that changes a calendar's access) must raise `revocation_epoch` (5.6), so no proof across them is accepted and no card is opened from older facts | One rule for the profiles revision. Open: Q5, Q7. |
 | D21 | Methods implemented | All except `connect_google` (`unknown_method`, CCR-1); `save_preferences`, `disconnect_google` store halves implemented | `connect_google` needs OAuth (CD-W05). |
@@ -84,7 +84,7 @@ Abbreviations (paths relative to the repository root):
 | D30 | Recovery | One transaction (`broker.started`) at every `Core::open`: at start and at every successful reopen | Atomic; a reopen is a restart. |
 | D31 | Rate window | Counted from `requests.received_at_ms` | Durable, no extra state. |
 | D32 | Envelope | The field set of section 4, proposed in ADR-115 | Keeps every ADR107 D2 field that means something on one device; adds the actor. |
-| D33 | Read results and disclosure | Not in W04: no provider can produce a result. A fresh Permit for a tool that changes no calendar goes `undecided`; a `request_result` call ends `terminal_failure` (`invalid_arguments`, "no result is held"). The release of a change's outcome and the broker's own reads, which a later package may permit with no grant, are not dispatches and need no authorization record. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A fresh Permit of a calendar list now releases the list when its call still waits: one commit `request.release`, and the request moves to `completed`; when its call has left, the list is cancelled and nothing is released (phase 2 design B.3.2, B.4.1 and B.6.1, rulings R5-117 and R5-129). The list is built from the broker's own records, so no provider is asked. A read's fresh Permit still ends `undecided` with `read_tool`, and a `request_result` call still ends `terminal_failure`, until the second pull request of step P5b (ruling R5-96) | CD-W05/W06 add the result table (L7(d)). |
+| D33 | Read results and disclosure | Not in W04: no provider can produce a result. A fresh Permit for a tool that changes no calendar goes `undecided`; a `request_result` call ends `terminal_failure` (`invalid_arguments`, "no result is held"). The release of a change's outcome and the broker's own reads, which a later package may permit with no grant, are not dispatches and need no authorization record. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A fresh Permit of a calendar list now releases the list when its call still waits: one commit `request.release`, and the request moves to `completed`; when its call has left, the list is cancelled and nothing is released (phase 2 design B.3.2, B.4.1 and B.6.1, rulings R5-117 and R5-129). The list is built from the broker's own records, so no provider is asked. A read's fresh Permit still ends `undecided` with `read_tool`, and a `request_result` call still ends `terminal_failure`, until the second pull request of step P5b (ruling R5-96). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A read is now carried out. Its fresh Permit is authorized, the handoff commit `request.dispatch` sends a read order, and the commit `request.read` checks the answer's shape against the order and the authority the read rests on, then stores the answer as a held result and moves the read `dispatching -> applied -> reconciled` (phase 2 design B.3.3 and B.3.4, rulings R5-151 and R5-152). A held result leaves the broker only through a `fabric_request_result` request of the same agent. Its validation checks VC1 to VC4: the target is a request of this agent, is not a list, is not a result request, and holds a result for the agent now. The request is proved as `ProofAction::Disclose` of the target's action, and its accepted fresh Permit releases the result in one commit `request.release` (phase 2 design B.3.5, B.4.1 and B.5, rulings R5-166 to R5-169). The same request releases a change's outcome, with no authorization record and no grant. `GrantFact.used` for a read is true once a release row names the read (B.7.2) | CD-W05/W06 add the result table (L7(d)). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The tables `held_results`, `held_result_payloads`, `releases` and `read_attempts` came with the store's migration 2, and the core writes them now. |
 | D34 | Clock | A per-step monotonic clock: `now = raw + offset`, and when that falls below the last `now` of the run the offset grows by the difference. `committed_at_ms` never decreases and `verify_chain` checks it; `Store::write` refuses a row dated before the last one. A `schema.migrated` row, written inside `Store::open` before the clock exists, takes `max(OpenOptions.now_ms, last committed_at_ms)` (3.6) | A backward wall-clock step neither halts the broker nor writes a decreasing ledger; lifetimes keep running at wall rate after the step. |
 | D35 | Agent activity | Every agent call, a status poll included, is activity. Activity is kept in memory only: a session's `last_active` (set to the session's start at connect, so never null) and the agent's `last_tool_call_at` (null until its first call in the run); it raises no revision, writes no row and sends no notice. The durable event is the session ending. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). `agent_cancel` is not activity: it is answered after the session check, at once, and records nothing (phase 2 design B.8.2, ruling R5-104). A call refused `prover_unavailable` still counts as the call's own activity | No fsync'd row per call; pause cannot be starved (L2). The two fields are live, outside the cursor (CCR-17, R23). |
 | D36 | Relied grants | The store keeps each request's relied grant list: set in the commit that makes it `allowed` (the classification's `authorizing_grants`) or `approved` (the approval's grant), replaced by each accepted fresh proof's `authorizing_grants`. Every result not accepted, for any reason, leaves it unchanged (L7's "previous check" read as the previous accepted check; 11.3 W1). A fresh proof's `TrustedFacts.relied` is that list; the authorization names its first id and keeps the whole list | L7; the theory blocks a request when any relied grant is no longer live. |
@@ -105,7 +105,7 @@ These were settled while the package was prepared. The labels stay because the c
 | L4 | Section 4's envelope is a proposal, written up as ADR-115 (Proposed), and implemented as written | 4 |
 | L5 | No change to `contracts/desktop/v1` or `crates/fabric-desktop-contracts`; contract change requests stay a list | 6.2 |
 | L6 | W03 interface: `BrokerGate::check(&mut self, &Context, &Action) -> Result<Check, PolicyError>`; `Check` holds the verdict (Decided Permit/NeedApproval/Block, or Undecided with a reason), `failing_rule`, all 18 rule results, `proof_id`, `theory_sha256`, `isabelle`, `context_digest`, `action_digest`, `seconds`. The broker builds every `Context` field from its own records. A one-request grant is spent by the change it permits (for a read, by the release of its result); a request whose relied grant is no longer live is blocked even if another grant covers it | 10.3 `TrustedFacts` and its field table; 5.5 `used`; 5.6 dispatch checks |
-| L7 | Every check result carries `authorizing_grants`. `Context.relied` is a list: empty for classification; for a fresh proof, the previous accepted check's `authorizing_grants`, or the grant a just-made approval created. (a) `ProofDone.authorizing_grants: Vec<Id>`, `TrustedFacts.relied: Vec<Id>`; (b) the store keeps the list (`ReliedGrantSet` carries a list); (c) `Authorization.grant_id` records the first id of the fresh proof's list, the store keeps all (CCR-15); (d) a fresh-proof Permit with an empty list issues no authorization and goes `undecided`; (e) `<data_dir>/prover` is reserved for the prover's work directory | D17, D28, D36; 3.3, 3.5, 5.7, 6.2, 10.2, 10.3 |
+| L7 | Every check result carries `authorizing_grants`. `Context.relied` is a list: empty for classification; for a fresh proof, the previous accepted check's `authorizing_grants`, or the grant a just-made approval created. (a) `ProofDone.authorizing_grants: Vec<Id>`, `TrustedFacts.relied: Vec<Id>`; (b) the store keeps the list (`ReliedGrantSet` carries a list); (c) `Authorization.grant_id` records the first id of the fresh proof's list, the store keeps all (CCR-15); (d) a fresh-proof Permit with an empty list issues no authorization and goes `undecided`; (e) `<data_dir>/prover` is reserved for the prover's work directory. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). (d) holds for every request but the release of a change's outcome, whose fresh Permit must name no grant: it issues no authorization and releases the outcome, and one that names a grant ends `undecided` (`release_not_authorizable`; D17, phase 2 design B.6.1, ruling R5-168) | D17, D28, D36; 3.3, 3.5, 5.7, 6.2, 10.2, 10.3 |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -133,7 +133,7 @@ These were settled while the package was prepared. The labels stay because the c
 | Package | Owns | Plugs into |
 |---|---|---|
 | CD-W03 (PR 22) | theory, `BrokerGate`, `Check.authorizing_grants` | `ports::Prover` (10.3). An `IsabelleProver` adapter (`apps/fabric-broker/src/prover.rs`: `TrustedFacts` -> `Context`, `Check` -> `ProofDone`, work directory `<data_dir>/prover`) comes in a follow-up branch after CD-W03 merges (L3, Q9) |
-| CD-W05 | OAuth, token refs, provider calls, observations, reconciliation (`outcome_unknown -> reconciling -> ...`, `applied -> reconciled`), held results, `connect_google`, provider token revocation | `ports::Provider` (extends it with reconcile), migration 2+ (3.6, R22), `TrustedFacts.event`, `Fence.event_revision`, `GrantFact.used` for reads |
+| CD-W05 | OAuth, token refs, provider calls, observations, reconciliation (`outcome_unknown -> reconciling -> ...`, `applied -> reconciled`), held results, `connect_google`, provider token revocation | `ports::Provider` (extends it with reconcile), migration 2+ (3.6, R22), `TrustedFacts.event`, `Fence.event_revision`, `GrantFact.used` for reads. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Reads with their held results, the release of a held result and of a change's outcome, and `GrantFact.used` for reads are now built in the core (phase 2 design B.3.3, B.3.4, B.3.5, B.4.1 and B.5) |
 | CD-W06/W07 | socket, enrollment, key-possession handshake, runtime | `Input::Agent(AgentInput)`, `Output.agent`, `Output.close`; enrollment replaces `Broker::seed` |
 | CD-W08 | screens, `selected` narrowing, pause/revoke UI | the owner channel |
 | CD-W09 | warnings, zone checks | `PrivateDetails.warnings` stays `[]`; preferences stored now |
@@ -722,6 +722,11 @@ the jobs of the halted step are dropped, including those an earlier commit of th
 empty in a halted output; a `dispatching` committed earlier becomes `outcome_unknown` at the next start); main writes
 the frames, prints one stderr line, exits 75. The next start runs every check (3.4).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+A committed `dispatching` change becomes `outcome_unknown` at the next start. A committed `dispatching` read has its
+attempt finished `no_answer_in_time`, and BD8 decides between `retry_wait` and `terminal_failure`
+(`retry_budget_exhausted`) (section 5.8; phase 2 design, ruling R5-155).
+
 ### 5.3 Commands (CR 4, 7; PLAN 9.1)
 
 1. Frame/protocol/schema refusals: `refusal_answer` (moved from BR `spike.rs`); never stored.
@@ -785,6 +790,14 @@ the frames, prints one stderr line, exits 75. The next start runs every check (3
 | `session` | session id | not ended; the session is live in memory for the current run; `now - last_active < 1_800_000` | `session_disconnected`, `session_idle_timeout`, `app_quit`, `broker_restart`, and the reasons above |
 | `until_revoked` | nothing (`expires_at: null`) | not ended | `revoked_by_owner`, `account_disconnected`, `authority_reduced`, `agent_removed` |
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The row
+`one_request` now reads as D18 amended has it (phase 2 design B.7.1, ruling R5-158). A read's one-request grant is valid
+at use iff it is not ended and no release row names the read as its subject, whatever the read's state. It is used by
+the read and by a `fabric_request_result` request of the same agent that names the read, only while the read's result is
+held for the agent now (ruling R5-186). Besides the reasons in the row it ends `consumed` at the release of the read's
+result, `result_expired` at the purge after 24 hours or at a start, and `account_disconnected` at the purge of a
+disconnect (ruling R5-159). A one-request grant of any other origin is valid as the row says.
+
 - Validity is a predicate checked wherever a grant is used (facts, proof acceptance, dispatch); sweeps only make
   endings durable. A session grant from an earlier run is invalid before the recovery commits, because no session of
   an earlier run is in memory.
@@ -792,6 +805,14 @@ the frames, prints one stderr line, exits 75. The next start runs every check (3
   (D18; the desktop README says so, R19). Its `used` fact (L6) is true once the change it permits was applied (the
   origin request reached `applied` or `reconciled`); for a read it will be true once the result is released
   (CD-W05/W06).
+
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A
+  read's one-request grant stays live after the read ends `reconciled` with a held result, until the result is released
+  or purged or an owner action ends the grant (D18 as amended, ruling R5-158). Its `used` fact is the phase 2 design's
+  B.7.2 (`grants::origin_terms`): for a read, a release row names the read as its subject; for a change, the change
+  reached `applied` or `reconciled`; for a list, the list reached `completed`. `used` is computed with the facts and
+  never stored.
+
 - `AgentInput::Connect` for a registered agent starts a session in the current run (`SessionStarted`, agent revision
   + 1, agent notice; idempotency none) and sets its in-memory `last_active_ms` to `started_at_ms`. An agent's live
   session is ended first in the same commit (`SessionEnded{Replaced}`; its session grants end `session_disconnected`
@@ -884,6 +905,13 @@ the revision, writes `RequestMoved`, emits the request notice, sets `due_at_ms`.
 ends the request's own live one-request grants `consumed` (grant notices before the request notice) and clears its
 due time. A pump runs before and after every input and on every `Tick`: it takes due requests in order (`due_at_ms`,
 then `received_at_ms`, then id) and performs one step per commit (timers, the pipeline after a command, recovery).
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A
+read's move to `reconciled` ends no grant when an unpurged held result of the read exists in the same transaction: its
+one-request grant stays live as D18 says (ruling R5-158). Each pump, after the idle sessions and the `busy` windows,
+purges every held result whose purge time has come, in one commit `timer.result_purge` with no correlation: each read's
+own live one-request grant ends `result_expired`, and a lasting grant is untouched (phase 2 design B.9, rulings R5-159
+and R5-162).
 
 Request scope and digest: `RequestRow.scope` is derived from the action (the calendars of its account; the window for
 reads, the fields for `calendar_read`, `Exact(attendees)` for an invitation with attendees, `send_updates` where the
@@ -1062,6 +1090,38 @@ When no call waits any more, the commit is `request.proof`: `ProofRecorded`, `Re
 opened; a one-request grant it made ends `consumed` (BD5, ruling R5-114). A read's fresh Permit still ends `undecided`
 with `read_tool` until the second pull request of step P5b (ruling R5-96).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A read
+is now carried out (phase 2 design B.3.3 and B.3.4, rulings R5-150 to R5-154). The rows `proving_fresh_permit -> queued`
+and `proving_fresh_permit -> undecided` hold for a read as for a change, and a tool that changes no calendar is no
+longer a cause; a read's commit `request.authorize` writes no `EffectReserved`. The handoff commit `request.dispatch`
+writes `AuthorizationConsumed`, `ReadIntent` and the move to `dispatching`, due at the order's watchdog. Only after
+commit does `Job::Read` leave, numbered and kept in flight like a dispatch order, with a `still_allowed` flag that the
+core sets to false after any commit that raised an epoch; the flag only saves pages, and the guard is the storing check.
+The answer is handled in one commit `request.read`. An answer that fits its order, under authority that still holds,
+finishes the attempt `held`, stores the held result and its payload with a purge time 24 hours later
+(`HELD_RESULT_LIFETIME_MS`), and moves the read `dispatching -> applied -> reconciled` by the event `ReadStored`. An
+answer that does not fit ends it `terminal_failure` (`provider_rejected`), and a refusal ends it with the provider's
+code. A failed authority check (`stale`), `Stopped`, a transient failure and the order's watchdog finish the attempt and
+apply BD8: `dispatching -> retry_wait` by the event `ReadRetry` at the time `retry_due` gives, or `terminal_failure`
+(`retry_budget_exhausted`) once the budget is spent. A read due in `dispatching` with no order in flight is handled as
+its watchdog. A read never reaches `outcome_unknown`.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The row
+`validating -> terminal_failure` (`invalid_arguments`) for a `fabric_request_result` request now follows VC1 to VC4, in
+that order: the target is a request of this agent ("No request of this agent has that id.", the same for another agent's
+request and an unknown id), is not a list, is not a result request, and holds a result for the agent now
+(`results::result_source`); each failure stores its own sentence (phase 2 design B.5.1, rulings R5-166 and R5-167). A
+request that passes is proved as any other request is, with `ProofAction::Disclose` of the target's action (10.3). An
+accepted fresh Permit that can release is released in one commit `request.release` while its call still waits and the
+target still holds its result: `ProofRecorded`, `ReliedGrantSet`, `ResultReleased`, for a read's result the purge
+`released`, which ends the read's one-request grant `consumed`, then the move `proving_fresh_permit -> completed` by
+`Release` (phase 2 design B.4.1, ruling R5-169). With no call waiting the request is cancelled by `CallGone`, as a list
+is. With a call waiting and no result held, the commit `request.proof` writes `ProofRecorded`, `ReliedGrantSet` and the
+move to `undecided` (`result_not_held`). Inside the release commit a read's payload that is gone, does not decode or
+decodes to another kind ends the request `undecided` (`result_not_held`), and an answer past the frame bound ends it
+`undecided` (`result_too_large`); that commit keeps the operation type `request.release` and releases, purges and ends
+nothing.
+
 Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). The row
 `any -> cancelled` no longer holds for six states. The reducer event `CallGone` cancels a calendar list or a release
 (`fabric_request_result`) whose call has left, from `received`, `validating`, `proving_classification`, `allowed`,
@@ -1115,6 +1175,19 @@ Permit `accepted()` checks in this order: no authorizing grant (`no_grant` for a
 `release_not_authorizable` for a list), a read, a paused agent, no provider (a change only), a prover that is not
 Isabelle (`no_prover`); then a change is authorized and a list released.
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+core no longer produces `read_tool`; the store keeps the value, and `reason_of` still reads it null, so the row
+`read_tool` now covers only a request stored by an earlier build (ruling R5-151). For a fresh Permit `accepted()` checks
+in this order: the grants (no authorizing grant: `no_grant` for a change or a read, `release_not_authorizable` for a
+list or the release of a read; an authorizing grant for the release of a change's outcome, which rests on none:
+`release_not_authorizable`), a paused agent, no provider (a change or a read), a prover that is not Isabelle
+(`no_prover`); then a change or a read is authorized, and a list or a release released (phase 2 design B.6.1, rulings
+R5-151 and R5-168). A release takes its kind from its target's tool (`ReleaseOfRead` or `ReleaseOfChange`); a target
+that is neither ends `undecided` (`release_not_authorizable`), which no validated request reaches, and is no fault
+(ruling R5-167). One more cause can now be stored, `result_not_held`, which reads `failed`. `result_too_large`, which
+the first pull request's amendment above already lists, now also covers the release of a read's result or a change's
+outcome, a branch no stored read reaches (ruling R5-170).
+
 The reducer drives 25 of the contract's 39 transitions; the rest belong to later packages. An attempt result for
 another attempt than the open one is ignored.
 
@@ -1127,6 +1200,12 @@ reducer now drives 40 of the contract's 43 transitions, with two new events: `Ca
 `proving_classification`, `allowed`, `approved` and `proving_fresh_permit` to `cancelled`, and `Release` moves
 `proving_fresh_permit -> completed` (CORE `service/reducer.rs`, rulings R5-101 and R5-117). The three it leaves are
 `pending_approval -> cancelled`, `queued -> cancelled` and `retry_wait -> cancelled`.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+reducer now has 33 events (`Event::ALL`): `ReadStored` moves a read `dispatching -> applied` and `applied ->
+reconciled`, and `ReadRetry` moves it `dispatching -> retry_wait`; a read reuses `Authorize` and `Fail` (phase 2 design
+B.3.7, ruling R5-150). They drive no transition that no other event drives, so the reducer still drives 40 of the
+contract's 43 transitions, and the same three are left (ruling R5-147).
 
 Audit before effect: no `Job::Dispatch` leaves unless the commit holding `AuthorizationConsumed` + `DispatchIntent`
 returned; no command answer before its commit; no full-detail read answer before its audit row (PLAN 11 para 5;
@@ -1161,6 +1240,14 @@ calendar list or a release (`fabric_request_result`) found in `received`, `valid
 due, since no held answer outlives its run (phase 2 design BD4, ruling R5-107). The move is terminal, so a one-request
 grant it made ends `consumed`. A list in `pending_approval` keeps its card and its due time.
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A read
+found in `dispatching` at a start finishes its open attempt `no_answer_in_time`, and BD8 decides with no hint:
+`retry_wait` at the time `retry_due` gives, or `terminal_failure` (`retry_budget_exhausted`); a read never becomes
+`outcome_unknown` (phase 2 design B.3.3, ruling R5-155). In the same `broker.started` commit every held result whose
+purge time has come is purged `expired`, and the read's own live one-request grant ends `result_expired` (phase 2 design
+B.9, rulings R5-159 and R5-162). After every commit that purged a held result the core runs a WAL checkpoint (10.5,
+ruling R5-161).
+
 Quit (end of stdin): one transaction `broker.quit`: end live sessions and session grants (`app_quit`), write the open
 `busy` windows' audit rows, `RunEnded{clean: true}`. No new job after quit begins; `dispatching` effects are left for
 the next start. One fsync'd commit (about 5 ms, SPIKE 2) fits the 1 s stop bound (`STOP_BOUND`,
@@ -1171,6 +1258,11 @@ Amendment (2026-12-07, step P5b, first pull request; approved by the owner with 
 answers the held calls (phase 2 design B.8.4, ruling R5-106). Before the `broker.quit` commit it takes every held
 answer, reads their requests and keeps the answers still valid; after the commit returns it answers each kept call with
 the status it read and no result, before the connections close. A fault of the commit answers nothing.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Quit
+itself is unchanged. Once the shell has stopped the prover's worker, the executable calls `Broker::close`, which runs
+one WAL checkpoint when a purge committed that no checkpoint followed, closes the store and releases its lock (10.4,
+10.6, ruling R5-160).
 
 ### 5.9 Request limits (CR 8; ADR108 D9; `Limits::CD_G0`)
 
@@ -1261,6 +1353,14 @@ order of a request the disconnect did not move stays. No request rests in `appli
 of a request in `outcome_unknown`, `reconciling` or `needs_owner_resolution` is among the live grants of `get_snapshot`
 (D18).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+`disconnect_google` now also purges the account's held results `account_disconnected`, after the requests are moved to
+the owner and before the account is written; a grant that purge ends is among `ended_grant_ids` (phase 2 design D.8.3
+step 2 and B.9, rulings R5-159 and R5-163). A read's one-request grant whose read is `reconciled` with its result held
+is among the live grants of `get_snapshot` until the result is released or purged, at most 24 hours (D18 as amended). A
+held result is kept when its calendar is no longer selected or its grant is revoked; a later release is then blocked or
+ends `undecided` by its own proof (ruling R5-164).
+
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request).
 `get_request_details` now fills `system_proofs` with the newest 20 system proofs that serve the request
 (`MAX_DETAIL_SYSTEM_PROOFS`); it reads one more and sets `more_system_proofs` when older ones exist. A `full` answer
@@ -1287,6 +1387,14 @@ lists its own release; every other request lists the releases of its result, new
 (20), and one more row read sets `more_releases`. A record names the release, the request that released, the kind, the
 proof, the grants it rested on and the time; it carries no content and no digest. Until the second pull request of step
 P5b only a list writes a release, its own.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A
+release of a read's held result and of a change's outcome now writes a release row too (phase 2 design B.4.1, ruling
+R5-169). A read's release row names its held result and carries no digest; the result is read from the held payload in
+the release commit, and the purge `released` in the same commit deletes the payload. A change's release row names no
+grant and holds the digest of the outcome; nothing is purged and no grant ends, and the outcome may be released again to
+a later request. A release record shows the first 50 of its grant ids (ruling R5-171). A read's details keep `attempts`
+empty (ruling R5-174). A release or a purge sends no notice of its own (ruling R5-175).
 
 The budget of D38 is 720 KiB of canonical JSON over the recipient sets, the custom profiles and the live grants;
 one recipient set at the schema maximum (about 660 KB) fits. Accounts (CD-W05) and agents are not budgeted, and the
@@ -1387,6 +1495,12 @@ after.
 | PLAN 5 R13 (secrets and content protected locally) | s02, s03, s17, p08 |
 | Frame bound (CR section 1) | the two frame tests of c20's file (`limits.rs`), 9.1 `owner/subscribe.rs` |
 | Not provable in W04 | poll a completed read after revocation (no result storage, D33): moved to CD-W05/W06; accepted for this package (L3) and open for the owner (Q10) |
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The row
+"Not provable in W04" is now proved by the tests of question 10 of the phase 2 design's B.16.1:
+`crates/fabric-broker-core/tests/q10.rs` (Q1 to Q3, Q5 to Q17, Q19 and Q20) and, for Q4, CORE `service/tests.rs`
+(rulings R5-176 and R5-187). A completed read discloses nothing after a revocation, a pause, a disconnect or 24 hours.
+Q18, the case of a removed agent, is built with `remove_agent` in step P6 (ruling R5-147).
 
 Results as they stand (macOS, Apple silicon, 2026-11-16, debug profile):
 - `sh scripts/run.sh cargo test -p fabric-storage -p fabric-broker-core -p fabric-broker --locked`: 329 passed,
@@ -1799,6 +1913,14 @@ run ends `undecided` at a start with no prover), the refusal of a new call is `r
 test `an_approval_with_no_scope_stores_its_cause_and_reads_null` is now in `src/service/tests.rs` (unit), on a list row
 stored before a list's scope named no calendar (rulings R5-110 and R5-128).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+read half of c04 is `crates/fabric-broker-core/tests/reads.rs`
+`a_one_request_grant_ends_consumed_with_its_request_and_serves_no_other`: a read's one-request grant stays live when the
+read ends `reconciled` with a held result, is offered to no other read or change, and ends `consumed` at every other
+terminal move of the read (D18 as amended, ruling R5-158). The c33 test `accepted_states_each_cause` no longer has a row
+for `read_tool`: a read without a provider states `no_provider`, and a paused read without a provider states
+`agent_paused` (5.7, ruling R5-151).
+
 ### 9.4 Process and shell tests
 
 `apps/fabric-broker/tests/process.rs`: every start removes each inherited variable whose name starts
@@ -1926,6 +2048,12 @@ connection to the store, except the tests' second connection for fault injection
   also starts system proofs on `Reconcile { calendar, event }`: each reconcile read runs under a system proof of its own
   (phase 2 design D.7.2, ruling R5-62).
 
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A
+  `ProofJob` of a `fabric_request_result` request carries `ProofAction::Disclose(Action)` with the target's action, and
+  the target's `action_digest`. Its facts name no event, and `result_held` says whether the target holds a result for
+  the agent now (phase 2 design B.5.2, ruling R5-166). The Isabelle adapter maps it to the policy model's disclosure of
+  that action (`apps/fabric-broker/src/prover/map.rs`).
+
 - Provider: `Provider::dispatch(&DispatchOrder) -> AttemptDone` runs on a worker thread. A `DispatchOrder` carries the
   consumed `Authorization`, the action, account, calendar, attempt number, the provider event id reserved for a
   create, and the deadline (start + 30 s). `AttemptReport` is `Applied`, `Transient { retry_after_ms }`,
@@ -1990,6 +2118,16 @@ and an approval's grant names its request's own tool), `scope_covers` is false f
 recipient, so `row_authorized`, `authorizes` and `approved_recipient` read the same with or without it, and offering
 every relied grant keeps `Relied_grant_live`.
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The row
+`grants` now follows the phase 2 design's B.7.1 and B.5.2. A read's one-request grant is also offered to a
+`fabric_request_result` request of the same agent that names the read, only while `result_source` says the read's result
+is held for the agent now (ruling R5-186). The release of a change's outcome is offered the agent's live grants as any
+other request is (ruling R5-172); its Permit must name none (5.7). `used` is B.7.2's (5.5). The reason above that a
+one-request grant is offered only to its origin request is now worded so: a list's one-request grant is offered only to
+that list, because a list holds no result and no release names a list (VC2; ruling R5-167). The row `result_held` is
+read with every proof's facts: true for a release whose target holds a result for the agent now (`result_source`, phase
+2 design B.5.3), and false for every other proof.
+
 ### 10.4 Broker API (`crates/fabric-broker-core/src/broker.rs`)
 
 `Broker::start(opener, settings, attachments, now_ms)` runs `Core::open` and returns the broker with its first
@@ -2031,6 +2169,14 @@ Amendment (2026-12-07, step P5b, first pull request; approved by the owner with 
 ends with the wake of the held answers and the cancels of BD4 (5.7; phase 2 design B.8.3, rulings R5-100 and R5-103).
 `seed` also gives each seeded agent its list grant (5.10). The constants also include `AGENT_ANSWER_HOLD_MS` (20 000).
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+`Broker::close(self)` closes the store of a ready broker, after a quit or a halt alike: one WAL checkpoint when a purge
+committed that no checkpoint followed, then the connection closes and the store's lock is released. A broker whose store
+is unavailable closes nothing (ruling R5-160). `next_due_ms` also includes the earliest purge time of a held result
+(ruling R5-162). The core now makes `Job::Read` and handles `Input::ReadDone` (phase 2 design B.3.3 and B.3.4); it still
+makes no `List` job and ignores `Listed`. The constants also include `MAX_READ_RESULT_BYTES` (786 432),
+`HELD_RESULT_LIFETIME_MS` (86 400 000) and `ZONE_SLACK_MS` (50 400 000, 14 hours).
+
 ### 10.5 Service and owner channel (crate-private)
 
 The service (`src/service/`) owns `Core` (store, settings, attachments, run id, clock, activity, in-flight jobs,
@@ -2049,6 +2195,14 @@ ruling R5-69); after commit the core drops every order and system job in flight 
 observe tries, re-proof counts and failed-read memory. For `select_calendars` the helpers also include
 `grants::end_grants_naming_calendar` and `sessions::stale_pending_of_calendars`.
 
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+`AfterCommit` also says whether the commit raised an epoch and whether it purged a held result. `Core::write` reads the
+store's counters at the start and at the end of its write; after a commit that raised an epoch, `after_commit` stores
+false into the `still_allowed` flag of every read order in flight before it hands out the commit's jobs (ruling R5-153).
+After a commit that purged, once `after_commit` ran, `Core::write` calls `Store::checkpoint`: a busy checkpoint is no
+fault, and any other fault halts as a fault of the write does (ruling R5-161). Every purge goes through
+`purge::purge_held`.
+
 ### 10.6 Composition and shell
 
 Broker `main.rs`: arguments -> 64; `config_from(std::env::vars_os())` -> 78; opener from `KeychainKey::product()` or
@@ -2060,6 +2214,11 @@ prover worker exists only in synthetic mode; no provider worker. The loop waits 
 synthetic.next_due_ms())`; after every broker call `synthetic.take_replies`; `Output.stderr` lines go to stderr;
 frames are written one at a time; `Output.halt` -> write frames, one stderr line with the fault's Display, exit 75;
 end of input -> `quit`, exit 0.
+
+Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). After
+the loop, on every path that reaches it, main stops the shell, so the Isabelle worker stops and its work directory goes,
+and then calls `Broker::close`, so the store's lock covers that stop. A fault of the close writes one line to stderr and
+leaves the exit code as it is (ruling R5-160).
 
 Host (`apps/fabric-desktop/src-tauri/src/host.rs`): `BrokerStore::from_environment(app_data_dir, vars)` returns the
 root (the lock directory) and the store settings (`data_dir = root/broker`). Release builds: root = `app_data_dir`,
@@ -2116,6 +2275,11 @@ and the SQLCipher BSD-3 and rusqlite MIT notices to ship in CD-W11.
   `.thy` file holding calendar data into its work directory (THEORY 4 item 6); the wiring sets it to
   `<data_dir>/prover` and must delete each file after its check, or R13 breaks. W03's `used` flag must mean "the
   permitted change was applied" (5.5).
+
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). For a
+  read's one-request grant `used` means that its result was released, and for a list's that the list completed (5.5;
+  phase 2 design B.7.2).
+
 - R11 Merge conflict with CD-W03 in root `Cargo.toml` and `Cargo.lock`.
 - R12 `-shm` is not encrypted (SPIKE 2: no row content observed).
 - R13 Ledger payloads hold calendar content inside the encrypted file; audit deletion (CD-Q11h) needs a compaction
@@ -2138,9 +2302,18 @@ and the SQLCipher BSD-3 and rusqlite MIT notices to ship in CD-W11.
   this change, recovery settles every `applied` request with no event recorded and ends its live one-request grants
   `consumed` (5.8).
 
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A
+  read's one-request grant also stays live after the read ends `reconciled` with its result held, until the result is
+  released or purged, at most 24 hours, and shows in the snapshot as live meanwhile (D18 as amended, ruling R5-158).
+
 - R20 A status poll is activity, so a polling agent keeps its session (and session grants) alive indefinitely.
 - R21 A Permit with an empty `authorizing_grants` ends `undecided`; the grant-less release of a change's outcome and
   the broker's own reads (D33) need a separate path in a later package.
+
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The
+  release of a change's outcome is built: its fresh Permit must name no authorizing grant, and it is released with no
+  authorization record (D17, D33; phase 2 design B.6.1, ruling R5-168).
+
 - R22 Replay is not version-aware: it applies this build's `apply` code to every earlier ledger row. A migration that
   changes a table `apply` writes needs version-aware replay first; until then migrations may only add (3.6). This
   must be settled before CD-W05's migration 2. Settled for migrations 2 and 3 by the rule set of 3.6 (2026-11-17);
@@ -2180,6 +2353,11 @@ They stay open for the owner; the code runs on the default after each (L3).
 - Q10 The store-half PLAN 14 row "poll a completed read after revocation" moves to CD-W05/W06 because W04 stores no
   results (D33). Accept for G2a? Default: accepted for this package; the owner's answer is needed before G2a is put
   to him.
+
+  Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
+  Question 10 is now answered by tests: `crates/fabric-broker-core/tests/q10.rs` and Q4 in CORE `service/tests.rs` show
+  that a completed read discloses nothing after a revocation, a pause, a disconnect or 24 hours (phase 2 design B.16.1,
+  rulings R5-176 and R5-187). The case of a removed agent is built with `remove_agent` in step P6 (ruling R5-147).
 
 Q1 was answered on 2026-11-16: the owner accepted ADR-115 by merging pull request 23. On 2026-11-17 he kept the
 defaults of Q2 to Q7 and Q10 (PLAN 15.2 NOV17-STORE). Q10's default still asks for his answer before G2a is put to

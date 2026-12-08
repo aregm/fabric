@@ -102,7 +102,7 @@ The broker keeps everything it decides in one SQLite database encrypted with SQL
 
 The first launch creates the key and the store. macOS asks once whether Fabric Calendar may use the Keychain item, and again after every rebuild, because an ad-hoc signed build is a new code identity. If the Keychain refuses, the page shows the store as refused and nothing is written in plain text.
 
-A one-request grant stays live until its request is terminal, also while the request is `applied` or `outcome_unknown`: retries of the same change need it, and no other request can use it. No request rests in `applied`: a confirmed change that fits the approval is settled to `reconciled` in the same commit. In the product nothing reaches `outcome_unknown` before CD-W05, because no calendar is attached.
+A one-request grant of a change or a list stays live until its request is terminal, also while the request is `applied` or `outcome_unknown`: retries of the same change need it, and no other request can use it. A read's one-request grant stays live after the read ends with its result held, until that result is released to the agent through a second request, `fabric_request_result`, or purged after 24 hours or when its account is disconnected; only a request for that result can use it then. No agent of this build makes a read. No request rests in `applied`: a confirmed change that fits the approval is settled to `reconciled` in the same commit. In the product nothing reaches `outcome_unknown` before CD-W05, because no calendar is attached.
 
 The bundle will ship SQLCipher (BSD-3-Clause) and rusqlite (MIT); their notices go into the bundle with CD-W11.
 

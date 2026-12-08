@@ -3,27 +3,34 @@
 //! It runs in every `Core::open`, at start and at every reopen, as one `broker.started`
 //! transaction (idempotency `startup`/run id): a new run; every live session ends with its
 //! session grants (`broker_restart`); every issued authorization is voided; `queued` goes back
-//! to a fresh proof; `dispatching` becomes `outcome_unknown` with its open attempt finished so;
-//! `applied` becomes `reconciled`; a change in doubt is due for a read (D.7.4); a list or a
-//! release that no call can wait for any more is cancelled (BD4); every other request the
-//! pipeline drives is due now. Quit is the matching transaction at the end of input.
+//! to a fresh proof; a change in `dispatching` becomes `outcome_unknown` with its open attempt
+//! finished so; a read in `dispatching` finishes its open attempt `no_answer_in_time` and waits
+//! for its retry, or fails once its retry budget is spent (BD8); `applied` becomes `reconciled`;
+//! a change in doubt is due for a read (D.7.4); a list or a release that no call can wait for
+//! any more is cancelled (BD4); every other request the pipeline drives is due now; every held
+//! result past its time is purged `expired`, its read's one-request grant ended
+//! `result_expired` (B.9, V15). Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
 use fabric_storage::{
-    Actor, IdempotencyScope, Mutation, ObservationPurpose, SessionEndReason, StoreFault,
-    VoidReason, WriteTx,
+    Actor, IdempotencyScope, Mutation, ObservationPurpose, PurgeCause, ReadOutcome,
+    SessionEndReason, StoreFault, VoidReason, WriteTx,
 };
 
-use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS};
+use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, RetryPolicy};
 use crate::service::core::Core;
 use crate::service::held::needs_its_call;
-use crate::service::requests::move_request;
+use crate::service::pipeline::retry_due;
+use crate::service::purge::purge_held;
+use crate::service::reads::{budget_spent, finish_read};
+use crate::service::requests::{holds_result, move_request};
 use crate::service::sessions::end_session;
 use crate::service::{Cx, plain};
 
-/// The recovery's changes, inside its transaction.
-fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
+/// The recovery's changes, inside its transaction; `policy` is the run's retry policy, which a
+/// read left in `dispatching` retries under (BD8, R5-155).
+fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, policy: &RetryPolicy) -> Result<(), StoreFault> {
     let now = cx.now_ms;
     let first_read = now.saturating_add(RECONCILE_FIRST_READ_DELAY_MS);
     tx.apply(Mutation::RunStarted {
@@ -51,6 +58,22 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
                     plain(RequestState::ProvingFreshPermit)?,
                     Some(now),
                 )?;
+            }
+            // A read changes nothing at the provider, so it is never in doubt: its open attempt
+            // ends with no answer in time, and BD8 decides with no hint.
+            RequestState::Dispatching if holds_result(record.row.request.tool) => {
+                let (attempts, first_ms) =
+                    finish_read(tx, cx, &request_id, ReadOutcome::NoAnswerInTime)?;
+                match retry_due(policy, attempts, first_ms, None, now) {
+                    Some(due) => move_request(
+                        tx,
+                        cx,
+                        &request_id,
+                        plain(RequestState::RetryWait)?,
+                        Some(due),
+                    )?,
+                    None => move_request(tx, cx, &request_id, budget_spent()?, None)?,
+                };
             }
             RequestState::Dispatching => {
                 if let Some(effect) = tx.read().effect_of(&request_id)? {
@@ -134,6 +157,9 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>) -> Result<(), StoreFault> {
             _ => {}
         }
     }
+    for row in tx.read().due_purges(now)? {
+        let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
+    }
     Ok(())
 }
 
@@ -142,7 +168,8 @@ impl Core {
     pub(in crate::service) fn recover(&mut self) -> Result<(), StoreFault> {
         let mut meta = self.meta("broker.started", Actor::broker(), None, None);
         meta.idempotency = Some((IdempotencyScope::Startup, self.run_id.to_string()));
-        self.commit(meta, recover)
+        let policy = self.settings.retry;
+        self.commit(meta, |tx, cx| recover(tx, cx, &policy))
     }
 
     /// End of input (5.8): one `broker.quit` transaction ends the live sessions and their

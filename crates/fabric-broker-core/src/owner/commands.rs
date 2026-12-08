@@ -14,12 +14,13 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::{Count, Id, List, PositiveCount};
 use fabric_desktop_contracts::{Decision, RequestState, approval_digest};
-use fabric_storage::{Counter, Mutation, StoreFault, TxError, WriteTx};
+use fabric_storage::{Counter, Mutation, PurgeCause, StoreFault, TxError, WriteTx};
 
 use super::frames::invalid_params;
 use super::views::{OWNER_STATE_BUDGET_BYTES, owner_state_bytes, resolution_reason_of};
 use crate::service::durations;
 use crate::service::grants::{create_grant, end_grant, end_grants_of_account};
+use crate::service::purge::purge_held;
 use crate::service::reconcile::owner_takes_reads_of_account;
 use crate::service::reducer::{Event, next};
 use crate::service::relied::set_relied;
@@ -257,11 +258,12 @@ pub(crate) fn revoke_grant(
     })
 }
 
-/// `disconnect_google` (6.1, D.8.3 steps 1 and 3): the account's live grants end
+/// `disconnect_google` (6.1, D.8.3 steps 1 to 3): the account's live grants end
 /// `account_disconnected`, its pending requests go stale, its changes in doubt wait for the
 /// owner with the cause `account_disconnected` and their work in memory ends after the commit,
-/// then the account is disconnected; the account notice is the last. `revoke_provider_token`
-/// revokes nothing: the broker holds no provider token.
+/// its held results are purged `account_disconnected` (a grant that purge ends is one of the
+/// ended grants), then the account is disconnected; the account notice is the last.
+/// `revoke_provider_token` revokes nothing: the broker holds no provider token.
 pub(crate) fn disconnect_google(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -273,9 +275,12 @@ pub(crate) fn disconnect_google(
     if account.revision.get() != p.expected_revision.get() {
         return conflict(account.revision.get(), "account");
     }
-    let ended = end_grants_of_account(tx, cx, &p.account_id)?;
+    let mut ended = end_grants_of_account(tx, cx, &p.account_id)?;
     let _ = stale_pending_of_account(tx, cx, &p.account_id)?;
     owner_takes_reads_of_account(tx, cx, &p.account_id)?;
+    for row in tx.read().unpurged_held_results_of_account(&p.account_id)? {
+        ended.extend(purge_held(tx, cx, &row, PurgeCause::AccountDisconnected)?);
+    }
     if ended.is_empty() {
         // The account's state changes, so the revocation epoch rises even with no grant ended.
         epochs::raise(tx, Counter::RevocationEpoch)?;

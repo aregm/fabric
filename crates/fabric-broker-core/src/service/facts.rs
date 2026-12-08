@@ -4,6 +4,7 @@
 //! `calendars` every selected calendar of those accounts, not only the ones the action names.
 
 use fabric_desktop_contracts::RequestState;
+use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
     AccountState, Grant, GrantTerm, ProofPurpose, RecipientRule, RecipientSet,
@@ -16,19 +17,25 @@ use crate::ports::{
     CalendarFact, FactActor, GrantFact, PendingEffect, ProofAction, ProofJob, SessionFact,
     SystemProofJob, TrustedFacts, system_action_digest,
 };
-use crate::service::grants::grant_is_valid;
+use crate::service::grants::{grant_is_valid, origin_terms};
+use crate::service::requests::holds_result;
+use crate::service::results::result_source;
 use crate::service::{Activity, epochs};
 
-/// The grants a proof of `request` is offered (10.3): the agent's live grants, a one-request
-/// grant only for its origin request, and every relied grant even when it ended. A live grant
-/// that names only `fabric_calendar_list` and carries no recipient rule is offered only to a
-/// list (ruling R5-144): it can serve no other tool and approves no recipient, so offering it
-/// to any other request could change no verdict and would only make the check slower.
+/// The grants a proof of `request_id` of `tool` is offered (10.3, B.7.1): the agent's live
+/// grants, a one-request grant only for its origin request and, when the request is a result
+/// request that names a read holding a result for the agent now, for that read (`released`),
+/// and every relied grant even when it ended. A live grant that names only `fabric_calendar_list` and carries no recipient rule is
+/// offered only to a list (ruling R5-144): a list holds no result, so a result request never
+/// discloses one (VC2), and such a grant can serve no other tool and approves no recipient, so
+/// offering it to any other request could change no verdict and would only make the check
+/// slower. The rule reads the request's own tool.
 #[must_use]
 pub(crate) fn offered_grants(
     agents_grants: Vec<Grant>,
     request_id: &Id,
     tool: ToolName,
+    released: Option<&Id>,
     relied: &[Id],
 ) -> Vec<Grant> {
     agents_grants
@@ -42,7 +49,10 @@ pub(crate) fn offered_grants(
             }
             g.ended.is_none()
                 && match g.term {
-                    GrantTerm::OneRequest { .. } => g.origin.request_id() == Some(request_id),
+                    GrantTerm::OneRequest { .. } => {
+                        let origin = g.origin.request_id();
+                        origin == Some(request_id) || (released.is_some() && origin == released)
+                    }
                     GrantTerm::Session { .. } | GrantTerm::UntilRevoked => true,
                 }
         })
@@ -69,7 +79,9 @@ pub(crate) fn pending_effects(open: Vec<OpenEffect>) -> Vec<PendingEffect> {
 }
 
 /// The grant facts of the offered grants: `ended` when ended or failing the validity predicate
-/// now, `used` once a one-request grant's change was applied.
+/// now, `used` as B.7.2 defines it (`grants::origin_terms`): a one-request grant of a read once
+/// its result was released, of a change once the change was applied, of a list once the list
+/// completed.
 pub(crate) fn grant_facts(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -78,17 +90,7 @@ pub(crate) fn grant_facts(
 ) -> Result<Vec<GrantFact>, StoreFault> {
     let mut facts = Vec::with_capacity(grants.len());
     for grant in grants {
-        // A grant with no origin request (an enrollment approval's) has no origin state.
-        let origin_state = match grant.origin.request_id() {
-            Some(origin) => r.request(origin)?.map(|o| o.row.request.status.state()),
-            None => None,
-        };
-        let origin_open = origin_state.is_some_and(|s| !s.is_terminal());
-        let used = matches!(grant.term, GrantTerm::OneRequest { .. })
-            && matches!(
-                origin_state,
-                Some(RequestState::Applied | RequestState::Reconciled)
-            );
+        let (origin_open, used) = origin_terms(r, &grant)?;
         let session = activity.sessions.get(&grant.agent_id);
         let ended = !grant_is_valid(&grant, session, origin_open, now_ms);
         facts.push(GrantFact { grant, used, ended });
@@ -152,6 +154,12 @@ pub(crate) fn selected_calendars(
 /// and the fence's event revision come from one read of the request's latest observation that
 /// found the event (both `None` when it has none). The job id is 0; the core numbers the job
 /// when it hands it out, after commit.
+///
+/// A result request (`fabric_request_result`) proves the release of its target (B.5.2): the
+/// action is `Disclose` of the target's action, bound to the target's digest; `result_held`
+/// says whether the target holds a result for the agent now (`result_source`, B.5.3); the
+/// target's one-request grant is offered when the target is a read that holds a result now. It
+/// names no event: a result request has no observation of its own.
 pub(crate) fn proof_job(
     r: &ReadTx<'_>,
     activity: &Activity,
@@ -168,10 +176,27 @@ pub(crate) fn proof_job(
         ProofPurpose::Classification => Vec::new(),
         ProofPurpose::FreshPermit => request.relied_grant_ids.clone(),
     };
+    let target = match &request.row.action {
+        Action::RequestResult(arguments) => Some(r.request(&arguments.request_id)?.ok_or(
+            crate::service::invariant("a result request names a request"),
+        )?),
+        _ => None,
+    };
+    let result_held = match &target {
+        Some(target) => {
+            result_source(r, agent_id, &target.row.request.request_id, now_ms)?.is_some()
+        }
+        None => false,
+    };
+    let released = target
+        .as_ref()
+        .filter(|t| result_held && holds_result(t.row.request.tool))
+        .map(|t| &t.row.request.request_id);
     let offered = offered_grants(
         r.grants_of_agent(agent_id)?,
         request_id,
         request.row.action.tool(),
+        released,
         &relied,
     );
     let grants = grant_facts(r, activity, now_ms, offered)?;
@@ -198,18 +223,28 @@ pub(crate) fn proof_job(
         recipient_sets,
         event,
         relied,
-        result_held: false,
+        result_held,
         pending_effects: pending_effects(r.open_effects()?),
         pause_epoch: counters.pause_epoch,
         revocation_epoch: counters.revocation_epoch,
     };
     let started_at_ms = u64::try_from(now_ms).unwrap_or(0);
+    let (action, action_digest) = match target {
+        Some(target) => (
+            ProofAction::Disclose(target.row.action.clone()),
+            target.row.action.digest(),
+        ),
+        None => (
+            ProofAction::Agent(request.row.action.clone()),
+            request.row.action.digest(),
+        ),
+    };
     Ok(ProofJob {
         job_id: 0,
         request_id: request_id.clone(),
         purpose,
-        action: ProofAction::Agent(request.row.action.clone()),
-        action_digest: request.row.action.digest(),
+        action,
+        action_digest,
         facts,
         fence: epochs::fence_now(counters, event_revision),
         started_at_ms,
@@ -348,13 +383,57 @@ mod tests {
                 grants.clone(),
                 &id("request-1"),
                 CREATE,
+                None,
                 &[]
             )),
             ["grant-own", "grant-kept"]
         );
         assert_eq!(
-            ids(&offered_grants(grants, &id("request-2"), CREATE, &[])),
+            ids(&offered_grants(grants, &id("request-2"), CREATE, None, &[])),
             ["grant-other", "grant-kept"]
+        );
+    }
+
+    /// B.7.1 (D18): a read's one-request grant is also offered to the result request that
+    /// names the read, and to no other request; an ended one is offered to neither.
+    #[test]
+    fn a_reads_one_request_grant_is_offered_to_the_result_request_that_names_it() {
+        let grants = vec![
+            grant("grant-read", one_request(), "request-read", false),
+            grant("grant-ended", one_request(), "request-read", true),
+            grant("grant-other", one_request(), "request-2", false),
+            grant("grant-kept", until_revoked(), "request-2", false),
+        ];
+        let read = id("request-read");
+        assert_eq!(
+            ids(&offered_grants(
+                grants.clone(),
+                &id("request-result"),
+                ToolName::RequestResult,
+                Some(&read),
+                &[]
+            )),
+            ["grant-read", "grant-kept"]
+        );
+        assert_eq!(
+            ids(&offered_grants(
+                grants.clone(),
+                &id("request-result"),
+                ToolName::RequestResult,
+                None,
+                &[]
+            )),
+            ["grant-kept"]
+        );
+        assert_eq!(
+            ids(&offered_grants(
+                grants,
+                &read,
+                ToolName::CalendarRead,
+                None,
+                &[]
+            )),
+            ["grant-read", "grant-kept"]
         );
     }
 
@@ -365,7 +444,7 @@ mod tests {
             grant("grant-ended", until_revoked(), "request-1", true),
         ];
         assert_eq!(
-            ids(&offered_grants(grants, &id("request-1"), CREATE, &[])),
+            ids(&offered_grants(grants, &id("request-1"), CREATE, None, &[])),
             ["grant-live"]
         );
     }
@@ -382,6 +461,7 @@ mod tests {
                 grants,
                 &id("request-1"),
                 CREATE,
+                None,
                 &[id("grant-relied")]
             )),
             ["grant-live", "grant-relied"]
@@ -412,6 +492,7 @@ mod tests {
                 grants.clone(),
                 &id("request-1"),
                 ToolName::CalendarList,
+                None,
                 &[]
             )),
             ["grant-list", "grant-create"]
@@ -423,7 +504,13 @@ mod tests {
             ToolName::RequestResult,
         ] {
             assert_eq!(
-                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ids(&offered_grants(
+                    grants.clone(),
+                    &id("request-1"),
+                    tool,
+                    None,
+                    &[]
+                )),
                 ["grant-create"],
                 "{tool:?}"
             );
@@ -442,7 +529,13 @@ mod tests {
         )];
         for tool in [ToolName::CalendarList, ToolName::ProposeCreate] {
             assert_eq!(
-                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ids(&offered_grants(
+                    grants.clone(),
+                    &id("request-1"),
+                    tool,
+                    None,
+                    &[]
+                )),
                 ["grant-both"],
                 "{tool:?}"
             );
@@ -467,7 +560,13 @@ mod tests {
             ToolName::RequestResult,
         ] {
             assert_eq!(
-                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ids(&offered_grants(
+                    grants.clone(),
+                    &id("request-1"),
+                    tool,
+                    None,
+                    &[]
+                )),
                 ["grant-list"],
                 "{tool:?}"
             );
@@ -493,6 +592,7 @@ mod tests {
                     grants.clone(),
                     &id("request-1"),
                     tool,
+                    None,
                     &relied
                 )),
                 ["grant-live", "grant-ended"],

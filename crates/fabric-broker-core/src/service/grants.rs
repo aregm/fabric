@@ -1,5 +1,6 @@
 //! Grants: creation, ending, and the validity predicate (5.5).
 
+use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::common::{CalendarRef, ToolName};
 use fabric_desktop_contracts::error::{InvalidParams, OwnerFault};
 use fabric_desktop_contracts::owner::{
@@ -7,10 +8,10 @@ use fabric_desktop_contracts::owner::{
     PolicyVersion, RecipientRule, Scope,
 };
 use fabric_desktop_contracts::scalar::{Count, Digest, Id, List, PositiveCount, Text};
-use fabric_storage::{Counter, Mutation, RequestRecord, StoreFault, TxError, WriteTx};
+use fabric_storage::{Counter, Mutation, ReadTx, RequestRecord, StoreFault, TxError, WriteTx};
 
 use crate::service::activity::session_live_at;
-use crate::service::requests::task_of;
+use crate::service::requests::{holds_result, task_of};
 use crate::service::{Cx, LiveSession, OwnerRefusal, epochs, invariant, timestamp};
 
 /// Creates the grant an approval asks for; returns it with its notice's sequence.
@@ -266,10 +267,43 @@ pub(crate) fn end_grants_of_account(
     Ok(ended)
 }
 
+/// What a grant's origin request says of the grant now (B.7.1, B.7.2): whether the origin still
+/// keeps a one-request grant open, and whether the grant is `used`.
+///
+/// A read keeps it open until a `releases` row names the read as its subject, whatever the
+/// read's state: the grant is then `used`. Any other origin keeps it open while it is not
+/// terminal; a one-request grant of a change is `used` once the change reached `applied` or
+/// `reconciled`, and of a list once the list reached `completed`. A session or until-revoked
+/// grant is never `used`. A grant with no origin request (an enrollment approval's), or whose
+/// origin the store does not hold, has no open origin and is not `used`.
+pub(crate) fn origin_terms(r: &ReadTx<'_>, grant: &Grant) -> Result<(bool, bool), StoreFault> {
+    let Some(origin_id) = grant.origin.request_id() else {
+        return Ok((false, false));
+    };
+    let Some(origin) = r.request(origin_id)? else {
+        return Ok((false, false));
+    };
+    let one_request = matches!(grant.term, GrantTerm::OneRequest { .. });
+    let tool = origin.row.request.tool;
+    if holds_result(tool) {
+        let released = !r.releases_of_subject(origin_id, 1)?.is_empty();
+        return Ok((!released, one_request && released));
+    }
+    let state = origin.row.request.status.state();
+    let used = one_request
+        && match tool {
+            ToolName::CalendarList => state == RequestState::Completed,
+            ToolName::RequestResult | ToolName::RequestStatus => false,
+            _ => matches!(state, RequestState::Applied | RequestState::Reconciled),
+        };
+    Ok((!state.is_terminal(), used))
+}
+
 /// 5.5. `session`: the agent's live session from `Activity` (None when the agent has none in this run).
 ///
-/// `origin_open` is true while the grant's origin request is not terminal; the caller offers a
-/// one-request grant only to its origin request.
+/// `origin_open` is what the grant's origin says of a one-request grant (`origin_terms`): for a
+/// read, true until its result is released; for any other origin, true while it is not
+/// terminal. The caller offers a one-request grant only where B.7.1 allows.
 #[must_use]
 pub(crate) fn grant_is_valid(
     grant: &Grant,

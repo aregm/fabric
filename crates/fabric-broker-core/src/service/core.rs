@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::{
@@ -14,8 +16,8 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::{Digest, Id};
 use fabric_storage::{
-    Actor, AuditEntry, Committed, Fence, Mutation, OpMeta, ProverKind, ReadTx, Store, StoreFault,
-    SystemAction, TxError, WriteTx,
+    Actor, AuditEntry, Committed, Fence, Mutation, OpMeta, ProverKind, PurgeCause, ReadTx, Store,
+    StoreFault, SystemAction, TxError, WriteTx,
 };
 
 use crate::broker::{Attachments, Job, Opener, Settings};
@@ -23,6 +25,8 @@ use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
 use crate::service::held::Held;
 use crate::service::limits::BusyWindows;
+use crate::service::purge::purge_held;
+use crate::service::requests::calendars_of;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
 
 /// The most steps one pump takes; each step commits, so this only bounds a fault of the pump.
@@ -101,6 +105,8 @@ pub(crate) enum OrderKind {
     Observe,
     /// A read back of a change whose outcome is unknown (`Job::Reconcile`).
     Reconcile,
+    /// A read of the calendars an agent's read names (`Job::Read`).
+    Read,
 }
 
 /// A provider order handed out and not answered (memory only, B.13, D.5). After a restart
@@ -119,8 +125,16 @@ pub(crate) struct OrderInFlight {
     /// The sending commit's time plus `PROVIDER_CALL_MS`, on the core clock: the watchdog ends
     /// the order at this plus `ORDER_WATCHDOG_MARGIN_MS`.
     pub(crate) deadline_ms: u64,
-    /// The system proof that permits an observe or a reconcile; `None` for a dispatch.
+    /// The system proof that permits an observe or a reconcile; `None` for a dispatch and a
+    /// read.
     pub(crate) proof_id: Option<Id>,
+    /// The read order's flag, shared with the provider worker: `Some` for a read only. The
+    /// core stores `false` into it once a commit raised an epoch (B.13); the provider reads it
+    /// before each page. It is a hint that saves pages; the guard is the storing check.
+    pub(crate) still_allowed: Option<Arc<AtomicBool>>,
+    /// The broker's ids of the calendars a read order reads, from the order's targets; empty
+    /// for every other kind. A read's answer may name only these calendars (B.3.4).
+    pub(crate) read_targets: Vec<Id>,
 }
 
 /// An agent connection of this run and the session it opened.
@@ -244,7 +258,12 @@ impl Core {
 
     /// One write with the step's context. `meta.now_ms` is set to the step's `now`, so every
     /// ledger row carries the core clock (D34). The commit's notices go back to the caller; its
-    /// session changes and jobs take effect only after it committed.
+    /// session changes and jobs take effect only after it committed. The store's counters are
+    /// read at the start and at the end of the write: when they differ the commit raised an
+    /// epoch, and `after_commit` learns it. After a commit that purged a held result, and after
+    /// `after_commit`, the store's WAL is checkpointed (AD13): a busy checkpoint is no fault and
+    /// is tried again at the next purge and at close; any other fault of it halts like a fault
+    /// of the write.
     pub(crate) fn write<T, E>(
         &mut self,
         meta: OpMeta,
@@ -264,16 +283,27 @@ impl Core {
                 ..
             } = self;
             store.write(meta, |tx| {
+                let before = tx.read().counters().map_err(TxError::Fault)?;
                 let mut cx = Cx {
                     now_ms: *now,
                     run_id: *run_id,
                     activity,
                     after: &mut after,
                 };
-                f(tx, &mut cx)
+                let value = f(tx, &mut cx)?;
+                let end = tx.read().counters().map_err(TxError::Fault)?;
+                cx.after.epoch_raised = end != before;
+                Ok(value)
             })?
         };
+        let purged = after.purged;
         self.after_commit(after);
+        if purged {
+            match self.store.checkpoint() {
+                Ok(_) | Err(StoreFault::Busy) => {}
+                Err(fault) => return Err(TxError::Fault(fault)),
+            }
+        }
         Ok(committed)
     }
 
@@ -319,13 +349,17 @@ impl Core {
         now
     }
 
-    /// What the store's due requests, the live sessions' idle deadlines, the open `busy`
-    /// windows and the held answers' deadlines next need, on the raw wall clock; `None` when
-    /// nothing waits.
+    /// What the store's due requests and held results to purge, the live sessions' idle
+    /// deadlines, the open `busy` windows and the held answers' deadlines next need, on the raw
+    /// wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
-        let stored = self.store.read(|r| r.next_due_ms()).ok().flatten();
+        let (stored, purge) = self
+            .store
+            .read(|r| Ok((r.next_due_ms()?, r.next_purge_due_ms()?)))
+            .unwrap_or((None, None));
         [
             stored,
+            purge,
             self.activity.next_idle_ms(),
             self.busy.next_end_ms(),
             self.held.next_deadline_ms(),
@@ -339,6 +373,16 @@ impl Core {
     /// Takes what the service's steps produced since the last call.
     pub(crate) fn take_outbox(&mut self) -> Outbox {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Closes the store (R5-160): one WAL checkpoint when a purge has committed that no
+    /// checkpoint followed, then the connection closes and the store's lock is released.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreFault`] when that checkpoint or the close fails; a busy checkpoint is none.
+    pub(crate) fn close(self) -> Result<(), StoreFault> {
+        self.store.close()
     }
 
     /// The prover's kind, fixed at start (D13); `None` when no prover is attached.
@@ -393,10 +437,12 @@ impl Core {
 
     /// Applies what a commit changed in memory: sessions, then the connections they leave
     /// without a session, whose held answers are dropped with no reply, then the work of the
-    /// ended requests, then the released results, kept for the held answers of this step, then
-    /// the jobs, each proof and system proof numbered and kept in flight,
-    /// and each dispatch, observe and reconcile numbered and kept in flight with the state its
-    /// commit handed over. The first observe of a need starts its tries.
+    /// ended requests, then the released results, kept for the held answers of this step, then,
+    /// when the commit raised an epoch, `false` into the flag of every read order in flight,
+    /// then the jobs, each proof and system proof numbered and kept in flight,
+    /// and each dispatch, observe, reconcile and read numbered and kept in flight with the state
+    /// its commit handed over. The first observe of a need starts its tries. A read order this
+    /// commit hands out keeps its flag: its authority was read in this commit.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -405,6 +451,9 @@ impl Core {
             sessions,
             ended,
             released,
+            epoch_raised,
+            // `Core::write` checkpoints after a purge once this returned.
+            purged: _,
         } = after;
         for change in sessions {
             self.activity.apply(change);
@@ -430,6 +479,13 @@ impl Core {
             self.end_work_of(request_id);
         }
         self.held.released.extend(released);
+        if epoch_raised {
+            for order in self.orders.values() {
+                if let Some(flag) = &order.still_allowed {
+                    flag.store(false, Ordering::SeqCst);
+                }
+            }
+        }
         for Handed { job, expects } in jobs {
             match job {
                 Job::Prove(mut job) => {
@@ -487,6 +543,8 @@ impl Core {
                                 account_id: order.target.calendar.account_id.clone(),
                                 deadline_ms: order.deadline_ms,
                                 proof_id: None,
+                                still_allowed: None,
+                                read_targets: Vec::new(),
                             },
                         );
                     }
@@ -509,6 +567,8 @@ impl Core {
                                 account_id: order.target.calendar.account_id.clone(),
                                 deadline_ms: order.deadline_ms,
                                 proof_id,
+                                still_allowed: None,
+                                read_targets: Vec::new(),
                             },
                         );
                         let now = self.now;
@@ -538,13 +598,40 @@ impl Core {
                                 account_id: order.target.calendar.account_id.clone(),
                                 deadline_ms: order.deadline_ms,
                                 proof_id,
+                                still_allowed: None,
+                                read_targets: Vec::new(),
                             },
                         );
                     }
                     self.outbox.jobs.push(Job::Reconcile(order));
                 }
-                // No code makes these two kinds of order; one leaves as it is, unnumbered.
-                job @ (Job::Read(_) | Job::List(_)) => {
+                Job::Read(mut order) => {
+                    self.next_order_id += 1;
+                    order.order_id = self.next_order_id;
+                    let account_id = calendars_of(&order.action).map(|(account_id, _)| account_id);
+                    if let (Some(expects), Some(account_id)) = (expects, account_id) {
+                        self.orders.insert(
+                            order.order_id,
+                            OrderInFlight {
+                                kind: OrderKind::Read,
+                                request_id: order.request_id.clone(),
+                                expects,
+                                account_id,
+                                deadline_ms: order.deadline_ms,
+                                proof_id: None,
+                                still_allowed: Some(Arc::clone(&order.still_allowed)),
+                                read_targets: order
+                                    .targets
+                                    .iter()
+                                    .map(|t| t.calendar.calendar_id.clone())
+                                    .collect(),
+                            },
+                        );
+                    }
+                    self.outbox.jobs.push(Job::Read(order));
+                }
+                // No code makes this kind of order; one leaves as it is, unnumbered.
+                job @ Job::List(_) => {
                     self.outbox.jobs.push(job);
                 }
             }
@@ -565,11 +652,12 @@ impl Core {
         self.failed_reads.remove(request_id);
     }
 
-    /// Due work (5.7): idle sessions end, ended `busy` windows are written, then every due
-    /// request takes one step, one commit each.
+    /// Due work (5.7): idle sessions end, ended `busy` windows are written, the held results
+    /// past their time are purged, then every due request takes one step, one commit each.
     pub(crate) fn pump(&mut self) -> Result<(), StoreFault> {
         self.end_idle_sessions()?;
         self.flush_busy(false)?;
+        self.purge_due_results()?;
         for _ in 0..PUMP_STEPS {
             let now = self.now;
             let due = self.store.read(|r| r.due_requests(now, 1))?;
@@ -579,6 +667,23 @@ impl Core {
             self.step(record)?;
         }
         Ok(())
+    }
+
+    /// Purges every held result whose `purge_due_at_ms` is at or before `now` (B.9): one
+    /// `timer.result_purge` commit with no correlation, cause `expired`, each read's one-request
+    /// grant ended `result_expired` (V15). Writes nothing when none is due.
+    fn purge_due_results(&mut self) -> Result<(), StoreFault> {
+        let now = self.now;
+        if self.store.read(|r| r.due_purges(now))?.is_empty() {
+            return Ok(());
+        }
+        let meta = self.meta("timer.result_purge", Actor::broker(), None, None);
+        self.commit(meta, |tx, cx| {
+            for row in tx.read().due_purges(cx.now_ms)? {
+                let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
+            }
+            Ok(())
+        })
     }
 
     /// Ends every live session idle at `now` (5.5): one `timer.session_idle` commit each, which
