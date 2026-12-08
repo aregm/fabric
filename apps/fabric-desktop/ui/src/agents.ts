@@ -12,7 +12,7 @@ import {
   AGENT_CLIENT_TEXT, GRANT_END_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
   grantTitle, requestStateLine, requestTitle,
 } from "./text.ts";
-import type { Fact } from "./text.ts";
+import type { Fact, GrantSource } from "./text.ts";
 
 // ---- The words of the screen ----
 
@@ -571,8 +571,9 @@ export class AgentsModel {
 
   // ---- Permissions ----
 
-  // An agent's permissions: the one its approval gave first, then the others newest first, then
-  // those that ended while this window was open, the latest end first.
+  // An agent's permissions: the one given with the agent first (at its approval, or by the test build
+  // for a built-in agent), then the others newest first, then those that ended while this window was
+  // open, the latest end first.
   grants(agentId: string): Grant[] {
     const all = [...this.model.grants.values()].filter((g) => g.agent_id === agentId);
     const live = all.filter((g) => g.ended === null).sort((a, b) =>
@@ -586,12 +587,15 @@ export class AgentsModel {
     const p = m.profiles?.items.find((x) => x.profile_id === g.policy.profile_id);
     const profile = p === undefined ? `The profile ${g.policy.profile_id}` : `The profile ${p.name}`;
     const o = g.origin;
-    let origin: string | null = null;
-    if (!("enrollment_id" in o)) {
+    let source: GrantSource;
+    if ("enrollment_id" in o) {
+      // A built-in agent's permission came from the test build; the owner approved nothing.
+      source = m.agents.get(g.agent_id)?.client === null ? { kind: "test_build" } : { kind: "approval" };
+    } else {
       const e = m.requests.get(o.request_id);
-      origin = e === undefined ? o.request_id : `${requestTitle(m.names, e.request)} (request ${o.request_id})`;
+      source = { kind: "request", title: e === undefined ? o.request_id : `${requestTitle(m.names, e.request)} (request ${o.request_id})` };
     }
-    return grantFacts(g, m.names, m.recipientSets, profile, origin);
+    return grantFacts(g, m.names, m.recipientSets, profile, source);
   }
 
   revokeBlocked(grantId: string): string | null {

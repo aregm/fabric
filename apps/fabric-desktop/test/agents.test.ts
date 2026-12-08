@@ -11,7 +11,7 @@ import {
 } from "../ui/src/agents.ts";
 import type { AgentItem } from "../ui/src/agents.ts";
 import { SCREENS, screenFromHash } from "../ui/src/nav.ts";
-import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, SESSION_NOTE, UNKNOWN_METHOD } from "../ui/src/text.ts";
+import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, SESSION_NOTE, UNKNOWN_METHOD } from "../ui/src/text.ts";
 import { AGENT, assertRequestsValid, connect, details, fixture, flush, request, setup, snapshot } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
@@ -452,6 +452,17 @@ test("the approval's permission: no purpose, every selected calendar, given when
   assert.equal(GIVEN_AT_APPROVAL, "When you approved this agent");
   assert.equal(g?.sessionNote, null);
   assert.deepEqual(g?.revoke, { offered: true, blocked: null });
+});
+
+test("the built-in agent's permission: given by the test build, not at an approval", () => {
+  const { agents, notice } = live();
+  assert.equal(RICH.agents.find((a) => a.agent_id === "agent-ollama")?.client, null);
+  notice({ kind: "grant", grant: { ...ENROLLMENT_GRANT, agent_id: "agent-ollama", origin: { enrollment_id: "agent-ollama" } } });
+  const g = item(agents, "agent-ollama").grants?.[0];
+  assert.equal(g?.id, "grant-20");
+  assert.deepEqual(g?.facts.map((f) => f.term), ["What it may do", "Calendars", "How long it lasts", "Given", "Given under"]);
+  assert.deepEqual(facts(g?.facts ?? [])["Given"], ["Friday, November 20, 2026 at 9:40 AM Central Standard Time", GIVEN_BY_TEST_BUILD]);
+  assert.equal(GIVEN_BY_TEST_BUILD, "By this test build, to its built-in agent");
 });
 
 test("a session permission carries the note on sessions; the others do not", () => {

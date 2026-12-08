@@ -6,7 +6,10 @@ import {
   ATTENTION_LINK, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
 import { connectionLines } from "../ui/src/accounts.ts";
-import { ACCOUNTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, NO_WRITE_LINE, PROVER_PROBLEM, accessLine, fabricWrites } from "../ui/src/text.ts";
+import {
+  ACCOUNTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, NO_WRITE_LINE, PROVER_NOT_READY_REQUESTS, PROVER_PROBLEM, PROVER_STARTING_TEXT, accessLine, fabricWrites,
+  proverUnavailableText,
+} from "../ui/src/text.ts";
 import { HELLO_RESULT, RECEIVED_AT, connect, details, fixture, request, setup, snapshot } from "./support.ts";
 
 const keys = (s: ReturnType<typeof setup>): string[] => attention(s.model).map((i) => i.key);
@@ -91,13 +94,24 @@ test("the rule checker not running: the strip and the Status screen name the cau
     const item = attention(s.model).find((x) => x.key === "prover");
     assert.equal(item?.title, "The rule checker is not running.", name);
     assert.ok(item?.text.startsWith(`${cause} Fabric allows nothing it cannot prove`), `${name}: ${item?.text}`);
+    assert.equal(item?.text, `${cause} Fabric allows nothing it cannot prove, so nothing an agent asks for is done while the rule checker is not running. ${PROVER_NOT_READY_REQUESTS}`, name);
+    assert.equal(item?.text, proverUnavailableText(fixture(`accept-owner-notice-health-prover-${name}.json`).change.health.prover_problem), name);
     assert.equal(item?.detail, null);
     assert.equal(proverText(s.model), "Not running");
     assert.equal(proverCauseText(s.model), cause, name);
   });
   assert.equal(PROVER_PROBLEM.wrong_rules, "The rules on this computer are not the ones this broker was built with. Install Fabric Calendar again.");
+  assert.equal(proverUnavailableText(null), "The broker did not say why. Fabric allows nothing it cannot prove, so nothing an agent asks for is done "
+    + "while the rule checker is not running. A request that Fabric does not list was refused at once. One that is listed ends as not done "
+    + "if you allow it now.");
+  assert.equal(PROVER_NOT_READY_REQUESTS, "A request that Fabric does not list was refused at once. One that is listed ends as not done if you allow it now.");
   s.host.notice(causes.length + 1, { kind: "health", health: { prover: "starting", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
   assert.equal(proverCauseText(s.model), null, "starting: no cause");
+  const starting = attention(s.model).find((x) => x.key === "prover");
+  assert.equal(starting?.title, "The rule checker is starting.");
+  assert.equal(starting?.text, PROVER_STARTING_TEXT);
+  assert.equal(PROVER_STARTING_TEXT, "Until it is ready, nothing an agent asks for is done. A request that Fabric does not list was refused at once. "
+    + "One that is listed ends as not done if you allow it now.");
   s.host.notice(causes.length + 2, fixture("accept-owner-notice-health-prover-failed.json").change);
   assert.equal(proverCauseText(s.model), PROVER_PROBLEM.failed);
   s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });

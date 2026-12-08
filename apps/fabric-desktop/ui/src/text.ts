@@ -233,6 +233,18 @@ export function proverProblemText(p: ProverProblem | null): string {
   return p === null ? PROVER_PROBLEM_UNKNOWN : PROVER_PROBLEM[p];
 }
 
+// What happens to an agent's requests while the rule checker is not ready. Worded for both kinds of
+// run, which the health does not tell apart: an agent's new call that would make a request is refused
+// and nothing is recorded; a test build that runs its built-in agent without a rule checker still lists
+// the request, and it ends as not done.
+export const PROVER_NOT_READY_REQUESTS =
+  "A request that Fabric does not list was refused at once. One that is listed ends as not done if you allow it now.";
+export const PROVER_STARTING_TEXT = `Until it is ready, nothing an agent asks for is done. ${PROVER_NOT_READY_REQUESTS}`;
+
+export function proverUnavailableText(p: ProverProblem | null): string {
+  return `${proverProblemText(p)} Fabric allows nothing it cannot prove, so nothing an agent asks for is done while the rule checker is not running. ${PROVER_NOT_READY_REQUESTS}`;
+}
+
 // Why no proof decided a request, as the broker recorded it (contract README, section 7).
 export const UNDECIDED_REASON: Record<UndecidedReason, string> = {
   prover_unavailable: "The rule checker was starting or not running.",
@@ -889,11 +901,18 @@ export const ALL_SELECTED_CALENDARS = "Every calendar you have selected, also th
 // The same scope on a calendar list's card.
 export const CARD_ALL_SELECTED = "Every calendar you have selected";
 export const GIVEN_AT_APPROVAL = "When you approved this agent";
+export const GIVEN_BY_TEST_BUILD = "By this test build, to its built-in agent";
+
+// How a permission came to be.
+export type GrantSource =
+  | { readonly kind: "request"; readonly title: string } // given for a request; `title` is what "Given for request" shows
+  | { readonly kind: "approval" } // given when the owner approved the agent
+  | { readonly kind: "test_build" }; // given by a test build to its built-in agent
 
 // A permission: the agent's purpose (untrusted; left out when empty), the operations, the scope, how
 // long it lasts, when and under which profile it was given, the request it came from, and when and
-// why it ended. `origin` names the request it was given for; null for the approval of the agent.
-export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, RecipientSet>, profile: string, origin: string | null): Fact[] {
+// why it ended.
+export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, RecipientSet>, profile: string, source: GrantSource): Fact[] {
   const over = g.ended !== null;
   const given = formatInstant(g.created_at, names.zone);
   // A scope that names no calendar covers the calendar list's every selected calendar.
@@ -903,10 +922,10 @@ export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, R
     { term: over ? "What it allowed" : "What it may do", values: g.tools.map((t) => OPERATION[t]) },
     ...scope,
     { term: over ? "How long it was given for" : "How long it lasts", values: [termText(g.term, agentName(names, g.agent_id))] },
-    // The approval's permission names no request: when it was given and how, under one term.
-    { term: "Given", values: origin === null ? [given, GIVEN_AT_APPROVAL] : [given] },
+    // A permission given with the agent names no request: when it was given and how, under one term.
+    { term: "Given", values: source.kind === "approval" ? [given, GIVEN_AT_APPROVAL] : source.kind === "test_build" ? [given, GIVEN_BY_TEST_BUILD] : [given] },
     { term: "Given under", values: [`${profile}, version ${g.policy.version}`] },
-    ...(origin === null ? [] : [{ term: "Given for request", values: [origin] }]),
+    ...(source.kind === "request" ? [{ term: "Given for request", values: [source.title] }] : []),
   ];
   if (g.ended !== null) facts.push({ term: "Ended", values: [`${formatInstant(g.ended.at, names.zone)}. ${GRANT_END_TEXT[g.ended.reason]}`] });
   return facts;
