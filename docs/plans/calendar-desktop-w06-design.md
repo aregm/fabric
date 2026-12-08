@@ -16,8 +16,9 @@ rule theory; the screens session owns the page. Sections 7.1 to 7.4 are requests
 default of section 11.2 is the owner's to change.
 
 Date 2026-11-17. Status: Proposed. Three independent readers critiqued the first draft before anything was built
-(section 12). Phase 2 of the bridge is section 14 (2026-12-06); two independent readers critiqued it (14.8). Gate
-`CD-G2c` is not closed by this document or by phase 1.
+(section 12). Phase 2 of the bridge is section 14 (2026-12-06); two independent readers critiqued it (14.8). A
+correction to the bridge's reader after phase 2 is 14.9 (2026-12-08). Gate `CD-G2c` is not closed by this
+document or by phase 1.
 
 Abbreviations (paths relative to the repository root):
 
@@ -192,7 +193,8 @@ cancel count too (14.1 B5, B11). `Bridge` does no I/O, so its tests run without 
 
 Connecting and the handshake run on the loop with a 5 s limit in total. A local socket answers at once; the limit
 bounds the worst case. The key store does not: it is opened on its own thread, never while the handshake's 5 s run
-(phase 2: 14.1 B9, B11).
+(phase 2: 14.1 B9, B11). A read in those 5 s whose timeout cannot be set, because the peer has closed, still gives
+what the peer wrote and then the end (14.9, B15).
 
 End of input on stdin ends the process with exit 0 (MCP stdio "Shutdown"). The socket closes with it, and the
 broker ends the session (W04 5.5).
@@ -406,7 +408,7 @@ the table lacks does not compile with the bridge, so no state can pass unnoticed
 | `invalid_params` | the bridge's own check (A7), or the broker | The arguments are not valid; the reason is in the error below. Correct them and call again. |
 | `not_found` | the broker | No request of this agent has that id. |
 | `unsupported_schema_version` | the handshake | Fabric Calendar and its bridge are different versions. The owner must install Fabric Calendar again. |
-| `internal` | the broker (also the handshake while the store cannot be opened), or the bridge after 30 s without an answer; phase 2: not the handshake (next row) | Fabric Calendar had a fault or did not answer. If a proposal was in flight it may have been recorded: do not repeat it. The owner must look in Fabric Calendar. |
+| `internal` | the broker, or the bridge after 30 s without an answer (phase 1 expected it also from the handshake while the store cannot be opened; see 13); phase 2: not the handshake (next row) | Fabric Calendar had a fault or did not answer. If a proposal was in flight it may have been recorded: do not repeat it. The owner must look in Fabric Calendar. |
 | `internal` answered in the handshake (phase 2: 14.1 B4 f) | the handshake | Fabric Calendar had a fault when the bridge connected. Nothing was sent to it. Try again in a little while. |
 | `internal`, made by the bridge for its own faults | too many calls at once (2.5); a key that cannot be read or stored (5.4), the fault `Key`; a handshake answer the bridge cannot read (4.4), the fault `HandshakeAnswer` (phase 2: 14.1 B2, B3); the faults of the key store in the next three rows (14.3) | One fixed sentence for each, saying which. Nothing was sent to Fabric Calendar. |
 | `internal`, the fault `KeyRefused` (phase 2: 14.3) | the Keychain answered that the owner denied the request, and for 60 s after that | The bridge had a fault: macOS did not let it read this agent's key, because the request was denied. Nothing was sent to Fabric Calendar. Wait a minute and call again; the Mac then asks the owner again. |
@@ -534,16 +536,19 @@ bridge's signature.
   key that was not proven is never recorded.
 - The nonce is 256 random bits, made by the broker for this connection and used once. A recorded handshake cannot
   be played again.
-- `approved` means the broker has started the session (`AgentInput::Connect`). `pending` means the proven key is
-  now the pending agent's key (5.1) and the owner has not approved yet; the bridge closes the connection and
-  answers the tool call with the pairing code (3.7). The next tool call tries again.
+- `approved` means the broker has started the session: it commits `agent.connect` and binds the connection (P2D
+  C.6.4 row f, C.7.1). Phase 1 named `AgentInput::Connect` here; in the lead's design that input exists only in a
+  debug build, for the synthetic agent (P2D C.1 CD12, C.6.5). `pending` means the proven key is now the pending
+  agent's key (5.1) and the owner has not approved yet; the bridge closes the connection and answers the tool call
+  with the pairing code (3.7). The next tool call tries again.
 - The bridge reads the answers strictly: the nonce is exactly 64 lowercase hexadecimal digits, the answer's
   `schema_version` equals the bridge's own (another one is `unsupported_schema_version`), the frame ids match,
   and any other frame before the handshake ends closes the connection. There is no negotiation, so there is
   nothing to downgrade. Phase 2: every other frame is the bridge's fault `HandshakeAnswer`, and a connection that
   closes or stays silent for the 5 s is `broker_not_running` (14.1 B2).
-- `internal` at either step is the broker saying that it cannot open its store (today it closes such a
-  connection, CORE `broker.rs`). The lead's design makes it a fault only (13); its sentence is 14.1 B4 (f).
+- `internal` at either step is a fault of the broker, such as a random source that fails at the hello (P2D C.6.3
+  step 3). It does not mean a store that cannot be opened, as phase 1 expected: then there is no listener, and the
+  bridge answers `broker_not_running` (13). Its sentence is 14.1 B4 (f).
 - The bridge sends its key and proves it once. Later frames are not signed (S6). ADR-115 action item 4 is
   answered by this: the agent channel signs no request in version 1.
 
@@ -803,7 +808,8 @@ Core:
   agent's key". For form (a) of 5.5 also the readers of a grant's origin in `service/facts.rs` and
   `service/grants.rs`.
 - LR-C2 The handshake's decisions, all after the signature verifies (4.4): the agent's state, the key equal to the
-  approved key, the nonce used once. `AgentInput::Connect` only after them.
+  approved key, the nonce used once. `AgentInput::Connect` only after them (in P2D the session starts at C.6.4
+  row f; 4.4).
 - LR-C3 The answer `prover_unavailable` while the prover is not ready (CR 8 allows it), if the broker part of
   schema version 2 does not already bring it.
 - LR-C4 Held answers and results. (1) The answer to an action is held until the request is `pending_approval`,
@@ -1272,8 +1278,9 @@ handshake places and one of the 32 connections for a moment (P2D C.9.2). When th
 it and counts `too_many` with no agent; the bridge has still seen a listener and reads the key, and the handshake
 then ends as `broker_not_running`. Otherwise P2D C.9.4 ends it at end of input and counts nothing, and before a
 hello no failure names an agent (P2D C.6.5). On macOS 27 a listener still reads the peer's user id after the peer
-has closed, before or after accept (measured on 2026-12-06 with `LOCAL_PEERCRED`), so the broker's peer check does
-not count it either.
+has closed, before or after accept (measured on 2026-12-06 with `LOCAL_PEERCRED`, and on 2026-12-08 with
+`getpeereid` and against the real bridge, 14.9), so the broker's peer check does not count it either. It cannot
+read that peer's process id or set a timeout on that socket (14.9).
 
 ### 14.3 The bridge's own faults (3.7)
 
@@ -1400,7 +1407,77 @@ the dialog and on "the agent's first answer", and P2D C.10's list of what the br
 library, which now also has `security-framework` on macOS (already in the lock file). He answered on 2026-12-06:
 he corrects LK8 in the pull request of step P6 and has noted the list. For the listener of step P6 he also takes
 what the tests' stand-in met: on macOS a read timeout cannot be set on a socket whose peer closed before the
-accept, which is the bridge's first connection.
+accept, which is the bridge's first connection. The measurement of 14.9 widens this: no timeout can be set once
+the peer has closed, before the accept or after it.
+
+### 14.9 After phase 2: the read deadline and a peer that has closed (2026-12-08)
+
+Pull request 61 is merged; this subsection is a correction made after it. It changes `src/broker/socket.rs`, one
+comment of the tests' stand-in, and this document.
+
+**The measurement.** Before the listener of P2D step P6c was written, the lead asked whether the accepting side
+can still read the peer's user id on the bridge's first connection (14.2 step 4), which ends before a frame.
+Measured on one Mac (macOS 27.0.1, arm64), with a client that makes the calls of `first_connect` (200 rounds a
+case, 600 with a thread waiting in accept, three runs) and with the real debug bridge started with `--key-dir`:
+
+| On the accepted socket | The peer is open | The peer has closed, before the accept or after it |
+|---|---|---|
+| `accept` | succeeds | succeeds |
+| `getpeereid`, `LOCAL_PEERCRED` | the peer's user id | the peer's user id |
+| `LOCAL_PEERPID`, `LOCAL_PEEREPID` | the peer's process id | fails, `ENOTCONN` |
+| setting the read or the write timeout | succeeds | fails, `EINVAL` |
+| `set_nonblocking` | succeeds | succeeds |
+| a read | waits | what the peer wrote before it closed, then the end; it does not wait |
+
+So the broker's peer check reads the user id of that first connection, as 14.2 says. It cannot read the peer's
+process id there, and it cannot arm a timeout. With a thread waiting in accept the first connection had already
+closed in 599 of 600 rounds, so nearly every first use meets the `EINVAL`. This corrects what phase 2 told the
+lead (14.8), which named only a peer that closed before the accept.
+
+**The flaw.** The bridge's reader (`TimedReader`) armed the read timeout before every read and returned the error
+of arming it. On macOS a peer that had closed therefore gave an error before the read ran. A close was an error
+and not the end of the stream, and a frame written just before the close was lost. The bridge sets a deadline only
+during the handshake. The broker's last answers there are an answer and then a close: `unsupported_schema_version`
+and `internal` to the hello (P2D C.6.3), `not_permitted`, `busy` and `pending` to the proof (P2D C.6.4). The
+bridge arms the timeout right after it has written its own frame, so the broker's answer and close come first
+only in a narrow race. The agent would then be told `broker_not_running` in place of the broker's answer. No run
+showed this race. The flaw itself was reproduced over a socket pair, and s03 and s04 below now hold it.
+
+| # | Decision | Reason |
+|---|---|---|
+| B15 | When arming the read timeout fails with `EINVAL`, the reader makes that one read without waiting: the socket is set nonblocking for it and set back. Bytes, or the end, are the read's result. A read that would have to wait gets the error of arming. If the socket cannot be set back, the read fails and the handshake drops the connection | macOS refuses the option when the peer has closed, and then a read does not wait. The read is made nonblocking so that the 5 s limit of connect and handshake (2.5) does not rest on that knowledge of one kernel |
+
+Left as they are, with the reason:
+
+- `write_before`: a write whose timeout cannot be armed fails. The peer has closed, so the write would fail as
+  well, and the caller drops the connection either way.
+- `clear_deadline` after `approved`: if the peer has closed by then, the connect ends as `broker_not_running`,
+  which is what the first read of the connection would have said.
+- The nonblocking mode belongs to the socket, and the writer's handle shares it. The handshake writes and reads on
+  one thread, and on this path the peer has closed, so no write is disturbed.
+
+Tests added (unit, `src/broker/socket.rs`):
+
+| Id | Shows |
+|---|---|
+| s03 | a peer writes one line and closes; a reader with a deadline gives the line and then the end, and does not wait |
+| s04 | a peer closes with no frame; a read with a deadline gives the end, not an error |
+
+On this Mac both fail without B15. Where the system sets the option on such a socket they pass with and without
+it; they then still state what the reader owes.
+
+What this does not check:
+
+- That the socket waits again after that read. The standard library has no call that reads the mode, and a
+  socket whose peer has closed never waits, so the line that sets the mode back is read, not run.
+- The sentence of B15 on a read that would have to wait. No socket is known that refuses the option while its
+  peer is open, so those two lines are read, not run.
+- Any Mac but this one, and Linux. CI runs s03 and s04 on its systems; the table above was measured here only.
+- A peer of another user. Every peer was this user.
+- The real broker, which has no listener yet, and the race itself in a live handshake.
+
+For the broker's reader (P2D C.9.4), told to the lead on 2026-12-08: the same rule wherever it arms a deadline;
+and the user id read alone, not through an interface that reads the process id with it.
 
 ---------------------------------------------------------------------------------------------------------------------
 
