@@ -262,7 +262,16 @@ mod tests {
         let store = testing::world(&dir);
         let key = StoreKey::from_bytes(crate::TEST_KEY);
         // With no migrations the check of the written copy fails: its ledger names a migration.
-        let taken = take(store.connection(), &dir.data(), &key, 2, T0, &[]);
+        // The copy is named for the store's own version, so its schema check passes however the
+        // platform copies the user version.
+        let taken = take(
+            store.connection(),
+            &dir.data(),
+            &key,
+            crate::SCHEMA_VERSION,
+            T0,
+            &[],
+        );
         assert_eq!(
             taken,
             Err(StoreFault::Chain {
