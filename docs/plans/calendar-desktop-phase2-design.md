@@ -1874,6 +1874,12 @@ build and asserts `SCHEMA_VERSION`. The tests outside the storage crate no longe
 and Q19 build their newer store from `MIGRATIONS` and one entry at `SCHEMA_VERSION + 1`. The first run of a new
 store is 4. No test of the core or the binary pinned a run id or a seq of a new store.
 
+One pin of the storage crate still passed on macOS after the move and failed on Ubuntu and Windows:
+`a_failed_backup_leaves_no_file` (ST `backup.rs`) named its backup for version 2. On macOS the export stamps the
+copy with the version it is given, so the test still reached the failure it wants; elsewhere the copy keeps the
+store's version and the schema check failed first. The test passes `SCHEMA_VERSION` now. A test that names a
+store version by a literal can pass on one platform alone.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ### A.9 Answers to the store requests
