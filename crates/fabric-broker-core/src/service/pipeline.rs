@@ -1976,7 +1976,7 @@ mod tests {
         );
     }
 
-    /// r05, the row `Read` of B.6.1 as this build has it (R5-96, R5-116): a read's fresh Permit
+    /// r05, the row `Read` of B.6.1 (R5-96, R5-116): a read's fresh Permit
     /// is never authorized; with no grant it is `no_grant`, otherwise `read_tool`, before a
     /// paused agent and a missing provider.
     #[test]

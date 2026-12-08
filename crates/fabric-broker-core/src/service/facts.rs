@@ -4,7 +4,7 @@
 //! `calendars` every selected calendar of those accounts, not only the ones the action names.
 
 use fabric_desktop_contracts::RequestState;
-use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef};
+use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
     AccountState, Grant, GrantTerm, ProofPurpose, RecipientRule, RecipientSet,
 };
@@ -20,11 +20,15 @@ use crate::service::grants::grant_is_valid;
 use crate::service::{Activity, epochs};
 
 /// The grants a proof of `request` is offered (10.3): the agent's live grants, a one-request
-/// grant only for its origin request, and every relied grant even when it ended.
+/// grant only for its origin request, and every relied grant even when it ended. A live grant
+/// that names only `fabric_calendar_list` and carries no recipient rule is offered only to a
+/// list (ruling R5-144): it can serve no other tool and approves no recipient, so offering it
+/// to any other request could change no verdict and would only make the check slower.
 #[must_use]
 pub(crate) fn offered_grants(
     agents_grants: Vec<Grant>,
     request_id: &Id,
+    tool: ToolName,
     relied: &[Id],
 ) -> Vec<Grant> {
     agents_grants
@@ -33,6 +37,9 @@ pub(crate) fn offered_grants(
             if relied.contains(&g.grant_id) {
                 return true;
             }
+            if tool != ToolName::CalendarList && serves_only_lists(g) {
+                return false;
+            }
             g.ended.is_none()
                 && match g.term {
                     GrantTerm::OneRequest { .. } => g.origin.request_id() == Some(request_id),
@@ -40,6 +47,11 @@ pub(crate) fn offered_grants(
                 }
         })
         .collect()
+}
+
+/// True when `grant` names only the tool `fabric_calendar_list` and carries no recipient rule.
+fn serves_only_lists(grant: &Grant) -> bool {
+    *grant.tools == [ToolName::CalendarList] && grant.scope.recipients.is_none()
 }
 
 /// `TrustedFacts.pending_effects` from `ReadTx::open_effects`.
@@ -156,7 +168,12 @@ pub(crate) fn proof_job(
         ProofPurpose::Classification => Vec::new(),
         ProofPurpose::FreshPermit => request.relied_grant_ids.clone(),
     };
-    let offered = offered_grants(r.grants_of_agent(agent_id)?, request_id, &relied);
+    let offered = offered_grants(
+        r.grants_of_agent(agent_id)?,
+        request_id,
+        request.row.action.tool(),
+        &relied,
+    );
     let grants = grant_facts(r, activity, now_ms, offered)?;
     let recipient_sets = named_sets(r, &grants)?;
     let (connected, calendars) = selected_calendars(r)?;
@@ -255,7 +272,27 @@ mod tests {
 
     use super::*;
 
+    const CREATE: ToolName = ToolName::ProposeCreate;
+
     fn grant(grant_id: &str, term: serde_json::Value, origin: &str, ended: bool) -> Grant {
+        grant_of(
+            grant_id,
+            term,
+            origin,
+            ended,
+            &json!(["fabric_calendar_propose_create"]),
+            &json!(null),
+        )
+    }
+
+    fn grant_of(
+        grant_id: &str,
+        term: serde_json::Value,
+        origin: &str,
+        ended: bool,
+        tools: &serde_json::Value,
+        recipients: &serde_json::Value,
+    ) -> Grant {
         let ended =
             ended.then(|| json!({"at": "2026-11-20T16:00:00.000Z", "reason": "revoked_by_owner"}));
         fabric_desktop_contracts::decode_record(
@@ -264,10 +301,11 @@ mod tests {
                 "revision": if ended.is_some() { 2 } else { 1 },
                 "agent_id": "agent-a",
                 "purpose": "Plan the week.",
-                "tools": ["fabric_calendar_propose_create"],
+                "tools": tools,
                 "scope": {
                     "calendars": [{"account_id": "acct-1", "calendar_id": "cal-1"}],
-                    "window": null, "fields": null, "recipients": null, "send_updates": null
+                    "window": null, "fields": null, "recipients": recipients,
+                    "send_updates": null
                 },
                 "term": term,
                 "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
@@ -306,11 +344,16 @@ mod tests {
             grant("grant-kept", until_revoked(), "request-2", false),
         ];
         assert_eq!(
-            ids(&offered_grants(grants.clone(), &id("request-1"), &[])),
+            ids(&offered_grants(
+                grants.clone(),
+                &id("request-1"),
+                CREATE,
+                &[]
+            )),
             ["grant-own", "grant-kept"]
         );
         assert_eq!(
-            ids(&offered_grants(grants, &id("request-2"), &[])),
+            ids(&offered_grants(grants, &id("request-2"), CREATE, &[])),
             ["grant-other", "grant-kept"]
         );
     }
@@ -322,7 +365,7 @@ mod tests {
             grant("grant-ended", until_revoked(), "request-1", true),
         ];
         assert_eq!(
-            ids(&offered_grants(grants, &id("request-1"), &[])),
+            ids(&offered_grants(grants, &id("request-1"), CREATE, &[])),
             ["grant-live"]
         );
     }
@@ -338,10 +381,124 @@ mod tests {
             ids(&offered_grants(
                 grants,
                 &id("request-1"),
+                CREATE,
                 &[id("grant-relied")]
             )),
             ["grant-live", "grant-relied"]
         );
+    }
+
+    /// A list-only grant (the seed's list permission has this shape) with no recipient rule.
+    fn list_only(grant_id: &str, ended: bool) -> Grant {
+        grant_of(
+            grant_id,
+            until_revoked(),
+            "request-9",
+            ended,
+            &json!(["fabric_calendar_list"]),
+            &json!(null),
+        )
+    }
+
+    #[test]
+    fn a_list_only_grant_is_offered_only_to_a_list() {
+        // Ruling R5-144.
+        let grants = vec![
+            list_only("grant-list", false),
+            grant("grant-create", until_revoked(), "request-1", false),
+        ];
+        assert_eq!(
+            ids(&offered_grants(
+                grants.clone(),
+                &id("request-1"),
+                ToolName::CalendarList,
+                &[]
+            )),
+            ["grant-list", "grant-create"]
+        );
+        for tool in [
+            ToolName::ProposeCreate,
+            ToolName::ProposeUpdate,
+            ToolName::CalendarAvailability,
+            ToolName::RequestResult,
+        ] {
+            assert_eq!(
+                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ["grant-create"],
+                "{tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grant_naming_the_list_and_another_tool_is_offered_to_both() {
+        let grants = vec![grant_of(
+            "grant-both",
+            until_revoked(),
+            "request-9",
+            false,
+            &json!(["fabric_calendar_list", "fabric_calendar_propose_create"]),
+            &json!(null),
+        )];
+        for tool in [ToolName::CalendarList, ToolName::ProposeCreate] {
+            assert_eq!(
+                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ["grant-both"],
+                "{tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_only_grant_with_a_recipient_rule_is_offered_to_every_tool() {
+        let grants = vec![grant_of(
+            "grant-list",
+            until_revoked(),
+            "request-9",
+            false,
+            &json!(["fabric_calendar_list"]),
+            &json!({"kind": "exact", "addresses": ["ann@example.com"]}),
+        )];
+        for tool in [
+            ToolName::CalendarList,
+            ToolName::ProposeCreate,
+            ToolName::ProposeUpdate,
+            ToolName::CalendarAvailability,
+            ToolName::RequestResult,
+        ] {
+            assert_eq!(
+                ids(&offered_grants(grants.clone(), &id("request-1"), tool, &[])),
+                ["grant-list"],
+                "{tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relied_list_only_grant_is_offered_whatever_the_tool() {
+        let grants = vec![
+            list_only("grant-live", false),
+            list_only("grant-ended", true),
+        ];
+        let relied = [id("grant-live"), id("grant-ended")];
+        for tool in [
+            ToolName::CalendarList,
+            ToolName::ProposeCreate,
+            ToolName::ProposeUpdate,
+            ToolName::CalendarAvailability,
+            ToolName::RequestResult,
+        ] {
+            assert_eq!(
+                ids(&offered_grants(
+                    grants.clone(),
+                    &id("request-1"),
+                    tool,
+                    &relied
+                )),
+                ["grant-live", "grant-ended"],
+                "{tool:?}"
+            );
+        }
     }
 
     fn effect(tool: &str, provider_event_id: Option<&str>) -> EffectRow {

@@ -8,7 +8,8 @@
 //! reply. No call waits any more for a list or a release whose answer left before its request
 //! settled, or whose entry left with no answer: the same end of the step cancels it (BD4).
 //! Nothing here is stored: a restart forgets every entry with its connection, and recovery
-//! cancels every open list and release.
+//! cancels every open list and release except one in `pending_approval`, which keeps its card
+//! and is cancelled in the step that approves it (BD5).
 
 use std::collections::{BTreeMap, HashMap};
 

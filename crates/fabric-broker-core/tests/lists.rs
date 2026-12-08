@@ -3,8 +3,8 @@
 //! approval and its proposed duration, the end of a list approved through a card, and the
 //! grant ends that never touch a grant that names no calendar.
 //!
-//! A list permitted at classification moves on to its fresh proof; what that proof leads to is
-//! the release of the list, which these tests do not reach.
+//! A list permitted at classification is released at its fresh Permit (B.4); ct35 and ct36
+//! release a list under a grant that a card made.
 
 #![cfg(debug_assertions)]
 
@@ -120,6 +120,36 @@ fn last_operations(h: &Harness) -> Vec<String> {
     h.operations(h.ledger_head())
 }
 
+/// Plays the fresh Permit of the list `request_id` resting on `grant` and checks its release
+/// (B.4): the list completes, exactly one release row exists and names `grant` in the request's
+/// details, the held answer to `call_id` carries the calendars and the state `completed`, and
+/// the grant is still live.
+fn released_under(h: &mut Harness, fresh: &ProofJob, request_id: &str, call_id: &str, grant: &str) {
+    let output = h.prove(fresh, Outcome::Permit, &[grant]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(request_id), "completed");
+    assert_eq!(rows(h, "releases"), 1);
+    let releases = h.details(request_id)["releases"].clone();
+    assert_eq!(releases.as_array().map(Vec::len), Some(1), "{releases}");
+    assert_eq!(releases[0]["grant_ids"], json!([grant]));
+    assert_eq!(releases[0]["kind"], json!("calendars"));
+    let reply = reply_to(&output, 1, call_id).expect("the held answer leaves");
+    assert_eq!(
+        reply["result"]["request"]["status"]["state"],
+        json!("completed")
+    );
+    let result = &reply["result"]["result"];
+    assert_eq!(result["kind"], json!("calendars"));
+    assert_eq!(result["accounts"][0]["account_id"], json!(ACCOUNT));
+    assert!(
+        !result["accounts"][0]["calendars"]
+            .as_array()
+            .expect("calendars")
+            .is_empty()
+    );
+    assert!(h.live_grants().contains(&grant.to_owned()));
+}
+
 /// V13, C.4.1, R5-111: a seeded agent holds the calendar list until revoked from the seed's own
 /// commit, in `enrollment_grants`, in the shape the store's guard accepts; a seed with nothing
 /// new writes nothing.
@@ -231,8 +261,9 @@ fn a_revoked_list_grant_is_never_given_again_by_the_seed() {
     h.verify();
 }
 
-/// X16, C.4.1: the list grant has no origin request. It is offered live to every proof of its
-/// agent, is never ended by a request's terminal move, and ends only by the owner's revoke.
+/// X16, C.4.1: the list grant has no origin request. It is offered live to every proof of a list
+/// of its agent and to no proof of a change (R5-144), is never ended by a request's terminal
+/// move, and ends only by the owner's revoke.
 #[test]
 fn the_list_grant_has_no_origin_request() {
     let mut h = Harness::new("list-origin", isabelle());
@@ -240,7 +271,7 @@ fn the_list_grant_has_no_origin_request() {
     let grant = h.list_grant(AGENT).expect("the list grant");
     let (request_id, output) = h.propose(1, "call-1");
     let job = job_for(&output, &request_id, ProofPurpose::Classification);
-    assert!(offered_grants(&job).contains(&(grant.clone(), false)));
+    assert!(offered_grants(&job).iter().all(|(g, _)| *g != grant));
     let _ = h.prove(&job, Outcome::Block, &[]);
     assert_eq!(h.state(&request_id), "blocked");
     assert_eq!(h.list_grant(AGENT), Some(grant.clone()));
@@ -265,6 +296,35 @@ fn the_list_grant_has_no_origin_request() {
         stored.ended.map(|e| e.reason),
         Some(GrantEndReason::RevokedByOwner)
     );
+    h.verify();
+}
+
+/// R5-144: the list grant is offered to no proof of a change: the classification job and the
+/// fresh-permit job of a create carry no grant whose origin is an enrollment, and the
+/// classification job of a list carries the list grant.
+#[test]
+fn the_list_grant_is_offered_to_a_list_and_to_no_change() {
+    let mut h = Harness::new("list-offered", isabelle());
+    h.setup();
+    let enrolled = |job: &ProofJob| -> Vec<String> {
+        job.facts
+            .grants
+            .iter()
+            .filter(|f| matches!(f.grant.origin, GrantOrigin::Enrollment { .. }))
+            .map(|f| f.grant.grant_id.as_str().to_owned())
+            .collect()
+    };
+    let (created, output) = h.propose(1, "call-1");
+    let job = job_for(&output, &created, ProofPurpose::Classification);
+    assert!(enrolled(&job).is_empty(), "{:?}", enrolled(&job));
+    let (_, approval, fresh) = h.approved(1, "call-2", "until_revoked");
+    assert!(offered_grants(&fresh).contains(&(approval, false)));
+    assert!(enrolled(&fresh).is_empty(), "{:?}", enrolled(&fresh));
+
+    let grant = h.list_grant(AGENT).expect("the list grant");
+    let (_, job) = list(&mut h, "call-3");
+    assert_eq!(enrolled(&job), std::slice::from_ref(&grant));
+    assert!(offered_grants(&job).contains(&(grant, false)));
     h.verify();
 }
 
@@ -413,10 +473,10 @@ fn a_one_request_approval_of_a_list_cancels_it_and_consumes_the_grant() {
     h.verify();
 }
 
-/// ct35. BD5, C.4.1, V22: an until-revoked approval of a list card moves `approved ->
-/// cancelled` with no fresh proof and keeps the grant live; the next list is offered the grant
-/// and permitted at classification; after a revoke the next list opens a card proposing
-/// until_revoked.
+/// ct35. BD5, C.4.1, V22, B.4: an until-revoked approval of a list card moves `approved ->
+/// cancelled` with no fresh proof and keeps the grant live; the next list is offered the grant,
+/// permitted at classification and completes with one `releases` row that names the grant,
+/// which stays live; after a revoke the next list opens a card proposing until_revoked.
 #[test]
 fn an_until_revoked_approval_of_a_list_keeps_its_grant_for_the_next_list() {
     let mut h = without_the_list_grant("ct35", isabelle());
@@ -439,6 +499,9 @@ fn an_until_revoked_approval_of_a_list_keeps_its_grant_for_the_next_list() {
     assert_eq!(relied(&fresh), std::slice::from_ref(&grant));
     assert!(offered_grants(&fresh).contains(&(grant.clone(), false)));
     assert_eq!(h.state(&next), "proving_fresh_permit");
+    let term = live_grant(&mut h, &grant)["term"].clone();
+    released_under(&mut h, &fresh, &next, "call-2", &grant);
+    assert_eq!(live_grant(&mut h, &grant)["term"], term);
 
     let _ = h.revoke(&grant);
     let after = pending_list(&mut h, "call-3");
@@ -446,8 +509,9 @@ fn an_until_revoked_approval_of_a_list_keeps_its_grant_for_the_next_list() {
     h.verify();
 }
 
-/// ct36. BD5, CD21: a session approval of a list card keeps the grant while the session
-/// lives, and the next list in the session is permitted at classification; after the session
+/// ct36. BD5, CD21, B.4: a session approval of a list card keeps the grant while the session
+/// lives, and the next list in the session is permitted at classification and completes with
+/// one `releases` row that names the grant, which stays live; after the session
 /// ends its grant has ended and the next list opens a card; with no live session at the
 /// decision, `session` is refused at `/params/duration`.
 #[test]
@@ -460,8 +524,11 @@ fn a_session_approval_of_a_list_lives_with_its_session() {
     let (next, job) = list(&mut h, "call-2");
     assert!(offered_grants(&job).contains(&(grant.clone(), false)));
     let output = h.prove(&job, Outcome::Permit, &[&grant]);
-    let _ = job_for(&output, &next, ProofPurpose::FreshPermit);
+    let fresh = job_for(&output, &next, ProofPurpose::FreshPermit);
     assert_eq!(h.state(&next), "proving_fresh_permit");
+    let term = live_grant(&mut h, &grant)["term"].clone();
+    released_under(&mut h, &fresh, &next, "call-2", &grant);
+    assert_eq!(live_grant(&mut h, &grant)["term"], term);
 
     let _ = h.disconnect(1);
     assert_eq!(

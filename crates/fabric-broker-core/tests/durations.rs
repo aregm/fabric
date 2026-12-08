@@ -335,7 +335,7 @@ fn a_google_run_cannot_carry_out_a_change_on_an_account_without_a_provider_accou
 }
 
 /// c37. Reads and availability propose one_request under Careful and Flexible, a deliberate
-/// under-proposal while no read finishes in this build; until_revoked is refused.
+/// under-proposal while no read finishes; until_revoked is refused.
 #[test]
 fn reads_and_availability_propose_one_request() {
     let mut h = Harness::new("dur-i4", isabelle());

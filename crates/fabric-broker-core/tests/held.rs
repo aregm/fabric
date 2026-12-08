@@ -18,7 +18,9 @@ use fabric_broker_core::{
     AGENT_ANSWER_HOLD_MS, ORDER_WATCHDOG_MARGIN_MS, Output, SESSION_IDLE_MS, Settings,
 };
 use fabric_desktop_contracts::RequestState;
-use fabric_desktop_contracts::owner::{ApprovalCard, LifecycleStatus, ProofPurpose, Request};
+use fabric_desktop_contracts::owner::{
+    ApprovalCard, GrantEndReason, LifecycleStatus, ProofPurpose, Request,
+};
 use fabric_desktop_contracts::scalar::{PositiveCount, Timestamp};
 use fabric_desktop_contracts::{Limits, canonical};
 use fabric_storage::Mutation;
@@ -538,6 +540,91 @@ fn a_replaced_session_cancels_its_waiting_list() {
     h.verify();
 }
 
+/// R5-135, B.8.4, BD4: a connect of an unknown agent on a bound connection id first does what a
+/// disconnect does: the held answers of the connection are dropped with no reply, its binding
+/// removed and its live session ended (`agent.disconnect`), and a held list is cancelled in
+/// that step in one `request.advance` commit; then the connection closes and the
+/// `unknown_agent` audit row is written. The list's later fresh Permit releases nothing.
+#[test]
+fn an_unknown_agent_on_a_bound_connection_ends_it_as_a_disconnect_and_cancels_its_list() {
+    let mut h = Harness::new("held-unknown-bound", isabelle());
+    h.setup();
+    let grant = h
+        .list_grant(AGENT)
+        .expect("the seeded agent holds the list grant");
+    let (listed, output) = list(&mut h, 1, "call-1");
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &[&grant]);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let fresh = job_for(&output, &listed, ProofPurpose::FreshPermit);
+    assert_eq!(h.state(&listed), "proving_fresh_permit");
+    assert_ne!(h.agent_view(AGENT)["session"], Value::Null);
+
+    let head = h.ledger_head();
+    let audited = h.audit().len();
+    let output = h.connect(1, "agent-unknown");
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "agent.disconnect");
+    assert_eq!(rows[1], cancel_row(&listed));
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(h.agent_view(AGENT)["session"], Value::Null);
+    let audit = h.audit();
+    assert_eq!(audit.len(), audited + 1);
+    assert_eq!(audit[audited].kind, "unknown_agent");
+    assert_eq!(
+        audit[audited].detail,
+        json!({"agent_id": "agent-unknown", "connection": 1})
+    );
+
+    let head = h.ledger_head();
+    let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+    changes_nothing(&mut h, &output, head);
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(
+        h.raw()
+            .query_row("SELECT COUNT(*) FROM releases", [], |row| row
+                .get::<_, i64>(0))
+            .expect("count releases"),
+        0
+    );
+    assert_eq!(h.list_grant(AGENT), Some(grant));
+    h.verify();
+}
+
+/// R5-135, 5.5: a connect of an unknown agent on a connection id that is not bound writes what
+/// it wrote before: the connection closes, one `unknown_agent` audit row is written, and no
+/// ledger row, reply or job follows; the bound connection of another agent is untouched.
+#[test]
+fn an_unknown_agent_on_an_unbound_connection_is_closed_and_audited_only() {
+    let mut h = Harness::new("held-unknown-unbound", isabelle());
+    h.setup();
+    let head = h.ledger_head();
+    let audited = h.audit().len();
+    let session = h.agent_view(AGENT)["session"].clone();
+    let output = h.connect(9, "agent-unknown");
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    assert!(output.jobs.is_empty());
+    assert_eq!(output.close, vec![ConnectionId(9)]);
+    assert_eq!(h.ledger_head(), head);
+    let audit = h.audit();
+    assert_eq!(audit.len(), audited + 1);
+    assert_eq!(audit[audited].kind, "unknown_agent");
+    assert_eq!(audit[audited].actor_agent_id, None);
+    assert_eq!(audit[audited].request_id, None);
+    assert_eq!(
+        audit[audited].detail,
+        json!({"agent_id": "agent-unknown", "connection": 9})
+    );
+    assert_eq!(h.agent_view(AGENT)["session"], session);
+    h.verify();
+}
+
 /// h10, BD4, R5-99: when the seventeenth held call on a connection is a list, it is answered at
 /// once with its status at insert, and its request is cancelled in that step: the call, the
 /// step that starts its classification, then one `request.advance` commit that holds only its
@@ -812,16 +899,26 @@ fn plain_status(state: RequestState) -> LifecycleStatus {
 /// BD4, R5-107: recovery cancels every open list in `received`, `validating`,
 /// `proving_classification`, `allowed`, `approved` and `proving_fresh_permit` with a plain move
 /// inside `broker.started`, and a list in `pending_approval` keeps its card. The list in
-/// `proving_classification` is the broker's own; the others are written by hand from its row.
-/// A kill between two commits of the pipeline leaves a list in `received`, `validating`,
-/// `allowed` or `proving_fresh_permit`; the classification of a list whose scope names no
-/// calendar (CD21) opens its card, and the owner's approval of that card makes `approved`.
+/// `proving_classification` and the list in `pending_approval` (a real `NeedApproval`
+/// classification) are the broker's own, left by a kill. The others are written by hand from
+/// the first list's row; each models the state a kill between two commits leaves: `received`,
+/// `validating` and `allowed` a kill between two commits of the pipeline before the proof that
+/// follows was started; `proving_fresh_permit` a kill while the fresh proof ran; `approved` a
+/// kill after the owner's approval of the card and before the pump's BD5 cancel.
+/// The hand-written `approved` row carries no grant; an approved list with its live
+/// one-request grant, as a real approval leaves it, is covered by
+/// `recovery_cancels_an_approved_list_and_consumes_its_one_request_grant`.
 #[test]
 fn recovery_cancels_every_open_list_and_a_list_keeps_its_card() {
     let mut h = Harness::new("held-recovery", isabelle());
     h.setup();
     let (listed, output) = list(&mut h, 1, "call-1");
     assert!(output.agent.is_empty(), "{:?}", replies(&output));
+    let (waiting, output) = list(&mut h, 1, "call-pending");
+    let job = job_for(&output, &waiting, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&waiting), "pending_approval");
     h.kill();
     let template = h.read(|r| r.request(&id(&listed))).expect("the list").row;
 
@@ -842,7 +939,7 @@ fn recovery_cancels_every_open_list_and_a_list_keeps_its_card() {
         "expires_at": expires_at
     }));
     use RequestState as S;
-    let paths: [(&str, Vec<RequestState>); 6] = [
+    let paths: [(&str, Vec<RequestState>); 5] = [
         ("received", vec![]),
         ("validating", vec![S::Validating]),
         (
@@ -857,10 +954,6 @@ fn recovery_cancels_every_open_list_and_a_list_keeps_its_card() {
                 S::Allowed,
                 S::ProvingFreshPermit,
             ],
-        ),
-        (
-            "pending",
-            vec![S::Validating, S::ProvingClassification, S::PendingApproval],
         ),
         (
             "approved",
@@ -942,19 +1035,80 @@ fn recovery_cancels_every_open_list_and_a_list_keeps_its_card() {
 
     assert_eq!(h.state(&listed), "cancelled");
     for (name, request_id) in &written {
-        let expected = if *name == "pending" {
-            "pending_approval"
-        } else {
-            "cancelled"
-        };
-        assert_eq!(h.state(request_id), expected, "{name}");
+        assert_eq!(h.state(request_id), "cancelled", "{name}");
     }
-    let pending = &written
-        .iter()
-        .find(|(name, _)| *name == "pending")
-        .expect("the pending list")
-        .1;
-    let details = h.details(pending);
+    assert_eq!(h.state(&waiting), "pending_approval");
+    let details = h.details(&waiting);
     assert_eq!(details["card"]["scope"]["calendars"], json!([]));
+    h.verify();
+}
+
+/// R5-138, BD5, R5-107: a list card approved for one request whose BD5 cancel commit fails
+/// halts the broker with the list `approved` and its one-request grant live, the state a kill
+/// between the approval's commit and the pump's cancel leaves. The next start cancels the list
+/// inside `broker.started`, ending the grant `consumed` (with its epoch raise) before the move;
+/// no release is written.
+#[test]
+fn recovery_cancels_an_approved_list_and_consumes_its_one_request_grant() {
+    let mut h = Harness::new("held-recovery-approved", isabelle());
+    h.setup();
+    let seeded = h
+        .list_grant(AGENT)
+        .expect("the seeded agent holds the list grant");
+    let _ = h.revoke(&seeded);
+    let (listed, output) = list(&mut h, 1, "call-1");
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::NeedApproval, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&listed), "pending_approval");
+
+    h.inject_fault("request.advance");
+    let (response, output) = h.decide(&listed, "approve", json!({"kind": "one_request"}));
+    assert!(output.halt.is_some(), "the failed cancel did not halt");
+    assert!(output.jobs.is_empty());
+    let grant = result(&response)["approval"]["grant_id"]
+        .as_str()
+        .expect("the approval names its grant")
+        .to_owned();
+    h.kill();
+    h.clear_faults();
+    let stored = h.read(|r| r.request(&id(&listed))).expect("the list");
+    assert_eq!(stored.row.request.status.state(), RequestState::Approved);
+    let live = h.read(|r| r.grant(&id(&grant))).expect("the grant");
+    assert!(live.ended.is_none(), "the grant ended before the start");
+
+    h.advance(1_000);
+    let head = h.ledger_head();
+    let output = h.start();
+    assert!(output.halt.is_none(), "the start halted: {:?}", output.halt);
+    let rows = rows_after(&h, head);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "broker.started");
+    assert_eq!(
+        rows[0].2,
+        [
+            "run_started",
+            "session_ended",
+            "agent_put",
+            "grant_ended",
+            "counter_raised",
+            "request_moved",
+        ]
+    );
+    assert_eq!(h.state(&listed), "cancelled");
+    assert_eq!(
+        h.raw()
+            .query_row("SELECT COUNT(*) FROM releases", [], |row| row
+                .get::<_, i64>(0))
+            .expect("count releases"),
+        0
+    );
+    h.kill();
+    let ended = h
+        .read(|r| r.grant(&id(&grant)))
+        .expect("the grant")
+        .ended
+        .map(|e| e.reason);
+    assert_eq!(ended, Some(GrantEndReason::Consumed));
     h.verify();
 }

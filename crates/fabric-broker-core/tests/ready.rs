@@ -183,6 +183,90 @@ fn a_new_action_while_the_prover_starts_is_refused_and_a_repeat_and_a_status_cal
     h.verify();
 }
 
+/// R5-137, R5-109, B.10: the check "the rule checker is ready" comes before the limits. An
+/// agent at its limit of open requests is refused `busy` while the checker is ready; once it is
+/// not ready, one more call that would make a request is answered with exactly the
+/// `prover_unavailable` refusal, and nothing is written: no ledger row and no audit row, right
+/// after the call and after a quit (a busy refusal is audited at quit).
+#[test]
+fn the_check_that_the_checker_is_ready_comes_before_the_limits() {
+    let mut h = Harness::new("ready-before-limits", isabelle());
+    h.setup();
+    let limits = Harness::settings().limits;
+    let open = limits.open_requests_per_agent.get();
+    let rate = limits.requests_per_minute_per_agent.get();
+    let a_minute = 61_000;
+
+    // One request waits for the owner's resolution with an until-revoked grant; each other
+    // request rests on that grant and waits for the owner too. At most `rate - 1` calls a
+    // minute.
+    let (first, grant, fresh) = h.approved(1, "call-0", "until_revoked");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let differs = applied_report(Some((&order_event_id(&order), "1")), false, None);
+    let _ = h.attempt(&order, differs);
+    assert_eq!(h.state(&first), "needs_owner_resolution");
+    for n in 1..open {
+        if n % (rate - 1) == 0 {
+            h.advance(a_minute);
+        }
+        let (request_id, output) = h.propose(1, &format!("call-{n}"));
+        let job = job_for(&output, &request_id, ProofPurpose::Classification);
+        let output = h.prove(&job, Outcome::Permit, &[&grant]);
+        let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+        let order = h.dispatch(&fresh, &[&grant]);
+        let differs = applied_report(Some((&order_event_id(&order), "1")), false, None);
+        let _ = h.attempt(&order, differs);
+        assert_eq!(h.state(&request_id), "needs_owner_resolution");
+    }
+    h.advance(a_minute);
+
+    // While the checker is ready, one more call is refused `busy`.
+    let (reply, _) = h.call(
+        1,
+        "call-busy",
+        CREATE,
+        create_params(ACCOUNT, CALENDAR, "x"),
+    );
+    assert_eq!(error(&reply)["code"], json!("busy"), "{reply}");
+    assert_eq!(
+        error(&reply)["detail"]["limit"],
+        json!("open_requests_per_agent")
+    );
+    // The busy window ends and its audit row is written; then the baseline.
+    h.advance(a_minute);
+    let _ = h.tick();
+    assert!(h.audit().iter().any(|row| row.kind == "agent_busy"));
+    let head = h.ledger_head();
+    let audited = h.audit().len();
+
+    let _ = h.handle(Input::ProverHealth(ProverStatus::Starting));
+    assert_eq!(h.ledger_head(), head);
+    let output = h.send_call(
+        1,
+        "call-late",
+        CREATE,
+        create_params(ACCOUNT, CALENDAR, "x"),
+    );
+    only_the_refusal(&output, "call-late", CREATE);
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.audit().len(), audited);
+
+    let _ = h.quit();
+    let after: Vec<String> = h
+        .ledger()
+        .into_iter()
+        .filter(|r| r.seq > head)
+        .map(|r| r.operation_type)
+        .collect();
+    assert_eq!(after, ["broker.quit"]);
+    assert_eq!(h.audit().len(), audited);
+    assert_eq!(
+        h.read(|r| r.request_by_call(&id(AGENT), &id("call-late"))),
+        None
+    );
+    h.verify();
+}
+
 /// p02. B.10, I.3 B-8, R5-109: the synthetic classifier reports its status as unavailable and
 /// counts as ready in a debug build, so a synthetic run still creates requests and opens
 /// cards: a change goes to classification and its card opens on the classifier's

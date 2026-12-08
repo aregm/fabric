@@ -602,17 +602,17 @@ impl<W: Write> Shell<W> {
         if let Some(status) = self.pending_health.take() {
             self.agent_health(status.health());
             let mut output = broker.handle(Input::ProverHealth(status), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         for done in std::mem::take(&mut self.pending_results) {
             let mut output = broker.handle(Input::ProofDone(done), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         for done in std::mem::take(&mut self.pending_system_results) {
             let mut output = broker.handle(Input::SystemProofDone(done), now_ms);
-            self.agent_replies(&mut output);
+            self.agent_replies(&mut output, now_ms);
             self.emit(broker, output)?;
         }
         let input = match input {
@@ -623,7 +623,7 @@ impl<W: Write> Shell<W> {
             self.agent_health(status.health());
         }
         let mut output = broker.handle(input, now_ms);
-        self.agent_replies(&mut output);
+        self.agent_replies(&mut output, now_ms);
         self.emit(broker, output)?;
         let output = self.agent_tick(broker, now_ms);
         self.emit(broker, output)
@@ -632,7 +632,7 @@ impl<W: Write> Shell<W> {
     /// `broker.quit`, the agent's last replies, emit.
     pub fn quit(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
         let mut output = broker.quit(now_ms);
-        self.agent_replies(&mut output);
+        self.agent_replies(&mut output, now_ms);
         self.emit(broker, output)
     }
 
@@ -699,14 +699,14 @@ impl<W: Write> Shell<W> {
         let _ = health;
     }
 
-    /// Hands the synthetic agent its replies.
-    fn agent_replies(&mut self, output: &mut Output) {
+    /// Hands the synthetic agent its replies at `now_ms`, the turn's time.
+    fn agent_replies(&mut self, output: &mut Output, now_ms: u64) {
         #[cfg(debug_assertions)]
         if let Some(agent) = &mut self.agent {
-            agent.take_replies(output);
+            agent.take_replies(output, now_ms);
         }
         #[cfg(not(debug_assertions))]
-        let _ = output;
+        let _ = (output, now_ms);
     }
 
     /// The synthetic agent's due work.
@@ -2122,8 +2122,8 @@ mod tests {
 
     /// e14 (E.1.12, B.4.2, BD2): in a practice run, a list by the seeded agent under its list
     /// grant, proved by Isabelle, completes and its answer lists the seeded account's selected
-    /// calendar only, from the broker's records. No output holds an order for the provider, and
-    /// the practice calendar is never called: `dispatches()` and `calls()` stay at zero.
+    /// calendar only, from the broker's records. No output holds an order for the provider. It
+    /// runs on a fixed clock.
     #[cfg(debug_assertions)]
     #[test]
     fn e14_a_list_in_a_practice_run_completes_and_asks_the_provider_nothing() {
@@ -2140,23 +2140,26 @@ mod tests {
             }),
             provider: Some(ProviderKind::Practice),
         };
+        // One reading of the clock; each later input is one millisecond after the one before,
+        // so the release lands well inside the hold whatever the machine's load.
+        let t0 = now_ms();
         let (mut broker, _) = Broker::start(
             opener(&config),
             fabric_broker_core::Settings::cd_w04(build_label(&config)),
             attachments,
-            now_ms(),
+            t0,
         )
         .unwrap_or_else(|e| panic!("the broker starts: {e}"));
-        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let calendar = PracticeCalendar::new(t0 + 1, Faults::default());
         let mut provider = calendar.provider();
-        let mut outputs = vec![broker.seed(&SyntheticAgent::seed(), now_ms())];
+        let mut outputs = vec![broker.seed(&SyntheticAgent::seed(), t0 + 2)];
         let connection = SyntheticAgent::CONNECTION;
         outputs.push(broker.handle(
             Input::Agent(AgentInput::Connect {
                 connection,
                 agent_id: Id::new(AGENT_ID).expect("an id"),
             }),
-            now_ms(),
+            t0 + 3,
         ));
         let request: fabric_desktop_contracts::agent::AgentRequest =
             match fabric_desktop_contracts::decode(
@@ -2171,7 +2174,7 @@ mod tests {
                 connection,
                 request,
             }),
-            now_ms(),
+            t0 + 4,
         );
         let proof_jobs = |output: &Output| -> Vec<ProofJob> {
             output
@@ -2196,15 +2199,12 @@ mod tests {
             .grant_id
             .clone();
         outputs.push(called);
-        let allowed = broker.handle(
-            Input::ProofDone(permit(&classification[0], &grant)),
-            now_ms(),
-        );
+        let allowed = broker.handle(Input::ProofDone(permit(&classification[0], &grant)), t0 + 5);
         let fresh = proof_jobs(&allowed);
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
         outputs.push(allowed);
-        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), now_ms());
+        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), t0 + 6);
         assert!(released.halt.is_none(), "{:?}", released.halt);
         let answers: Vec<serde_json::Value> = released
             .agent
@@ -2235,6 +2235,8 @@ mod tests {
         );
         outputs.push(released);
         // Every job the run handed out goes where the shell routes it: none is the provider's.
+        // The panic in this loop is the check that the practice calendar is never asked: the
+        // calendar is not wired to the broker, so its counters could only stay at zero.
         for output in outputs {
             for job in output.jobs {
                 if let Ok(order) = ProviderOrder::of(job) {
@@ -2243,8 +2245,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(calendar.dispatches(), 0);
-        assert_eq!(calendar.calls(), 0);
     }
 
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the

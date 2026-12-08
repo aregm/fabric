@@ -477,7 +477,7 @@ fn a_list_rests_on_its_grant_and_never_releases_without_one() {
     h.verify();
 }
 
-/// h11, the part a store this build writes can show: a status call on a completed list is
+/// h11, the part a store the broker writes can show: a status call on a completed list is
 /// answered with its status and no result, the bytes of the frame checked. Every state is
 /// checked in the core's own unit test of the same name.
 #[test]

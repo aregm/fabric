@@ -572,16 +572,7 @@ fn an_ended_relied_grant_is_offered_to_the_fresh_proof_marked_ended() {
     assert!(orders(&out).is_empty());
     let again = job(&out, &request_id, ProofPurpose::FreshPermit);
     assert_eq!(again.facts.relied, vec![grant.clone()]);
-    // The seeded agent's list grant is offered too, live.
-    let approvals: Vec<(String, bool)> = again
-        .facts
-        .grants
-        .iter()
-        .filter(|f| f.grant.origin.request_id().is_some())
-        .map(|f| (f.grant.grant_id.as_str().to_owned(), f.ended))
-        .collect();
-    assert_eq!(approvals, vec![(grant.as_str().to_owned(), true)]);
-    assert_eq!(again.facts.grants.len(), 2);
+    assert_eq!(offered(&again), vec![(grant.as_str().to_owned(), true)]);
     let reproofs = run
         .core()
         .read(|r| r.request(&request_id))
@@ -3049,45 +3040,16 @@ fn a_list_whose_held_entry_is_found_invalid_is_cancelled() {
 
 /// BD4, R5-100: a held list that settles in `pending_approval` is answered with that state in
 /// the step its card opens, and is not cancelled; when its hold passes nothing leaves and
-/// nothing is written. The card is written here as the classification of a list writes it
-/// once a list's scope names no calendar (CD21): `CardOpened`, then the move by `Ask`.
+/// nothing is written.
 #[test]
 fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
     let mut run = Run::new();
     run.setup();
     let (request_id, out) = list(&mut run, "call-1");
     assert!(out.agent.is_empty(), "the answer is held");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
     let head = run.ledger_head();
-    let out = run.step(|core| {
-        let meta = core.meta("request.proof", Actor::broker(), Some(&request_id), None);
-        core.commit(meta, |tx, cx| {
-            let expires_ms = cx.now_ms + 86_400_000;
-            let expires_at = timestamp(expires_ms);
-            tx.apply(Mutation::CardOpened {
-                request_id: request_id.clone(),
-                card: record(&json!({
-                    "scope": {"calendars": [], "window": null, "fields": null,
-                              "recipients": null, "send_updates": null},
-                    "proposed_duration": {"kind": "one_request"},
-                    "insufficiency": {"rule": "test_rule", "explanation": "Because.",
-                                      "proof_id": "proof-card"},
-                    "expires_at": expires_at
-                })),
-                opened_at_ms: cx.now_ms,
-            })?;
-            advance(
-                tx,
-                cx,
-                &request_id,
-                Event::Ask,
-                Some(LifecycleStatus::PendingApproval {
-                    approval_expires_at: expires_at,
-                }),
-                Some(expires_ms),
-            )
-        })
-        .unwrap();
-    });
+    let out = run.prove(done(&classification, "need_approval", &[]));
     assert_eq!(out.agent.len(), 1);
     let reply = out.agent[0].frame.to_value();
     assert_eq!(reply["id"], "call-1");
@@ -3111,8 +3073,7 @@ fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
 /// request with no scope a card can show: the row an earlier build stored for a list, before a
 /// list's scope named no calendar (CD21). A start cancels such a list, since no call waits for
 /// it, so the row is written in the run as `propose` writes one. `fabric_request_result`, the
-/// one tool with no scope, reaches the same cause through an agent's call once a result request
-/// is proved.
+/// one tool with no scope, ends at validation (R5-96), so no agent's call reaches this cause.
 #[test]
 fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
     use fabric_desktop_contracts::agent::Action;

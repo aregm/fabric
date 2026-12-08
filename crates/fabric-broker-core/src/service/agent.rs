@@ -106,10 +106,13 @@ impl Core {
         }
     }
 
-    /// A connect: a session for an enrolled agent (one commit, `agent.connect`); for an unknown
-    /// one the connection is closed and one audit row written, nothing else (5.5).
+    /// A connect: a session for an enrolled agent (one commit, `agent.connect`). For an unknown
+    /// one the connection is first treated as a disconnect (its held answers are forgotten, its
+    /// binding removed and its session ended when it is the live one; nothing for a connection
+    /// that is not bound, R5-135), then it is closed and one audit row written (5.5).
     fn connect(&mut self, connection: ConnectionId, agent_id: Id) -> Result<(), StoreFault> {
         if self.store.read(|r| r.agent(&agent_id))?.is_none() {
+            self.disconnect(connection)?;
             self.outbox.close.push(connection);
             return self.write_audit(vec![AuditEntry {
                 kind: "unknown_agent",
