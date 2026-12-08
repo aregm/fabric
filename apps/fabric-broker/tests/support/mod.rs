@@ -343,6 +343,14 @@ impl Core {
         self.ok("get_snapshot", json!({}))
     }
 
+    /// Subscribes the owner at the snapshot's cursor, so the notices of every later step join
+    /// the transcript.
+    pub fn subscribe(&mut self) {
+        let cursor = self.snapshot()["cursor"].clone();
+        let answer = self.ok("subscribe", json!({"cursor": cursor}));
+        assert_eq!(answer["cursor"], cursor);
+    }
+
     /// Activates the profile `profile_id` at the profiles revision of the snapshot.
     pub fn activate(&mut self, profile_id: &str) {
         let revision = self.snapshot()["profiles"]["revision"].clone();

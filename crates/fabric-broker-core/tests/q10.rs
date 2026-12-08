@@ -1167,6 +1167,9 @@ fn q15_a_revoke_before_the_storing_commit_stores_nothing() {
 /// the release's fresh Permit halts the broker, and no agent frame of that step carries a
 /// result. The next start cancels the release (BD4); no `releases` row names the read, its
 /// grant is live and its result is still held. The marker is in `held_result_payloads` only.
+/// Every start ends the owner's subscription, so the test subscribes again after the restart
+/// at the cursor it read before the fault: the notices of the start, the release's cancel among
+/// them, reach the transcript before the scan.
 #[test]
 fn q16_a_failed_release_commit_halts_and_sends_no_result() {
     let mut h = case("q16");
@@ -1174,12 +1177,22 @@ fn q16_a_failed_release_commit_halts_and_sends_no_result() {
     let (read, grant) = held_read(&mut h, &marker, answer);
     let (release, fresh) = classified_release(&mut h, &read);
 
+    let cursor = h.snapshot()["cursor"].as_u64().expect("a cursor");
     h.inject_fault("request.release");
     let output = h.prove_with(theory(&fresh));
     assert!(output.halt.is_some(), "the failed commit did not halt");
     assert!(output.agent.is_empty(), "{:?}", output.agent);
     h.clear_faults();
     let _ = h.restart();
+    let (response, output) = h.owner("subscribe", json!({"cursor": cursor}));
+    assert_eq!(result(&response)["cursor"], json!(cursor));
+    assert!(
+        notices(&output).iter().any(|n| {
+            n["change"]["request"]["request_id"] == json!(release)
+                && n["change"]["request"]["status"]["state"] == json!("cancelled")
+        }),
+        "the start's cancel of the release was not replayed"
+    );
     assert_eq!(h.state(&release), "cancelled");
     assert!(releases_of(&h, &read).is_empty());
     assert_eq!(end_reason(&h, &grant), None);

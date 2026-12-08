@@ -134,7 +134,8 @@ pub struct CalendarFact {
 }
 
 /// One grant of the agent. `ended`: ended, or failing the validity predicate (5.5) at `now_ms`. `used`: for a
-/// one-request grant, the change it permits was applied (for a read: its result released).
+/// one-request grant, its origin used it (B.7.2): a change was applied or reconciled, a read's result was
+/// released, or a list completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantFact {
     /// The grant.

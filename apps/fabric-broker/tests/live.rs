@@ -2657,10 +2657,21 @@ fn asks_and_releases_nothing(
     assert!(job.facts.result_held, "the read's result is no longer held");
 }
 
-/// The scan of the live question 10 cases: no agent frame, owner frame or stderr line the core
-/// wrote holds the seeded event's title. The scan of the stored rows is the core's
-/// (`crates/fabric-broker-core/tests/q10.rs`).
-fn assert_title_nowhere(core: &support::Core) {
+/// The scan of the live question 10 cases. First the control: some transcript line holds the
+/// result request `release` and its call `call_id`, an agent frame of that call, so agent
+/// frames reach the transcript. Then no agent frame, owner frame (answers and, once the test subscribed,
+/// notices) or stderr line the core wrote holds the seeded event's title. The scan of the
+/// stored rows is the core's (`crates/fabric-broker-core/tests/q10.rs`).
+fn assert_title_nowhere(core: &support::Core, release: &str, call_id: &str) {
+    let answers: Vec<String> = core
+        .transcript_holding(release)
+        .into_iter()
+        .filter(|line| line.contains(call_id))
+        .collect();
+    assert!(
+        !answers.is_empty(),
+        "no transcript line holds an agent frame of the result request's call"
+    );
     let found = core.transcript_holding(FOREIGN_TITLE);
     assert!(
         found.is_empty(),
@@ -2674,8 +2685,10 @@ fn assert_title_nowhere(core: &support::Core) {
 /// title. The owner revokes the read's grant before any release. A status call on the read
 /// carries `reconciled` and a null result. `fabric_request_result` on it is offered no live
 /// grant of the read, Isabelle needs approval, and the request ends `undecided` with no card;
-/// its answer and its status calls carry null, and no release of the read is recorded. No
-/// agent frame, owner frame or stderr line holds the title.
+/// its answer and its status calls carry null, and no release of the read is recorded. The
+/// owner is subscribed from the start, so the transcript holds every agent frame, every owner
+/// answer and notice and every stderr line; it holds an agent frame of the result request's
+/// call, and no line holds the title.
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calendar() {
@@ -2683,6 +2696,7 @@ fn q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calenda
     let dir = TempDir::new("q02");
     let mut gate = own_gate(&dir);
     let mut core = support::Core::practice("q02-live");
+    core.subscribe();
     let (read, grant) = held_read(&mut core, &mut gate);
     core.revoke(&grant);
     status_is(&mut core, &read, "reconciled");
@@ -2697,7 +2711,7 @@ fn q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calenda
     asks_and_releases_nothing(&mut core, &mut gate, &call_id, &release, &job, &read);
     assert_eq!(core.provider_calls(), (1, 0));
 
-    assert_title_nowhere(&core);
+    assert_title_nowhere(&core, &release, &call_id);
     assert_owner_lines_keep_the_rules(&core);
     gate.stop_within(Duration::from_secs(20))
         .expect("the gate stops");
@@ -2709,8 +2723,9 @@ fn q02_live_a_revoked_one_request_grant_releases_nothing_on_the_practice_calenda
 /// that Permit reaches the core, so the core discards it (the fence) and proves the
 /// classification again on facts that offer no live grant of the read: Isabelle needs
 /// approval, the request ends `undecided` with no card, its answer and status calls carry
-/// null, and no release of the read is recorded. No agent frame, owner frame or stderr line
-/// holds the title.
+/// null, and no release of the read is recorded. The owner is subscribed from the start, so
+/// the transcript holds every agent frame, every owner answer and notice and every stderr line;
+/// it holds an agent frame of the result request's call, and no line holds the title.
 #[test]
 #[ignore = "live: needs Isabelle; run sh scripts/verify-desktop.sh --live-proofs"]
 fn q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practice_calendar() {
@@ -2718,6 +2733,7 @@ fn q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practic
     let dir = TempDir::new("q08");
     let mut gate = own_gate(&dir);
     let mut core = support::Core::practice("q08-live");
+    core.subscribe();
     let (read, grant) = held_read(&mut core, &mut gate);
 
     let (call_id, release, output) = core.propose(RESULT, json!({"request_id": read}));
@@ -2744,7 +2760,7 @@ fn q08_live_a_revoke_between_the_releases_proofs_releases_nothing_on_the_practic
     asks_and_releases_nothing(&mut core, &mut gate, &call_id, &release, &again, &read);
     assert_eq!(core.provider_calls(), (1, 0));
 
-    assert_title_nowhere(&core);
+    assert_title_nowhere(&core, &release, &call_id);
     assert_owner_lines_keep_the_rules(&core);
     gate.stop_within(Duration::from_secs(20))
         .expect("the gate stops");

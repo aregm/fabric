@@ -6,7 +6,8 @@
 //! its decisions are the authority core's (`fabric-broker-core`). The executable composes them:
 //! it checks its configuration before anything starts, opens the store with the key its
 //! configuration names, runs the core on its main thread and the prover and the provider on
-//! worker threads, and writes frames.
+//! worker threads, and writes frames. When its main loop ends it stops the Isabelle worker, then
+//! closes the store.
 //!
 //! The rule prover is Isabelle, started once the store is open when the three Isabelle variables
 //! name it, and pinned to the rule theory the broker was built with. Without a ready rule checker

@@ -1498,6 +1498,31 @@ fn a_second_broker_on_the_same_directory_answers_store_unavailable() {
     assert_eq!(status.code(), Some(0));
 }
 
+/// A normal quit closes the store: while the broker runs, the data directory's `-wal` file holds
+/// the frames of its commits; once stdin closed and the broker exited with code 0, the file is
+/// absent or empty. Closing the last connection checkpoints the WAL and removes it, so this
+/// shows the store was closed before the process ended (`main` closes it once the shell
+/// stopped); a process that ended with the store open would leave the frames behind.
+#[test]
+fn a_normal_quit_closes_the_store_and_leaves_no_wal() {
+    let dir = TempDir::new("close");
+    let wal = dir
+        .data()
+        .join(format!("{}-wal", fabric_storage::DATABASE_FILE));
+    let mut broker = Broker::on(&dir.data(), false);
+    assert!(matches!(
+        broker.ask(&hello(3)),
+        OwnerResponse::Result { .. }
+    ));
+    assert_eq!(broker.snapshot()["health"]["store"], "ready");
+    let running = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    assert!(running > 0, "the WAL holds no frame while the broker runs");
+    let (status, _, _) = broker.finish();
+    assert_eq!(status.code(), Some(0));
+    let after = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    assert_eq!(after, 0, "the WAL keeps {after} bytes after a normal quit");
+}
+
 /// p03: a store written by a newer schema is refused and left alone; `hello` still answers and
 /// stdout holds frames only.
 #[test]

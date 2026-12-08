@@ -3422,7 +3422,8 @@ fn dispatched_read(run: &mut Run) -> (Id, Id, crate::ports::ReadOrder) {
 }
 
 /// A read approved for one request and authorized, left in `queued` without the pump that hands
-/// it off in the same step, as `queued` leaves a change; returns the request and its grant.
+/// it off in the same step, as `queued` leaves a change; returns the request and its grant. No
+/// public input stops there.
 fn queued_read(run: &mut Run) -> (Id, Id) {
     let (request_id, grant, fresh) = approved_read(run);
     let now = run.now;
@@ -3754,7 +3755,9 @@ fn release_by_hand(run: &mut Run, read_id: &Id, grant_id: &Id) {
 /// change's grant is neither while the change is dispatched, and both once it is applied and
 /// settled. A list's grant is neither while the list is proved, and both once it completed.
 /// No command makes a one-request grant whose list completes (a list approved through a card is
-/// cancelled, BD5), so that grant is written by hand.
+/// cancelled, BD5), so that grant is written by hand. The read's release is written by
+/// `release_by_hand` without its purge and grant end, a state no command makes, so `used` is
+/// shown to come from the releases row alone.
 #[test]
 fn grant_facts_say_used_for_a_read_a_change_and_a_list() {
     let mut run = Run::new();

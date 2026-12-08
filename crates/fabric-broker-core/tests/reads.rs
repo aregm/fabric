@@ -445,7 +445,9 @@ fn a_read_is_authorized_dispatched_and_stored_in_three_commits() {
 /// a start is never in doubt: `broker.started` finishes its open attempt `no_answer_in_time`
 /// and applies BD8 with no hint. Within the budget it waits in `retry_wait` until `retry_due`,
 /// then reads again under a fresh proof; past the budget it ends `terminal_failure`
-/// (`retry_budget_exhausted`) with R5-156's sentence and its grant ends `consumed`.
+/// (`retry_budget_exhausted`) with R5-156's sentence and its grant ends `consumed`. In both,
+/// the `broker.started` row is pinned operation by operation: the start's own operations, then
+/// the attempt finished before the move, and past the budget the grant's end before the move.
 #[test]
 fn a_read_never_gets_an_effects_row_and_recovery_moves_it_to_retry_wait() {
     // Within the budget.
@@ -460,6 +462,19 @@ fn a_read_never_gets_an_effects_row_and_recovery_moves_it_to_retry_wait() {
     assert_eq!(started.len(), 1, "{started:?}");
     assert_eq!(started[0].0, "broker.started");
     assert!(started[0].1.contains(&"read_finished".to_owned()));
+    assert_eq!(
+        started,
+        vec![row(
+            "broker.started",
+            &[
+                "run_started",
+                "session_ended",
+                "agent_put",
+                "read_finished",
+                "request_moved"
+            ]
+        )]
+    );
     assert_eq!(h.state(&request_id), "retry_wait");
     assert_eq!(
         h.read_outcomes(&request_id),
@@ -494,7 +509,23 @@ fn a_read_never_gets_an_effects_row_and_recovery_moves_it_to_retry_wait() {
     let (request_id, grant, _) =
         h.dispatched_read(1, "call-1", AVAILABILITY, availability_params(&[CALENDAR]));
     h.advance(RetryPolicy::PLAN.budget_ms);
+    let head = h.ledger_head();
     let _ = h.restart();
+    assert_eq!(
+        rows_after(&h, head),
+        vec![row(
+            "broker.started",
+            &[
+                "run_started",
+                "session_ended",
+                "agent_put",
+                "read_finished",
+                "grant_ended",
+                "counter_raised",
+                "request_moved"
+            ]
+        )]
+    );
     assert_eq!(
         failure_of(&mut h, &request_id),
         ("retry_budget_exhausted".to_owned(), BUDGET_SPENT.to_owned())
@@ -855,6 +886,61 @@ fn a_revoke_while_a_read_is_in_flight_clears_its_flag_and_its_answer_stores_noth
     assert_eq!(h.held_row(&request_id), None);
     assert_eq!(end_reason(&h, &grant).as_deref(), Some("revoked_by_owner"));
     h.verify();
+}
+
+/// B.13, R5-153, B.3.4 step 2.2 and D.8.3: the two owner commands that take a read's authority
+/// by its account or its calendar, sent while the read's order is in flight where Q15 sends its
+/// revoke: `disconnect_google` (the provider token kept) and `select_calendars` that unticks the
+/// read's calendar. Each ends the read's grant with its own reason (`account_disconnected`,
+/// `authority_reduced`) and stores `false` into the order's flag. The fitting answer that follows
+/// fails the storing check: the attempt finishes `stale`, nothing is held and no payload is
+/// kept. At the backoff the read is proved again on facts whose relied grant has ended;
+/// answered as the theory would (a block), the read ends `blocked` without storing, and the
+/// grant's end reason is the command's, never `consumed`.
+#[test]
+fn a_disconnect_or_an_unticked_calendar_while_a_read_is_in_flight_stores_nothing() {
+    use std::sync::atomic::Ordering;
+    for (command, reason) in [
+        ("disconnect_google", "account_disconnected"),
+        ("select_calendars", "authority_reduced"),
+    ] {
+        let mut h = Harness::new("read-account", isabelle());
+        h.setup();
+        let (request_id, grant, order) = h.dispatched_read(1, "call-1", READ, title_read());
+        assert!(order.still_allowed.load(Ordering::SeqCst));
+        let params = if command == "disconnect_google" {
+            json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false})
+        } else {
+            json!({"account_id": ACCOUNT, "expected_revision": 1, "selected": [DRAFTS],
+                   "agent_drafts": DRAFTS})
+        };
+        let _ = h.ok(command, params);
+        assert!(!order.still_allowed.load(Ordering::SeqCst), "{command}");
+        assert_eq!(end_reason(&h, &grant).as_deref(), Some(reason), "{command}");
+        let head = h.ledger_head();
+        let output = h.answer_read(&order, one_event(&["title"]));
+        assert!(output.halt.is_none(), "{:?}", output.halt);
+        assert_eq!(rows_after(&h, head), vec![row("request.read", RETRIES)]);
+        assert_eq!(h.read_outcomes(&request_id), vec![Some("stale".to_owned())]);
+        assert_eq!(h.state(&request_id), "retry_wait", "{command}");
+        assert_eq!(h.held_row(&request_id), None);
+        assert_eq!(h.held_payload(&request_id), None);
+        assert_eq!(end_reason(&h, &grant).as_deref(), Some(reason), "{command}");
+
+        h.advance(RetryPolicy::PLAN.backoff_ms[0]);
+        let output = h.tick();
+        let again = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+        assert_eq!(relied(&again), vec![grant.clone()]);
+        assert!(offered_grants(&again).contains(&(grant.clone(), true)));
+        let output = h.prove(&again, Outcome::Block, &[]);
+        assert!(output.halt.is_none(), "{:?}", output.halt);
+        assert!(read_orders(&output).is_empty(), "{command}");
+        assert_eq!(h.state(&request_id), "blocked", "{command}");
+        assert_eq!(h.read_outcomes(&request_id), vec![Some("stale".to_owned())]);
+        assert_eq!(h.held_row(&request_id), None);
+        assert_eq!(end_reason(&h, &grant).as_deref(), Some(reason), "{command}");
+        h.verify();
+    }
 }
 
 /// B.3.4 step 2.2 (V6): the storing check reads the authority again in the storing commit. A

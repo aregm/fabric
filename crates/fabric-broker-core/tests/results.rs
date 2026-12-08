@@ -14,10 +14,15 @@
 mod common;
 
 use common::*;
-use fabric_broker_core::ports::{AttemptReport, ProofAction, ProofJob, ReturnedEvent};
-use fabric_broker_core::{AGENT_ANSWER_HOLD_MS, Output};
+use fabric_broker_core::ports::{
+    AttemptReport, ProofAction, ProofJob, ReadAnswer, ReadBack, ReadFailure, ReturnedEvent,
+};
+use fabric_broker_core::{
+    AGENT_ANSWER_HOLD_MS, Output, RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS,
+};
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::canonical;
+use fabric_desktop_contracts::common::FailureCode;
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{Account, ProofPurpose};
 use serde_json::{Value, json};
@@ -552,6 +557,16 @@ const READ_RELEASE: [&str; 7] = [
     "request_moved",
 ];
 
+/// The operations of the commit that releases a read's held result under a lasting grant: the
+/// purge ends no grant, so no epoch rises.
+const READ_RELEASE_LASTING: [&str; 5] = [
+    "proof_recorded",
+    "relied_grant_set",
+    "result_released",
+    "held_result_purged",
+    "request_moved",
+];
+
 /// The operations of the commit that releases a change's outcome.
 const EFFECT_RELEASE: [&str; 4] = [
     "proof_recorded",
@@ -757,10 +772,11 @@ fn release_outcome(h: &mut Harness, call_id: &str, target: &str, expected: &Valu
 /// the result request's call and in no other frame, the bytes of that frame checked. The
 /// `request.release` commit writes, in this order, the proof, the relied grant, the release,
 /// the purge of the held result, the end of the read's grant with its epoch and the move to
-/// `completed`. The release names the result request, the read as its subject, the fresh
-/// proof, the read's grant and the held result, and no digest; the held result is purged with
-/// the cause `released` and its payload is gone. The details of the read and of the result
-/// request show the same one release.
+/// `completed`. The WAL holds frames before the release and is empty after its step (R5-161).
+/// The release names the result request, the read as its subject, the fresh proof, the read's
+/// grant and the held result, and no digest; the held result is purged with the cause
+/// `released` and its payload is gone. The details of the read and of the result request show
+/// the same one release.
 #[test]
 fn a_reads_result_is_released_once_in_the_held_answer_of_the_result_requests_call() {
     let mut h = Harness::new("release-read", isabelle());
@@ -771,8 +787,13 @@ fn a_reads_result_is_released_once_in_the_held_answer_of_the_result_requests_cal
     let head = h.ledger_head();
     let done = proof_done(&fresh, Outcome::Permit, &[&grant]);
     let proof = proof_id(&done);
+    assert!(
+        h.wal_len() > 0,
+        "the WAL holds the commits before the release"
+    );
     let output = h.prove_with(done);
     assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.wal_len(), 0, "the release's purge checkpointed the WAL");
     assert_eq!(
         rows_after(&h, head),
         vec![(
@@ -975,12 +996,23 @@ fn a_result_request_that_names_a_result_request_is_refused_at_validation() {
 
 /// B.5.3, BD11: a change holds its outcome only once `applied` or `reconciled`: a result
 /// request for a change waiting for its card, one denied, one handed to the provider, one
-/// whose answer was lost (`outcome_unknown`) and one the owner resolved as applied is refused
-/// at validation with VC4's sentence.
+/// whose answer was lost (`outcome_unknown`), one waiting for the owner's resolution, one the
+/// owner resolved as applied, one resolved as absent, one read back absent twice
+/// (`absence_confirmed`) and one whose attempt the provider refused (`terminal_failure`) is
+/// refused at validation with VC4's sentence.
 #[test]
 fn a_change_in_any_state_but_applied_or_reconciled_holds_no_result() {
     let mut h = Harness::new("release-vc4-change", isabelle());
     h.setup();
+    // The changes read back move the clock, so they are made before the others.
+    let absent = read_back(&mut h, "call-absent", vec![ReadBack::Cancelled]);
+    assert_eq!(h.state(&absent), "needs_owner_resolution");
+    let confirmed = read_back(
+        &mut h,
+        "call-confirmed",
+        vec![ReadBack::NotFound, ReadBack::NotFound],
+    );
+    assert_eq!(h.state(&confirmed), "absence_confirmed");
     let pending = h.pending(1, "call-pending");
     let denied = h.pending(1, "call-denied");
     let _ = h.decide(&denied, "deny", Value::Null);
@@ -990,7 +1022,82 @@ fn a_change_in_any_state_but_applied_or_reconciled_holds_no_result() {
     let order = h.dispatch(&fresh, &[&grant]);
     let output = h.attempt(&order, AttemptReport::NoAnswer);
     assert!(output.halt.is_none(), "{:?}", output.halt);
-    let (resolved, grant, fresh) = h.approved(1, "call-resolved", "one_request");
+    let resolved = needs_resolution(&mut h, "call-resolved");
+    let sentence = refused_release(&mut h, "call-result-resolution", &resolved);
+    assert_eq!(
+        sentence, "No result is held for that request.",
+        "needs_owner_resolution"
+    );
+    let revision = h.details(&resolved)["request"]["revision"].clone();
+    let answer = h.ok(
+        "resolve_outcome",
+        json!({"request_id": resolved, "expected_revision": revision, "resolution": "applied"}),
+    );
+    assert_eq!(
+        answer["request"]["status"]["state"],
+        json!("resolved_as_applied")
+    );
+    let revision = h.details(&absent)["request"]["revision"].clone();
+    let answer = h.ok(
+        "resolve_outcome",
+        json!({"request_id": absent, "expected_revision": revision, "resolution": "absent"}),
+    );
+    assert_eq!(
+        answer["request"]["status"]["state"],
+        json!("resolved_as_absent")
+    );
+    let (failed, grant, fresh) = h.approved(1, "call-failed", "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let output = h.attempt(&order, rejected());
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    for (n, (target, state)) in [
+        (&pending, "pending_approval"),
+        (&denied, "denied"),
+        (&dispatched, "dispatching"),
+        (&unknown, "outcome_unknown"),
+        (&resolved, "resolved_as_applied"),
+        (&absent, "resolved_as_absent"),
+        (&confirmed, "absence_confirmed"),
+        (&failed, "terminal_failure"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(h.state(target), state);
+        let sentence = refused_release(&mut h, &format!("call-result-{n}"), target);
+        assert_eq!(sentence, "No result is held for that request.", "{state}");
+    }
+    h.verify();
+}
+
+/// A create approved for one request whose answer was lost, then read back once for each of
+/// `backs`, each read at its delay after the answer before it; returns the request.
+fn read_back(h: &mut Harness, call_id: &str, backs: Vec<ReadBack>) -> String {
+    let (request_id, grant, fresh) = h.approved(1, call_id, "one_request");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let output = h.attempt(&order, AttemptReport::NoAnswer);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&request_id), "outcome_unknown");
+    let mut wait = RECONCILE_FIRST_READ_DELAY_MS;
+    for back in backs {
+        h.advance(wait.unsigned_abs());
+        let output = h.tick();
+        let jobs = system_jobs(&output);
+        assert_eq!(jobs.len(), 1, "expected one system job");
+        let output = h.prove_system(system_done(&jobs[0], Outcome::Permit));
+        let orders = reconcile_orders(&output);
+        assert_eq!(orders.len(), 1, "the permit sent no order");
+        let output = h.answer_reconcile(&orders[0], back);
+        assert!(output.halt.is_none(), "{:?}", output.halt);
+        wait = RECONCILE_SECOND_READ_MS;
+    }
+    request_id
+}
+
+/// A create approved for one request whose provider made it with another title than approved,
+/// so it waits in `needs_owner_resolution`; returns the request.
+fn needs_resolution(h: &mut Harness, call_id: &str) -> String {
+    let (request_id, grant, fresh) = h.approved(1, call_id, "one_request");
     let order = h.dispatch(&fresh, &[&grant]);
     let reserved = order_event_id(&order);
     let raw = canonical(&json!({
@@ -1011,31 +1118,8 @@ fn a_change_in_any_state_but_applied_or_reconciled_holds_no_result() {
         applied_report(Some((&reserved, "1")), false, Some(returned)),
     );
     assert!(output.halt.is_none(), "{:?}", output.halt);
-    assert_eq!(h.state(&resolved), "needs_owner_resolution");
-    let revision = h.details(&resolved)["request"]["revision"].clone();
-    let answer = h.ok(
-        "resolve_outcome",
-        json!({"request_id": resolved, "expected_revision": revision, "resolution": "applied"}),
-    );
-    assert_eq!(
-        answer["request"]["status"]["state"],
-        json!("resolved_as_applied")
-    );
-    for (n, (target, state)) in [
-        (&pending, "pending_approval"),
-        (&denied, "denied"),
-        (&dispatched, "dispatching"),
-        (&unknown, "outcome_unknown"),
-        (&resolved, "resolved_as_applied"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(h.state(target), state);
-        let sentence = refused_release(&mut h, &format!("call-result-{n}"), target);
-        assert_eq!(sentence, "No result is held for that request.", "{state}");
-    }
-    h.verify();
+    assert_eq!(h.state(&request_id), "needs_owner_resolution");
+    request_id
 }
 
 /// B.4.1, B.5.3, BD11, R5-169: a change's outcome is released with no grant, as often as the
@@ -1317,20 +1401,15 @@ fn the_disclose_job_carries_the_target_digest_and_result_held() {
     h.verify();
 }
 
-/// B.4.1's row "source absent", R5-169: a read's result purged by the timer between the result
-/// request's classification and its fresh proof is not released. The purge commits first in
-/// the step; the fresh Permit is then handled in a `request.proof` commit that writes the
-/// proof, the relied grant and the move to `undecided` (`result_not_held`), and no release.
-/// The call is answered with that state and no result. The read rests on an until-revoked
-/// grant, which the purge does not end, so the fence still holds at the fresh Permit. No
-/// command makes such a grant: a read's card proposes `one_request` (R5-157), so the test
-/// writes it with the broker stopped.
-#[test]
-fn a_result_purged_between_the_two_proofs_ends_undecided_result_not_held() {
-    let mut h = Harness::new("release-purged", isabelle());
-    h.setup();
+/// The until-revoked grant `grant-read` of `AGENT` for availability reads of `CALENDAR`,
+/// written with the broker stopped, its origin an earlier read the owner denied; then an
+/// availability read of `CALENDAR` on connection 1 permitted on that grant, dispatched and
+/// answered with one busy hour, so it is `reconciled` with its result held. Returns the read.
+/// No command makes such a grant: a read's card proposes `one_request` (R5-157).
+fn lasting_held(h: &mut Harness) -> String {
     let (origin, output) =
         h.propose_call(1, "call-0", AVAILABILITY, availability_params(&[CALENDAR]));
+
     let job = job_for(&output, &origin, ProofPurpose::Classification);
     let _ = h.prove(&job, Outcome::NeedApproval, &[]);
     let _ = h.decide(&origin, "deny", Value::Null);
@@ -1375,6 +1454,22 @@ fn a_result_purged_between_the_two_proofs_ends_undecided_result_not_held() {
         busy_answer(&[(CALENDAR, WINDOW_START_MS, WINDOW_START_MS + HOUR_MS)]),
     );
     assert_eq!(h.state(&read), "reconciled");
+    read
+}
+
+/// B.4.1's row "source absent", R5-169: a read's result purged by the timer between the result
+/// request's classification and its fresh proof is not released. The purge commits first in
+/// the step; the fresh Permit is then handled in a `request.proof` commit that writes the
+/// proof, the relied grant and the move to `undecided` (`result_not_held`), and no release.
+/// The call is answered with that state and no result. The read rests on an until-revoked
+/// grant, which the purge does not end, so the fence still holds at the fresh Permit. No
+/// command makes such a grant: a read's card proposes `one_request` (R5-157), so the test
+/// writes it with the broker stopped.
+#[test]
+fn a_result_purged_between_the_two_proofs_ends_undecided_result_not_held() {
+    let mut h = Harness::new("release-purged", isabelle());
+    h.setup();
+    let read = lasting_held(&mut h);
     let due = h.held_row(&read).expect("the held result").3;
 
     let hold = u64::try_from(due).expect("a time") - h.now - 10_000;
@@ -1408,5 +1503,241 @@ fn a_result_purged_between_the_two_proofs_ends_undecided_result_not_held() {
     assert_eq!(lines(&output), vec![(1, line)]);
     assert!(releases_of(&h, &read).is_empty());
     assert!(h.live_grants().contains(&"grant-read".to_owned()));
+    h.verify();
+}
+
+/// The cause the held result of `read` was purged with, or `None` while it is held.
+fn purge_cause(h: &Harness, read: &str) -> Option<String> {
+    h.raw()
+        .query_row(
+            "SELECT purge_cause FROM held_results WHERE request_id = ?1",
+            [read],
+            |row| row.get(0),
+        )
+        .expect("the held result")
+}
+
+/// B.4.1, B.7.1, R5-159: a read held under a lasting grant is released in a `request.release`
+/// commit of five operations: the proof, the relied grant, the release, the purge `released`
+/// and the move to `completed`. The purge ends only the read's own one-request grant, and this
+/// read has none, so no grant ends and the revocation epoch stays. The payload is gone, the
+/// lasting grant is live with no end reason, the release names the read with that grant, and
+/// the one answer frame carries the result. The read rests on an until-revoked grant written
+/// with the broker stopped: no command makes one, because a read's card proposes `one_request`
+/// (R5-157).
+#[test]
+fn a_read_released_under_a_lasting_grant_keeps_the_grant_live_and_raises_no_epoch() {
+    let mut h = Harness::new("release-lasting", isabelle());
+    h.setup();
+    let read = lasting_held(&mut h);
+    let payload = h.held_payload(&read).expect("the read holds its result");
+    let result: Value = serde_json::from_str(&payload).expect("a JSON payload");
+    let held = held_result_id(&h, &read);
+    let (release, fresh) = permitted_release(&mut h, "call-result", &read, &["grant-read"]);
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+    let done = proof_done(&fresh, Outcome::Permit, &["grant-read"]);
+    let proof = proof_id(&done);
+    let output = h.prove_with(done);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(
+        rows_after(&h, head),
+        vec![(
+            "request.release".to_owned(),
+            Some(release.clone()),
+            ops(&READ_RELEASE_LASTING)
+        )]
+    );
+    assert_eq!(h.state(&release), "completed");
+    assert_eq!(purge_cause(&h, &read).as_deref(), Some("released"));
+    assert_eq!(h.held_payload(&read), None);
+    assert_eq!(grant_record(&h, "grant-read")["ended"], Value::Null);
+    assert!(h.live_grants().contains(&"grant-read".to_owned()));
+    assert_eq!(revocation_epoch(&h), epoch);
+    assert_eq!(
+        releases_of(&h, &read),
+        vec![(
+            release.clone(),
+            "availability".to_owned(),
+            proof,
+            json!(["grant-read"]),
+            Some(held),
+            None
+        )]
+    );
+    let line = answer_line_of(&mut h, "call-result", RESULT, &release, &result);
+    assert_eq!(lines(&output), vec![(1, line)]);
+    h.verify();
+}
+
+/// Two result requests for one read in flight at once, under the read's one-request grant: both
+/// are classified while the result is held and wait for their fresh proofs. The first one's
+/// Permit releases the result, ends the read's grant `consumed` and raises the revocation epoch.
+/// The second one's Permit, proved before that, is then discarded by the fence and proved
+/// again, on facts whose relied grant has ended and that hold no result; answered as the theory
+/// would (a block on the relied grant), the request ends `blocked`. The second request never
+/// writes `request.release`, the read has one release, and the second call's answer carries a
+/// null result.
+#[test]
+fn a_second_result_request_in_flight_never_releases_a_read_the_first_released() {
+    let mut h = Harness::new("release-two", isabelle());
+    let (read, first, second, again, head) = two_in_flight(&mut h);
+    let output = h.prove(&again, Outcome::Block, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&second), "blocked");
+    assert_null_answer(&output, &second, "blocked");
+    assert_one_release(&h, head, &read, &first, &second);
+    h.verify();
+}
+
+/// The race of the test before, with the second request's proof started again answered by
+/// Permits the theory would not give. A Permit that names the read's ended grant fails the
+/// grant's validity now, so it is discarded and proved again, and nothing is sent. A Permit
+/// that names no grant does not fit a read's release, so the request ends `undecided`
+/// (`release_not_authorizable`). Neither reaches the release commit: the second request never
+/// writes `request.release`, the read has one release, and the second call's answer carries a
+/// null result.
+#[test]
+fn a_permitted_second_result_request_never_releases_a_read_the_first_released() {
+    let mut h = Harness::new("release-two-permit", isabelle());
+    let (read, first, second, again, head) = two_in_flight(&mut h);
+    let grant = relied(&again).remove(0);
+    let output = h.prove(&again, Outcome::Permit, &[&grant]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(
+        output.agent.is_empty(),
+        "the Permit on an ended grant was answered"
+    );
+    assert_eq!(h.state(&second), "proving_fresh_permit");
+    let third = job_for(&output, &second, ProofPurpose::FreshPermit);
+    assert!(!third.facts.result_held);
+    let output = h.prove(&third, Outcome::Permit, &[]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&second), "undecided");
+    assert_eq!(
+        h.stored_cause(&second).as_deref(),
+        Some("release_not_authorizable")
+    );
+    assert_null_answer(&output, &second, "undecided");
+    assert_one_release(&h, head, &read, &first, &second);
+    h.verify();
+}
+
+/// Sets up two result requests c1 and c2 for one read held under its one-request grant, both
+/// brought to `proving_fresh_permit`; releases the result to c1 and delivers c2's Permit proved
+/// before that, which the fence discards. Returns the read, c1, c2, c2's proof started again
+/// and the ledger head taken before c1's release.
+fn two_in_flight(h: &mut Harness) -> (String, String, String, ProofJob, i64) {
+    h.setup();
+    let (read, grant, result) = held_availability(h, 1, "call-read");
+    let (first, first_fresh) = permitted_release(h, "call-c1", &read, &[&grant]);
+    let (second, second_fresh) = permitted_release(h, "call-c2", &read, &[&grant]);
+    let head = h.ledger_head();
+    let epoch = revocation_epoch(h);
+
+    let output = h.prove(&first_fresh, Outcome::Permit, &[&grant]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&first), "completed");
+    assert_eq!(revocation_epoch(h), epoch + 1);
+    let line = answer_line_of(h, "call-c1", RESULT, &first, &result);
+    assert_eq!(lines(&output), vec![(1, line)]);
+
+    let output = h.prove(&second_fresh, Outcome::Permit, &[&grant]);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "the discarded Permit was answered");
+    assert_eq!(h.state(&second), "proving_fresh_permit");
+    let again = job_for(&output, &second, ProofPurpose::FreshPermit);
+    assert_eq!(relied(&again), vec![grant.clone()]);
+    assert!(offered_grants(&again).contains(&(grant.clone(), true)));
+    assert!(!again.facts.result_held);
+    (read, first, second, again, head)
+}
+
+/// The one frame of `output` answers call c2 with `second` in `state` and a null result.
+fn assert_null_answer(output: &Output, second: &str, state: &str) {
+    let sent = lines(output);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let frame: Value = serde_json::from_str(&sent[0].1).expect("a JSON frame");
+    assert_eq!(frame["id"], json!("call-c2"));
+    assert_eq!(frame["result"]["request"]["request_id"], json!(second));
+    assert_eq!(frame["result"]["request"]["status"]["state"], json!(state));
+    assert_eq!(frame["result"]["result"], Value::Null);
+}
+
+/// No row after `head` is a `request.release` of `second`, and `read` has exactly one release,
+/// made by `first`.
+fn assert_one_release(h: &Harness, head: i64, read: &str, first: &str, second: &str) {
+    assert!(
+        rows_after(h, head)
+            .iter()
+            .all(|(kind, correlation, _)| kind != "request.release"
+                || correlation.as_deref() != Some(second)),
+        "the second request released"
+    );
+    let releases = releases_of(h, read);
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].0, first);
+}
+
+/// B.5.1 VC4, R5-166: a read is a source only while its held result exists. A result request
+/// for a read waiting for its card, one denied, one whose order is in flight, one waiting to
+/// retry after its order was stopped and one the provider refused ends `terminal_failure`
+/// (`invalid_arguments`) at validation with VC4's sentence: nothing is proved and its one frame
+/// carries a null result. Once the read in flight stores its answer, a new result request for
+/// it is classified with `result_held` true, so the refusals came from the missing held result.
+#[test]
+fn a_read_that_holds_no_result_is_refused_at_validation() {
+    let mut h = Harness::new("release-vc4-read", isabelle());
+    h.setup();
+    let params = || availability_params(&[CALENDAR]);
+    let (pending, output) = h.propose_call(1, "call-pending", AVAILABILITY, params());
+    let job = job_for(&output, &pending, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let (denied, output) = h.propose_call(1, "call-denied", AVAILABILITY, params());
+    let job = job_for(&output, &denied, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let _ = h.decide(&denied, "deny", Value::Null);
+    let (retrying, _, order) = h.dispatched_read(1, "call-retrying", AVAILABILITY, params());
+    let output = h.answer_read(&order, ReadAnswer::Stopped);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    let (refused, _, order) = h.dispatched_read(1, "call-refused", AVAILABILITY, params());
+    let output = h.answer_read(
+        &order,
+        ReadAnswer::Failed(ReadFailure::Rejected {
+            code: FailureCode::ProviderRejected,
+        }),
+    );
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    let (dispatching, _, order) = h.dispatched_read(1, "call-dispatching", AVAILABILITY, params());
+    for (n, (target, state)) in [
+        (&pending, "pending_approval"),
+        (&denied, "denied"),
+        (&dispatching, "dispatching"),
+        (&retrying, "retry_wait"),
+        (&refused, "terminal_failure"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(h.state(target), state);
+        let sentence = refused_release(&mut h, &format!("call-result-{n}"), target);
+        assert_eq!(sentence, "No result is held for that request.", "{state}");
+        assert_eq!(h.held_row(target), None, "{state}");
+    }
+
+    let output = h.answer_read(
+        &order,
+        busy_answer(&[(CALENDAR, WINDOW_START_MS, WINDOW_START_MS + HOUR_MS)]),
+    );
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&dispatching), "reconciled");
+    let (release, output) = h.propose_call(
+        1,
+        "call-result-held",
+        RESULT,
+        json!({"request_id": dispatching}),
+    );
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    assert!(job.facts.result_held);
     h.verify();
 }

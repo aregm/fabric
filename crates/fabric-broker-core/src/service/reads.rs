@@ -122,17 +122,32 @@ fn time_is_span(view: &EventView, span: &ReadSpan) -> bool {
 }
 
 /// True when every member the view shows is one the fields name (B.3.4 step 2.1 (c)): `time`
-/// names the time and the occurrence.
+/// names the time and the occurrence. The view is taken apart member by member, so a member
+/// added to the contract's event view does not build here until a field grants it.
 fn shows_only(view: &EventView, fields: &[EventField]) -> bool {
+    let EventView {
+        event_id: _,
+        revision: _,
+        calendar_id: _,
+        fabric_created: _,
+        occurrence,
+        time,
+        title,
+        location,
+        description,
+        attendees,
+        organizer,
+        own_response,
+    } = view;
     let shown = [
-        (view.time.is_some(), EventField::Time),
-        (view.occurrence.is_some(), EventField::Time),
-        (view.title.is_some(), EventField::Title),
-        (view.location.is_some(), EventField::Location),
-        (view.description.is_some(), EventField::Description),
-        (view.attendees.is_some(), EventField::Attendees),
-        (view.organizer.is_some(), EventField::Organizer),
-        (view.own_response.is_some(), EventField::OwnResponse),
+        (time.is_some(), EventField::Time),
+        (occurrence.is_some(), EventField::Time),
+        (title.is_some(), EventField::Title),
+        (location.is_some(), EventField::Location),
+        (description.is_some(), EventField::Description),
+        (attendees.is_some(), EventField::Attendees),
+        (organizer.is_some(), EventField::Organizer),
+        (own_response.is_some(), EventField::OwnResponse),
     ];
     shown
         .into_iter()
@@ -761,7 +776,8 @@ mod tests {
     }
 
     /// (c): a member is shown only when the fields name it; `time` names the time and the
-    /// occurrence.
+    /// occurrence. The content members are read from a fully filled view as it serializes, less
+    /// the four members every view has, so a member added to the contract fails this test.
     #[test]
     fn a_member_the_fields_do_not_name_does_not_fit() {
         let members = [
@@ -787,6 +803,23 @@ mod tests {
                 "time",
             ),
         ];
+        let filled = members
+            .iter()
+            .fold(bare("cal-1"), |event, (member, value, _)| {
+                with(event, member, value.clone())
+            });
+        let filled = serde_json::to_value(record::<EventView>(&filled)).unwrap();
+        let always = ["event_id", "revision", "calendar_id", "fabric_created"];
+        let content: std::collections::BTreeSet<&str> = filled
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !always.contains(key))
+            .collect();
+        let table: std::collections::BTreeSet<&str> =
+            members.iter().map(|(member, _, _)| *member).collect();
+        assert_eq!(content, table, "the table names every content member");
         let span = || span(START_MS + 10 * HOUR, START_MS + 11 * HOUR);
         for (member, value, field) in members {
             let event = with(bare("cal-1"), member, value.clone());
