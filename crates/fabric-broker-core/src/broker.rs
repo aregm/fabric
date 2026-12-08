@@ -47,6 +47,16 @@ pub const RECONCILE_FIRST_READ_DELAY_MS: i64 = 10_000;
 /// The least time between the first reconcile read-back that does not find the change as
 /// approved and the read that may conclude the change is absent.
 pub const RECONCILE_SECOND_READ_MS: i64 = 60_000;
+/// The most bytes a read's result may take in canonical form. A read answer past it does not
+/// fit its order: nothing is stored and the read fails.
+pub const MAX_READ_RESULT_BYTES: usize = 786_432;
+/// How long a read's held result is kept: the storing commit sets its purge time to the
+/// commit's time plus this.
+pub const HELD_RESULT_LIFETIME_MS: i64 = 86_400_000;
+/// How far the storing check of a read widens an all-day event's span on each side before it
+/// tests the overlap with the read's window (14 hours, the widest UTC offset). The widened span
+/// exists only inside that check.
+pub const ZONE_SLACK_MS: i64 = 50_400_000;
 /// How often the unavailable mode may try to open the store again.
 pub const REOPEN_INTERVAL_MS: u64 = 5_000;
 /// A session with no call for this long ends.
@@ -171,7 +181,7 @@ pub enum Input {
     Tick,
     /// A provider worker's answer to an observe order.
     Observed(ObserveDone),
-    /// A provider worker's answer to a read order; the core ignores it.
+    /// A provider worker's answer to a read order.
     ReadDone(ReadDone),
     /// A provider worker's answer to a reconcile order, with the provider's view of the event
     /// it found for a create whose content differs from the approval.
@@ -315,8 +325,9 @@ fn step_ready(
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
         Input::Reconciled(done, view) => core.reconciled(done, view)?,
-        // The core does not read the answers of read and list orders: they change nothing.
-        Input::ReadDone(_) | Input::Listed(_) | Input::Tick => {}
+        Input::ReadDone(done) => core.read_done(done)?,
+        // The core does not read the answers of list orders: they change nothing.
+        Input::Listed(_) | Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;

@@ -35,7 +35,7 @@ use crate::service::provider::{can_carry_out, has_provider_account, resolve_targ
 use crate::service::reconcile::outcome_unknown;
 use crate::service::reducer::{Event, next, states_a_cause};
 use crate::service::relied::set_relied;
-use crate::service::requests::{calendars_of, move_request_with, record_of};
+use crate::service::requests::{calendars_of, holds_result, move_request_with, record_of};
 use crate::service::results;
 use crate::service::system::{Attached, begin_fresh_permit, begin_observe};
 use crate::service::{Activity, Cx, durations, epochs, facts, invariant, plain, timestamp};
@@ -454,7 +454,7 @@ fn judge(
 }
 
 /// The validity predicate (5.5) of one grant now, from the store and this run's activity.
-fn grant_valid_now(
+pub(in crate::service) fn grant_valid_now(
     r: &ReadTx<'_>,
     activity: &Activity,
     now_ms: i64,
@@ -825,6 +825,10 @@ impl Core {
                 })
             }
             RequestState::Queued => self.dispatch(&record),
+            // A read changes nothing at the provider: it never reaches `no_answer`.
+            RequestState::Dispatching if holds_result(record.row.request.tool) => {
+                self.step_read(&record)
+            }
             RequestState::Dispatching => {
                 let order = self
                     .orders

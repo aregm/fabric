@@ -24,6 +24,7 @@ pub(crate) mod limits;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
+pub(crate) mod reads;
 pub(crate) mod reconcile;
 pub(crate) mod recovery;
 pub(crate) mod reducer;
@@ -86,6 +87,10 @@ pub(crate) struct AfterCommit {
     /// The results this commit released, by releasing request: handed to the held answers
     /// once the commit returned (B.4.1 step 7).
     pub(crate) released: Vec<(Id, ToolResult)>,
+    /// True when the commit raised `pause_epoch` or `revocation_epoch`: set by `Core::write`,
+    /// which compares the store's counters at the start and at the end of its write. The read
+    /// orders in flight before the commit are then no longer allowed (B.13).
+    pub(crate) epoch_raised: bool,
 }
 
 impl AfterCommit {

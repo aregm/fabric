@@ -278,10 +278,10 @@ fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, 
     )
 }
 
-/// R4-15 (design 0.5.4): the core ignores an observe, read, reconcile or list answer. With a
-/// retry due, the input runs the due work a `Tick` at the same time runs and nothing more: the
-/// same ledger head, the same output and the same state. While the store is unavailable each
-/// answers what a `Tick` answers and stores nothing.
+/// R4-15 (design 0.5.4): the core ignores an observe, read, reconcile or list answer that names
+/// no order in flight of its kind. With a retry due, the input runs the due work a `Tick` at the
+/// same time runs and nothing more: the same ledger head, the same output and the same state.
+/// While the store is unavailable each answers what a `Tick` answers and stores nothing.
 #[test]
 fn a_provider_answer_no_order_asked_for_changes_nothing() {
     // The normal mode, with a retry due: each run is the same up to the input.

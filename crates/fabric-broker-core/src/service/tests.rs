@@ -3188,3 +3188,153 @@ fn a_released_result_lives_only_until_the_end_of_its_step() {
     assert_eq!(reply["result"]["result"]["kind"], json!("calendars"));
     run.verify();
 }
+
+/// A read order of `request_id` on the test calendar, as the `request.dispatch` commit of an
+/// authorized read builds it: numbered 0, with its flag set.
+fn read_order(request_id: &Id) -> crate::ports::ReadOrder {
+    let action = fabric_desktop_contracts::agent::Action::CalendarRead(record(&json!({
+        "account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+        "window": {"start": "2026-11-20T00:00:00.000Z", "end": "2026-11-21T00:00:00.000Z"},
+        "fields": ["time"], "task": "Read the day."
+    })));
+    crate::ports::ReadOrder {
+        order_id: 0,
+        request_id: request_id.clone(),
+        targets: vec![CalendarTarget {
+            calendar: CalendarRef {
+                account_id: id(ACCOUNT),
+                calendar_id: id(CALENDAR),
+            },
+            provider_calendar_id: CALENDAR.to_owned(),
+            time_zone: IanaZone::new("Etc/UTC").unwrap(),
+            is_primary: true,
+        }],
+        action,
+        fabric_created: Vec::new(),
+        proof: OrderProof::System {
+            proof_id: id("proof-read"),
+            action_digest: fabric_desktop_contracts::scalar::Digest::new(format!(
+                "sha256:{}",
+                "0".repeat(64)
+            ))
+            .unwrap(),
+        },
+        still_allowed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        deadline_ms: T0 + PROVIDER_CALL_MS,
+    }
+}
+
+/// Hands out a read order of `request_id` from one commit of `operation_type`, which raises
+/// the pause epoch first when `raise` is set; returns the flag the order in flight keeps. No
+/// command hands out a read order while a read's fresh permit ends undecided (`read_tool`), and
+/// no stored request backs this one. The `request.dispatch` commit of an authorized read makes
+/// this state once reads are carried out: it hands out the order the same way, with the agent's
+/// consumed authorization as its proof. The flag does not depend on the proof or the request.
+fn hand_out_read(
+    run: &mut Run,
+    operation_type: &'static str,
+    request_id: &Id,
+    raise: bool,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let order = read_order(request_id);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    let actor = if raise {
+        Actor::owner()
+    } else {
+        Actor::broker()
+    };
+    let meta = core.meta(operation_type, actor, None, None);
+    core.commit(meta, |tx, cx| {
+        if raise {
+            let _ = super::epochs::raise(tx, fabric_storage::Counter::PauseEpoch)?;
+        }
+        cx.after.order(
+            Job::Read(order),
+            fabric_desktop_contracts::RequestState::Dispatching,
+        );
+        Ok(())
+    })
+    .unwrap();
+    let in_flight: Vec<_> = core
+        .orders
+        .values()
+        .filter(|o| o.kind == super::core::OrderKind::Read && &o.request_id == request_id)
+        .collect();
+    assert_eq!(in_flight.len(), 1, "the read order is kept in flight");
+    let order = in_flight[0];
+    assert_eq!(order.expects, RequestState::Dispatching);
+    assert_eq!(order.account_id, id(ACCOUNT));
+    assert_eq!(order.proof_id, None);
+    assert_eq!(
+        order.read_targets,
+        vec![id(CALENDAR)],
+        "the order keeps its targets"
+    );
+    std::sync::Arc::clone(order.still_allowed.as_ref().expect("a read keeps its flag"))
+}
+
+/// B.13 and R5-153: a commit that raises an epoch stores `false` into the flag of every read
+/// order in flight, here the owner's pause of the agent. The order stays in flight: the flag is
+/// a hint, and the storing check is the guard.
+#[test]
+fn a_commit_that_raises_an_epoch_clears_the_flag_of_a_read_order_in_flight() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let flag = hand_out_read(&mut run, "request.dispatch", &id("request-read"), false);
+    assert!(flag.load(Ordering::SeqCst));
+    commit_now(&mut run, "owner.pause_agent", |tx| {
+        let _ = super::epochs::raise(tx, fabric_storage::Counter::PauseEpoch)?;
+        let mut agent = tx.read().agent(&id(AGENT))?.expect("the agent");
+        agent.paused = true;
+        agent.revision += 1;
+        tx.apply(Mutation::AgentPut { agent })
+    });
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(
+        run.core()
+            .orders
+            .values()
+            .any(|o| o.kind == super::core::OrderKind::Read),
+        "the order stays in flight"
+    );
+    run.verify();
+}
+
+/// B.13 and R5-153: a commit that raises no epoch leaves the flag of a read order in flight
+/// set, here a proposal that inserts a request and starts its classification.
+#[test]
+fn a_commit_that_raises_no_epoch_leaves_the_flag_of_a_read_order_in_flight() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let flag = hand_out_read(&mut run, "request.dispatch", &id("request-read"), false);
+    let head = run.ledger_head();
+    let counters = run.core().read(|r| r.counters()).unwrap();
+    let _ = run.propose();
+    assert!(run.ledger_head() > head, "the proposal committed");
+    assert_eq!(run.core().read(|r| r.counters()).unwrap(), counters);
+    assert!(flag.load(Ordering::SeqCst));
+    run.verify();
+}
+
+/// B.13 and R5-153: the flags are cleared before the jobs of the commit are registered, so a
+/// read order handed out by the very commit that raised the epoch keeps its flag, while one
+/// already in flight loses it. No command both raises an epoch and hands out a read order: the
+/// test pins the order of `after_commit`'s work.
+#[test]
+fn a_read_order_handed_out_by_the_commit_that_raised_the_epoch_keeps_its_flag() {
+    use std::sync::atomic::Ordering;
+    let mut run = Run::new();
+    run.setup();
+    let earlier = hand_out_read(&mut run, "request.dispatch", &id("request-earlier"), false);
+    let counters = run.core().read(|r| r.counters()).unwrap();
+    let flag = hand_out_read(&mut run, "owner.pause_agent", &id("request-read"), true);
+    let raised = run.core().read(|r| r.counters()).unwrap();
+    assert_eq!(raised.pause_epoch, counters.pause_epoch + 1);
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(!earlier.load(Ordering::SeqCst));
+    run.verify();
+}

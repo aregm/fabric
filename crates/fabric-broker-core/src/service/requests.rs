@@ -1,7 +1,7 @@
 //! Request moves: one lifecycle step, its revision and its owner notice.
 
 use fabric_desktop_contracts::agent::Action;
-use fabric_desktop_contracts::common::{Addresses, CalendarRef};
+use fabric_desktop_contracts::common::{Addresses, CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
     Change, GrantEndReason, GrantTerm, LifecycleStatus, RecipientRule, Scope,
 };
@@ -91,6 +91,16 @@ pub(crate) fn move_request_with(
 #[must_use]
 pub(crate) fn decided(from: RequestState, approve: bool) -> Option<LifecycleStatus> {
     next(from, Event::Decide { approve }).and_then(|to| to.plain().map(LifecycleStatus::Plain))
+}
+
+/// True for a tool whose request holds its result for a later release: an availability or an
+/// event read (B.7.1). A list releases its result at once and a change holds none.
+#[must_use]
+pub(crate) fn holds_result(tool: ToolName) -> bool {
+    matches!(
+        tool,
+        ToolName::CalendarAvailability | ToolName::CalendarRead
+    )
 }
 
 /// The account and calendars an action names; `None` for the list tool and a result request,

@@ -72,6 +72,12 @@ pub(crate) enum Event {
     CallGone,
     /// A list's fresh Permit released its result to the call that waits for it (B.4.1).
     Release,
+    /// A read's answer passed the storing check and is held (B.3.4): one event for each of the
+    /// two moves of the storing commit.
+    ReadStored,
+    /// A read attempt finished without a held result and the retry budget allows another
+    /// (BD8).
+    ReadRetry,
 }
 
 /// What the reconcile reads of a change concluded.
@@ -89,7 +95,7 @@ pub(crate) enum ReadVerdict {
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 31] = [
+    pub(crate) const ALL: [Event; 33] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -121,6 +127,8 @@ impl Event {
         Event::Resolved(Resolution::Absent),
         Event::CallGone,
         Event::Release,
+        Event::ReadStored,
+        Event::ReadRetry,
     ];
 }
 
@@ -155,10 +163,10 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
         (S::ProvingFreshPermit, Event::Authorize) => S::Queued,
         (S::ProvingFreshPermit, Event::Exhausted | Event::ObservedStale) => S::Stale,
         (S::Queued, Event::Dispatch) => S::Dispatching,
-        (S::Dispatching, Event::Applied) => S::Applied,
-        (S::Applied, Event::Settle) => S::Reconciled,
+        (S::Dispatching, Event::Applied | Event::ReadStored) => S::Applied,
+        (S::Applied, Event::Settle | Event::ReadStored) => S::Reconciled,
         (S::Dispatching, Event::AppliedDiffers) => S::NeedsOwnerResolution,
-        (S::Dispatching, Event::Retry) => S::RetryWait,
+        (S::Dispatching, Event::Retry | Event::ReadRetry) => S::RetryWait,
         (S::Dispatching, Event::Fail) => S::TerminalFailure,
         (S::Dispatching, Event::Unknown) => S::OutcomeUnknown,
         (S::OutcomeUnknown, Event::ReconcileDue) => S::Reconciling,
@@ -278,6 +286,23 @@ mod tests {
             for event in Event::ALL {
                 assert_eq!(next(from, event), None, "{from:?} by {event:?}");
             }
+        }
+    }
+
+    /// R5-150: `ReadStored` moves a read `dispatching -> applied` and `applied -> reconciled`,
+    /// and `ReadRetry` moves it `dispatching -> retry_wait`; neither moves any other state, so
+    /// they drive no transition another event does not drive too.
+    #[test]
+    fn the_read_events_move_only_a_read_in_dispatching_or_applied() {
+        for from in RequestState::ALL {
+            let stored = match from {
+                S::Dispatching => Some(S::Applied),
+                S::Applied => Some(S::Reconciled),
+                _ => None,
+            };
+            assert_eq!(next(from, Event::ReadStored), stored, "{from:?}");
+            let retry = (from == S::Dispatching).then_some(S::RetryWait);
+            assert_eq!(next(from, Event::ReadRetry), retry, "{from:?}");
         }
     }
 
