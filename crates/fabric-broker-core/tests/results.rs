@@ -500,9 +500,10 @@ fn a_list_rests_on_its_grant_and_never_releases_without_one() {
     h.verify();
 }
 
-/// h11, the part a store the broker writes can show: a status call on a completed list is
-/// answered with its status and no result, the bytes of the frame checked. Every state is
-/// checked in the core's own unit test of the same name.
+/// h11 for a completed list: a status call on it is answered with its status and no result,
+/// the bytes of the frame checked. Every state a stored request of each kind rests in is
+/// checked in `tests/held.rs`, and every state's frame in the core's own unit test, both under
+/// h11's name.
 #[test]
 fn fabric_request_status_of_a_completed_list_carries_no_result() {
     let mut h = Harness::new("h11-list", isabelle());

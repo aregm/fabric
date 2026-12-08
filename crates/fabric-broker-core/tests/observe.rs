@@ -2191,3 +2191,60 @@ fn the_largest_request_details_answer_fits_one_frame() {
     assert_eq!(frame.to_line().len() - 1, bytes);
     h.verify();
 }
+
+/// v01 (B.16.2): an agent with no grant for it names one event at its revision, which the
+/// observe finds timed from 10:00 to 11:00; two updates set only a start, one at 12:00, after
+/// the event's end, and one at 09:00, before its start. Each is observed and classified, and
+/// each opens a card: no check of the start against the event's end runs before the
+/// classification. Their first answers are the same bytes but for their call ids and request
+/// ids, so the answer tells the agent nothing of the event's times.
+#[test]
+fn an_update_whose_start_is_after_the_events_end_gets_the_same_first_answer_as_one_before_it() {
+    let mut h = Harness::new("v01", isabelle());
+    h.setup();
+    let time = json!({"kind": "timed",
+                      "start": {"date_time": "2026-11-27T10:00:00+01:00", "zone": "Europe/Berlin"},
+                      "end": {"date_time": "2026-11-27T11:00:00+01:00", "zone": "Europe/Berlin"}});
+    let mut answers = Vec::new();
+    for (call_id, start) in [
+        ("call-after", "2026-11-27T12:00:00+01:00"),
+        ("call-before", "2026-11-27T09:00:00+01:00"),
+    ] {
+        let mut params = params(UPDATE, EVENT, NAMED);
+        params["changes"]["title"] = Value::Null;
+        params["changes"]["start"] = json!({"date_time": start, "zone": "Europe/Berlin"});
+        let (request_id, output) = h.propose_call(1, call_id, UPDATE, params);
+        let job = system_job(&output);
+        let output = h.prove_system(system_done(&job, Outcome::Permit));
+        let order = observe_order(&output);
+        let mut answer = found(&order, NAMED);
+        if let ObserveAnswer::Found { before, .. } = &mut answer {
+            let mut view = serde_json::to_value(&*before).expect("a view is JSON");
+            view["time"] = time.clone();
+            *before = record(&view);
+        }
+        let output = h.answer_observe(&order, answer);
+        assert!(
+            output.agent.is_empty(),
+            "answered before the classification"
+        );
+        let job = job_for(&output, &request_id, ProofPurpose::Classification);
+        assert!(
+            offered_grants(&job).is_empty(),
+            "{:?}",
+            offered_grants(&job)
+        );
+        let output = h.prove(&job, Outcome::NeedApproval, &[]);
+        assert_eq!(h.state(&request_id), "pending_approval");
+        assert_ne!(h.details(&request_id)["card"], Value::Null);
+        let replies = agent_replies(&output, 1);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let mut reply = replies[0].clone();
+        assert_eq!(reply["result"]["result"], Value::Null);
+        reply["id"] = json!("masked");
+        reply["result"]["request"]["request_id"] = json!("masked");
+        answers.push(reply);
+    }
+    assert_eq!(answers[0], answers[1]);
+    h.verify();
+}

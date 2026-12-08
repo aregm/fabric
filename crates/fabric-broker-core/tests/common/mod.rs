@@ -1272,7 +1272,7 @@ pub fn scan(h: &mut Harness, needles: &[&str], backup: Option<&Path>) -> Vec<Pla
 }
 
 /// `file` opened read only as a database keyed with the test key on macOS.
-fn open_keyed(file: &Path) -> rusqlite::Connection {
+pub fn open_keyed(file: &Path) -> rusqlite::Connection {
     let connection =
         rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap_or_else(|e| panic!("open {}: {e}", file.display()));
@@ -1407,6 +1407,16 @@ impl Harness {
         let output = self.broker_mut().quit(now);
         self.broker = None;
         self.keep(&output);
+        output
+    }
+
+    /// End of input, then the close of the store as the shell does it once its workers stopped
+    /// (R5-160); returns the quit's output. The broker is gone after it.
+    pub fn quit_and_close(&mut self) -> Output {
+        let now = self.now;
+        let output = self.broker_mut().quit(now);
+        self.keep(&output);
+        self.close().expect("the store closes");
         output
     }
 

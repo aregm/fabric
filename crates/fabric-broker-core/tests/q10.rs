@@ -3,7 +3,9 @@
 //! a selected calendar, reads it with `fields` naming the title, checks the positive control
 //! (the marker is in `held_result_payloads` once the read is stored), does what its row of
 //! B.16.1 says, asserts what the row expects, and ends with the scan of B.16.1
-//! (`assert_marker_only_where_allowed`) and the places its row allows.
+//! (`assert_marker_only_where_allowed`) and the places its row allows. Where no result is ever
+//! stored (Q14, Q15) the control is that the provider double's answer holds the marker; Q17's
+//! marker is a calendar's name, and Q20 plants none, as its outcome is metadata only.
 //!
 //! The prover is played by `theory`, which answers as the rule theory does (ruling R5-173, the
 //! corrected table of B.5.4): it reads only the job's facts. A grant the cases need that no
@@ -15,14 +17,19 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
+
 use common::*;
-use fabric_broker_core::Output;
 use fabric_broker_core::ids::new_id;
-use fabric_broker_core::ports::{GrantFact, ProofAction, ProofDone, ProofJob, ReadAnswer};
+use fabric_broker_core::ports::{
+    GrantFact, ProofAction, ProofDone, ProofJob, ReadAnswer, ReadOrder,
+};
+use fabric_broker_core::{AGENT_ANSWER_HOLD_MS, Output, RetryPolicy};
 use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::owner::{ProofOutcome, ProofPurpose};
+use fabric_storage::{BACKUP_DIR, MIGRATIONS, Migration, OpenOptions, Store, TestKey};
 use serde_json::{Value, json};
 
 /// The result tool.
@@ -213,18 +220,26 @@ fn positive_control(h: &mut Harness, read: &str, marker: &str) {
     assert!(scan(h, &[marker], None).contains(&Place::HeldPayloads));
 }
 
-/// The read of the plant on connection 1, asked, approved for one request and answered with
-/// `answer`, each proof played by `theory`; returns the read and its grant.
-fn held_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> (String, String) {
+/// The read of the plant on connection 1, asked and approved for one request, each proof
+/// played by `theory`, up to its order; returns the read, its grant and its order.
+fn dispatched_plant(h: &mut Harness) -> (String, String, ReadOrder) {
     let (read, output) = h.propose_call(1, "call-read", READ, planted_read());
     let job = job_for(&output, &read, ProofPurpose::Classification);
     let _ = prove(h, &job);
     assert_eq!(h.state(&read), "pending_approval");
     let (grant, fresh) = h.approve(&read, "one_request");
     let output = prove(h, &fresh);
-    let orders = read_orders(&output);
+    let mut orders = read_orders(&output);
     assert_eq!(orders.len(), 1, "expected one read order");
-    let output = h.answer_read(&orders[0], answer);
+    assert_eq!(h.state(&read), "dispatching");
+    (read, grant, orders.remove(0))
+}
+
+/// The read of the plant on connection 1, asked, approved for one request and answered with
+/// `answer`, each proof played by `theory`; returns the read and its grant.
+fn held_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> (String, String) {
+    let (read, grant, order) = dispatched_plant(h);
+    let output = h.answer_read(&order, answer);
     assert!(output.halt.is_none(), "{:?}", output.halt);
     positive_control(h, &read, marker);
     (read, grant)
@@ -280,7 +295,8 @@ fn lasting_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> String {
 }
 
 /// The line of the answer to the call `call_id` to `method` for `request_id` as the request is
-/// now, with its agent status (a blocked request's denial without its proof) and `result`.
+/// now, with its agent status (a blocked request's denial without its proof, a waiting card's
+/// expiry) and `result`.
 fn answer_line_of(
     h: &mut Harness,
     call_id: &str,
@@ -300,6 +316,10 @@ fn answer_line_of(
                 "rule": request["status"]["denial"]["rule"],
                 "explanation": request["status"]["denial"]["explanation"]
             }
+        }),
+        Some("pending_approval") => json!({
+            "state": "pending_approval",
+            "approval_expires_at": request["status"]["approval_expires_at"]
         }),
         _ => json!({"state": request["status"]["state"]}),
     };
@@ -332,7 +352,13 @@ fn lines(output: &Output) -> Vec<(u64, String)> {
 /// A status call `call_id` on `request_id` on connection 1: its one frame carries the
 /// request's state `state` and a null result, the bytes checked.
 fn poll_null(h: &mut Harness, call_id: &str, request_id: &str, state: &str) {
-    let (_, output) = h.poll(1, call_id, request_id);
+    poll_null_on(h, 1, call_id, request_id, state);
+}
+
+/// A status call `call_id` on `request_id` on `connection`: its one frame carries the
+/// request's state `state` and a null result, the bytes checked.
+fn poll_null_on(h: &mut Harness, connection: u64, call_id: &str, request_id: &str, state: &str) {
+    let (_, output) = h.poll(connection, call_id, request_id);
     let line = answer_line_of(
         h,
         call_id,
@@ -341,7 +367,7 @@ fn poll_null(h: &mut Harness, call_id: &str, request_id: &str, state: &str) {
         &Value::Null,
     );
     assert!(line.contains(&format!("\"state\":\"{state}\"")), "{line}");
-    assert_eq!(lines(&output), vec![(1, line)]);
+    assert_eq!(lines(&output), vec![(connection, line)]);
 }
 
 /// The release rows whose subject is `subject`, as (releasing request, kind, grant ids).
@@ -840,5 +866,575 @@ fn q09_a_revoke_during_the_fresh_proof_releases_nothing() {
     assert!(kept(&h, &read));
 
     only_held(&mut h, &marker);
+    h.verify();
+}
+
+/// The hold of an answer, in the core clock's milliseconds.
+const HOLD: u64 = AGENT_ANSWER_HOLD_MS as u64;
+
+/// The list tool.
+const LIST: &str = "fabric_calendar_list";
+
+/// The result request for `read` on connection 1, its classification played by `theory` and
+/// permitted: returns the request and its fresh proof, which waits for its prover. The call
+/// waits too, so nothing has been answered.
+fn classified_release(h: &mut Harness, read: &str) -> (String, ProofJob) {
+    let (release, output) = h.propose_call(1, "call-result", RESULT, json!({"request_id": read}));
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    let output = prove(h, &job);
+    assert!(output.agent.is_empty(), "the result request was answered");
+    let fresh = job_for(&output, &release, ProofPurpose::FreshPermit);
+    assert_eq!(h.state(&release), "proving_fresh_permit");
+    (release, fresh)
+}
+
+/// The release of Q1: the result request for `read`, both proofs played by `theory`, ends
+/// `completed` and its one answer carries the held result, the bytes checked. Returns the
+/// request and the transcript index of that answer.
+fn released(h: &mut Harness, read: &str) -> (String, usize) {
+    let payload = h.held_payload(read).expect("the held payload");
+    let result: Value = serde_json::from_str(&payload).expect("a JSON payload");
+    let (release, fresh) = classified_release(h, read);
+    let output = prove(h, &fresh);
+    assert_eq!(h.state(&release), "completed");
+    let line = answer_line_of(h, "call-result", RESULT, &release, &result);
+    assert_eq!(lines(&output), vec![(1, line.clone())]);
+    (release, frame_index(h, &line))
+}
+
+/// True when the plant's answer carries `marker`: the bytes the provider double hands the core
+/// hold it, so a scan that finds it nowhere shows the core kept none of them.
+fn carries(answer: &ReadAnswer, marker: &str) -> bool {
+    match answer {
+        ReadAnswer::Done { result, .. } => serde_json::to_string(result)
+            .expect("a result is JSON")
+            .contains(marker),
+        _ => false,
+    }
+}
+
+/// The retry of a read whose grant the owner revoked: at its first backoff the read's fresh
+/// proof is proved again on facts whose relied grant has ended, the theory blocks it on
+/// `relied_grant_live`, and the read ends `blocked` with nothing held.
+fn retry_blocks(h: &mut Harness, read: &str, grant: &str) {
+    assert_eq!(h.state(read), "retry_wait");
+    h.advance(RetryPolicy::PLAN.backoff_ms[0]);
+    let output = h.tick();
+    let again = job_for(&output, read, ProofPurpose::FreshPermit);
+    assert_eq!(relied(&again), vec![grant.to_owned()]);
+    let _ = prove(h, &again);
+    assert_eq!(h.state(read), "blocked");
+    let denial = h.details(read)["request"]["status"]["denial"].clone();
+    assert_eq!(denial["rule"], json!("relied_grant_live"));
+    assert_eq!(h.held_row(read), None);
+}
+
+/// A result request for `target` on `connection` that validation refuses: it ends
+/// `terminal_failure` in its step, is never proved, and its one frame carries
+/// `invalid_arguments` and no result, the bytes checked. Returns the request, the frame and the
+/// stored explanation.
+fn refused_on(
+    h: &mut Harness,
+    connection: u64,
+    call_id: &str,
+    target: &str,
+) -> (String, String, String) {
+    let (release, output) =
+        h.propose_call(connection, call_id, RESULT, json!({"request_id": target}));
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(
+        proof_jobs(&output).is_empty(),
+        "a refused request was proved"
+    );
+    assert_eq!(h.state(&release), "terminal_failure");
+    let line = answer_line_of(h, call_id, RESULT, &release, &Value::Null);
+    assert!(
+        line.contains("\"failure_code\":\"invalid_arguments\""),
+        "{line}"
+    );
+    assert_eq!(lines(&output), vec![(connection, line.clone())]);
+    let explanation = h.details(&release)["request"]["status"]["failure"]["explanation"]
+        .as_str()
+        .expect("a stored explanation")
+        .to_owned();
+    (release, line, explanation)
+}
+
+/// `line` with its call id, its request id and its time masked, so two answers that differ
+/// only in those compare equal.
+fn masked(line: &str) -> Value {
+    let mut value: Value = serde_json::from_str(line).expect("a JSON frame");
+    value["id"] = json!("masked");
+    value["result"]["request"]["request_id"] = json!("masked");
+    value["result"]["request"]["updated_at"] = json!("masked");
+    value
+}
+
+/// Q10, the call left before the release: the gate double holds the release's fresh proof past
+/// the 20 s hold. The held answer leaves at the hold with the state of that moment,
+/// `proving_fresh_permit`, and a null result, and the request is cancelled in that step (BD4).
+/// The Permit that comes later changes nothing. No `releases` row names the read (its grant is
+/// not `used`), the grant is live and the result is still held. The marker is in
+/// `held_result_payloads` only.
+#[test]
+fn q10_a_call_that_left_before_the_release_releases_nothing() {
+    let mut h = case("q10");
+    let (marker, answer) = plant();
+    let (read, grant) = held_read(&mut h, &marker, answer);
+    let (release, fresh) = classified_release(&mut h, &read);
+    let line = answer_line_of(&mut h, "call-result", RESULT, &release, &Value::Null);
+    assert!(line.contains("\"proving_fresh_permit\""), "{line}");
+
+    h.advance(HOLD);
+    let output = h.tick();
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(lines(&output), vec![(1, line)]);
+    assert_eq!(h.state(&release), "cancelled");
+    let output = prove(&mut h, &fresh);
+    assert!(output.agent.is_empty(), "the late Permit was answered");
+    assert_eq!(h.state(&release), "cancelled");
+    poll_null(&mut h, "status-after", &release, "cancelled");
+    assert!(
+        releases_of(&h, &read).is_empty(),
+        "the read's grant was used"
+    );
+    assert_eq!(end_reason(&h, &grant), None);
+    assert!(kept(&h, &read));
+
+    only_held(&mut h, &marker);
+    h.verify();
+}
+
+/// Q11, a disconnect during the release: the agent's connection closes while the release's
+/// fresh proof runs. Nothing is sent, the request is cancelled in that step (BD4), and the
+/// Permit that comes later changes nothing. No `releases` row names the read and the result
+/// is still held. A status call after the agent connects again carries null. The marker is in
+/// `held_result_payloads` only.
+#[test]
+fn q11_a_disconnect_during_the_release_releases_nothing() {
+    let mut h = case("q11");
+    let (marker, answer) = plant();
+    let (read, grant) = held_read(&mut h, &marker, answer);
+    let (release, fresh) = classified_release(&mut h, &read);
+
+    let output = h.disconnect(1);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert!(output.agent.is_empty(), "a reply after the disconnect");
+    assert_eq!(h.state(&release), "cancelled");
+    let output = prove(&mut h, &fresh);
+    assert!(output.agent.is_empty(), "the late Permit was answered");
+    assert_eq!(h.state(&release), "cancelled");
+    assert!(
+        releases_of(&h, &read).is_empty(),
+        "the read's grant was used"
+    );
+    assert_eq!(end_reason(&h, &grant), None);
+    assert!(kept(&h, &read));
+    let _ = h.connect(1, AGENT);
+    poll_null(&mut h, "status-after", &release, "cancelled");
+
+    only_held(&mut h, &marker);
+    h.verify();
+}
+
+/// Q12, a repeat after a release: Q1's release, then the release call's id sent again, which is
+/// answered at once with the request's status `completed` and a null result; status calls on
+/// the result request and on the read carry `completed` and `reconciled` and null. One
+/// `releases` row names the read. The marker is in Q1's one answer frame and nowhere else.
+#[test]
+fn q12_a_repeat_after_a_release_carries_no_result() {
+    let mut h = case("q12");
+    let (marker, answer) = plant();
+    let (read, _) = held_read(&mut h, &marker, answer);
+    let (release, index) = released(&mut h, &read);
+
+    let output = h.send_call(1, "call-result", RESULT, json!({"request_id": read}));
+    let line = answer_line_of(&mut h, "call-result", RESULT, &release, &Value::Null);
+    assert!(line.contains("\"completed\""), "{line}");
+    assert_eq!(lines(&output), vec![(1, line)]);
+    poll_null(&mut h, "status-release", &release, "completed");
+    poll_null(&mut h, "status-read", &read, "reconciled");
+    assert_eq!(releases_of(&h, &read).len(), 1);
+
+    let found =
+        assert_marker_only_where_allowed(&mut h, &[&marker], &[Place::AgentFrame(index)], None);
+    assert_eq!(found, vec![Place::AgentFrame(index)]);
+    h.verify();
+}
+
+/// Q13, another agent's read: agent B names agent A's held read. Its result request ends
+/// `terminal_failure` with the stored sentence and the answer, its ids and time masked, of a
+/// result request for an id that names no request; its status call gets `not_found` in the same
+/// bytes as a status call for that unknown id. A's result is still held. The marker is in
+/// `held_result_payloads` only.
+#[test]
+fn q13_another_agents_read_looks_like_an_unknown_id() {
+    let mut h = case("q13");
+    let _ = h.seed(&[OTHER], vec![]);
+    let _ = h.connect(2, OTHER);
+    let (marker, answer) = plant();
+    let (read, _) = held_read(&mut h, &marker, answer);
+
+    let (_, foreign, foreign_sentence) = refused_on(&mut h, 2, "call-foreign", &read);
+    let (_, unknown, unknown_sentence) = refused_on(&mut h, 2, "call-unknown", "request-unknown");
+    assert_eq!(foreign_sentence, "No request of this agent has that id.");
+    assert_eq!(unknown_sentence, foreign_sentence);
+    assert_eq!(masked(&foreign), masked(&unknown));
+
+    let status = |h: &mut Harness, target: &str| {
+        let output = h.send_call(
+            2,
+            "status-x",
+            "fabric_request_status",
+            json!({"request_id": target}),
+        );
+        let found = lines(&output);
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    };
+    let foreign = status(&mut h, &read);
+    let unknown = status(&mut h, "request-unknown");
+    assert!(foreign.1.contains("\"not_found\""), "{foreign:?}");
+    assert_eq!(foreign, unknown);
+    poll_null(&mut h, "status-read", &read, "reconciled");
+    assert!(releases_of(&h, &read).is_empty());
+    assert!(kept(&h, &read));
+
+    only_held(&mut h, &marker);
+    h.verify();
+}
+
+/// Q14, a revoke during paging: the provider double reads the plant in three pages and reads
+/// the order's flag before each, as the provider does. After the first page the owner revokes
+/// the read's grant, which stores `false` into the flag, so the double answers `Stopped` before
+/// the second page. The attempt finishes `stopped`, nothing is held, and the read waits in
+/// `retry_wait`; its next fresh proof blocks on `relied_grant_live`. The double's pages hold
+/// the marker; it is nowhere.
+#[test]
+fn q14_a_revoke_during_paging_stores_nothing() {
+    let mut h = case("q14");
+    let (marker, answer) = plant();
+    assert!(carries(&answer, &marker), "the plant is not in the pages");
+    let (read, grant, order) = dispatched_plant(&mut h);
+
+    let mut read_pages = 0;
+    for page in 1..=3 {
+        if !order.still_allowed.load(Ordering::SeqCst) {
+            break;
+        }
+        read_pages = page;
+        if page == 1 {
+            let _ = h.revoke(&grant);
+        }
+    }
+    assert_eq!(read_pages, 1, "the double read past the revoke");
+    let output = h.answer_read(&order, ReadAnswer::Stopped);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.read_outcomes(&read), vec![Some("stopped".to_owned())]);
+    assert_eq!(h.held_row(&read), None);
+    retry_blocks(&mut h, &read, &grant);
+
+    let found = assert_marker_only_where_allowed(&mut h, &[&marker], &[], None);
+    assert!(found.is_empty());
+    h.verify();
+}
+
+/// Q15, a revoke after the last page and before the storing commit: the provider double has
+/// every page and answers `Done` with the plant, but the owner's revoke is processed first. The
+/// storing check fails: the attempt finishes `stale`, nothing is held, and the read waits in
+/// `retry_wait`; its next fresh proof blocks on `relied_grant_live`. The answer the core got
+/// holds the marker; it is nowhere.
+#[test]
+fn q15_a_revoke_before_the_storing_commit_stores_nothing() {
+    let mut h = case("q15");
+    let (marker, answer) = plant();
+    assert!(carries(&answer, &marker), "the plant is not in the answer");
+    let (read, grant, order) = dispatched_plant(&mut h);
+
+    let _ = h.revoke(&grant);
+    let output = h.answer_read(&order, answer);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.read_outcomes(&read), vec![Some("stale".to_owned())]);
+    assert_eq!(h.held_row(&read), None);
+    retry_blocks(&mut h, &read, &grant);
+
+    let found = assert_marker_only_where_allowed(&mut h, &[&marker], &[], None);
+    assert!(found.is_empty());
+    h.verify();
+}
+
+/// Q16, the release commit fails: a store fault is injected in the `request.release` commit;
+/// the release's fresh Permit halts the broker, and no agent frame of that step carries a
+/// result. The next start cancels the release (BD4); no `releases` row names the read, its
+/// grant is live and its result is still held. The marker is in `held_result_payloads` only.
+#[test]
+fn q16_a_failed_release_commit_halts_and_sends_no_result() {
+    let mut h = case("q16");
+    let (marker, answer) = plant();
+    let (read, grant) = held_read(&mut h, &marker, answer);
+    let (release, fresh) = classified_release(&mut h, &read);
+
+    h.inject_fault("request.release");
+    let output = h.prove_with(theory(&fresh));
+    assert!(output.halt.is_some(), "the failed commit did not halt");
+    assert!(output.agent.is_empty(), "{:?}", output.agent);
+    h.clear_faults();
+    let _ = h.restart();
+    assert_eq!(h.state(&release), "cancelled");
+    assert!(releases_of(&h, &read).is_empty());
+    assert_eq!(end_reason(&h, &grant), None);
+    assert!(kept(&h, &read));
+    let _ = h.connect(1, AGENT);
+    poll_null(&mut h, "status-after", &release, "cancelled");
+
+    only_held(&mut h, &marker);
+    h.verify();
+}
+
+/// True when the ledger row `seq` holds `marker` only in the mutations that put an account
+/// record: some `account_put` mutation holds it, and no other part of the payload does.
+fn only_in_account_puts(h: &Harness, seq: i64, marker: &str) -> bool {
+    let payload: String = h
+        .raw()
+        .query_row("SELECT payload FROM ledger WHERE seq = ?1", [seq], |row| {
+            row.get(0)
+        })
+        .expect("read the ledger row");
+    let mut payload: Value = serde_json::from_str(&payload).expect("a JSON payload");
+    let mutations = payload["mutations"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .expect("the row's mutations");
+    if payload.to_string().contains(marker) {
+        return false;
+    }
+    let mut put = false;
+    for mutation in &mutations {
+        if mutation.to_string().contains(marker) {
+            if mutation["op"] != json!("account_put") {
+                return false;
+            }
+            put = true;
+        }
+    }
+    put
+}
+
+/// True when the owner frame `line` is one of the owner's own records of the accounts: a
+/// snapshot, which lists them, or a notice of an account.
+fn shows_accounts(line: &str) -> bool {
+    let frame: Value = serde_json::from_str(line).expect("a JSON frame");
+    frame["result"]["accounts"].is_array() || frame["change"]["kind"] == json!("account")
+}
+
+/// Q17, the list after its grant is revoked; the marker is a calendar's name. A list completes
+/// on the agent's list grant and its one answer carries the marker. The owner revokes the list
+/// grant. A status call on the list carries `completed` and null; a second list asks for
+/// approval with a card whose scope names no calendar (P1) and is answered `pending_approval`
+/// with null; a result request for the first list ends `terminal_failure` with VC2's sentence.
+/// The marker is only where ruling R5-177 allows it: the accounts projection, the ledger rows
+/// that hold an account record, the owner's snapshots and account notices, and the first
+/// list's one answer frame.
+#[test]
+fn q17_a_list_after_its_grant_is_revoked_discloses_nothing_more() {
+    let marker = new_id("q10").as_str().to_owned();
+    let mut account =
+        serde_json::to_value(account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)).expect("JSON");
+    account["calendars"][0]["name"] = json!(marker);
+    let mut h = Harness::new("q17", isabelle());
+    let _ = h.seed(&[AGENT], vec![record(&account)]);
+    let _ = h.connect(1, AGENT);
+    let _ = h.subscribe();
+    let grant = h
+        .list_grant(AGENT)
+        .expect("the seeded agent holds the list grant");
+
+    let (listed, output) = h.propose_call(1, "call-list", LIST, json!({}));
+    let job = job_for(&output, &listed, ProofPurpose::Classification);
+    let output = prove(&mut h, &job);
+    let fresh = job_for(&output, &listed, ProofPurpose::FreshPermit);
+    let output = prove(&mut h, &fresh);
+    assert_eq!(h.state(&listed), "completed");
+    let first = lines(&output);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].1.contains(&marker), "the plant is not in the list");
+    let answer = frame_index(&h, &first[0].1);
+
+    let _ = h.revoke(&grant);
+    poll_null(&mut h, "status-list", &listed, "completed");
+    let (again, output) = h.propose_call(1, "call-list-again", LIST, json!({}));
+    let job = job_for(&output, &again, ProofPurpose::Classification);
+    assert!(
+        offered_grants(&job).is_empty(),
+        "{:?}",
+        offered_grants(&job)
+    );
+    let output = prove(&mut h, &job);
+    assert_eq!(h.state(&again), "pending_approval");
+    assert_eq!(
+        h.details(&again)["card"]["scope"]["calendars"],
+        json!([]),
+        "the card names a calendar"
+    );
+    let line = answer_line_of(&mut h, "call-list-again", LIST, &again, &Value::Null);
+    assert_eq!(lines(&output), vec![(1, line)]);
+    let (_, _, sentence) = refused_on(&mut h, 1, "call-result", &listed);
+    assert_eq!(
+        sentence,
+        "A list keeps no result; call fabric_calendar_list again."
+    );
+
+    let mut allowed = vec![
+        Place::AgentFrame(answer),
+        Place::Table("accounts".to_owned()),
+    ];
+    for row in h.ledger() {
+        if only_in_account_puts(&h, row.seq, &marker) {
+            allowed.push(Place::Ledger(row.seq));
+        }
+    }
+    for (i, said) in h.transcript.iter().enumerate() {
+        if let Said::Owner(line) = said
+            && shows_accounts(line)
+        {
+            allowed.push(Place::OwnerFrame(i));
+        }
+    }
+    let found = assert_marker_only_where_allowed(&mut h, &[&marker], &allowed, None);
+    assert!(found.contains(&Place::AgentFrame(answer)), "{found:?}");
+    assert!(
+        found.contains(&Place::Table("accounts".to_owned())),
+        "{found:?}"
+    );
+    h.verify();
+}
+
+// Q18 (an agent removed) is not here: no command removes an agent.
+
+/// Q19, a backup: with the read's result held, the broker quits and closes its store; the data
+/// directory is then opened with one more schema version, as the broker's own test of a newer
+/// store does, so the store takes its backup before it migrates (V18). The backup copy holds
+/// the held result's row and no payload row, while the live store keeps the payload. The live
+/// store is at a version this build refuses after that, so the chain and the replay are
+/// verified before the migration. The marker is in the live store's `held_result_payloads`
+/// only, not in any file of the backup.
+#[test]
+fn q19_a_backup_holds_no_held_payload() {
+    static NEXT: [Migration; 3] = [
+        Migration {
+            to: 1,
+            sql: MIGRATIONS[0].sql,
+        },
+        Migration {
+            to: 2,
+            sql: MIGRATIONS[1].sql,
+        },
+        Migration {
+            to: 3,
+            sql: "CREATE TABLE later_table (x INTEGER) STRICT;",
+        },
+    ];
+    let mut h = case("q19");
+    let (marker, answer) = plant();
+    let (read, _) = held_read(&mut h, &marker, answer);
+    let _ = h.quit_and_close();
+    h.verify();
+
+    h.advance(1_000);
+    let store = Store::open_with_migrations(
+        OpenOptions {
+            data_dir: h.data_dir.clone(),
+            key: Box::new(TestKey),
+            now_ms: i64::try_from(h.now).expect("a time fits i64"),
+        },
+        &NEXT,
+    )
+    .expect("the store migrates");
+    store.close().expect("the store closes");
+
+    let backups = h.data_dir.join(BACKUP_DIR);
+    let copies: Vec<std::path::PathBuf> = std::fs::read_dir(&backups)
+        .expect("the backup directory")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy = open_keyed(&copies[0]);
+    let count = |table: &str| -> i64 {
+        copy.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap_or_else(|e| panic!("count {table}: {e}"))
+    };
+    assert_eq!(count("held_results"), 1);
+    assert_eq!(count("held_result_payloads"), 0);
+    assert!(kept(&h, &read), "the live store lost the payload");
+
+    let found = assert_marker_only_where_allowed(
+        &mut h,
+        &[&marker],
+        &[Place::HeldPayloads],
+        Some(&backups),
+    );
+    assert_eq!(found, vec![Place::HeldPayloads]);
+}
+
+/// Q20, a change's outcome after every grant is revoked: a create applied under an
+/// until-revoked grant; the owner revokes every live grant, the agent's list grant included.
+/// A result request for the create is offered no live grant, and the theory permits a change's
+/// outcome with none (BD11): it ends `completed`, its answer carries the event's id and
+/// revision, and its `releases` row names no grant. Once the owner unticks the create's
+/// calendar, a second result request is blocked on `calendar_selected` and carries null. No
+/// marker is planted: the outcome is metadata only.
+#[test]
+fn q20_a_changes_outcome_after_every_grant_is_revoked() {
+    let mut h = case("q20");
+    let (change, grant, fresh) = h.approved(1, "call-create", "until_revoked");
+    let order = h.dispatch(&fresh, &[&grant]);
+    let output = h.attempt(&order, applied_as_approved(&order));
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    assert_eq!(h.state(&change), "reconciled");
+    let mut live = h.live_grants();
+    live.extend(h.list_grant(AGENT));
+    assert!(live.contains(&grant), "{live:?}");
+    for grant in &live {
+        let _ = h.revoke(grant);
+    }
+    assert!(h.live_grants().is_empty());
+    assert_eq!(h.list_grant(AGENT), None);
+
+    let (release, output) = h.propose_call(1, "call-result", RESULT, json!({"request_id": change}));
+    let job = job_for(&output, &release, ProofPurpose::Classification);
+    assert!(
+        offered_grants(&job).is_empty(),
+        "{:?}",
+        offered_grants(&job)
+    );
+    let output = prove(&mut h, &job);
+    let fresh = job_for(&output, &release, ProofPurpose::FreshPermit);
+    let output = prove(&mut h, &fresh);
+    assert_eq!(h.state(&release), "completed");
+    let outcome = json!({"kind": "effect",
+                         "event": {"event_id": order_event_id(&order), "revision": "1"}});
+    let line = answer_line_of(&mut h, "call-result", RESULT, &release, &outcome);
+    assert_eq!(lines(&output), vec![(1, line)]);
+    let rows = releases_of(&h, &change);
+    assert_eq!(rows, vec![(release, "effect".to_owned(), json!([]))]);
+
+    let revision = h.snapshot()["accounts"][0]["revision"].clone();
+    let _ = h.ok(
+        "select_calendars",
+        json!({"account_id": ACCOUNT, "expected_revision": revision,
+               "selected": [CALENDAR], "agent_drafts": null}),
+    );
+    let (blocked, output) =
+        h.propose_call(1, "call-result-2", RESULT, json!({"request_id": change}));
+    let job = job_for(&output, &blocked, ProofPurpose::Classification);
+    let output = prove(&mut h, &job);
+    assert_eq!(h.state(&blocked), "blocked");
+    let denial = h.details(&blocked)["request"]["status"]["denial"].clone();
+    assert_eq!(denial["rule"], json!("calendar_selected"));
+    let line = answer_line_of(&mut h, "call-result-2", RESULT, &blocked, &Value::Null);
+    assert_eq!(lines(&output), vec![(1, line)]);
+    assert_eq!(releases_of(&h, &change).len(), 1);
     h.verify();
 }
