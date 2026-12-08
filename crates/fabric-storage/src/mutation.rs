@@ -12,8 +12,9 @@ use fabric_desktop_contracts::scalar::Id;
 use crate::key::KeyKind;
 use crate::rows::{
     AgentRow, AttemptRow, AuthorizationRecord, CommandRow, EffectRow, EnrollmentRow, HeldResultRow,
-    Notification, ObservationRow, ProofRecord, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseRow,
-    Reproofs, RequestRow, ResolutionCause, SessionRow, SystemProofRow, UndecidedCause,
+    Notification, ObservationRow, ProofRecord, ProviderAccountRow, ProviderCalendarRow, PurgeCause,
+    ReadAttemptRow, ReadOutcome, ReleaseRow, Reproofs, RequestRow, ResolutionCause, SessionRow,
+    SystemProofRow, UndecidedCause,
 };
 
 /// One projection change. A ledger row's payload is the list of a transaction's mutations.
@@ -329,6 +330,16 @@ pub enum Mutation {
     ObservationRecorded {
         /// The observation.
         observation: ObservationRow,
+    },
+    /// The Google side of an account was created or changed (store version 3).
+    ProviderAccountPut {
+        /// The whole record.
+        row: ProviderAccountRow,
+    },
+    /// A calendar of a Google account was created or changed (store version 3).
+    ProviderCalendarPut {
+        /// The whole record.
+        row: ProviderCalendarRow,
     },
 }
 

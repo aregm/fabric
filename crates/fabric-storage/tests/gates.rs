@@ -14,7 +14,8 @@ use fabric_desktop_contracts::owner::{AgentClient, Grant, GrantEnd, GrantEndReas
 use fabric_desktop_contracts::scalar::{Label, PublicKey};
 use fabric_storage::{
     Actor, AuthorizationRecord, AuthorizationState, EffectRow, EnrollmentRow, EnrollmentState,
-    Fence, MIGRATIONS, Mutation, RequestRow, SessionRow, Store, StoreFault, TestKey, TxError,
+    Fence, MIGRATIONS, Mutation, RequestRow, SCHEMA_VERSION, SessionRow, Store, StoreFault,
+    TestKey, TxError,
 };
 use serde_json::{Value, json};
 
@@ -34,20 +35,24 @@ impl World {
         World { store, now: T0 }
     }
 
-    /// A store at version 2 with run 1 started.
-    fn v2(data: &Path) -> World {
+    /// A store made by this build, at `SCHEMA_VERSION`, with run 1 started.
+    fn newest(data: &Path) -> World {
         World {
             store: common::new_store(data),
             now: T0,
         }
     }
 
-    /// Closes the store and opens it with this build, which runs migration 2. Run 1 goes on.
+    /// Closes the store and opens it with this build, which runs every migration after the first.
+    /// Run 1 goes on.
     fn migrate(self, data: &Path) -> World {
         let now = self.now + 1_000;
         self.store.close().unwrap();
         let store = common::open(data, now);
-        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 2);
+        assert_eq!(
+            store.read(|r| r.meta()).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
         World { store, now }
     }
 
@@ -389,8 +394,8 @@ fn enrollment_grant_end(data: &Path, grant_id: &str) -> (Option<i64>, Option<Str
 /// G1: at version 2 `ReadTx::grant` finds a grant of `enrollment_grants`.
 #[test]
 fn g1_grant_finds_an_enrollment_grant_at_version_2() {
-    let dir = TempDir::new("g1-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g1-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     let request = world.request("request-1", "agent-s", "propose-create-existing-calendar");
     world
@@ -450,8 +455,8 @@ fn g2_an_enrollment_grant_is_a_grant_of_its_agent_at_version_2() {
         request_id: id(request_id),
         grant_ids: vec![id(grant_id)],
     };
-    let dir = TempDir::new("g2-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g2-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     world.approved("agent-e", 'a');
     let mine = world.request("request-e", "agent-e", "calendar-list");
@@ -517,9 +522,9 @@ fn g2_an_enrollment_grant_is_a_grant_of_its_agent_at_version_2() {
 /// once, in `enrollment_grants`.
 #[test]
 fn g3_an_enrollment_grant_ends_by_revocation_or_removal() {
-    let dir = TempDir::new("g3-v2");
+    let dir = TempDir::new("g3-newest");
     let data = dir.data_dir();
-    let mut world = World::v2(&data);
+    let mut world = World::newest(&data);
     world.approved("agent-e", 'a');
     let at = world.now;
     for reason in [
@@ -593,8 +598,8 @@ fn g3_an_enrollment_grant_ends_by_revocation_or_removal() {
 /// `enrollment_grants` does not hold. An enrollment origin is refused at both versions.
 #[test]
 fn g4_a_grant_needs_an_approved_agent_and_its_own_id() {
-    let dir = TempDir::new("g4-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g4-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     world.approved("agent-e", 'a');
     let gone = world.approved("agent-r", 'b');
@@ -668,8 +673,8 @@ fn g4_a_grant_needs_an_approved_agent_and_its_own_id() {
 /// G5: at version 2 a session needs an approved or seeded agent.
 #[test]
 fn g5_a_session_needs_an_approved_agent() {
-    let dir = TempDir::new("g5-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g5-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     let gone = world.approved("agent-r", 'b');
     world.remove(&gone);
@@ -728,8 +733,8 @@ fn g5_a_session_needs_an_approved_agent() {
 /// insertion order.
 #[test]
 fn g6_grant_lists_hold_both_tables_grants_first() {
-    let dir = TempDir::new("g6-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g6-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     world.approved("agent-e", 'a');
     world.approved("agent-f", 'b');
@@ -804,8 +809,8 @@ fn g7_an_enrolled_agent_row_comes_with_its_approval() {
         row.paused = paused;
         Mutation::AgentPut { agent: row }
     };
-    let dir = TempDir::new("g7-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g7-newest");
+    let mut world = World::newest(&dir.data_dir());
     let added = world.add("agent-p");
     assert_eq!(
         world.broker(vec![agent("agent-p", 1, false)]),
@@ -873,8 +878,8 @@ fn g7_an_enrolled_agent_row_comes_with_its_approval() {
 /// G8: at version 2 a request needs an approved or seeded agent.
 #[test]
 fn g8_a_request_needs_an_approved_agent() {
-    let dir = TempDir::new("g8-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g8-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     let gone = world.approved("agent-r", 'b');
     world.remove(&gone);
@@ -957,8 +962,8 @@ fn requests_of(world: &mut World, first: usize, fixtures: &[&str]) -> Vec<String
 /// G9: at version 2 only a request that changes a calendar reserves an effect.
 #[test]
 fn g9_only_a_change_reserves_an_effect() {
-    let dir = TempDir::new("g9-v2");
-    let mut world = World::v2(&dir.data_dir());
+    let dir = TempDir::new("g9-newest");
+    let mut world = World::newest(&dir.data_dir());
     world.seed("agent-s");
     let reads = requests_of(&mut world, 1, &NO_CHANGE);
     for (request_id, fixture) in reads.iter().zip(NO_CHANGE) {

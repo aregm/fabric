@@ -22,7 +22,7 @@ const DOMAIN: &str = "fabric-broker-ledger-v1\n";
 pub(crate) const PAYLOAD_VERSION: i64 = 1;
 
 /// The operation types of section 4. A row of another type fails verification.
-pub(crate) const OPERATION_TYPES: [&str; 34] = [
+pub(crate) const OPERATION_TYPES: [&str; 40] = [
     "store.created",
     "schema.migrated",
     "broker.started",
@@ -57,6 +57,12 @@ pub(crate) const OPERATION_TYPES: [&str; 34] = [
     "system.proof",
     "provider.observation",
     "timer.result_purge",
+    "owner.connect_google",
+    "provider.connect",
+    "provider.calendars",
+    "provider.auth_lost",
+    "provider.revoke",
+    "owner.refresh_calendars",
 ];
 
 /// The tables that are not projection: replay neither builds nor compares them.
@@ -507,6 +513,8 @@ fn replay_differs(table: &str) -> &'static str {
         "runs" => "replay differs in runs",
         "sessions" => "replay differs in sessions",
         "system_proofs" => "replay differs in system_proofs",
+        "provider_accounts" => "replay differs in provider_accounts",
+        "provider_calendars" => "replay differs in provider_calendars",
         _ => "replay differs in another table",
     }
 }
@@ -678,12 +686,12 @@ mod tests {
         let store = testing::world(&dir);
         store
             .connection()
-            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 3;")
+            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 4;")
             .unwrap();
         assert_eq!(
             store.verify_chain(),
             Err(StoreFault::Chain {
-                seq: 3,
+                seq: 4,
                 what: "the head in meta"
             })
         );
@@ -698,13 +706,13 @@ mod tests {
             .execute("UPDATE ledger SET causation_id = 'x' WHERE seq = 1", []);
         let delete = store.connection().execute("DELETE FROM ledger", []);
         assert!(update.is_err() && delete.is_err());
-        assert_eq!(store.verify_chain().unwrap(), 2);
+        assert_eq!(store.verify_chain().unwrap(), 3);
     }
 
     #[test]
     fn migration_2_adds_the_twelve_types_of_a6_in_order() {
         assert_eq!(
-            OPERATION_TYPES[22..],
+            OPERATION_TYPES[22..34],
             [
                 "owner.add_agent",
                 "owner.approve_agent",
@@ -723,6 +731,21 @@ mod tests {
         assert_eq!(
             NOT_PROJECTION[3..],
             ["held_result_payloads", "observation_evidence"]
+        );
+    }
+
+    #[test]
+    fn migration_3_adds_the_six_types_of_a6_in_order() {
+        assert_eq!(
+            OPERATION_TYPES[34..],
+            [
+                "owner.connect_google",
+                "provider.connect",
+                "provider.calendars",
+                "provider.auth_lost",
+                "provider.revoke",
+                "owner.refresh_calendars",
+            ]
         );
     }
 
@@ -851,11 +874,12 @@ mod tests {
         );
     }
 
-    /// One payload of each mutation that migration 2 added (A.4.3), with its operation text, as
-    /// this build writes them. Each was encoded once from a real value and pasted. `Option`
-    /// members are written as `null` (0.5.2); `result_released` and `effect_event_recorded` also have
-    /// the other form of their `Option` members.
-    const NEW_PAYLOADS: [(&str, &str); 13] = [
+    /// One payload of each mutation that migrations 2 and 3 added (A.4.3, A.5), with its operation
+    /// text, as this build writes them; those of migration 3 follow those of migration 2. Each was
+    /// encoded once from a real value and pasted. `Option` members are written as `null` (0.5.2);
+    /// `result_released`, `effect_event_recorded` and `provider_account_put` also have the other
+    /// form of their `Option` members.
+    const NEW_PAYLOADS: [(&str, &str); 16] = [
         (
             "enrollment_put",
             r#"{"mutations":[{"enrollment":{"added_at_ms":1795190400000,"approved_at_ms":null,"client":"claude_code","destination":{"kind":"cloud","processor":"Anthropic"},"enrollment_id":"agent-9","key_proven_at_ms":null,"public_key":null,"registered_name":"New agent","removed_at_ms":null,"revision":1,"state":"pending"},"op":"enrollment_put"}]}"#,
@@ -908,6 +932,18 @@ mod tests {
             "observation_recorded",
             r#"{"mutations":[{"observation":{"account_id":"account-1","calendar_id":"calendar-1","event_id":"event-1","evidence_id":null,"facts":null,"matches_approved":null,"observation_id":"obs-1","observed_at_ms":1795190400000,"outcome":"absent","proof_id":"proof-9","purpose":"reconcile","request_id":"request-1","revision":null},"op":"observation_recorded"}]}"#,
         ),
+        (
+            "provider_account_put",
+            r#"{"mutations":[{"op":"provider_account_put","row":{"account_id":"account-1","auth_lost":null,"calendars_listed_at_ms":null,"connect_generation":1,"connected_at_ms":null,"granted_scopes":[],"last_connect_problem":null,"last_list_problem":null,"missing_scope":null,"provider":"google","refresh_token_ends_at_ms":null,"revision":1,"revocation":null,"state_before_connect":null,"subject":null,"token_ref":null}}]}"#,
+        ),
+        (
+            "provider_account_put",
+            r#"{"mutations":[{"op":"provider_account_put","row":{"account_id":"account-1","auth_lost":"client_rejected","calendars_listed_at_ms":1795190460000,"connect_generation":2,"connected_at_ms":1795190400000,"granted_scopes":["email","https://www.googleapis.com/auth/calendar.events"],"last_connect_problem":"network","last_list_problem":"unreachable","missing_scope":"https://www.googleapis.com/auth/calendar.events","provider":"google","refresh_token_ends_at_ms":1795795200000,"revision":2,"revocation":"not_confirmed","state_before_connect":"connected","subject":"108234567890123456789","token_ref":"refresh-token-v1.account-1"}}]}"#,
+        ),
+        (
+            "provider_calendar_put",
+            r#"{"mutations":[{"op":"provider_calendar_put","row":{"access_role":"writer","account_id":"account-1","calendar_id":"cal-1","first_seen_ms":1795190400000,"is_primary":false,"last_seen_ms":1795190400000,"listed":false,"provider_calendar_id":"team@group.calendar.google.com","revision":1,"time_zone":"Europe/Berlin"}}]}"#,
+        ),
     ];
 
     /// The operation text of a mutation, as serde's tag writes it.
@@ -918,10 +954,10 @@ mod tests {
             .to_owned()
     }
 
-    /// The index in `NEW_PAYLOADS` of the payload of a mutation that migration 2 added, or `None`
-    /// for a mutation of store version 1. The match has no wildcard, so a new variant does not
-    /// compile until it is given its place here; a variant of store version 2 is given the index
-    /// of its payload, which the test then checks.
+    /// The index in `NEW_PAYLOADS` of the payload of a mutation that migration 2 or 3 added, or
+    /// `None` for a mutation of store version 1. The match has no wildcard, so a new variant does
+    /// not compile until it is given its place here; a variant of store version 2 or 3 is given the
+    /// index of its payload, which the test then checks.
     fn new_payload_index(mutation: &Mutation) -> Option<usize> {
         match mutation {
             Mutation::StoreCreated { .. }
@@ -971,12 +1007,17 @@ mod tests {
             Mutation::SystemProofRecorded { .. } => Some(10),
             Mutation::ResolutionCauseRecorded { .. } => Some(11),
             Mutation::ObservationRecorded { .. } => Some(12),
+            Mutation::ProviderAccountPut { row } => {
+                Some(if row.subject.is_none() { 13 } else { 14 })
+            }
+            Mutation::ProviderCalendarPut { .. } => Some(15),
         }
     }
 
-    /// Rulings R-6 and G-6: the encodings of migration 2's mutations freeze at the merge. Each
-    /// payload decodes to one mutation of its operation text and encodes again to the same bytes,
-    /// and every variant that `OLD_PAYLOADS` does not hold has a payload here (`new_payload_index`).
+    /// Rulings R-6, G-6 and R7-22: the encodings of the mutations of migrations 2 and 3 freeze at
+    /// their merge. Each payload decodes to one mutation of its operation text and encodes again to
+    /// the same bytes, and every variant that `OLD_PAYLOADS` does not hold has a payload here
+    /// (`new_payload_index`).
     #[test]
     fn new_payloads_decode_and_encode_to_the_same_bytes() {
         for (op, payload) in NEW_PAYLOADS {
@@ -991,7 +1032,7 @@ mod tests {
             .collect();
         let new: Vec<&str> = NEW_PAYLOADS.iter().map(|(op, _)| *op).collect();
         assert!(new.iter().all(|op| !old.iter().any(|known| known == op)));
-        // Every variant of migration 2 has its payload, and no old payload is of one.
+        // Every variant of migrations 2 and 3 has its payload, and no old payload is of one.
         for (index, (op, payload)) in NEW_PAYLOADS.iter().enumerate() {
             let mutations = mutations_of(&row_of(payload)).unwrap();
             assert_eq!(new_payload_index(&mutations[0]), Some(index), "{op}");

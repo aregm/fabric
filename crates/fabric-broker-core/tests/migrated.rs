@@ -1,6 +1,7 @@
-//! The broker on a store that main wrote at store version 1 and that migration 2 upgrades at its
-//! first start (c40 of the store design; phase 2 design A.8.2, which calls it s18; rulings R-11:
-//! the 20eb2d8 fixtures only, since the 2d41210 fixture holds no stored `pause_agent` answer).
+//! The broker on a store that main wrote at store version 1 and that this build's migrations
+//! upgrade at its first start (c40 of the store design; phase 2 design A.8.2, which calls it s18;
+//! rulings R-11: the 20eb2d8 fixtures only, since the 2d41210 fixture holds no stored
+//! `pause_agent` answer).
 //!
 //! The fixture holds one answered `pause_agent` whose stored answer carries an agent record of
 //! contract version 2 (`tests/fixtures/README.md` of the storage crate). A repeat of that command
@@ -12,6 +13,7 @@ mod common;
 use common::*;
 use fabric_broker_core::Input;
 use fabric_desktop_contracts::{command_digest, decode_stored_owner_response};
+use fabric_storage::{MIGRATIONS, SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 /// The text dump of the frozen store written by main at `20eb2d8`.
@@ -58,36 +60,44 @@ fn repeat_on(label: &str, fixture: &str) {
     assert!(output.halt.is_none(), "the start halted: {:?}", output.halt);
     assert!(h.running());
 
-    // The start migrated the store to version 2.
+    // The start migrated the store to the newest version.
     assert_eq!(
         text(&h, "SELECT value FROM meta WHERE key = 'schema_version'"),
-        "2"
+        SCHEMA_VERSION.to_string()
     );
-    assert_eq!(count(&h, "PRAGMA user_version"), 2);
+    assert_eq!(count(&h, "PRAGMA user_version"), i64::from(SCHEMA_VERSION));
 
-    // The open wrote exactly the migration row and the start's own row, after the fixture's head.
+    // The open wrote exactly one migration row per migration after the first, then the start wrote
+    // its own row, after the fixture's head.
+    let migrated = MIGRATIONS.len() - 1;
     let written: Vec<(i64, String)> = h
         .ledger()
         .into_iter()
         .filter(|row| row.seq > FROZEN_HEAD)
         .map(|row| (row.seq, row.operation_type))
         .collect();
+    let mut expected: Vec<(i64, String)> = (FROZEN_HEAD + 1..)
+        .zip(std::iter::repeat_n("schema.migrated".to_owned(), migrated))
+        .collect();
+    expected.push((
+        FROZEN_HEAD + 1 + i64::try_from(migrated).unwrap(),
+        "broker.started".to_owned(),
+    ));
     assert_eq!(
-        written,
-        vec![
-            (FROZEN_HEAD + 1, "schema.migrated".to_owned()),
-            (FROZEN_HEAD + 2, "broker.started".to_owned()),
-        ],
+        written, expected,
         "the open and the start wrote other ledger rows"
     );
-    let migration = text(
-        &h,
-        &format!("SELECT payload FROM ledger WHERE seq = {}", FROZEN_HEAD + 1),
-    );
-    assert!(
-        migration.contains(r#""from":1,"op":"schema_migrated","to":2"#),
-        "the migration row is not from 1 to 2: {migration}"
-    );
+    for (seq, migration) in (FROZEN_HEAD + 1..).zip(&MIGRATIONS[1..]) {
+        let payload = text(&h, &format!("SELECT payload FROM ledger WHERE seq = {seq}"));
+        let from = migration.to - 1;
+        let to = migration.to;
+        assert!(
+            payload.contains(&format!(
+                r#""from":{from},"op":"schema_migrated","to":{to}"#
+            )),
+            "the migration row at {seq} is not from {from} to {to}: {payload}"
+        );
+    }
     assert_eq!(count(&h, "SELECT count(*) FROM commands"), FROZEN_COMMANDS);
 
     // The stored answer, as the fixture holds it.
@@ -181,9 +191,10 @@ fn repeat_on(label: &str, fixture: &str) {
 }
 
 /// c40 (s18 of the phase 2 design, A.8.2): on the frozen store of main at `20eb2d8`, loaded from its
-/// text dump and migrated to version 2 at the broker's start, a `pause_agent` repeated with its
-/// stored command id and digest is answered from the stored answer, with `enrollment` approved
-/// and the six other members of contract version 3 null; nothing is written and the broker runs.
+/// text dump and migrated to the newest version at the broker's start, a `pause_agent` repeated
+/// with its stored command id and digest is answered from the stored answer, with `enrollment`
+/// approved and the six other members of contract version 3 null; nothing is written and the
+/// broker runs.
 #[test]
 fn a_repeated_pause_agent_on_a_migrated_store_is_answered_from_its_stored_answer() {
     repeat_on("s18-sql", FROZEN_SQL);

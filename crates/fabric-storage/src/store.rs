@@ -996,7 +996,7 @@ impl Invariant {
 }
 
 /// Step 10: queries of the schema that must return no row (3.4, design A.4.7).
-const INVARIANTS: [Invariant; 27] = [
+const INVARIANTS: [Invariant; 29] = [
     // I1.
     Invariant {
         check: "request state",
@@ -1202,6 +1202,24 @@ const INVARIANTS: [Invariant; 27] = [
         sql: "SELECT 1 FROM effects WHERE tool = 'fabric_calendar_propose_create' \
          AND event_id_after IS NOT NULL AND event_id_after IS NOT provider_event_id LIMIT 1",
     },
+    // I22.
+    Invariant {
+        check: "provider calendar of a record",
+        since: 3,
+        until: None,
+        sql: "SELECT 1 FROM accounts a JOIN provider_accounts p ON p.account_id = a.account_id, \
+         json_each(a.record, '$.calendars') c WHERE NOT EXISTS \
+         (SELECT 1 FROM provider_calendars pc WHERE pc.account_id = a.account_id \
+         AND pc.calendar_id = json_extract(c.value, '$.calendar_id')) LIMIT 1",
+    },
+    // I23.
+    Invariant {
+        check: "connected account without subject",
+        since: 3,
+        until: None,
+        sql: "SELECT 1 FROM accounts a JOIN provider_accounts p ON p.account_id = a.account_id \
+         WHERE a.state = 'connected' AND p.subject IS NULL LIMIT 1",
+    },
     // I24.
     Invariant {
         check: "grant id in both tables",
@@ -1362,16 +1380,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_store_is_created_at_the_newest_schema_with_two_creation_rows() {
+    fn a_new_store_is_created_at_the_newest_schema_with_three_creation_rows() {
         let dir = TempDir::new();
         let store = testing::store(&dir);
         let meta = store.read(|r| r.meta()).unwrap();
         assert_eq!(meta.schema_version, crate::SCHEMA_VERSION);
         assert_eq!(meta.key_kind, KeyKind::Test);
-        assert_eq!(meta.ledger_head_seq, 2);
+        assert_eq!(meta.ledger_head_seq, 3);
         assert_eq!(meta.notice_sequence, 0);
         assert!(store.store_id().starts_with("store-"));
-        assert_eq!(store.verify_chain().unwrap(), 2);
+        assert_eq!(store.verify_chain().unwrap(), 3);
         store.verify_replay().unwrap();
         let rows: Vec<(String, i64, String)> = store
             .connection
@@ -1381,7 +1399,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         for (operation_type, at, _) in &rows {
             assert_eq!((operation_type.as_str(), *at), ("schema.migrated", T0));
         }
@@ -1397,6 +1415,12 @@ mod tests {
                 .contains(r#""from":1,"op":"schema_migrated","to":2"#)
         );
         assert!(!rows[1].2.contains(r#""op":"store_created""#));
+        assert!(
+            rows[2]
+                .2
+                .contains(r#""from":2,"op":"schema_migrated","to":3"#)
+        );
+        assert!(!rows[2].2.contains(r#""op":"store_created""#));
     }
 
     #[test]
@@ -1658,7 +1682,7 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    static THREE: [Migration; 3] = [
+    static FOUR: [Migration; 4] = [
         Migration {
             to: 1,
             sql: include_str!("../migrations/0001_initial.sql"),
@@ -1669,18 +1693,7 @@ mod tests {
         },
         Migration {
             to: 3,
-            sql: "CREATE TABLE extra (x INTEGER NOT NULL) STRICT;",
-        },
-    ];
-
-    static GAP: [Migration; 3] = [
-        Migration {
-            to: 1,
-            sql: include_str!("../migrations/0001_initial.sql"),
-        },
-        Migration {
-            to: 2,
-            sql: include_str!("../migrations/0002_agents_and_results.sql"),
+            sql: include_str!("../migrations/0003_google.sql"),
         },
         Migration {
             to: 4,
@@ -1688,7 +1701,7 @@ mod tests {
         },
     ];
 
-    static FAILING_THREE: [Migration; 3] = [
+    static GAP: [Migration; 4] = [
         Migration {
             to: 1,
             sql: include_str!("../migrations/0001_initial.sql"),
@@ -1699,6 +1712,29 @@ mod tests {
         },
         Migration {
             to: 3,
+            sql: include_str!("../migrations/0003_google.sql"),
+        },
+        Migration {
+            to: 5,
+            sql: "CREATE TABLE extra (x INTEGER NOT NULL) STRICT;",
+        },
+    ];
+
+    static FAILING_FOUR: [Migration; 4] = [
+        Migration {
+            to: 1,
+            sql: include_str!("../migrations/0001_initial.sql"),
+        },
+        Migration {
+            to: 2,
+            sql: include_str!("../migrations/0002_agents_and_results.sql"),
+        },
+        Migration {
+            to: 3,
+            sql: include_str!("../migrations/0003_google.sql"),
+        },
+        Migration {
+            to: 4,
             sql: "CREATE TABLE extra (x INTEGER NOT NULL) STRICT; SELECT no_such_function();",
         },
     ];
@@ -1722,7 +1758,7 @@ mod tests {
         )
         .unwrap();
         store.close().unwrap();
-        let store = Store::open_with_migrations(testing::options(&dir, T0), &THREE).unwrap();
+        let store = Store::open_with_migrations(testing::options(&dir, T0), &FOUR).unwrap();
         let (operation_type, at): (String, i64) = store
             .connection
             .query_row(
@@ -1735,17 +1771,17 @@ mod tests {
             (operation_type.as_str(), at),
             ("schema.migrated", T0 + 10_000)
         );
-        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 3);
-        assert_eq!(store.verify_chain().unwrap(), 4);
+        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 4);
+        assert_eq!(store.verify_chain().unwrap(), 5);
         store.verify_replay().unwrap();
         let backups: Vec<String> = std::fs::read_dir(dir.data().join(crate::BACKUP_DIR))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        let name = crate::backup::file_name(2, store.store_id(), 3, T0 + 10_000);
+        let name = crate::backup::file_name(3, store.store_id(), 4, T0 + 10_000);
         assert_eq!(backups, vec![name]);
         store.close().unwrap();
-        Store::open_with_migrations(testing::options(&dir, T0), &THREE)
+        Store::open_with_migrations(testing::options(&dir, T0), &FOUR)
             .unwrap()
             .verify_chain()
             .unwrap();
@@ -1755,14 +1791,14 @@ mod tests {
     fn the_backup_opens_with_the_store_key_and_verifies() {
         let dir = TempDir::new();
         testing::world(&dir).close().unwrap();
-        let store = Store::open_with_migrations(testing::options(&dir, T0 + 1), &THREE).unwrap();
-        let name = crate::backup::file_name(2, store.store_id(), 3, T0 + 1);
+        let store = Store::open_with_migrations(testing::options(&dir, T0 + 1), &FOUR).unwrap();
+        let name = crate::backup::file_name(3, store.store_id(), 4, T0 + 1);
         let path = dir.data().join(crate::BACKUP_DIR).join(name);
         let backup = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         assert!(key_connection(&backup, &StoreKey::from_bytes(TEST_KEY)).is_ok());
-        assert_eq!(crate::apply::user_version(&backup).unwrap(), 2);
-        assert_eq!(crate::ledger::verify_chain(&backup).unwrap(), 3);
-        crate::ledger::verify_replay(&backup, &THREE).unwrap();
+        assert_eq!(crate::apply::user_version(&backup).unwrap(), 3);
+        assert_eq!(crate::ledger::verify_chain(&backup).unwrap(), 4);
+        crate::ledger::verify_replay(&backup, &FOUR).unwrap();
         let agents: i64 = backup
             .query_row("SELECT count(*) FROM agents", [], |row| row.get(0))
             .unwrap();
@@ -1771,7 +1807,7 @@ mod tests {
 
     #[test]
     fn migrations_run_in_order_and_a_gap_is_refused() {
-        assert!(crate::migrate::check_list(&THREE));
+        assert!(crate::migrate::check_list(&FOUR));
         assert!(!crate::migrate::check_list(&GAP));
         assert!(!crate::migrate::check_list(&[]));
         let dir = TempDir::new();
@@ -1785,7 +1821,7 @@ mod tests {
                 path: None
             }
         );
-        let store = Store::open_with_migrations(testing::options(&dir, T0), &THREE).unwrap();
+        let store = Store::open_with_migrations(testing::options(&dir, T0), &FOUR).unwrap();
         let rows: Vec<String> = store
             .connection
             .prepare("SELECT payload FROM ledger ORDER BY seq")
@@ -1794,18 +1830,19 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(rows[0].contains(r#""from":0,"op":"schema_migrated","to":1"#));
         assert!(rows[0].contains(r#""op":"store_created""#));
         assert!(rows[1].contains(r#""from":1,"op":"schema_migrated","to":2"#));
         assert!(rows[2].contains(r#""from":2,"op":"schema_migrated","to":3"#));
+        assert!(rows[3].contains(r#""from":3,"op":"schema_migrated","to":4"#));
     }
 
     #[test]
     fn a_failed_migration_changes_nothing() {
         let dir = TempDir::new();
         testing::store(&dir).close().unwrap();
-        let error = Store::open_with_migrations(testing::options(&dir, T0), &FAILING_THREE)
+        let error = Store::open_with_migrations(testing::options(&dir, T0), &FAILING_FOUR)
             .err()
             .unwrap();
         assert_eq!(
@@ -1813,8 +1850,8 @@ mod tests {
             OpenError::Unavailable(Unavailable::Integrity { check: "migration" })
         );
         let store = testing::store(&dir);
-        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 2);
-        assert_eq!(store.verify_chain().unwrap(), 2);
+        assert_eq!(store.read(|r| r.meta()).unwrap().schema_version, 3);
+        assert_eq!(store.verify_chain().unwrap(), 3);
     }
 
     #[test]
@@ -1828,7 +1865,7 @@ mod tests {
             OpenError::Unavailable(Unavailable::Integrity { check: "migration" })
         );
         let store = testing::store(&dir);
-        assert_eq!(store.verify_chain().unwrap(), 2);
+        assert_eq!(store.verify_chain().unwrap(), 3);
     }
 
     /// The number of invariants that apply to a store at `version`.
@@ -1836,21 +1873,35 @@ mod tests {
         INVARIANTS.iter().filter(|i| i.applies(version)).count()
     }
 
-    /// Design A.4.7: 27 entries; seven apply at version 1 (I1 to I7) and 26 at version 2 (I6 is
-    /// skipped).
+    /// Design A.4.7 and A.5: 29 entries; seven apply at version 1 (I1 to I7), 26 at version 2
+    /// (I6 is skipped, I22 and I23 start at 3) and 28 at version 3.
     #[test]
-    fn twenty_six_invariants_apply_at_version_2_and_seven_at_version_1() {
-        assert_eq!(INVARIANTS.len(), 27);
+    fn twenty_eight_invariants_apply_at_version_3_twenty_six_at_version_2_and_seven_at_version_1() {
+        assert_eq!(INVARIANTS.len(), 29);
         assert_eq!(applying(0), 0);
         assert_eq!(applying(1), 7);
         assert_eq!(applying(2), 26);
-        assert_eq!(applying(crate::SCHEMA_VERSION), 26);
+        assert_eq!(applying(3), 28);
+        assert_eq!(applying(crate::SCHEMA_VERSION), 28);
         let skipped: Vec<&str> = INVARIANTS
             .iter()
             .filter(|i| !i.applies(2))
             .map(|i| i.check)
             .collect();
-        assert_eq!(skipped, vec!["relied grant of another agent"]);
+        assert_eq!(
+            skipped,
+            vec![
+                "relied grant of another agent",
+                "provider calendar of a record",
+                "connected account without subject",
+            ]
+        );
+        let skipped_at_3: Vec<&str> = INVARIANTS
+            .iter()
+            .filter(|i| !i.applies(3))
+            .map(|i| i.check)
+            .collect();
+        assert_eq!(skipped_at_3, vec!["relied grant of another agent"]);
         let names = |version: u32| -> Vec<&str> {
             INVARIANTS
                 .iter()

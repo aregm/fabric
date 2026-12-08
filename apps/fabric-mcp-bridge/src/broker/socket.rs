@@ -64,7 +64,9 @@ pub const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The socket's read side, with an optional deadline. While the deadline is set, every read
 /// gets only the time that is left of it, so a peer that sends a byte now and then cannot
-/// stretch the limit; once it has passed, a read fails with `TimedOut`.
+/// stretch the limit; once it has passed, a read fails with `TimedOut`. When the timeout cannot
+/// be set because the peer has closed, a read still gives what the peer wrote and then the end
+/// (W06 14.9).
 pub struct TimedReader {
     stream: UnixStream,
     deadline: Option<Instant>,
@@ -81,18 +83,40 @@ impl TimedReader {
         self.deadline = None;
         self.stream.set_read_timeout(None)
     }
+
+    /// One read that does not wait, for a socket on which the timeout could not be armed
+    /// (W06 14.9, B15). macOS refuses the read and the write timeout (`EINVAL`) once the peer
+    /// has closed, and what the peer wrote before it closed is still there: this read gives
+    /// those bytes and then the end. A read that would have to wait gets the timeout's own
+    /// error, so no read waits without a deadline armed. The mode is the socket's, shared with
+    /// the writer's handle; the handshake writes and reads on one thread, and here the peer
+    /// has closed. If the mode cannot be set back, the read fails and the caller drops the
+    /// connection.
+    fn read_without_waiting(&mut self, buf: &mut [u8], cause: io::Error) -> io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let read = self.stream.read(buf);
+        self.stream.set_nonblocking(false)?;
+        match read {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(cause),
+            read => read,
+        }
+    }
 }
 
 impl Read for TimedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.stream.set_read_timeout(Some(left))?;
+        let Some(deadline) = self.deadline else {
+            return self.stream.read(buf);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        self.stream.read(buf)
+        match self.stream.set_read_timeout(Some(left)) {
+            Ok(()) => self.stream.read(buf),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => self.read_without_waiting(buf, e),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -421,6 +445,43 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(800));
         drop(reader);
         drip.join().unwrap();
+    }
+
+    // macOS refuses the timeout (EINVAL) once the peer has closed; the reader must still give
+    // what the peer wrote and then the end (W06 14.9, B15).
+    #[test]
+    fn s03_a_frame_before_a_close_is_read() {
+        let start = Instant::now();
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(b"{\"id\":\"1\"}\n").unwrap();
+        drop(theirs);
+        let mut reader = LineReader::new(
+            BufReader::new(TimedReader::new(ours, Some(Instant::now() + CONNECT_LIMIT))),
+            MAX_FRAME_BYTES,
+        );
+        assert_eq!(
+            reader.next_line().unwrap(),
+            Line::Line(b"{\"id\":\"1\"}".to_vec())
+        );
+        assert_eq!(reader.next_line().unwrap(), Line::End);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    // A peer that closes without writing is the end, not an error (W06 14.9, B15).
+    #[test]
+    fn s04_a_close_with_no_frame_is_the_end() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut timed = TimedReader::new(ours, Some(Instant::now() + CONNECT_LIMIT));
+        let mut buf = [0u8; 16];
+        assert_eq!(Read::read(&mut timed, &mut buf).unwrap(), 0);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut reader = LineReader::new(
+            BufReader::new(TimedReader::new(ours, Some(Instant::now() + CONNECT_LIMIT))),
+            MAX_FRAME_BYTES,
+        );
+        assert_eq!(reader.next_line().unwrap(), Line::End);
     }
 
     // One write to the broker is bounded: a peer that does not read fails it in time.

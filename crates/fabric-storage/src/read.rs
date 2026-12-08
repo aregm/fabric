@@ -17,9 +17,9 @@ use crate::rows::{
     AgentRow, AgentView, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counters,
     EffectRow, EnrollmentRow, Fence, HeldResultRecord, HeldResultRow, Meta, Notification,
     ObservationOutcome, ObservationPurpose, ObservationRow, OpenEffect, ProofRecord, ProverKind,
-    PurgeCause, ReadAttemptRecord, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow, Reproofs,
-    RequestRecord, RequestRow, ResolutionCause, SessionRow, SystemActionKind, SystemProofRow,
-    UndecidedCause,
+    ProviderAccountRow, ProviderCalendarRow, PurgeCause, ReadAttemptRecord, ReadAttemptRow,
+    ReadOutcome, ReleaseKind, ReleaseRow, Reproofs, RequestRecord, RequestRow, ResolutionCause,
+    SessionRow, SystemActionKind, SystemProofRow, UndecidedCause,
 };
 use crate::tx::{StoreFault, invariant, meta_count, meta_value, sql_fault};
 
@@ -1002,6 +1002,77 @@ impl<'a> ReadTx<'a> {
         Ok(Some(AgentView { enrollment, agent }))
     }
 
+    /// The Google side of one account; `None` for an account that is not a Google account (store version 3).
+    pub fn provider_account(&self, id: &Id) -> Result<Option<ProviderAccountRow>, StoreFault> {
+        self.one(
+            "read provider accounts",
+            "SELECT record FROM provider_accounts WHERE account_id = ?1",
+            [id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "provider_accounts", "record"))
+        .transpose()
+    }
+
+    /// The Google side of every Google account, in account id order (store version 3).
+    pub fn provider_accounts(&self) -> Result<Vec<ProviderAccountRow>, StoreFault> {
+        self.all(
+            "read provider accounts",
+            "SELECT record FROM provider_accounts ORDER BY account_id",
+            [],
+            |row| row.get::<_, String>(0),
+        )?
+        .iter()
+        .map(|record| from_text(record, "provider_accounts", "record"))
+        .collect()
+    }
+
+    /// The Google account whose subject is `subject`, if any (store version 3).
+    pub fn provider_account_by_subject(
+        &self,
+        subject: &str,
+    ) -> Result<Option<ProviderAccountRow>, StoreFault> {
+        self.one(
+            "read provider accounts",
+            "SELECT record FROM provider_accounts WHERE subject = ?1",
+            [subject],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "provider_accounts", "record"))
+        .transpose()
+    }
+
+    /// Every calendar of a Google account, listed or not, in calendar id order (store version 3).
+    pub fn provider_calendars(
+        &self,
+        account_id: &Id,
+    ) -> Result<Vec<ProviderCalendarRow>, StoreFault> {
+        self.all(
+            "read provider calendars",
+            "SELECT record FROM provider_calendars WHERE account_id = ?1 ORDER BY calendar_id",
+            [account_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .iter()
+        .map(|record| from_text(record, "provider_calendars", "record"))
+        .collect()
+    }
+
+    /// One calendar of a Google account by its key, whatever `listed` says (store version 3).
+    pub fn provider_calendar(
+        &self,
+        calendar: &CalendarRef,
+    ) -> Result<Option<ProviderCalendarRow>, StoreFault> {
+        self.one(
+            "read provider calendars",
+            "SELECT record FROM provider_calendars WHERE account_id = ?1 AND calendar_id = ?2",
+            [calendar.account_id.as_str(), calendar.calendar_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|record| from_text(&record, "provider_calendars", "record"))
+        .transpose()
+    }
+
     /// One session, live or ended.
     pub fn session(&self, id: &Id) -> Result<Option<SessionRow>, StoreFault> {
         self.one(
@@ -1935,8 +2006,8 @@ mod tests {
     fn schema_at_least_reads_the_store_s_version() {
         let dir = TempDir::new();
         let store = testing::store(&dir);
-        assert!(store.read(|r| r.schema_at_least(2)).unwrap());
-        assert!(!store.read(|r| r.schema_at_least(3)).unwrap());
+        assert!(store.read(|r| r.schema_at_least(3)).unwrap());
+        assert!(!store.read(|r| r.schema_at_least(4)).unwrap());
         drop(store);
         let older = TempDir::new();
         let store = crate::Store::open_with_migrations(
@@ -2061,6 +2132,140 @@ mod tests {
         );
         let other = PublicKey::new(format!("ed25519:{}", "b".repeat(64))).unwrap();
         assert_eq!(store.read(|r| r.enrollment_by_key(&other)).unwrap(), None);
+    }
+
+    /// A new provider account of `account_id`, with `subject`.
+    fn provider_account_row(account_id: &str, subject: Option<&str>) -> ProviderAccountRow {
+        testing::from(serde_json::json!({
+            "account_id": account_id,
+            "revision": 1,
+            "provider": "google",
+            "subject": subject,
+            "granted_scopes": [],
+            "token_ref": null,
+            "connect_generation": 1,
+            "state_before_connect": null,
+            "connected_at_ms": null,
+            "refresh_token_ends_at_ms": null,
+            "calendars_listed_at_ms": null,
+            "last_connect_problem": null,
+            "auth_lost": null,
+            "revocation": null,
+            "last_list_problem": null,
+            "missing_scope": null,
+        }))
+    }
+
+    /// A calendar `calendar_id` of `account_id` at revision 1, Google's id `google_id`.
+    fn provider_calendar_row(
+        account_id: &str,
+        calendar_id: &str,
+        google_id: &str,
+        listed: bool,
+    ) -> ProviderCalendarRow {
+        testing::from(serde_json::json!({
+            "account_id": account_id,
+            "calendar_id": calendar_id,
+            "provider_calendar_id": google_id,
+            "revision": 1,
+            "access_role": "reader",
+            "is_primary": false,
+            "time_zone": "Europe/Berlin",
+            "listed": listed,
+            "first_seen_ms": T0,
+            "last_seen_ms": T0,
+        }))
+    }
+
+    /// Each reader of store version 3 on a new store finds nothing.
+    #[test]
+    fn the_provider_readers_find_nothing_on_a_new_store() {
+        let dir = TempDir::new();
+        let store = testing::store(&dir);
+        let calendar = CalendarRef {
+            account_id: id("account-1"),
+            calendar_id: id("cal-1"),
+        };
+        store
+            .read(|r| {
+                assert_eq!(r.provider_account(&id("account-1"))?, None);
+                assert!(r.provider_accounts()?.is_empty());
+                assert_eq!(r.provider_account_by_subject("sub-1")?, None);
+                assert!(r.provider_calendars(&id("account-1"))?.is_empty());
+                assert_eq!(r.provider_calendar(&calendar)?, None);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Ruling R7-16: the provider accounts in account id order, one by its subject, the calendars of one
+    /// account, listed or not, in calendar id order, and one calendar by its key.
+    #[test]
+    fn the_provider_readers_follow_their_keys_and_orders() {
+        let dir = TempDir::new();
+        let mut store = testing::world(&dir);
+        let account = |account_id: &str| Mutation::AccountPut {
+            account: testing::from(serde_json::json!({
+                "account_id": account_id,
+                "revision": 1,
+                "state": "awaiting_consent",
+                "email": null,
+                "calendars": [],
+            })),
+        };
+        let second = provider_account_row("account-b", Some("sub-b"));
+        let first = provider_account_row("account-a", None);
+        let cal_z = provider_calendar_row("account-a", "cal-z", "g-z", true);
+        let cal_m = provider_calendar_row("account-a", "cal-m", "g-m", false);
+        let cal_a = provider_calendar_row("account-a", "cal-a", "g-a", true);
+        let other = provider_calendar_row("account-b", "cal-b", "g-a", true);
+        let put = |row: &ProviderCalendarRow| Mutation::ProviderCalendarPut { row: row.clone() };
+        testing::apply_all(
+            &mut store,
+            T0,
+            vec![
+                account("account-b"),
+                account("account-a"),
+                Mutation::ProviderAccountPut {
+                    row: second.clone(),
+                },
+                Mutation::ProviderAccountPut { row: first.clone() },
+                put(&cal_z),
+                put(&cal_m),
+                put(&cal_a),
+                put(&other),
+            ],
+        )
+        .unwrap();
+        store
+            .read(|r| {
+                assert_eq!(r.provider_accounts()?, vec![first.clone(), second.clone()]);
+                assert_eq!(r.provider_account(&id("account-a"))?, Some(first.clone()));
+                assert_eq!(r.provider_account(&id("account-1"))?, None);
+                assert_eq!(
+                    r.provider_account_by_subject("sub-b")?,
+                    Some(second.clone())
+                );
+                assert_eq!(r.provider_account_by_subject("sub-x")?, None);
+                assert_eq!(
+                    r.provider_calendars(&id("account-a"))?,
+                    vec![cal_a.clone(), cal_m.clone(), cal_z.clone()]
+                );
+                assert_eq!(r.provider_calendars(&id("account-b"))?, vec![other.clone()]);
+                let key = |account_id: &str, calendar_id: &str| CalendarRef {
+                    account_id: id(account_id),
+                    calendar_id: id(calendar_id),
+                };
+                assert_eq!(
+                    r.provider_calendar(&key("account-a", "cal-m"))?,
+                    Some(cal_m.clone())
+                );
+                assert_eq!(r.provider_calendar(&key("account-a", "cal-b"))?, None);
+                assert_eq!(r.provider_calendar(&key("account-b", "cal-a"))?, None);
+                Ok(())
+            })
+            .unwrap();
+        store.verify_replay().unwrap();
     }
 
     #[test]

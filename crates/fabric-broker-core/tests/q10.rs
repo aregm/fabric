@@ -30,7 +30,9 @@ use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::owner::{ProofOutcome, ProofPurpose};
 use fabric_desktop_contracts::scalar::Timestamp;
-use fabric_storage::{BACKUP_DIR, MIGRATIONS, Migration, OpenOptions, Store, TestKey};
+use fabric_storage::{
+    BACKUP_DIR, MIGRATIONS, Migration, OpenOptions, SCHEMA_VERSION, Store, TestKey,
+};
 use serde_json::{Value, json};
 
 /// The result tool.
@@ -1450,20 +1452,20 @@ fn q18_a_removed_agent_purges_the_result_and_closes_with_no_reply() {
 /// only, not in any file of the backup.
 #[test]
 fn q19_a_backup_holds_no_held_payload() {
-    static NEXT: [Migration; 3] = [
-        Migration {
-            to: 1,
-            sql: MIGRATIONS[0].sql,
-        },
-        Migration {
-            to: 2,
-            sql: MIGRATIONS[1].sql,
-        },
-        Migration {
-            to: 3,
+    // This build's migrations and a test-only one after them; the open takes a list that lives
+    // as long as the program.
+    let next: &'static [Migration] = MIGRATIONS
+        .iter()
+        .map(|m| Migration {
+            to: m.to,
+            sql: m.sql,
+        })
+        .chain(std::iter::once(Migration {
+            to: SCHEMA_VERSION + 1,
             sql: "CREATE TABLE later_table (x INTEGER) STRICT;",
-        },
-    ];
+        }))
+        .collect::<Vec<_>>()
+        .leak();
     let mut h = case("q19");
     let (marker, answer) = plant();
     let (read, _) = held_read(&mut h, &marker, answer);
@@ -1477,7 +1479,7 @@ fn q19_a_backup_holds_no_held_payload() {
             key: Box::new(TestKey),
             now_ms: i64::try_from(h.now).expect("a time fits i64"),
         },
-        &NEXT,
+        next,
     )
     .expect("the store migrates");
     store.close().expect("the store closes");

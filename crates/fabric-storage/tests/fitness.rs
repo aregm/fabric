@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The projection tables of section 3.5 and of migration 2 (phase 2 design A.8.3): every table
-/// except `meta`, `ledger`, `audit`, `held_result_payloads` and `observation_evidence`.
-const PROJECTION_TABLES: [&str; 24] = [
+/// The projection tables of section 3.5 and of migrations 2 and 3 (phase 2 design A.8.3): every
+/// table except `meta`, `ledger`, `audit`, `held_result_payloads` and `observation_evidence`.
+const PROJECTION_TABLES: [&str; 26] = [
     "runs",
     "counters",
     "profile_versions",
@@ -44,6 +44,8 @@ const PROJECTION_TABLES: [&str; 24] = [
     "read_attempts",
     "system_proofs",
     "observations",
+    "provider_accounts",
+    "provider_calendars",
 ];
 
 /// The tables kept outside the ledger (phase 2 design A.7).

@@ -14,8 +14,8 @@ use std::path::Path;
 use common::open;
 use common::{T0, TempDir, agent_row, apply_all, hex, new_store, raw, seed_agent, seed_meta};
 use fabric_storage::{
-    KeyError, KeyKind, Migration, Mutation, OpenError, Store, StoreFault, TEST_KEY, TestKey,
-    TxError, Unavailable,
+    KeyError, KeyKind, Migration, Mutation, OpenError, ProviderAccountRow, Store, StoreFault,
+    TEST_KEY, TestKey, TxError, Unavailable,
 };
 #[cfg(unix)]
 use fabric_storage::{MIGRATIONS, SCHEMA_VERSION};
@@ -73,7 +73,7 @@ fn open_result(
 }
 
 #[cfg(unix)]
-static WITH_V3: [Migration; 3] = [
+static WITH_V4: [Migration; 4] = [
     Migration {
         to: 1,
         sql: MIGRATIONS[0].sql,
@@ -84,6 +84,10 @@ static WITH_V3: [Migration; 3] = [
     },
     Migration {
         to: 3,
+        sql: MIGRATIONS[2].sql,
+    },
+    Migration {
+        to: 4,
         sql: "CREATE TABLE rehearsal (rehearsal_id INTEGER PRIMARY KEY) STRICT;",
     },
 ];
@@ -232,7 +236,7 @@ fn failures_print_no_key_and_no_content() {
         std::fs::create_dir(&backups).unwrap();
         std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500)).unwrap();
         let before = common::database_bytes(&data);
-        match open_result(&data, Some(&WITH_V3)) {
+        match open_result(&data, Some(&WITH_V4)) {
             Ok(_) => panic!("the migration ran without its backup"),
             Err(error) => {
                 assert_open_error_clean("failed backup", &error);
@@ -252,6 +256,106 @@ fn failures_print_no_key_and_no_content() {
         assert_eq!(
             store.read(|r| r.meta()).unwrap().schema_version,
             SCHEMA_VERSION
+        );
+    }
+}
+
+/// Ruling R7-20 (W05 ST9, the store's part): a `ProviderAccountPut` whose `token_ref` is the
+/// marker is refused with a fault whose text and `Debug` hold nothing of it, alone and inside a
+/// write. The refusal does not poison that write: it goes on and commits a valid row. After that
+/// write and a close, the marker is in no ledger payload and no row of `provider_accounts`. The
+/// guard refuses before any SQL runs, so the test does not search the store's files.
+#[test]
+fn a_refused_token_reference_leaves_no_trace() {
+    let dir = TempDir::new("s17-token-ref");
+    let data = dir.data_dir();
+    let mut store = new_store(&data);
+    let account_id = "account-google-1";
+    apply_all(
+        &mut store,
+        seed_meta(T0 + 10),
+        vec![Mutation::AccountPut {
+            account: common::contract(serde_json::json!({
+                "account_id": account_id,
+                "revision": 1,
+                "state": "awaiting_consent",
+                "email": null,
+                "calendars": []
+            })),
+        }],
+    )
+    .unwrap();
+    let valid = ProviderAccountRow {
+        account_id: common::id(account_id),
+        revision: 1,
+        provider: "google".to_owned(),
+        subject: None,
+        granted_scopes: Vec::new(),
+        token_ref: None,
+        connect_generation: 1,
+        state_before_connect: None,
+        connected_at_ms: None,
+        refresh_token_ends_at_ms: None,
+        calendars_listed_at_ms: None,
+        last_connect_problem: None,
+        auth_lost: None,
+        revocation: None,
+        last_list_problem: None,
+        missing_scope: None,
+    };
+    let marked = || Mutation::ProviderAccountPut {
+        row: ProviderAccountRow {
+            token_ref: Some(MARKER.to_owned()),
+            ..valid.clone()
+        },
+    };
+    let refusal = "a token reference is the token's fixed name";
+    let result = apply_all(&mut store, seed_meta(T0 + 20), vec![marked()]);
+    match &result {
+        Err(error @ TxError::Fault(fault @ StoreFault::Invariant { what })) => {
+            assert_eq!(*what, refusal);
+            assert_error_clean("refused token reference", fault);
+            assert_clean("refused token reference (TxError)", &format!("{error:?}"));
+        }
+        other => panic!("expected the token reference to be refused, got {other:?}"),
+    }
+    // A guard's refusal does not end the write: it goes on and commits the valid row.
+    store
+        .write(seed_meta(T0 + 30), |tx| {
+            let fault = tx.apply(marked()).unwrap_err();
+            assert_eq!(fault, StoreFault::Invariant { what: refusal });
+            assert_error_clean("refused token reference in a write", &fault);
+            tx.apply(Mutation::ProviderAccountPut { row: valid.clone() })?;
+            Ok::<_, TxError<()>>(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|r| r.provider_account(&common::id(account_id)))
+            .unwrap(),
+        Some(valid)
+    );
+    store.close().unwrap();
+
+    let connection = raw(&data);
+    for (table, sql) in [
+        ("ledger", "SELECT payload FROM ledger"),
+        (
+            "provider_accounts",
+            "SELECT account_id || ' ' || coalesce(subject, '') || ' ' || record FROM provider_accounts",
+        ),
+    ] {
+        let texts: Vec<String> = connection
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!texts.is_empty(), "{table} has no row");
+        assert!(
+            texts.iter().all(|text| !text.contains(MARKER)),
+            "{table} holds the marker"
         );
     }
 }
