@@ -2,8 +2,9 @@
 //! read's fresh Permit authorizes it, its handoff hands out a read order, and the order's answer
 //! is checked and stored as a held result in one `request.read` commit, or the read retries or
 //! fails as BD8 says. The tests r21 to r23, the read parts of o01 and c04, and the commit shapes
-//! of a read. No result request releases a held result in this build: `fabric_request_result`
-//! still ends at validation.
+//! of a read; the purges of a held result by the timer, at a start and at a disconnect, the WAL
+//! checkpoint after a purge and the close of the store. No result request releases a held
+//! result in this build: `fabric_request_result` still ends at validation.
 
 #![cfg(debug_assertions)]
 
@@ -1182,5 +1183,490 @@ fn a_one_request_grant_ends_consumed_with_its_request_and_serves_no_other() {
         "the held read's grant ended"
     );
     assert_eq!(end_reason(&h, &grant), None);
+    h.verify();
+}
+
+/// The stored value of the revocation epoch.
+fn revocation_epoch(h: &Harness) -> i64 {
+    h.raw()
+        .query_row(
+            "SELECT value FROM counters WHERE name = 'revocation_epoch'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the revocation epoch")
+}
+
+/// The cause the held result of `request_id` was purged with, or `None` while it is kept.
+fn purge_cause(h: &Harness, request_id: &str) -> Option<String> {
+    h.raw()
+        .query_row(
+            "SELECT purge_cause FROM held_results WHERE request_id = ?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .expect("read the held result")
+}
+
+/// The time the held result of `request_id` is purged at.
+fn purge_due(h: &Harness, request_id: &str) -> i64 {
+    h.held_row(request_id).expect("a held result").3
+}
+
+/// Whether the held result of `request_id` is purged and has no payload.
+fn purged(h: &Harness, request_id: &str) -> bool {
+    h.held_row(request_id)
+        .is_some_and(|(_, _, _, _, purged, payload)| purged && !payload)
+}
+
+/// Whether the held result of `request_id` is kept unpurged with its payload.
+fn kept(h: &Harness, request_id: &str) -> bool {
+    h.held_row(request_id)
+        .is_some_and(|(_, _, _, _, purged, payload)| !purged && payload)
+}
+
+/// The rows of `operation_type` after `head`, as (correlation id, operations).
+fn rows_of(h: &Harness, head: i64, operation_type: &str) -> Vec<(Option<String>, Vec<String>)> {
+    h.ledger()
+        .into_iter()
+        .filter(|r| r.seq > head && r.operation_type == operation_type)
+        .map(|r| (r.correlation_id, h.operations(r.seq)))
+        .collect()
+}
+
+/// The raw clock at `ms` of the core clock.
+fn raw_at(ms: i64) -> u64 {
+    u64::try_from(ms).expect("a time after 1970")
+}
+
+/// Starts a read snapshot on a second connection: until it ends, no checkpoint can truncate the
+/// WAL past the commits after it, so a checkpoint answers busy.
+fn snapshot(h: &Harness) -> rusqlite::Connection {
+    let connection = h.raw();
+    connection.execute_batch("BEGIN").expect("begin a read");
+    let _: i64 = connection
+        .query_row("SELECT count(*) FROM held_results", [], |row| row.get(0))
+        .expect("read inside the snapshot");
+    connection
+}
+
+/// B.9, V15, R5-159, R5-162 and R5-165: once the core clock reaches a held result's
+/// `purge_due_at_ms`, one tick purges it in one `timer.result_purge` commit with no
+/// correlation: the row is purged `expired` and its payload is gone, the read's one-request
+/// grant ends `result_expired` and raises the revocation epoch, and the read stays
+/// `reconciled`. A tick one millisecond earlier purges nothing. The broker's next due time names
+/// the purge time while it waits and no longer once it is purged.
+#[test]
+fn a_held_result_past_its_time_is_purged_by_the_timer_and_its_grant_ends_result_expired() {
+    let mut h = Harness::new("purge-timer", isabelle());
+    h.setup();
+    let (request_id, grant, _, _) =
+        h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let due = purge_due(&h, &request_id);
+    assert_eq!(due, ms(h.now) + HELD_RESULT_LIFETIME_MS);
+
+    h.now = raw_at(due - 1);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert!(kept(&h, &request_id), "purged before its time");
+    assert_eq!(end_reason(&h, &grant), None);
+    assert_eq!(h.broker().next_due_ms(), Some(raw_at(due)));
+
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+    h.now = raw_at(due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(
+        rows_after(&h, head),
+        vec![row(
+            "timer.result_purge",
+            &["held_result_purged", "grant_ended", "counter_raised"]
+        )]
+    );
+    assert_eq!(rows_of(&h, head, "timer.result_purge")[0].0, None);
+    assert!(purged(&h, &request_id));
+    assert_eq!(purge_cause(&h, &request_id).as_deref(), Some("expired"));
+    assert_eq!(h.held_payload(&request_id), None);
+    assert_eq!(end_reason(&h, &grant).as_deref(), Some("result_expired"));
+    assert_eq!(revocation_epoch(&h), epoch + 1);
+    assert_eq!(h.state(&request_id), "reconciled");
+    assert!(
+        h.broker()
+            .next_due_ms()
+            .is_none_or(|next| next > raw_at(due)),
+        "the purge time is still due"
+    );
+
+    // A later tick finds nothing to purge.
+    let head = h.ledger_head();
+    h.advance(1_000);
+    let _ = h.tick();
+    assert!(rows_of(&h, head, "timer.result_purge").is_empty());
+    h.verify();
+}
+
+/// AD13, R5-161 and R5-165: after a commit that purged a held result the store's `-wal` file is
+/// empty while the store is still open, because the core checkpoints the WAL once the commit
+/// returned.
+#[test]
+fn a_purge_commit_leaves_the_wal_empty_while_the_store_is_open() {
+    let mut h = Harness::new("purge-wal", isabelle());
+    h.setup();
+    let (request_id, _, _, _) = h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let due = purge_due(&h, &request_id);
+    h.now = raw_at(due - 1);
+    let _ = h.tick();
+    assert!(
+        h.wal_len() > 0,
+        "the commits before the purge are in the WAL"
+    );
+
+    h.now = raw_at(due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert_eq!(h.wal_len(), 0);
+    assert!(h.running());
+    assert!(purged(&h, &request_id));
+    h.verify();
+}
+
+/// B.9's start row, R5-162 and R5-165: a held result whose time passed while the broker was
+/// stopped is purged in the `broker.started` commit of the next start, after the recovery's own
+/// mutations: `expired`, its read's one-request grant ended `result_expired`, its payload gone,
+/// the WAL checkpointed. No `timer.result_purge` commit follows.
+#[test]
+fn a_held_result_past_its_time_at_a_start_is_purged_in_broker_started() {
+    let mut h = Harness::new("purge-start", isabelle());
+    h.setup();
+    let (request_id, grant, _, _) =
+        h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let due = purge_due(&h, &request_id);
+    h.kill();
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+    h.now = raw_at(due + 1_000);
+    let output = h.start();
+    assert!(output.halt.is_none());
+    assert_eq!(
+        rows_after(&h, head),
+        vec![row(
+            "broker.started",
+            &[
+                "run_started",
+                "session_ended",
+                "agent_put",
+                "held_result_purged",
+                "grant_ended",
+                "counter_raised"
+            ]
+        )]
+    );
+    assert!(purged(&h, &request_id));
+    assert_eq!(purge_cause(&h, &request_id).as_deref(), Some("expired"));
+    assert_eq!(end_reason(&h, &grant).as_deref(), Some("result_expired"));
+    assert_eq!(revocation_epoch(&h), epoch + 1);
+    assert_eq!(h.wal_len(), 0);
+    assert_eq!(h.state(&request_id), "reconciled");
+    h.verify();
+}
+
+/// D.8.3 step 2, R5-159 and R5-163: `disconnect_google` purges the account's held results
+/// `account_disconnected` after the ends of the account's grants, which already ended the
+/// read's one-request grant `account_disconnected`, so the purge ends none and the command
+/// raises the epoch once. The answer names the ended grant, the notices are the grant then the
+/// account, the account's notice is the answer's `commit_sequence`, and the WAL is empty after
+/// the commit.
+#[test]
+fn a_disconnect_purges_the_held_results_of_its_account() {
+    let mut h = Harness::new("purge-disconnect", isabelle());
+    h.setup();
+    let (request_id, grant, _, _) =
+        h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let _ = h.subscribe();
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+    let (response, output) = h.owner(
+        "disconnect_google",
+        json!({"account_id": ACCOUNT, "expected_revision": 1, "revoke_provider_token": false}),
+    );
+    let answer = result(&response);
+    assert_eq!(
+        rows_after(&h, head),
+        vec![row(
+            "owner.disconnect_google",
+            &[
+                "grant_ended",
+                "counter_raised",
+                "held_result_purged",
+                "account_put",
+                "command_answered"
+            ]
+        )]
+    );
+    assert_eq!(answer["ended_grant_ids"], json!([grant]));
+    let sent = notices(&output);
+    let kinds: Vec<&str> = sent
+        .iter()
+        .map(|n| n["change"]["kind"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(kinds, ["grant", "account"]);
+    assert_eq!(sent[0]["change"]["grant"]["grant_id"], json!(grant));
+    assert_eq!(
+        sent[0]["change"]["grant"]["ended"]["reason"],
+        json!("account_disconnected")
+    );
+    assert_eq!(answer["commit_sequence"], sent[1]["sequence"]);
+    assert_eq!(answer["account"]["state"], json!("disconnected"));
+    assert!(purged(&h, &request_id));
+    assert_eq!(
+        purge_cause(&h, &request_id).as_deref(),
+        Some("account_disconnected")
+    );
+    assert_eq!(
+        end_reason(&h, &grant).as_deref(),
+        Some("account_disconnected")
+    );
+    assert_eq!(revocation_epoch(&h), epoch + 1);
+    assert_eq!(h.state(&request_id), "reconciled");
+    assert_eq!(h.wal_len(), 0);
+    h.verify();
+}
+
+/// AD13 and R5-161: a checkpoint that a read snapshot on another connection keeps busy is no
+/// fault: the purge stands, the broker runs on and the WAL keeps its frames. Once the snapshot
+/// ended, the next purge's checkpoint empties the WAL.
+#[test]
+fn a_busy_checkpoint_is_no_fault_and_the_next_purges_checkpoint_succeeds() {
+    let mut h = Harness::new("purge-busy", isabelle());
+    h.setup();
+    let (first, _, _, _) = h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    h.advance(60_000);
+    let (second, _, _, _) = h.read_held(1, "call-2", READ, title_read(), one_event(&["title"]));
+    let (first_due, second_due) = (purge_due(&h, &first), purge_due(&h, &second));
+    assert!(first_due < second_due);
+    h.now = raw_at(first_due - 1);
+    let _ = h.tick();
+
+    let reader = snapshot(&h);
+    h.now = raw_at(first_due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert!(purged(&h, &first));
+    assert!(kept(&h, &second));
+    assert!(h.wal_len() > 0, "a busy checkpoint truncated the WAL");
+    reader.execute_batch("COMMIT").expect("end the read");
+    drop(reader);
+
+    h.now = raw_at(second_due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert!(purged(&h, &second));
+    assert_eq!(h.wal_len(), 0);
+    h.verify();
+}
+
+/// R5-160 and R5-165: after a purge whose checkpoint was busy and a quit, `Broker::close`
+/// checkpoints the WAL and closes the store: with a second connection still open, so SQLite's
+/// own close would keep the WAL, the `-wal` file is empty, no file of the store holds the purged
+/// payload, the payload's row is gone, and the store opens again because its lock is released.
+/// The scan of the store's files for the payload's bytes means something only where the store
+/// is not encrypted: on macOS the test key encrypts it.
+#[test]
+fn closing_after_a_busy_checkpoint_leaves_no_purged_payload_and_releases_the_lock() {
+    let mut h = Harness::new("purge-close", isabelle());
+    h.setup();
+    let (request_id, _, _, _) = h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let payload = h.held_payload(&request_id).expect("a payload");
+    let due = purge_due(&h, &request_id);
+    h.now = raw_at(due - 1);
+    let _ = h.tick();
+
+    let reader = snapshot(&h);
+    h.now = raw_at(due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert!(purged(&h, &request_id));
+    assert!(h.wal_len() > 0, "a busy checkpoint truncated the WAL");
+    reader.execute_batch("COMMIT").expect("end the read");
+
+    let now = h.now;
+    let output = h.broker_mut().quit(now);
+    assert!(output.halt.is_none());
+    h.close().expect("the store closes");
+    assert_eq!(h.wal_len(), 0);
+    let payloads: i64 = reader
+        .query_row("SELECT count(*) FROM held_result_payloads", [], |row| {
+            row.get(0)
+        })
+        .expect("count the payloads");
+    assert_eq!(payloads, 0);
+    for entry in std::fs::read_dir(&h.data_dir).expect("list the data directory") {
+        let path = entry.expect("a directory entry").path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).expect("read a store file");
+            assert!(
+                !bytes
+                    .windows(payload.len())
+                    .any(|w| w == payload.as_bytes()),
+                "{} holds the purged payload",
+                path.display()
+            );
+        }
+    }
+    drop(reader);
+    h.open_store().close().expect("the store closes");
+    h.verify();
+}
+
+/// V15 and R5-159: a purge ends only the read's own one-request grant; a lasting grant stays
+/// live, and the purge commit holds the purge alone. The read rests on an until-revoked grant
+/// whose origin is an earlier request, and a second until-revoked grant has the read itself as
+/// its origin, so only the term keeps that one live. No command makes either grant: a read's
+/// card proposes `one_request` (R5-157), so the test writes each with the broker stopped.
+#[test]
+fn a_purge_keeps_a_lasting_grant_the_read_rested_on() {
+    let mut h = Harness::new("purge-lasting", isabelle());
+    h.setup();
+    let (origin, output) = h.propose_call(1, "call-0", READ, title_read());
+    let job = job_for(&output, &origin, ProofPurpose::Classification);
+    let _ = h.prove(&job, Outcome::NeedApproval, &[]);
+    let _ = h.decide(&origin, "deny", Value::Null);
+    let _ = h.quit();
+    let epoch = h.read(|r| r.counters()).revocation_epoch;
+    let grant = json!({
+        "grant_id": "grant-read",
+        "revision": 1,
+        "agent_id": AGENT,
+        "purpose": "See what is on Friday.",
+        "tools": [READ],
+        "scope": {
+            "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
+            "window": null, "fields": ["title"], "recipients": null, "send_updates": null
+        },
+        "term": {"kind": "until_revoked", "expires_at": null},
+        "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
+        "policy": {"profile_id": "careful", "version": 1},
+        "revocation_epoch": epoch,
+        "created_at": timestamp(h.now),
+        "ended": null
+    });
+    h.write(vec![fabric_storage::Mutation::GrantInserted {
+        grant: record(&grant),
+    }]);
+    h.advance(1_000);
+    let _ = h.start();
+    let _ = h.connect(1, AGENT);
+
+    let (request_id, output) = h.propose_call(1, "call-1", READ, title_read());
+    let job = job_for(&output, &request_id, ProofPurpose::Classification);
+    let output = h.prove(&job, Outcome::Permit, &["grant-read"]);
+    let fresh = job_for(&output, &request_id, ProofPurpose::FreshPermit);
+    let order = h.read_order(&fresh, &["grant-read"]);
+    let _ = h.answer_read(&order, one_event(&["title"]));
+    assert_eq!(h.state(&request_id), "reconciled");
+    let due = purge_due(&h, &request_id);
+
+    let _ = h.quit();
+    let epoch = h.read(|r| r.counters()).revocation_epoch;
+    let own = json!({
+        "grant_id": "grant-own",
+        "revision": 1,
+        "agent_id": AGENT,
+        "purpose": "See what is on Friday.",
+        "tools": [READ],
+        "scope": {
+            "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
+            "window": null, "fields": ["title"], "recipients": null, "send_updates": null
+        },
+        "term": {"kind": "until_revoked", "expires_at": null},
+        "origin": {"request_id": request_id, "approval_digest": format!("sha256:{}", "d".repeat(64))},
+        "policy": {"profile_id": "careful", "version": 1},
+        "revocation_epoch": epoch,
+        "created_at": timestamp(h.now),
+        "ended": null
+    });
+    h.write(vec![fabric_storage::Mutation::GrantInserted {
+        grant: record(&own),
+    }]);
+    let _ = h.start();
+
+    let epoch = revocation_epoch(&h);
+    let head = h.ledger_head();
+    h.now = raw_at(due);
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert_eq!(
+        rows_of(&h, head, "timer.result_purge"),
+        vec![(None, vec!["held_result_purged".to_owned()])]
+    );
+    assert!(purged(&h, &request_id));
+    for grant_id in ["grant-read", "grant-own"] {
+        assert_eq!(end_reason(&h, grant_id), None);
+        assert!(h.live_grants().contains(&grant_id.to_owned()));
+    }
+    assert_eq!(h.state(&request_id), "reconciled");
+    // The tick purges and ends no grant.
+    assert_eq!(revocation_epoch(&h), epoch);
+    h.verify();
+}
+
+/// B.9 and R5-164: revoking a read's grant or unticking the read's calendar purges nothing:
+/// each held result is kept with its payload. At their time both are purged in one
+/// `timer.result_purge` commit that ends no grant, since both grants already ended.
+#[test]
+fn a_revoked_grant_or_an_unticked_calendar_purges_no_held_result() {
+    let mut h = Harness::new("purge-kept", isabelle());
+    h.setup();
+    let (revoked, revoked_grant, _, _) =
+        h.read_held(1, "call-1", READ, title_read(), one_event(&["title"]));
+    let (unticked, unticked_grant, _, _) =
+        h.read_held(1, "call-2", READ, title_read(), one_event(&["title"]));
+
+    let head = h.ledger_head();
+    let _ = h.revoke(&revoked_grant);
+    assert_eq!(
+        end_reason(&h, &revoked_grant).as_deref(),
+        Some("revoked_by_owner")
+    );
+    let _ = h.ok(
+        "select_calendars",
+        json!({"account_id": ACCOUNT, "expected_revision": 1, "selected": [DRAFTS],
+               "agent_drafts": DRAFTS}),
+    );
+    assert_eq!(
+        end_reason(&h, &unticked_grant).as_deref(),
+        Some("authority_reduced")
+    );
+    for request_id in [&revoked, &unticked] {
+        assert!(kept(&h, request_id), "{request_id} was purged");
+        assert_eq!(purge_cause(&h, request_id), None);
+        assert_eq!(h.state(request_id), "reconciled");
+    }
+    assert!(
+        rows_after(&h, head)
+            .iter()
+            .all(|(_, operations)| !operations.contains(&"held_result_purged".to_owned()))
+    );
+
+    let due = purge_due(&h, &unticked);
+    assert_eq!(purge_due(&h, &revoked), due);
+    let head = h.ledger_head();
+    h.now = raw_at(due);
+    let _ = h.tick();
+    assert_eq!(
+        rows_of(&h, head, "timer.result_purge"),
+        vec![(
+            None,
+            vec![
+                "held_result_purged".to_owned(),
+                "held_result_purged".to_owned()
+            ]
+        )]
+    );
+    assert!(purged(&h, &revoked));
+    assert!(purged(&h, &unticked));
     h.verify();
 }

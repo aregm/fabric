@@ -7,20 +7,22 @@
 //! finished so; a read in `dispatching` finishes its open attempt `no_answer_in_time` and waits
 //! for its retry, or fails once its retry budget is spent (BD8); `applied` becomes `reconciled`;
 //! a change in doubt is due for a read (D.7.4); a list or a release that no call can wait for
-//! any more is cancelled (BD4); every other request the pipeline drives is due now. Quit is the
-//! matching transaction at the end of input.
+//! any more is cancelled (BD4); every other request the pipeline drives is due now; every held
+//! result past its time is purged `expired`, its read's one-request grant ended
+//! `result_expired` (B.9, V15). Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::AttemptOutcome;
 use fabric_storage::{
-    Actor, IdempotencyScope, Mutation, ObservationPurpose, ReadOutcome, SessionEndReason,
-    StoreFault, VoidReason, WriteTx,
+    Actor, IdempotencyScope, Mutation, ObservationPurpose, PurgeCause, ReadOutcome,
+    SessionEndReason, StoreFault, VoidReason, WriteTx,
 };
 
 use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, RetryPolicy};
 use crate::service::core::Core;
 use crate::service::held::needs_its_call;
 use crate::service::pipeline::retry_due;
+use crate::service::purge::purge_held;
 use crate::service::reads::{budget_spent, finish_read};
 use crate::service::requests::{holds_result, move_request};
 use crate::service::sessions::end_session;
@@ -154,6 +156,9 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, policy: &RetryPolicy) -> Resul
             }
             _ => {}
         }
+    }
+    for row in tx.read().due_purges(now)? {
+        let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
     }
     Ok(())
 }

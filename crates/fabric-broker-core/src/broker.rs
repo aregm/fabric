@@ -1,6 +1,6 @@
 //! The broker facade the process shell calls (design 10.4): start, one input at a time, due
-//! work, quit; the unavailable mode while the store cannot be opened, its reopen, and the halt
-//! after a failed write.
+//! work, quit, the close of the store; the unavailable mode while the store cannot be opened,
+//! its reopen, and the halt after a failed write.
 
 use fabric_desktop_contracts::agent::EventView;
 #[cfg(debug_assertions)]
@@ -505,8 +505,8 @@ impl Broker {
         self.halted = Some(fault);
     }
 
-    /// Earliest of the store's due requests, live sessions' idle deadlines, proof watchdogs,
-    /// `busy` windows and held answers' deadlines.
+    /// Earliest of the store's due requests and held results' purge times, live sessions' idle
+    /// deadlines, proof watchdogs, `busy` windows and held answers' deadlines.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {
@@ -541,6 +541,22 @@ impl Broker {
         }
         out.owner = self.owner.fit_frames(std::mem::take(&mut out.owner));
         out
+    }
+
+    /// Closes the store of a ready broker (R5-160): it runs one WAL checkpoint when a purge has
+    /// committed that no checkpoint followed, then closes the connection and releases the
+    /// store's lock, after a quit or a halt alike. A broker whose store is unavailable closes
+    /// nothing. The shell calls it once the prover's worker has stopped, so the lock covers that
+    /// stop.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreFault`] when that checkpoint or the close fails; a busy checkpoint is none.
+    pub fn close(self) -> Result<(), StoreFault> {
+        match self.state {
+            State::Ready(core) => core.close(),
+            State::Unavailable { .. } => Ok(()),
+        }
     }
 
     /// Creates the seed's records if absent. Debug builds only.

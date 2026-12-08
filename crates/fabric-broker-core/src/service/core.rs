@@ -16,8 +16,8 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::{Digest, Id};
 use fabric_storage::{
-    Actor, AuditEntry, Committed, Fence, Mutation, OpMeta, ProverKind, ReadTx, Store, StoreFault,
-    SystemAction, TxError, WriteTx,
+    Actor, AuditEntry, Committed, Fence, Mutation, OpMeta, ProverKind, PurgeCause, ReadTx, Store,
+    StoreFault, SystemAction, TxError, WriteTx,
 };
 
 use crate::broker::{Attachments, Job, Opener, Settings};
@@ -25,6 +25,7 @@ use crate::ports::{AgentReply, ConnectionId, OrderProof, ProverStatus};
 use crate::service::clock::Clock;
 use crate::service::held::Held;
 use crate::service::limits::BusyWindows;
+use crate::service::purge::purge_held;
 use crate::service::requests::calendars_of;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
 
@@ -259,7 +260,10 @@ impl Core {
     /// ledger row carries the core clock (D34). The commit's notices go back to the caller; its
     /// session changes and jobs take effect only after it committed. The store's counters are
     /// read at the start and at the end of the write: when they differ the commit raised an
-    /// epoch, and `after_commit` learns it.
+    /// epoch, and `after_commit` learns it. After a commit that purged a held result, and after
+    /// `after_commit`, the store's WAL is checkpointed (AD13): a busy checkpoint is no fault and
+    /// is tried again at the next purge and at close; any other fault of it halts like a fault
+    /// of the write.
     pub(crate) fn write<T, E>(
         &mut self,
         meta: OpMeta,
@@ -292,7 +296,14 @@ impl Core {
                 Ok(value)
             })?
         };
+        let purged = after.purged;
         self.after_commit(after);
+        if purged {
+            match self.store.checkpoint() {
+                Ok(_) | Err(StoreFault::Busy) => {}
+                Err(fault) => return Err(TxError::Fault(fault)),
+            }
+        }
         Ok(committed)
     }
 
@@ -338,13 +349,17 @@ impl Core {
         now
     }
 
-    /// What the store's due requests, the live sessions' idle deadlines, the open `busy`
-    /// windows and the held answers' deadlines next need, on the raw wall clock; `None` when
-    /// nothing waits.
+    /// What the store's due requests and held results to purge, the live sessions' idle
+    /// deadlines, the open `busy` windows and the held answers' deadlines next need, on the raw
+    /// wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
-        let stored = self.store.read(|r| r.next_due_ms()).ok().flatten();
+        let (stored, purge) = self
+            .store
+            .read(|r| Ok((r.next_due_ms()?, r.next_purge_due_ms()?)))
+            .unwrap_or((None, None));
         [
             stored,
+            purge,
             self.activity.next_idle_ms(),
             self.busy.next_end_ms(),
             self.held.next_deadline_ms(),
@@ -358,6 +373,16 @@ impl Core {
     /// Takes what the service's steps produced since the last call.
     pub(crate) fn take_outbox(&mut self) -> Outbox {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Closes the store (R5-160): one WAL checkpoint when a purge has committed that no
+    /// checkpoint followed, then the connection closes and the store's lock is released.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreFault`] when that checkpoint or the close fails; a busy checkpoint is none.
+    pub(crate) fn close(self) -> Result<(), StoreFault> {
+        self.store.close()
     }
 
     /// The prover's kind, fixed at start (D13); `None` when no prover is attached.
@@ -427,6 +452,8 @@ impl Core {
             ended,
             released,
             epoch_raised,
+            // `Core::write` checkpoints after a purge once this returned.
+            purged: _,
         } = after;
         for change in sessions {
             self.activity.apply(change);
@@ -625,11 +652,12 @@ impl Core {
         self.failed_reads.remove(request_id);
     }
 
-    /// Due work (5.7): idle sessions end, ended `busy` windows are written, then every due
-    /// request takes one step, one commit each.
+    /// Due work (5.7): idle sessions end, ended `busy` windows are written, the held results
+    /// past their time are purged, then every due request takes one step, one commit each.
     pub(crate) fn pump(&mut self) -> Result<(), StoreFault> {
         self.end_idle_sessions()?;
         self.flush_busy(false)?;
+        self.purge_due_results()?;
         for _ in 0..PUMP_STEPS {
             let now = self.now;
             let due = self.store.read(|r| r.due_requests(now, 1))?;
@@ -639,6 +667,23 @@ impl Core {
             self.step(record)?;
         }
         Ok(())
+    }
+
+    /// Purges every held result whose `purge_due_at_ms` is at or before `now` (B.9): one
+    /// `timer.result_purge` commit with no correlation, cause `expired`, each read's one-request
+    /// grant ended `result_expired` (V15). Writes nothing when none is due.
+    fn purge_due_results(&mut self) -> Result<(), StoreFault> {
+        let now = self.now;
+        if self.store.read(|r| r.due_purges(now))?.is_empty() {
+            return Ok(());
+        }
+        let meta = self.meta("timer.result_purge", Actor::broker(), None, None);
+        self.commit(meta, |tx, cx| {
+            for row in tx.read().due_purges(cx.now_ms)? {
+                let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
+            }
+            Ok(())
+        })
     }
 
     /// Ends every live session idle at `now` (5.5): one `timer.session_idle` commit each, which

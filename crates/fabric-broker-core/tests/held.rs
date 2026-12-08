@@ -165,9 +165,10 @@ fn a_held_answer_leaves_at_20_s_on_the_core_clock_with_the_state_of_that_moment(
     h.verify();
 }
 
-/// h04. B.8.3, R5-103: the broker's next due time is the earliest of the hold deadline and an
-/// order's deadline, so the main loop ticks for each. It covers the hold deadline and an
-/// order's deadline; no held result is stored, so no purge deadline exists to cover.
+/// h04. B.8.3, R5-103, B.9 and R5-162: the broker's next due time is the earliest of the hold
+/// deadline, an order's deadline and a held result's purge deadline, so the main loop ticks for
+/// each. Once the purge deadline is the earliest, the next due time names it; once the tick at
+/// that time purged the result, nothing is due.
 #[test]
 fn next_due_includes_the_earliest_hold_order_and_purge_deadline() {
     let mut h = Harness::new("h04", isabelle());
@@ -189,6 +190,41 @@ fn next_due_includes_the_earliest_hold_order_and_purge_deadline() {
     let line = answer_line(&mut h, "call-2", CREATE, &request_id);
     the_one_answer(&output, 1, &line);
     assert_eq!(h.broker().next_due_ms(), Some(order_due));
+    h.verify();
+
+    // The purge deadline of a held read result.
+    let mut h = Harness::new("h04-purge", isabelle());
+    h.setup();
+    let answer = events_answer(
+        vec![event_view(
+            CALENDAR,
+            "event-1",
+            &[("title", json!("Lunch"))],
+        )],
+        vec![timed_span(
+            WINDOW_START_MS + 10 * HOUR_MS,
+            WINDOW_START_MS + 11 * HOUR_MS,
+        )],
+    );
+    let (request_id, _, _, _) = h.read_held(
+        1,
+        "call-1",
+        READ,
+        read_params(&[CALENDAR], &["title"]),
+        answer,
+    );
+    let purge_due = h.held_row(&request_id).expect("a held result").3;
+    let purge_due = u64::try_from(purge_due).expect("a time after 1970");
+    let idle_due = h.broker().next_due_ms().expect("the idle session is due");
+    assert!(idle_due < purge_due);
+    h.now = idle_due;
+    let _ = h.tick();
+    assert_eq!(h.broker().next_due_ms(), Some(purge_due));
+    h.now = purge_due;
+    let output = h.tick();
+    assert!(output.halt.is_none());
+    assert_eq!(h.broker().next_due_ms(), None);
+    assert_eq!(h.held_payload(&request_id), None);
     h.verify();
 }
 

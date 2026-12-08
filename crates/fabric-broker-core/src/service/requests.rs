@@ -38,8 +38,9 @@ pub(crate) fn move_request(
 /// A move to a terminal state clears the request's due time and, in the same commit, ends every
 /// live one-request grant whose origin is the request with `consumed` (D18); the grant notices
 /// come before the request notice. A read's move to `reconciled` with an unpurged held result in
-/// this transaction ends none: its grant stays live for the release of that result (AM-D18,
-/// B.7.1). A read that reaches `reconciled` with no such result ends it as any other move.
+/// this transaction ends none: its grant stays live until the release or the purge of that
+/// result, or an owner action that ends grants (AM-D18, B.7.1). A read that reaches `reconciled`
+/// with no such result ends it as any other move.
 pub(crate) fn move_request_with(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

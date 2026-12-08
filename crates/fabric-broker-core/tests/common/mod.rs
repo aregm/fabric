@@ -1159,6 +1159,18 @@ impl Harness {
         output
     }
 
+    /// Closes the broker's store as the shell does once its workers stopped (R5-160); the
+    /// broker is gone after it.
+    pub fn close(&mut self) -> Result<(), StoreFault> {
+        self.broker.take().expect("the broker is running").close()
+    }
+
+    /// The length of the store's `-wal` file; 0 when it is absent.
+    #[must_use]
+    pub fn wal_len(&self) -> u64 {
+        std::fs::metadata(self.data_dir.join(format!("{DATABASE_FILE}-wal"))).map_or(0, |m| m.len())
+    }
+
     #[must_use]
     pub fn running(&self) -> bool {
         self.broker.is_some()

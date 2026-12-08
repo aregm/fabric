@@ -24,6 +24,7 @@ pub(crate) mod limits;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
+pub(crate) mod purge;
 pub(crate) mod reads;
 pub(crate) mod reconcile;
 pub(crate) mod recovery;
@@ -91,6 +92,9 @@ pub(crate) struct AfterCommit {
     /// which compares the store's counters at the start and at the end of its write. The read
     /// orders in flight before the commit are then no longer allowed (B.13).
     pub(crate) epoch_raised: bool,
+    /// True when the commit purged a held result: `Core::write` then checkpoints the store's
+    /// WAL once the commit returned, so no older WAL frame keeps the deleted payload (AD13).
+    pub(crate) purged: bool,
 }
 
 impl AfterCommit {
