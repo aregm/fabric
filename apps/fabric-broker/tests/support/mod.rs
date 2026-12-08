@@ -13,8 +13,16 @@
 //! until the request settles, so the driver learns the request's id from the call's own output:
 //! the reply when it left in that step, otherwise the request of the classification job or the
 //! request the system proof job serves; `reply_to` finds a later reply in any output.
-//! Seeding is for debug builds only (`fabric_broker_core::Seed`), so every user of this driver
-//! is too.
+//!
+//! [`Core::practice`] is the same driver seeded with the built-in agent's own account and
+//! calendar, which the practice provider accepts, and with a practice calendar of its own. On
+//! it a test asks for a read, approves its card, carries out its read order on the practice
+//! provider and asks for its result; the test answers every proof itself, by hand or with the
+//! gate. The driver keeps a transcript of every agent frame, owner frame and stderr line the
+//! core wrote, from its start on, and the list of its owner frames in order.
+//!
+//! Seeding, the built-in agent and the practice calendar are for debug builds only
+//! (`fabric_broker_core::Seed`), so every user of this driver is too.
 
 #![allow(
     dead_code,
@@ -24,14 +32,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use fabric_broker::practice::{Faults, PracticeCalendar};
+use fabric_broker::synthetic::SyntheticAgent;
 use fabric_broker_core::ports::{
     AgentInput, ConnectionId, GrantFact, ObserveAnswer, ObserveDone, ObservedEvent, ProofDone,
-    ProofJob, ProverIdentity, ProverKind, ProverStatus, SystemProofDone,
+    ProofJob, ProverIdentity, ProverKind, ProverStatus, Provider, ReadDone, ReadOrder,
+    SystemProofDone,
 };
 use fabric_broker_core::{
-    Attachments, Broker, Input, Job, Output, ProviderKind, Seed, SeedAgent, Settings,
-    format_timestamp,
+    Attachments, Broker, Input, Job, Output, PROVIDER_CALL_MS, ProviderKind, Seed, SeedAgent,
+    Settings, format_timestamp,
 };
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::owner::{
@@ -53,7 +65,16 @@ pub const CALENDAR: &str = "cal-primary";
 /// Its Agent Drafts calendar.
 pub const DRAFTS: &str = "cal-drafts";
 /// The agent's connection.
-const CONNECTION: u64 = 1;
+pub const CONNECTION: u64 = 1;
+/// The built-in agent's account, which the practice provider accepts.
+pub const PRACTICE_ACCOUNT: &str = fabric_broker::synthetic::ACCOUNT_ID;
+/// The built-in agent's calendar, the practice calendar's one calendar.
+pub const PRACTICE_CALENDAR: &str = fabric_broker::synthetic::CALENDAR_ID;
+/// The start of the day of the practice calendar's seeded event, seven days after `T0`:
+/// 2026-11-27T00:00:00.000Z. The event is from 09:00 to 10:00 UTC that day.
+pub const PRACTICE_DAY_MS: u64 = 1_795_737_600_000;
+/// One day in milliseconds.
+pub const DAY_MS: u64 = 86_400_000;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -127,9 +148,25 @@ pub fn account() -> Account {
     decode_record(&bytes(&value)).unwrap_or_else(|e| panic!("not an account ({e:?}): {value}"))
 }
 
+/// The arguments of a read of the titles and times on the practice calendar over the day of its
+/// seeded event.
+#[must_use]
+pub fn practice_read_params() -> Value {
+    json!({
+        "account_id": PRACTICE_ACCOUNT,
+        "calendar_ids": [PRACTICE_CALENDAR],
+        "window": {
+            "start": format_timestamp(PRACTICE_DAY_MS).as_str(),
+            "end": format_timestamp(PRACTICE_DAY_MS + DAY_MS).as_str()
+        },
+        "fields": ["time", "title"],
+        "task": "See what is on Friday."
+    })
+}
+
 /// One broker core in its own data directory, with an Isabelle prover and the practice provider
-/// attached (the attachments of a run that can carry out a change, D40), `AGENT` enrolled and
-/// connected, and `account()` seeded.
+/// attached (the attachments of a run that can carry out a change, D40), one agent seeded and
+/// connected, and its account seeded.
 pub struct Core {
     _dir: TempDir,
     broker: Broker,
@@ -138,12 +175,49 @@ pub struct Core {
     counter: u64,
     /// The revision each pending request's call names, for a call that names an event.
     revisions: HashMap<String, String>,
+    /// The practice calendar the driver's provider answers on, when it has one.
+    calendar: Option<PracticeCalendar>,
+    /// Every agent frame, owner frame and stderr line the core wrote, step by step: each
+    /// step's agent frames, then its owner frames, then its stderr lines.
+    pub transcript: Vec<String>,
+    /// Every owner frame the core wrote, in order, each a line without its line feed.
+    pub owner_lines: Vec<String>,
 }
 
 impl Core {
     /// Starts the core at `T0`, seeds `AGENT` and `account()`, and connects `AGENT`.
     #[must_use]
     pub fn start(label: &str) -> Core {
+        let seed = Seed {
+            agents: vec![SeedAgent {
+                agent_id: id(AGENT),
+                registered_name: Label::new(AGENT).expect("a label"),
+                destination: Destination::Local {
+                    endpoint: Label::new("in-process").expect("a label"),
+                },
+            }],
+            accounts: vec![account()],
+        };
+        Core::begin(label, &seed, AGENT, None)
+    }
+
+    /// Starts the core at `T0`, seeds the built-in agent with its own account and calendar
+    /// (`SyntheticAgent::seed`, with the agent's list grant), connects it, and makes a practice
+    /// calendar whose seeded event is on `PRACTICE_DAY_MS`. The practice provider accepts that
+    /// account and calendar (row C3 of E.1.4).
+    #[must_use]
+    pub fn practice(label: &str) -> Core {
+        let calendar = PracticeCalendar::new(T0, Faults::default());
+        Core::begin(
+            label,
+            &SyntheticAgent::seed(),
+            fabric_broker::synthetic::AGENT_ID,
+            Some(calendar),
+        )
+    }
+
+    /// Starts the core at `T0` with `seed`, and connects `agent`.
+    fn begin(label: &str, seed: &Seed, agent: &str, calendar: Option<PracticeCalendar>) -> Core {
         let dir = TempDir::new(label);
         let data_dir = dir.0.join("data");
         let opener = Box::new(move |now_ms| {
@@ -160,7 +234,7 @@ impl Core {
             }),
             provider: Some(ProviderKind::Practice),
         };
-        let (broker, _) = Broker::start(
+        let (broker, started) = Broker::start(
             opener,
             Settings::cd_w04("0.1.0 CD-W04 test".to_owned()),
             attachments,
@@ -173,27 +247,62 @@ impl Core {
             now: T0,
             counter: 0,
             revisions: HashMap::new(),
+            calendar,
+            transcript: Vec::new(),
+            owner_lines: Vec::new(),
         };
-        let seed = Seed {
-            agents: vec![SeedAgent {
-                agent_id: id(AGENT),
-                registered_name: Label::new(AGENT).expect("a label"),
-                destination: Destination::Local {
-                    endpoint: Label::new("in-process").expect("a label"),
-                },
-            }],
-            accounts: vec![account()],
-        };
-        let _ = core.broker.seed(&seed, core.now);
+        assert!(
+            started.halt.is_none(),
+            "the core halted: {:?}",
+            started.halt
+        );
+        core.record(&started);
+        let seeded = core.broker.seed(seed, core.now);
+        core.record(&seeded);
         let _ = core.handle(Input::Agent(AgentInput::Connect {
             connection: ConnectionId(CONNECTION),
-            agent_id: id(AGENT),
+            agent_id: id(agent),
         }));
         core
     }
 
-    fn handle(&mut self, input: Input) -> Output {
-        self.broker.handle(input, self.now)
+    /// One input to the core at `now`; the frames and stderr lines it wrote join the
+    /// transcript. A halt fails the test.
+    pub fn handle(&mut self, input: Input) -> Output {
+        let output = self.broker.handle(input, self.now);
+        assert!(output.halt.is_none(), "the core halted: {:?}", output.halt);
+        self.record(&output);
+        output
+    }
+
+    /// Adds the frames and stderr lines of `output` to the transcript.
+    fn record(&mut self, output: &Output) {
+        let agent = output.agent.iter().map(|r| r.frame.to_line());
+        let owner: Vec<String> = output.owner.iter().map(Frame::to_line).collect();
+        self.transcript.extend(agent);
+        self.transcript.extend(owner.iter().cloned());
+        self.owner_lines.extend(
+            owner
+                .iter()
+                .map(|line| line.trim_end_matches('\n').to_owned()),
+        );
+        self.transcript.extend(output.stderr.iter().cloned());
+    }
+
+    /// The lines of the transcript that hold `needle`.
+    #[must_use]
+    pub fn transcript_holding(&self, needle: &str) -> Vec<String> {
+        self.transcript
+            .iter()
+            .filter(|line| line.contains(needle))
+            .cloned()
+            .collect()
+    }
+
+    /// Moves the clock on by `ms` and gives the core one tick.
+    pub fn tick_after(&mut self, ms: u64) -> Output {
+        self.now += ms;
+        self.handle(Input::Tick)
     }
 
     fn next(&mut self, prefix: &str) -> String {
@@ -538,6 +647,164 @@ impl Core {
     }
 }
 
+impl Core {
+    /// One agent call of `method` with `params` on the agent's connection; returns its call id
+    /// and the output of its step.
+    pub fn call(&mut self, method: &str, params: Value) -> (String, Output) {
+        let call_id = self.next("call");
+        let line = serde_json::to_vec(&json!({
+            "protocol": "fabric-desktop/1",
+            "id": call_id,
+            "method": method,
+            "params": params
+        }))
+        .expect("a JSON value serializes");
+        let request = match decode(Entry::AgentRequest, &line) {
+            Ok(Frame::AgentRequest(request)) => request,
+            other => panic!("not an agent request: {other:?}"),
+        };
+        let output = self.handle(Input::Agent(AgentInput::Call {
+            connection: ConnectionId(CONNECTION),
+            request,
+        }));
+        (call_id, output)
+    }
+
+    /// One agent call that makes a request; returns its call id, the request and the output.
+    pub fn propose(&mut self, method: &str, params: Value) -> (String, String, Output) {
+        let (call_id, output) = self.call(method, params);
+        let request_id = request_made(&output, &call_id);
+        (call_id, request_id, output)
+    }
+
+    /// The reply to a status call on `request_id`, which leaves in its own step.
+    pub fn status(&mut self, request_id: &str) -> Value {
+        let (call_id, output) =
+            self.call("fabric_request_status", json!({"request_id": request_id}));
+        reply_to(&output, &call_id).expect("a status call is answered at once")
+    }
+
+    /// The state of `request_id`.
+    pub fn state(&mut self, request_id: &str) -> String {
+        self.details(request_id)["request"]["status"]["state"]
+            .as_str()
+            .expect("a state")
+            .to_owned()
+    }
+
+    /// Approves the card of `request_id` for `duration` at its current revision and digest;
+    /// returns the new grant and the output of the decision, which holds the fresh-permit job
+    /// of a request that names no event.
+    pub fn approve_card(&mut self, request_id: &str, duration: &str) -> (String, Output) {
+        let details = self.details(request_id);
+        let request = &details["request"];
+        let id = self.next("decide");
+        let line = serde_json::to_vec(&json!({
+            "protocol": "fabric-desktop/1",
+            "id": id,
+            "method": "decide_request",
+            "params": {
+                "request_id": request_id,
+                "request_digest": request["request_digest"],
+                "expected_revision": request["revision"],
+                "decision": "approve",
+                "selected": null,
+                "duration": {"kind": duration}
+            }
+        }))
+        .expect("a JSON value serializes");
+        let output = self.handle(Input::OwnerLine(line));
+        let response = output
+            .owner
+            .iter()
+            .find(|f| matches!(f, Frame::OwnerResponse(_)) && f.to_value()["id"] == json!(id))
+            .expect("an answer to decide_request")
+            .to_value();
+        let grant = response["result"]["approval"]["grant_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the approval was refused: {response}"))
+            .to_owned();
+        (grant, output)
+    }
+
+    /// Revokes the live grant `grant_id` at its current revision.
+    pub fn revoke(&mut self, grant_id: &str) {
+        let grants = self.snapshot()["grants"].clone();
+        let grant = grants
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| g["grant_id"] == json!(grant_id))
+            .cloned()
+            .unwrap_or_else(|| panic!("no live grant {grant_id}"));
+        let _ = self.ok(
+            "revoke_grant",
+            json!({"grant_id": grant_id, "expected_revision": grant["revision"]}),
+        );
+    }
+
+    /// The live grant of the agent that names only the list tool: the list grant of its seed.
+    pub fn list_grant(&mut self) -> String {
+        self.snapshot()["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| g["tools"] == json!(["fabric_calendar_list"]))
+            .and_then(|g| g["grant_id"].as_str())
+            .expect("the seed's list grant")
+            .to_owned()
+    }
+
+    /// Carries out `order` on the practice provider, with the bound the shell stamps on an
+    /// order, and gives its answer to the core; returns the answer and the output of its step.
+    pub fn carry_out(&mut self, order: &ReadOrder) -> (ReadDone, Output) {
+        let calendar = self
+            .calendar
+            .as_ref()
+            .expect("a practice driver carries out reads");
+        let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
+        let done = calendar.provider().read(order, until);
+        let output = self.handle(Input::ReadDone(done.clone()));
+        (done, output)
+    }
+
+    /// The practice calendar's count of calls of every method of the provider, and of
+    /// dispatches.
+    #[must_use]
+    pub fn provider_calls(&self) -> (u32, u32) {
+        let calendar = self.calendar.as_ref().expect("a practice driver");
+        (calendar.calls(), calendar.dispatches())
+    }
+}
+
+/// The one read order in `output`.
+#[must_use]
+pub fn read_order(output: &Output) -> ReadOrder {
+    let orders: Vec<ReadOrder> = output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Read(order) => Some(order.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(orders.len(), 1, "expected one read order");
+    orders.into_iter().next().expect("one read order")
+}
+
+/// The proof jobs in `output`.
+#[must_use]
+pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
+    output
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Prove(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The reply to `call_id` in `output`, if it left in that step.
 #[must_use]
 pub fn reply_to(output: &Output, call_id: &str) -> Option<Value> {
@@ -551,7 +818,8 @@ pub fn reply_to(output: &Output, call_id: &str) -> Option<Value> {
 /// The request the call `call_id` made, from the call's own output: the reply when it left in
 /// that step, otherwise the request of the one classification job, or the request the one
 /// system proof job serves.
-fn request_made(output: &Output, call_id: &str) -> String {
+#[must_use]
+pub fn request_made(output: &Output, call_id: &str) -> String {
     if let Some(reply) = reply_to(output, call_id) {
         return reply["result"]["request"]["request_id"]
             .as_str()
