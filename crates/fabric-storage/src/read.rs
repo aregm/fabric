@@ -1935,8 +1935,8 @@ mod tests {
     fn schema_at_least_reads_the_store_s_version() {
         let dir = TempDir::new();
         let store = testing::store(&dir);
-        assert!(store.read(|r| r.schema_at_least(2)).unwrap());
-        assert!(!store.read(|r| r.schema_at_least(3)).unwrap());
+        assert!(store.read(|r| r.schema_at_least(3)).unwrap());
+        assert!(!store.read(|r| r.schema_at_least(4)).unwrap());
         drop(store);
         let older = TempDir::new();
         let store = crate::Store::open_with_migrations(

@@ -1,7 +1,7 @@
 //! The schema versions and their migrations (design 3.5, 3.6).
 
 /// The newest schema version this crate reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// One migration: the SQL that takes the schema to version `to`.
 pub struct Migration {
@@ -20,6 +20,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         to: 2,
         sql: include_str!("../migrations/0002_agents_and_results.sql"),
+    },
+    Migration {
+        to: 3,
+        sql: include_str!("../migrations/0003_google.sql"),
     },
 ];
 

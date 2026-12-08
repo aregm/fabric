@@ -1529,21 +1529,21 @@ fn a_normal_quit_closes_the_store_and_leaves_no_wal() {
 /// stdout holds frames only.
 #[test]
 fn a_newer_schema_store_is_refused_but_hello_answers() {
-    use fabric_storage::{MIGRATIONS, Migration, OpenOptions, Store, TestKey};
-    static THREE: [Migration; 3] = [
-        Migration {
-            to: 1,
-            sql: MIGRATIONS[0].sql,
-        },
-        Migration {
-            to: 2,
-            sql: MIGRATIONS[1].sql,
-        },
-        Migration {
-            to: 3,
+    use fabric_storage::{MIGRATIONS, Migration, OpenOptions, SCHEMA_VERSION, Store, TestKey};
+    // This build's migrations and a test-only one after them; the open takes a list that lives
+    // as long as the program.
+    let newer: &'static [Migration] = MIGRATIONS
+        .iter()
+        .map(|m| Migration {
+            to: m.to,
+            sql: m.sql,
+        })
+        .chain(std::iter::once(Migration {
+            to: SCHEMA_VERSION + 1,
             sql: "CREATE TABLE later_table (x INTEGER) STRICT;",
-        },
-    ];
+        }))
+        .collect::<Vec<_>>()
+        .leak();
     let dir = TempDir::new("newer");
     let store = Store::open_with_migrations(
         OpenOptions {
@@ -1551,9 +1551,9 @@ fn a_newer_schema_store_is_refused_but_hello_answers() {
             key: Box::new(TestKey),
             now_ms: 1_795_190_400_000,
         },
-        &THREE,
+        newer,
     )
-    .expect("a store of schema 3 is written");
+    .expect("a store of a newer schema is written");
     store.close().expect("the store closes");
     let database = dir.data().join(fabric_storage::DATABASE_FILE);
     let before = std::fs::read(&database).unwrap();

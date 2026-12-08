@@ -731,7 +731,7 @@ mod tests {
                 Ok::<_, TxError<()>>(7)
             })
             .unwrap();
-        assert_eq!((committed.value, committed.ledger_seq), (7, Some(3)));
+        assert_eq!((committed.value, committed.ledger_seq), (7, Some(4)));
         let refused = store.write(testing::meta("owner.refused", T0), |tx| {
             tx.apply(Mutation::AgentPut {
                 agent: testing::agent("agent-2", 1),
@@ -739,7 +739,7 @@ mod tests {
             Err::<(), _>(TxError::Refused("no"))
         });
         assert!(matches!(refused, Err(TxError::Refused("no"))));
-        assert_eq!(ledger_rows(&store), 3);
+        assert_eq!(ledger_rows(&store), 4);
         assert!(
             store
                 .read(|r| r.agent(&testing::id("agent-2")))
@@ -760,7 +760,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(committed.ledger_seq, None);
-        assert_eq!(ledger_rows(&store), 2);
+        assert_eq!(ledger_rows(&store), 3);
     }
 
     #[test]
@@ -774,7 +774,7 @@ mod tests {
             detail: serde_json::json!({ "count": 3 }),
         };
         store.write_audit(T0, vec![entry.clone(), entry]).unwrap();
-        assert_eq!(ledger_rows(&store), 2);
+        assert_eq!(ledger_rows(&store), 3);
         let (audits, kind, detail): (i64, String, String) = store
             .connection()
             .query_row(
@@ -829,7 +829,7 @@ mod tests {
             }],
         );
         assert_eq!(testing::refused_with(result), "ledger time never goes back");
-        assert_eq!(ledger_rows(&store), 2);
+        assert_eq!(ledger_rows(&store), 3);
     }
 
     #[test]
@@ -937,20 +937,20 @@ mod tests {
         assert_eq!(run.value, Some(1));
         let row_run: Option<i64> = store
             .connection()
-            .query_row("SELECT run_id FROM ledger WHERE seq = 3", [], |row| {
+            .query_row("SELECT run_id FROM ledger WHERE seq = 4", [], |row| {
                 row.get(0)
             })
             .unwrap();
         assert_eq!(row_run, Some(1));
         let migration_runs: Vec<Option<i64>> = store
             .connection()
-            .prepare("SELECT run_id FROM ledger WHERE seq IN (1, 2) ORDER BY seq")
+            .prepare("SELECT run_id FROM ledger WHERE seq IN (1, 2, 3) ORDER BY seq")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(migration_runs, vec![None, None]);
+        assert_eq!(migration_runs, vec![None, None, None]);
     }
 
     #[test]
@@ -973,7 +973,7 @@ mod tests {
                 Ok::<_, TxError<()>>(())
             })
             .unwrap();
-        assert_eq!(committed.ledger_seq, Some(4));
+        assert_eq!(committed.ledger_seq, Some(5));
         let effect = store
             .read(|r| r.effect_of(&testing::id("request-1")))
             .unwrap()
@@ -1037,7 +1037,7 @@ mod tests {
             .unwrap();
         assert_eq!((agents, audits), (0, 0));
         let meta = store.read(|r| r.meta()).unwrap();
-        assert_eq!((meta.ledger_head_seq, meta.notice_sequence), (2, 0));
+        assert_eq!((meta.ledger_head_seq, meta.notice_sequence), (3, 0));
         store.verify_chain().unwrap();
         store.verify_replay().unwrap();
     }

@@ -73,7 +73,7 @@ fn open_result(
 }
 
 #[cfg(unix)]
-static WITH_V3: [Migration; 3] = [
+static WITH_V4: [Migration; 4] = [
     Migration {
         to: 1,
         sql: MIGRATIONS[0].sql,
@@ -84,6 +84,10 @@ static WITH_V3: [Migration; 3] = [
     },
     Migration {
         to: 3,
+        sql: MIGRATIONS[2].sql,
+    },
+    Migration {
+        to: 4,
         sql: "CREATE TABLE rehearsal (rehearsal_id INTEGER PRIMARY KEY) STRICT;",
     },
 ];
@@ -232,7 +236,7 @@ fn failures_print_no_key_and_no_content() {
         std::fs::create_dir(&backups).unwrap();
         std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500)).unwrap();
         let before = common::database_bytes(&data);
-        match open_result(&data, Some(&WITH_V3)) {
+        match open_result(&data, Some(&WITH_V4)) {
             Ok(_) => panic!("the migration ran without its backup"),
             Err(error) => {
                 assert_open_error_clean("failed backup", &error);

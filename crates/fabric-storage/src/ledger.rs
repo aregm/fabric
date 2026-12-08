@@ -22,7 +22,7 @@ const DOMAIN: &str = "fabric-broker-ledger-v1\n";
 pub(crate) const PAYLOAD_VERSION: i64 = 1;
 
 /// The operation types of section 4. A row of another type fails verification.
-pub(crate) const OPERATION_TYPES: [&str; 34] = [
+pub(crate) const OPERATION_TYPES: [&str; 40] = [
     "store.created",
     "schema.migrated",
     "broker.started",
@@ -57,6 +57,12 @@ pub(crate) const OPERATION_TYPES: [&str; 34] = [
     "system.proof",
     "provider.observation",
     "timer.result_purge",
+    "owner.connect_google",
+    "provider.connect",
+    "provider.calendars",
+    "provider.auth_lost",
+    "provider.revoke",
+    "owner.refresh_calendars",
 ];
 
 /// The tables that are not projection: replay neither builds nor compares them.
@@ -507,6 +513,8 @@ fn replay_differs(table: &str) -> &'static str {
         "runs" => "replay differs in runs",
         "sessions" => "replay differs in sessions",
         "system_proofs" => "replay differs in system_proofs",
+        "provider_accounts" => "replay differs in provider_accounts",
+        "provider_calendars" => "replay differs in provider_calendars",
         _ => "replay differs in another table",
     }
 }
@@ -678,12 +686,12 @@ mod tests {
         let store = testing::world(&dir);
         store
             .connection()
-            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 3;")
+            .execute_batch("DROP TRIGGER ledger_no_delete; DELETE FROM ledger WHERE seq = 4;")
             .unwrap();
         assert_eq!(
             store.verify_chain(),
             Err(StoreFault::Chain {
-                seq: 3,
+                seq: 4,
                 what: "the head in meta"
             })
         );
@@ -698,13 +706,13 @@ mod tests {
             .execute("UPDATE ledger SET causation_id = 'x' WHERE seq = 1", []);
         let delete = store.connection().execute("DELETE FROM ledger", []);
         assert!(update.is_err() && delete.is_err());
-        assert_eq!(store.verify_chain().unwrap(), 2);
+        assert_eq!(store.verify_chain().unwrap(), 3);
     }
 
     #[test]
     fn migration_2_adds_the_twelve_types_of_a6_in_order() {
         assert_eq!(
-            OPERATION_TYPES[22..],
+            OPERATION_TYPES[22..34],
             [
                 "owner.add_agent",
                 "owner.approve_agent",
@@ -723,6 +731,21 @@ mod tests {
         assert_eq!(
             NOT_PROJECTION[3..],
             ["held_result_payloads", "observation_evidence"]
+        );
+    }
+
+    #[test]
+    fn migration_3_adds_the_six_types_of_a6_in_order() {
+        assert_eq!(
+            OPERATION_TYPES[34..],
+            [
+                "owner.connect_google",
+                "provider.connect",
+                "provider.calendars",
+                "provider.auth_lost",
+                "provider.revoke",
+                "owner.refresh_calendars",
+            ]
         );
     }
 
