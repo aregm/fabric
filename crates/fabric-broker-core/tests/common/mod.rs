@@ -449,9 +449,9 @@ pub fn agent_request(call_id: &str, method: &str, params: Value) -> AgentRequest
 }
 
 /// The request the call `call_id` made, from the call's own output: the reply when it left in
-/// that step; otherwise the request of the classification proof job of `action`, or the request
-/// the one system proof job serves. Panics when the output names no such request or more than
-/// one.
+/// that step; otherwise the request of the classification proof job of `action` (for a result
+/// request, the job that proves a disclosure), or the request the one system proof job serves.
+/// Panics when the output names no such request or more than one.
 #[must_use]
 pub fn request_made(
     output: &Output,
@@ -465,7 +465,12 @@ pub fn request_made(
     let mut found: Vec<String> = proof_jobs(output)
         .into_iter()
         .filter(|j| j.purpose == ProofPurpose::Classification)
-        .filter(|j| action.is_none_or(|a| j.action == ProofAction::Agent(a.clone())))
+        .filter(|j| {
+            action.is_none_or(|a| match a {
+                Action::RequestResult(_) => matches!(j.action, ProofAction::Disclose(_)),
+                _ => j.action == ProofAction::Agent(a.clone()),
+            })
+        })
         .map(|j| j.request_id.as_str().to_owned())
         .collect();
     if found.is_empty() {

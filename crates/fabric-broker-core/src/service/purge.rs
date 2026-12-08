@@ -3,8 +3,9 @@
 //! reason the cause gives. A lasting grant of the read is never ended by a purge. The commit
 //! that purges asks `Core::write` for a WAL checkpoint once it returned (AD13).
 //!
-//! Every purge path calls [`purge_held`]: the 24 hour timer and the start (`expired`), and the
-//! disconnect of the result's account (`account_disconnected`).
+//! Every purge path calls [`purge_held`]: the 24 hour timer and the start (`expired`), the
+//! release of the result (`released`), and the disconnect of the result's account
+//! (`account_disconnected`).
 
 use fabric_desktop_contracts::owner::{GrantEndReason, GrantTerm};
 use fabric_desktop_contracts::scalar::{Id, PositiveCount};

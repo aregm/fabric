@@ -163,6 +163,9 @@ pub fn context_of(job: &ProofJob) -> Result<(Context, Action), JobRefused> {
         ProofAction::Agent(call) => {
             Action::from_tool_call(call).map_err(|_| JobRefused(NO_ACTION))?
         }
+        ProofAction::Disclose(call) => Action::from_tool_call(call)
+            .map_err(|_| JobRefused(NO_ACTION))?
+            .disclosed(),
         _ => return Err(JobRefused(UNKNOWN_ACTION)),
     };
     let context = context_from(&job.facts, &action, job.action_digest.as_str())?;
@@ -1059,6 +1062,71 @@ pub(crate) mod tests {
             .unwrap(),
         );
         assert_eq!(context_of(&job).unwrap_err(), JobRefused(NO_ACTION));
+    }
+
+    /// m01. B.5.2: a release job maps to the disclosure of its target's action, bound to the
+    /// target's digest, with `result_held` as the job states it. A release of a result request
+    /// is refused as a result request's own job is.
+    #[test]
+    fn a_disclose_job_maps_to_disclose_of_its_target_with_the_target_digest() {
+        let target = create();
+        let mut job = job_of(target.clone());
+        job.action = ProofAction::Disclose(target.clone());
+        job.facts.result_held = true;
+        job.facts.relied = Vec::new();
+        let (context, action) = context_of(&job).unwrap();
+        assert_eq!(
+            action,
+            Action::Disclose(Box::new(Action::CreateEvent {
+                account: ACCOUNT.to_owned(),
+                calendar: CALENDAR.to_owned(),
+            }))
+        );
+        assert_eq!(
+            format!("sha256:{}", context.digest),
+            target.digest().as_str()
+        );
+        assert!(context.result_held);
+        let mut agent = job_of(target);
+        agent.facts.result_held = true;
+        agent.facts.relied = Vec::new();
+        assert_eq!(context, checked(&agent));
+
+        let read: agent::Action = serde_json::from_value(json!({
+            "tool": "fabric_calendar_availability",
+            "arguments": {
+                "account_id": ACCOUNT,
+                "calendar_ids": [CALENDAR],
+                "window": {"start": "2026-11-20T00:00:00.000Z", "end": "2026-11-21T00:00:00.000Z"},
+                "task": "Find a free hour."
+            }
+        }))
+        .unwrap();
+        let mut job = job_of(read.clone());
+        job.action = ProofAction::Disclose(read.clone());
+        let (context, action) = context_of(&job).unwrap();
+        assert_eq!(
+            action,
+            Action::ReadAvailability {
+                account: ACCOUNT.to_owned(),
+                calendars: vec![CALENDAR.to_owned()],
+                start_ms: 1_795_132_800_000,
+                end_ms: 1_795_219_200_000,
+            }
+            .disclosed()
+        );
+        assert_eq!(format!("sha256:{}", context.digest), read.digest().as_str());
+        assert!(!context.result_held);
+
+        let mut nested = job_of(create());
+        nested.action = ProofAction::Disclose(
+            serde_json::from_value(json!({
+                "tool": "fabric_request_result",
+                "arguments": {"request_id": "request-0"}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(context_of(&nested).unwrap_err(), JobRefused(NO_ACTION));
     }
 
     #[test]

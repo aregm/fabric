@@ -3096,8 +3096,9 @@ fn a_list_that_waits_for_its_card_is_answered_and_not_cancelled() {
 /// the details read null, since the contract has no value for it. Here a NeedApproval for a
 /// request with no scope a card can show: the row an earlier build stored for a list, before a
 /// list's scope named no calendar (CD21). A start cancels such a list, since no call waits for
-/// it, so the row is written in the run as `propose` writes one. `fabric_request_result`, the
-/// one tool with no scope, ends at validation (R5-96), so no agent's call reaches this cause.
+/// it, so the row is written in the run as `propose` writes one. An agent's call reaches the
+/// same cause through `fabric_request_result`, the one tool with no scope: CORE
+/// `tests/results.rs` runs this test on such a request.
 #[test]
 fn an_approval_with_no_scope_stores_its_cause_and_reads_null() {
     use fabric_desktop_contracts::agent::Action;
@@ -3616,9 +3617,9 @@ fn one_request_grant_of(run: &mut Run, grant_id: &str, origin: &Id) {
 /// Writes the release of the held result of the read `read_id` by a new result request of the
 /// agent, resting on `grant_id`, as the release commit of `fabric_request_result` writes it:
 /// the request, its moves to its fresh proof, the proof, the release and the move to
-/// `completed`. Validation ends every result request in this build, so no command writes it.
-/// That commit also ends the read's grant `consumed`; this one leaves it, so the facts show
-/// what the release alone makes of it.
+/// `completed`. That commit also purges the result and ends the read's grant `consumed`; this
+/// one leaves both, a state no command makes, so the facts show what the release row alone
+/// makes of the grant.
 fn release_by_hand(run: &mut Run, read_id: &Id, grant_id: &Id) {
     use fabric_desktop_contracts::agent::Action;
     use fabric_desktop_contracts::common::ToolName;
@@ -3791,5 +3792,236 @@ fn grant_facts_say_used_for_a_read_a_change_and_a_list() {
     let _ = run.prove(done(&fresh, "permit", &[&enrollment]));
     assert_eq!(run.state(&list_id), RequestState::Completed);
     assert_eq!(fact_of(&mut run, &list_grant), (true, true));
+    run.verify();
+}
+
+/// A `fabric_calendar_availability` of the day on `CALENDAR`, asked to the owner, approved for
+/// one request and dispatched; returns the request, its grant and its order.
+fn dispatched_availability(run: &mut Run) -> (Id, Id, crate::ports::ReadOrder) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_calendar_availability",
+        json!({"account_id": ACCOUNT, "calendar_ids": [CALENDAR],
+               "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+               "task": "Find a free hour."}),
+    );
+    let request_id = request_of(&out, &call_id);
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    let (grant, fresh) = run.approve(&request_id, DurationKind::OneRequest);
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    let order = read_orders(&out).remove(0);
+    assert_eq!(run.state(&request_id), RequestState::Dispatching);
+    (request_id, grant, order)
+}
+
+/// Writes the storing commit of the dispatched read `read_id` by hand, as `request.read` writes
+/// it for a fitting answer (B.3.4): the attempt finished `held`, the held result of `kind` with
+/// `content` as its payload, and the two moves to `reconciled`; the read's work in memory, its
+/// order in flight included, ends with it. The caller chooses a payload no provider answer can
+/// make.
+fn store_by_hand(run: &mut Run, read_id: &Id, kind: fabric_storage::ReleaseKind, content: &str) {
+    use fabric_storage::{HeldResultRow, ReadOutcome};
+
+    use super::observe::evidence_digest;
+    use super::reads::finish_read;
+
+    let raw_now = run.now;
+    let now = i64::try_from(raw_now).unwrap();
+    let core = run.core();
+    let _ = core.now_ms(raw_now);
+    let meta = core.meta("request.read", Actor::broker(), Some(read_id), None);
+    core.commit(meta, |tx, cx| {
+        let _ = finish_read(tx, cx, read_id, ReadOutcome::Held)?;
+        let held_result_id = id("held-planted");
+        tx.apply(Mutation::HeldResultStored {
+            held: HeldResultRow {
+                held_result_id: held_result_id.clone(),
+                request_id: read_id.clone(),
+                agent_id: id(AGENT),
+                account_id: id(ACCOUNT),
+                kind,
+                bytes: u64::try_from(content.len()).unwrap(),
+                stored_at_ms: now,
+                purge_due_at_ms: now + crate::broker::HELD_RESULT_LIFETIME_MS,
+            },
+        })?;
+        tx.put_held_payload(
+            &held_result_id,
+            &evidence_digest(content)?,
+            content.as_bytes(),
+        )?;
+        advance(tx, cx, read_id, Event::ReadStored, None, None)?;
+        advance(tx, cx, read_id, Event::ReadStored, None, None)?;
+        cx.after.end(read_id.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(run.state(read_id), RequestState::Reconciled);
+}
+
+/// A result request for `target` whose classification Isabelle permits on `grant`; returns the
+/// request and its fresh proof. The call waits.
+fn permitted_release(run: &mut Run, target: &Id, grant: &Id) -> (Id, ProofJob) {
+    run.calls += 1;
+    let call_id = format!("call-{}", run.calls);
+    let out = run.call(
+        1,
+        &call_id,
+        "fabric_request_result",
+        json!({"request_id": target}),
+    );
+    let request_id = request_of(&out, &call_id);
+    assert!(out.agent.is_empty(), "the call waits");
+    let classification = job(&out, &request_id, ProofPurpose::Classification);
+    let out = run.prove(done(&classification, "permit", &[grant]));
+    assert!(out.agent.is_empty(), "the call waits");
+    let fresh = job(&out, &request_id, ProofPurpose::FreshPermit);
+    (request_id, fresh)
+}
+
+/// The undecided cause stored on the request's latest move.
+fn undecided_cause_of(run: &Run, request_id: &Id) -> String {
+    raw_connection(run)
+        .query_row(
+            "SELECT json_extract(m.value, '$.undecided_cause') \
+             FROM ledger AS l, json_each(l.payload, '$.mutations') AS m \
+             WHERE l.correlation_id = ?1 AND json_extract(m.value, '$.op') = 'request_moved' \
+             AND json_extract(m.value, '$.status.state') = 'undecided' \
+             ORDER BY l.seq DESC LIMIT 1",
+            [request_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Asserts that the release `request_id` ended `undecided` with `cause` in one `request.release`
+/// commit after `head` that writes the proof, the relied grants and the move, and that nothing
+/// was released, purged or ended: the read `read_id` keeps its payload and `grant` is live.
+fn assert_released_nothing(
+    run: &mut Run,
+    head: u64,
+    request_id: &Id,
+    cause: &str,
+    read_id: &Id,
+    grant: &Id,
+) {
+    assert_eq!(run.ledger_head(), head + 1);
+    assert_eq!(
+        ledger_row(run, head + 1),
+        (
+            "request.release".to_owned(),
+            vec![
+                "proof_recorded".to_owned(),
+                "relied_grant_set".to_owned(),
+                "request_moved".to_owned(),
+            ]
+        )
+    );
+    assert_eq!(run.state(request_id), RequestState::Undecided);
+    assert_eq!(undecided_cause_of(run, request_id), cause);
+    let releases: i64 = raw_connection(run)
+        .query_row("SELECT COUNT(*) FROM releases", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(releases, 0);
+    let held = run
+        .core()
+        .read(|r| r.held_result_of(read_id))
+        .unwrap()
+        .unwrap();
+    assert!(held.purged.is_none());
+    let payload = run
+        .core()
+        .read(|r| r.held_payload(&held.row.held_result_id))
+        .unwrap();
+    assert!(payload.is_some());
+    let live = run.core().read(|r| r.grant(grant)).unwrap().unwrap();
+    assert!(live.ended.is_none());
+}
+
+/// R5-170, K-22: a held result whose answer would pass the frame bound is not released. The
+/// release request's fresh Permit is handled in a `request.release` commit that writes the
+/// proof, the relied grants and the move to `undecided` (`result_too_large`), and no release
+/// row: nothing is purged and the read's grant stays live. Its call is answered with that
+/// state and no result. No provider answer can make such a result: the storing check refuses a
+/// read past `MAX_READ_RESULT_BYTES`, which leaves room for the largest answer in a frame. So
+/// the read is dispatched through the core and its storing commit is written by hand with a
+/// payload past the frame bound.
+#[test]
+fn a_held_result_too_large_for_one_frame_is_not_released() {
+    let mut run = Run::new();
+    run.setup();
+    let (read_id, grant, _) = dispatched_availability(&mut run);
+    let interval = json!({"calendar_id": CALENDAR, "start": "2026-11-27T09:00:00.000Z",
+                          "end": "2026-11-27T10:00:00.000Z"});
+    let busy: Vec<Value> = (0..13_000).map(|_| interval.clone()).collect();
+    let content = fabric_desktop_contracts::canonical(&json!({
+        "kind": "availability", "observed_at": "2026-11-27T00:00:00.000Z", "busy": busy
+    }));
+    assert!(content.len() > fabric_desktop_contracts::MAX_FRAME_BYTES);
+    store_by_hand(
+        &mut run,
+        &read_id,
+        fabric_storage::ReleaseKind::Availability,
+        &content,
+    );
+    let (release, fresh) = permitted_release(&mut run, &read_id, &grant);
+    let head = run.ledger_head();
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_released_nothing(
+        &mut run,
+        head,
+        &release,
+        "result_too_large",
+        &read_id,
+        &grant,
+    );
+    assert_eq!(out.agent.len(), 1);
+    let reply = out.agent[0].frame.to_value();
+    assert_eq!(reply["result"]["request"]["status"]["state"], "undecided");
+    assert_eq!(reply["result"]["result"], Value::Null);
+    run.verify();
+}
+
+/// R5-169, N-10: a held payload that decodes to a result of another kind than its held row's is
+/// not held. The release request's fresh Permit is handled in a `request.release` commit that
+/// ends it `undecided` (`result_not_held`) with no release row; nothing is purged and the read's
+/// grant stays live. No provider answer can make such a payload: the storing check refuses a
+/// result of another kind than the read's tool (B.3.4 step 2.1), so the read is dispatched
+/// through the core and its storing commit is written by hand with an events payload for an
+/// availability read.
+#[test]
+fn a_held_payload_of_another_kind_is_not_held() {
+    let mut run = Run::new();
+    run.setup();
+    let (read_id, grant, _) = dispatched_availability(&mut run);
+    let content = fabric_desktop_contracts::canonical(&json!({
+        "kind": "events", "observed_at": "2026-11-27T00:00:00.000Z", "events": []
+    }));
+    store_by_hand(
+        &mut run,
+        &read_id,
+        fabric_storage::ReleaseKind::Availability,
+        &content,
+    );
+    let (release, fresh) = permitted_release(&mut run, &read_id, &grant);
+    let head = run.ledger_head();
+    let out = run.prove(done(&fresh, "permit", &[&grant]));
+    assert_released_nothing(
+        &mut run,
+        head,
+        &release,
+        "result_not_held",
+        &read_id,
+        &grant,
+    );
+    assert_eq!(out.agent.len(), 1);
+    assert_eq!(
+        out.agent[0].frame.to_value()["result"]["result"],
+        Value::Null
+    );
     run.verify();
 }

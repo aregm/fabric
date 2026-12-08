@@ -3,8 +3,8 @@
 //! is checked and stored as a held result in one `request.read` commit, or the read retries or
 //! fails as BD8 says. The tests r21 to r23, the read parts of o01 and c04, and the commit shapes
 //! of a read; the purges of a held result by the timer, at a start and at a disconnect, the WAL
-//! checkpoint after a purge and the close of the store. No result request releases a held
-//! result in this build: `fabric_request_result` still ends at validation.
+//! checkpoint after a purge and the close of the store. The release of a held result by a
+//! result request is tested in `results.rs`.
 
 #![cfg(debug_assertions)]
 

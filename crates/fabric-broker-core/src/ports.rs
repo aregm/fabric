@@ -91,12 +91,17 @@ pub enum ProverCause {
     JobRefused,
 }
 
-/// What is proved. CD-W05/W06 add `Disclose` and system variants.
+/// What is proved: an agent's action, or the release of the result of one (B.5.2). A system
+/// proof proves a `SystemAction` in its own job (`SystemProofJob`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProofAction {
     /// An agent's proposed action.
     Agent(Action),
+    /// The release to the agent of the result of its earlier request, whose action this is: a
+    /// read's held result or a change's outcome. Never a `fabric_request_result` or a
+    /// `fabric_calendar_list` (B.5.1).
+    Disclose(Action),
 }
 
 /// Who acts in a proof.
@@ -129,7 +134,7 @@ pub struct CalendarFact {
 }
 
 /// One grant of the agent. `ended`: ended, or failing the validity predicate (5.5) at `now_ms`. `used`: for a
-/// one-request grant, the change it permits was applied (for a read: its result released, CD-W05/W06).
+/// one-request grant, the change it permits was applied (for a read: its result released).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantFact {
     /// The grant.
@@ -170,7 +175,8 @@ pub struct TrustedFacts {
     pub calendars: Vec<CalendarFact>,
     /// The owner's warning calendars.
     pub warning_calendars: Vec<CalendarRef>,
-    /// The agent's live grants (one_request only for its origin request) + every relied grant, even ended.
+    /// The agent's live grants (one_request only for its origin request, and for a release of that
+    /// origin's held result) + every relied grant, even ended.
     pub grants: Vec<GrantFact>,
     /// The sets those grants name.
     pub recipient_sets: Vec<RecipientSet>,
@@ -178,7 +184,8 @@ pub struct TrustedFacts {
     pub event: Option<ObservedEvent>,
     /// Empty for classification; for a fresh permit the request's stored relied list (D36, L7).
     pub relied: Vec<Id>,
-    /// False until CD-W05/W06.
+    /// For a release (`ProofAction::Disclose`): the result it names is held for the agent now
+    /// (B.5.3, BD10). False for every other proof.
     pub result_held: bool,
     /// `ReadTx::open_effects`.
     pub pending_effects: Vec<PendingEffect>,
@@ -953,7 +960,8 @@ pub enum AgentInput {
         /// The agent.
         agent_id: Id,
     },
-    /// One decoded agent frame (a proposal or `fabric_request_status`).
+    /// One decoded agent frame: a proposal, a status call (`fabric_request_status`), a result
+    /// request (`fabric_request_result`) or a cancel (`agent_cancel`).
     Call {
         /// The connection.
         connection: ConnectionId,
