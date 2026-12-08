@@ -321,6 +321,11 @@ meaning; 78 configuration; 75 halt after a failed write (5.2).
     one live session per agent; a session grant whose session is unknown; an `issued` authorization of a run earlier
     than the newest run; a relied grant id that names no grant of the request's agent; the active profile not
     existing. Failure -> `Integrity` naming the query.
+
+    Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request).
+    The list holds 29 open invariants: 7 apply at version 1, 26 at version 2 and 28 at version 3. The two new ones
+    apply since version 3: I22 (provider calendar of a record) and I23 (connected account without subject) (phase 2
+    design A.5).
 11. Return `Store`.
 
 Steps 1-5 write nothing to `broker.db`, so a refusal there leaves the file byte-identical (step 1 may create the
@@ -349,6 +354,11 @@ and an agent call answered `internal`. The `Io` message never tells the owner to
 ### 3.5 Schema version 1 (`crates/fabric-storage/migrations/0001_initial.sql`)
 
 Schema version 2 is described in section A of the phase 2 design and frozen in `tests/fixtures/schema-v2.sql`.
+
+Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request). Schema
+version 3 is described in section A.5 of the phase 2 design and frozen in `tests/fixtures/schema-v3.sql` (migrations
+1 to 3). `migrations/0003_google.sql` adds `provider_accounts` and `provider_calendars`, the Google side of an
+account and its calendars. No path of the broker writes them yet.
 
 Timestamps are integer UTC ms. `record`, `action`, `scope`, `card`, `approval`, `report`, `fence`, `grant_ids`,
 `relied_grant_ids` columns hold canonical JSON (`fabric_desktop_contracts::canonical`) of the named contract or row
@@ -526,6 +536,12 @@ What `apply` guards (each mutation runs in a savepoint, so a refused guard leave
   with no tables, which the next open treats as not created (3.4 step 7).
 - Released migration SQL is frozen: a test compares migration 1 on an empty database with `schema-v1.sql`, and
   migrations 1 and 2 on an empty database and a store made by `Store::open` with `schema-v2.sql`.
+
+  Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request).
+  `SCHEMA_VERSION = 3`, and `MIGRATIONS` has three entries, the third `migrations/0003_google.sql`. A store made by
+  this build starts with three `schema.migrated` rows, so its head is 3. The test compares migration 1 alone with
+  `schema-v1.sql`, migrations 1 and 2 with `schema-v2.sql`, and migrations 1 to 3 and a store made by `Store::open`
+  with `schema-v3.sql` (phase 2 design A.5 and A.8.2).
 - Before migrating a created store: `wal_checkpoint(TRUNCATE)` (busy -> `StoreFault::Busy`), then
   `backups/broker-v{n}-{store_id}-h{ledger_head_seq}-{at_ms}.db` (the name binds schema and ledger watermark) via
   `ATTACH ... KEY "x'..'"` (statement in `Zeroizing<String>`, errors mapped to fixed text);
@@ -667,6 +683,11 @@ Operation types (fixed; tests target them by name): `store.created`, `schema.mig
 which only notifies and appends no row), `request.proof` (results and the watchdog), `request.authorize` (only an
 accepted fresh Permit that authorizes), `request.dispatch` (the handoff, or its void), `request.attempt`.
 Store schema version 2 and 3 add the types of the ADR-115 D2 amendment.
+
+Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request).
+`OPERATION_TYPES` has 40 names. The six of store version 3 are `owner.connect_google`, `provider.connect`,
+`provider.calendars`, `provider.auth_lost`, `provider.revoke` and `owner.refresh_calendars` (phase 2 design A.6). No
+path of the broker writes them yet.
 
 Access audit (`audit` table; not chained, never replayed, same writer, fail-closed for the first four kinds):
 `request_details_full` (owner `get_request_details` with `redaction: full`, detail `{frame_id}`, committed before the
@@ -1610,6 +1631,11 @@ Each name states what the test proves.
   `the_run_of_a_write_is_the_run_it_starts`, `a_write_that_goes_on_after_a_refused_mutation_commits_only_the_rest`,
   `a_fault_that_ends_the_transaction_fails_the_whole_write_even_when_the_caller_goes_on` (the poisoned write).
 
+Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request). The
+`store.rs` test `a_new_store_is_created_at_the_newest_schema_with_two_creation_rows` is now
+`a_new_store_is_created_at_the_newest_schema_with_three_creation_rows`. The new unit tests of migration 3 are listed
+in the amendment under the table of 9.2.
+
 `crates/fabric-broker-core/src/`:
 - `ids.rs`: `a_new_id_is_the_prefix_and_32_hex_digits`, `a_provider_event_id_is_26_base32hex_digits`,
   `base32hex_writes_every_bit`.
@@ -1783,6 +1809,54 @@ Each name states what the test proves.
 | s36 | `src/apply.rs` (unit) | `the_releases_of_a_subject_are_newest_first_up_to_the_limit`, `a_held_result_is_purged_once_with_its_content` | `releases_of_subject` lists newest first by `released_at_ms`, and of equal times the one written last first, up to its limit; the unpurged held results of an account and of an agent hold the stored result until its purge |
 | s37 | `src/apply.rs` (unit) | `a_removal_commits_with_the_ends_of_the_agents_grants_and_session`, `an_enrolled_agents_row_commits_with_its_approval`, `a_release_and_its_requests_completion_commit_together`, `an_owners_resolution_commits_with_its_cause`, `a_purged_result_keeps_no_payload` | the commit check refuses what the open would refuse (I10 and I11, I8, I15, I28, I18 at store version 2): each such write is refused, the ledger head does not move and the store opens again; the order of phase 2 design A.4.8 still commits |
 
+Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request). The
+rows above changed with migration 3 as follows (phase 2 design A.8.2 to A.8.4; rulings R7-18 to R7-21 of its I.20).
+Each new test is listed under the id whose subject it extends, so no new id was needed.
+- s08: the tests run on a store of version 3 made by this build (`v3_store`) and a test-only migration 4 on the three
+  real ones (`WITH_V4`). `the_v2_store_migrates_with_a_verified_backup` is now
+  `the_v3_store_migrates_with_a_verified_backup`, and `restoring_the_backup_reopens_version_2` is now
+  `restoring_the_backup_reopens_version_3`. The backup is named `broker-v3-...`.
+- s09: `migration_1_matches_the_frozen_schema` also compares migrations 1 to 3 on an empty database, and a store made
+  by `Store::open`, with `fixtures/schema-v3.sql`; migrations 1 and 2 alone still match `schema-v2.sql`. The CRLF test
+  also reads `schema-v3.sql`.
+- s13: the replay model also writes `provider_accounts` and `provider_calendars`, through one Google account whose
+  provider rows follow its account record. `the_lists_name_every_table_of_a_new_store` (`replay.rs`): the tables of a
+  store made by this build are `PROJECTION_TABLES` (26 names) and the five outside the projection, and the lists of
+  `fitness.rs` and `replay.rs` are equal.
+- s17: `a_refused_token_reference_leaves_no_trace` (`secrecy.rs`): a `ProviderAccountPut` whose `token_ref` is not the
+  token's fixed name is refused, and the refused text is in no error, ledger payload or row, and, off macOS, in no
+  byte of the store's files.
+- s24: `a_store_written_by_main_migrates_and_replays` opens each version 1 fixture with `&MIGRATIONS[..2]`, so it
+  still runs migration 2 alone. New in `migration.rs`: `a_version_1_store_goes_to_version_3_in_one_open` (one backup
+  of version 1, then two migration rows) and `a_version_2_store_migrates_and_replays`, on the frozen version 2 store
+  `fixtures/store-v2-62173af.sql` and, on macOS, `store-v2-62173af.macos.db` (one backup of version 2, one migration
+  row, every row of a version 2 table kept, then a Google account written and replayed across the migration row).
+  New in `frozen.rs`: `the_frozen_store_of_62173af_opens_and_replays` and
+  `the_encrypted_frozen_store_of_62173af_opens_and_replays` (macOS), which open that fixture at version 2 with
+  `&MIGRATIONS[..2]`. The fixture's generator is kept as the record `write_frozen_store-62173af.rs.txt`.
+- s25: each gate test runs on a store made by this build (version 3) and on a version 1 store migrated by this build.
+- s27: `a_held_payload_is_gone_after_its_purge` checks the backup before the test-only migration 4.
+- s31: `invariants.rs` adds `i22_a_record_calendar_without_its_provider_calendar_fails_the_open`,
+  `i23_a_connected_google_account_without_its_subject_fails_the_open` and
+  `an_account_without_a_provider_account_passes_i22_and_i23`. The count test of `src/store.rs` is now
+  `twenty_eight_invariants_apply_at_version_3_twenty_six_at_version_2_and_seven_at_version_1`.
+- s32: `new_payloads_decode_and_encode_to_the_same_bytes` covers sixteen literals, three of them for the two variants
+  of migration 3.
+- s33: `migration_3_adds_the_six_types_of_a6_in_order` (`src/ledger.rs`): the six types of store version 3 follow the
+  34 of version 2.
+- s34: `src/rows.rs` adds `a_provider_account_row_keeps_its_stored_json`,
+  `a_provider_calendar_row_keeps_its_stored_json`, `every_revocation_state_has_its_stored_text`,
+  `a_provider_account_row_prints_no_subject` and `a_provider_calendar_row_prints_no_google_id`.
+- s35: `src/apply.rs` adds `a_change_of_version_3_is_refused_on_a_version_2_store`,
+  `a_provider_account_put_follows_its_guards`, `a_provider_calendar_put_follows_its_guards` and
+  `a_subject_another_provider_account_holds_is_refused_by_the_index`.
+- s36: `src/read.rs` adds `the_provider_readers_find_nothing_on_a_new_store` and
+  `the_provider_readers_follow_their_keys_and_orders`.
+- s37: the commit check also refuses what I22 and I23 would refuse at store version 3:
+  `a_google_accounts_calendars_commit_with_their_provider_rows`, `a_connected_google_account_commits_with_its_subject`,
+  `the_writes_of_a_google_account_commit_in_each_order` and
+  `an_account_without_a_provider_account_commits_its_calendars` (`src/apply.rs`).
+
 ### 9.3 Core acceptance (`crates/fabric-broker-core/tests/`; in-process, test key)
 
 The tests start the broker with `Attachments { prover: Some(ProverIdentity { kind: Isabelle, .. }), provider_present:
@@ -1921,6 +1995,14 @@ terminal move of the read (D18 as amended, ruling R5-158). The c33 test `accepte
 for `read_tool`: a read without a provider states `no_provider`, and a paused read without a provider states
 `agent_paused` (5.7, ruling R5-151).
 
+Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request). c40's
+first start no longer adds only `schema.migrated` and `broker.started`. Past the fixture's head it writes one
+`schema.migrated` row per migration after the first, each from n to n + 1, then `broker.started`: with migration 3
+that is two migration rows. The test reads the version and the list from the storage crate (`SCHEMA_VERSION`,
+`MIGRATIONS`), as `tests/applied.rs` does for its first start on the frozen stores. Q19 of `tests/q10.rs` builds its
+newer store from `MIGRATIONS` and one entry at `SCHEMA_VERSION + 1`, as p03 does (phase 2 design A.8.2 and A.8.4,
+ruling R7-2).
+
 ### 9.4 Process and shell tests
 
 `apps/fabric-broker/tests/process.rs`: every start removes each inherited variable whose name starts
@@ -2013,6 +2095,14 @@ connection to the store, except the tests' second connection for fault injection
   `MAX_EVIDENCE_BYTES`; `time`: `format_timestamp`, `MAX_TIMESTAMP_MS`; `ledger::operation_id`.
 - Version 2: the new rows and readers are in section 0.5.2 of the phase 2 design, the new mutations in its A.4.3,
   and the store calls outside `apply` with the commit check in its A.4.4.
+
+  Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request).
+  Version 3: `Mutation` has 43 variants. `ProviderAccountPut` and `ProviderCalendarPut` are new, each refused below
+  store version 3. The new readers are `provider_account`, `provider_accounts`, `provider_account_by_subject`,
+  `provider_calendars` and `provider_calendar`, and the new stored types in `rows` are `ProviderAccountRow`,
+  `ProviderCalendarRow` and `RevocationState`. `tx::check_commit` runs two more checks at store version 3 or later,
+  (f) for I22 and (g) for I23, on the account of every `AccountPut` and `ProviderAccountPut` of the write. The
+  guards and the readers are in section A.5 of the phase 2 design, and the rulings in its I.20.
 
 ### 10.3 Ports (`crates/fabric-broker-core/src/ports.rs`)
 
