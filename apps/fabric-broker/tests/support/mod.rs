@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 
 /// The start time of every run: 2026-11-20T16:00:00.000Z, as in the core's tests.
 pub const T0: u64 = 1_795_190_400_000;
-/// The enrolled agent.
+/// The seeded agent.
 pub const AGENT: &str = "agent-a";
 /// The connected account.
 pub const ACCOUNT: &str = "acct-1";

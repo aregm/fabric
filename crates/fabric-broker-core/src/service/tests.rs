@@ -4810,6 +4810,55 @@ mod enrolled {
         );
     }
 
+    /// R6-19: the owner's budget counts every agent at its widest form. With three agents waiting
+    /// (one of them past its key proof) and one approved agent in a session, the bytes the
+    /// budget counts are the canonical lengths of the recipient sets, the profiles and the live
+    /// grants, plus the canonical length of each agent's widest form; that total is more than
+    /// the same sum over the agents' present forms, so a budget that counted the present form
+    /// fails here.
+    #[test]
+    fn the_owner_budget_counts_every_agent_at_its_widest_form() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let waiting = [add(&mut run, "C"), add(&mut run, "D"), add(&mut run, "E")];
+        prove(&mut run, &waiting[0], 3);
+        assert_eq!(agent_of(&mut run, &b)["enrollment"], json!("approved"));
+        assert_ne!(agent_of(&mut run, &b)["session"], Value::Null);
+
+        let core: &Core = run.core();
+        let (counted, records, widest, present, agents, of_b) = core
+            .read(|r| {
+                let len = |value: Value| fabric_desktop_contracts::canonical(&value).len();
+                let records = len(serde_json::to_value(r.recipient_sets()?).unwrap())
+                    + len(serde_json::to_value(r.profiles()?).unwrap())
+                    + len(serde_json::to_value(r.live_grants()?).unwrap());
+                let (mut widest, mut present, mut agents, mut of_b) = (0, 0, 0, None);
+                for view in r.agent_views()? {
+                    let is_b = view
+                        .enrollment
+                        .as_ref()
+                        .is_some_and(|e| e.enrollment_id.as_str() == b.as_str());
+                    let wide = len(serde_json::to_value(widest_agent(&view)?).unwrap());
+                    let shown = crate::service::sessions::agent_of(r, core.activity(), view)?;
+                    let shown = len(serde_json::to_value(shown).unwrap());
+                    if is_b {
+                        of_b = Some((shown, wide));
+                    }
+                    widest += wide;
+                    present += shown;
+                    agents += 1;
+                }
+                let counted = crate::owner::views::owner_state_bytes(r)?;
+                Ok((counted, records, widest, present, agents, of_b))
+            })
+            .unwrap();
+        assert_eq!(agents, 4);
+        let (shown_b, wide_b) = of_b.expect("the approved agent in a session");
+        assert!(shown_b < wide_b, "{shown_b} {wide_b}");
+        assert_eq!(counted, records + widest);
+        assert!(counted > records + present, "{counted} {records} {present}");
+    }
+
     /// C.2.1, CD23: the snapshot lists every agent, pending, approved, removed and seeded, in
     /// the store's order: by the time it was added (a seeded agent's enrollment time), then by
     /// id. `add_agent`, the handshake's key proof and `approve_agent` make the agents, and
@@ -5296,6 +5345,45 @@ mod enrolled {
         assert!(held.purged.is_none());
     }
 
+    /// ct40 (R6-17, R5-184) for a change: a release of a reconciled change's outcome in
+    /// `proving_fresh_permit` whose agent's enrollment is removed ends `cancelled` with no
+    /// `ResultReleased`, and the change stays `reconciled`. As for the list, no command makes
+    /// this state, so the enrollment is set removed in the database and the store is not
+    /// replayed.
+    #[test]
+    fn a_release_of_a_change_outcome_of_an_agent_not_approved_is_cancelled_before_it() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let change = run.pending();
+        let (grant, fresh) = run.approve(&change, DurationKind::OneRequest);
+        let out = run.prove(done(&fresh, "permit", &[&grant]));
+        let order = orders(&out).remove(0);
+        let _ = run.attempt(&order, applied(&order));
+        assert_eq!(run.state(&change), RequestState::Reconciled);
+
+        run.calls += 1;
+        let call_id = format!("call-{}", run.calls);
+        let out = run.call(
+            1,
+            &call_id,
+            "fabric_request_result",
+            json!({"request_id": change}),
+        );
+        let release = request_of(&out, &call_id);
+        assert!(out.agent.is_empty(), "the call waits");
+        let classification = job(&out, &release, ProofPurpose::Classification);
+        let out = run.prove(done(&classification, "permit", &[]));
+        assert!(out.agent.is_empty(), "the call waits");
+        let fresh = job(&out, &release, ProofPurpose::FreshPermit);
+        assert_eq!(run.state(&release), RequestState::ProvingFreshPermit);
+
+        removed_by_sql(&run, &b);
+        let head = run.ledger_head();
+        let out = run.prove(done(&fresh, "permit", &[]));
+        assert_cancelled_with_no_release(&mut run, head, &release, "fabric_request_result", &out);
+        assert_eq!(run.state(&change), RequestState::Reconciled);
+    }
+
     /// The ids of the live grants of `agent`, in the store's order: the grants table, then the
     /// list grant.
     fn live_grants_of(run: &mut Run, agent: &str) -> Vec<Id> {
@@ -5514,10 +5602,23 @@ mod enrolled {
             ops[ops.len() - 2..],
             ["request_moved".to_owned(), "request_moved".to_owned()]
         );
+        let head = run.ledger_head();
         let out = read_answer(&mut run, &reading_order, no_events());
         assert!(read_orders(&out).is_empty());
         assert!(jobs(&out).is_empty());
         assert_eq!(run.state(&reading), RequestState::Cancelled);
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(
+            ledger_row(&run, head + 1),
+            (
+                "request.read".to_owned(),
+                vec![
+                    "read_finished".to_owned(),
+                    "request_moved".to_owned(),
+                    "request_moved".to_owned(),
+                ]
+            )
+        );
         assert_eq!(
             read_outcomes(&mut run, &reading),
             vec![Some(fabric_storage::ReadOutcome::Stale)]
@@ -5559,6 +5660,53 @@ mod enrolled {
         assert_eq!(details.len(), 1, "{details:?}");
         assert_eq!(details[0]["cause"], json!("removed"));
         assert_eq!(details[0]["enrollment_id"], json!(b));
+        run.verify();
+    }
+
+    /// ct17 (C.3.3, A.4.8, X22; rulings R5-147, R6-43) for a read in `retry_wait`: an approved
+    /// agent's read answered `Stopped` rests in `retry_wait` when `remove_agent` runs. The read
+    /// ends `cancelled` by a `request_moved` in the `owner.remove_agent` commit, the core's
+    /// memory holds no failed reads, proof job or order of it, and after the first backoff a
+    /// pump hands out nothing and writes nothing: no fresh permit starts for a removed agent.
+    /// The failed reads in memory are a reconcile's, so a calendar read has none before the
+    /// removal either, and its order and proof job ended with the `Stopped` answer; these
+    /// checks guard against new work of the read being added by the removal.
+    #[test]
+    fn a_removal_cancels_a_read_resting_in_retry_wait_and_nothing_retries_it() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let (reading, _, order) = dispatched_read(&mut run);
+        let _ = read_answer(&mut run, &order, crate::ports::ReadAnswer::Stopped);
+        assert_eq!(run.state(&reading), RequestState::RetryWait);
+
+        let head = run.ledger_head();
+        let answer = remove(&mut run, &b);
+        assert!(answer.get("result").is_some(), "{answer}");
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(ledger_row(&run, head + 1).0, "owner.remove_agent");
+        let moves: i64 = raw_connection(&run)
+            .query_row(
+                "SELECT COUNT(*) FROM ledger AS l, json_each(l.payload, '$.mutations') AS m \
+                 WHERE l.seq = ?1 AND json_extract(m.value, '$.op') = 'request_moved' \
+                 AND json_extract(m.value, '$.request_id') = ?2 \
+                 AND json_extract(m.value, '$.status.state') = 'cancelled'",
+                rusqlite::params![i64::try_from(head + 1).unwrap(), reading.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(moves, 1);
+        let core = run.core();
+        assert!(!core.failed_reads.contains_key(&reading));
+        assert!(!core.in_flight.values().any(|j| j.request_id == reading));
+        assert!(!core.orders.values().any(|o| o.request_id == reading));
+
+        run.now += RetryPolicy::PLAN.backoff_ms[0];
+        let head = run.ledger_head();
+        let out = run.tick();
+        assert!(out.jobs.is_empty(), "the pump handed out work");
+        assert_eq!(run.ledger_head(), head);
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
         run.verify();
     }
 

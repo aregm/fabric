@@ -265,10 +265,11 @@ pub fn bridge_beside(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The configuration texts for the bridge at `bridge` and the build of this broker: a release
-/// build names no debug path and only a bridge in an application folder; a debug build names
-/// any absolute path and the debug paths of `config`'s key source (`debug_paths`). Every
-/// answer is null when there is no bridge, or when a path is not text. A text is made for one
-/// id and the agent's stored client at each call (P2-35).
+/// build names no debug path and gives a text only for a bridge under `/Applications`, because
+/// the broker's environment has no home directory, so a bridge under `~/Applications` gets
+/// null (C.10); a debug build names any absolute path and the debug paths of `config`'s key
+/// source (`debug_paths`). Every answer is null when there is no bridge, or when a path is not
+/// text. A text is made for one id and the agent's stored client at each call (P2-35).
 #[must_use]
 pub fn texts_for(bridge: Option<PathBuf>, config: &Config) -> ConfigurationTexts {
     let Some(bridge) = bridge.and_then(|path| path.into_os_string().into_string().ok()) else {
@@ -3682,8 +3683,8 @@ mod tests {
     }
 
     /// C.10, C.11: a release build's text names no debug path and has no test line, and is
-    /// given only for a bridge in an application folder; a debug build's names the socket
-    /// for the same bridge.
+    /// given only for a bridge under `/Applications`, because the broker's environment has no
+    /// home directory; a debug build's names the socket for the same bridge.
     #[cfg(all(unix, any(debug_assertions, target_os = "macos")))]
     #[test]
     fn a_release_text_names_no_debug_path() {

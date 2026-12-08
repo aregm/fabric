@@ -13,7 +13,8 @@
 //! name it, and pinned to the rule theory the broker was built with. Without a ready rule checker
 //! a call that would make a request is refused `prover_unavailable` and records nothing, and a
 //! request left open by an earlier run ends undecided. No Google account can be connected
-//! (CD-W05) and no agent can connect (CD-W06).
+//! (CD-W05). The core holds the agent handshake and answers the owner's agent commands, but
+//! nothing listens for agents, so no agent program can connect.
 //! A debug build started with the test key, a scratch data directory and
 //! `FABRIC_BROKER_SYNTHETIC_AGENT=1` runs a synthetic agent so a person can see requests; with
 //! Isabelle too, it runs the practice calendar, so a request the prover proves allowed is carried

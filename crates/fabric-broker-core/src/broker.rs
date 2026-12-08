@@ -152,13 +152,13 @@ pub enum ProviderKind {
 /// Opens the store; called by `Core::open` at start and for every reopen attempt.
 pub type Opener = Box<dyn FnMut(i64) -> Result<Store, OpenError> + Send>;
 
-/// An agent the seed enrolls.
+/// An agent the seed creates: an agents row and no enrollment, approved by construction (V13).
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 pub struct SeedAgent {
     /// The agent.
     pub agent_id: Id,
-    /// Its enrolled name.
+    /// Its registered name.
     pub registered_name: Label,
     /// Where data approved for it goes.
     pub destination: Destination,
@@ -169,7 +169,8 @@ pub struct SeedAgent {
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
-    /// Agents to enroll. Each counts as approved and gets the calendar list until revoked,
+    /// Agents to create, each as an agents row with no enrollment; an id that has an
+    /// enrollment is skipped. Each counts as approved and gets the calendar list until revoked,
     /// once ever (V13, V22).
     pub agents: Vec<SeedAgent>,
     /// Accounts to add.
@@ -456,9 +457,11 @@ impl Broker {
     /// One input while the store cannot be used (3.4, D8, D9): `hello` answers, every other
     /// method `store_unavailable`; an owner frame that needs the store first tries to reopen it
     /// when the reason may pass and 5 s went by since the last attempt. A reopen runs the whole
-    /// `Core::open`, recovery and first pump included, before the frame is answered. An agent's
-    /// line or oversized line closes its connection with no answer; a count of refusals and a
-    /// disconnect are dropped.
+    /// `Core::open`, recovery and first pump included, before the frame is answered. No listener
+    /// exists while the store cannot be used (CD15), and a ready store never becomes
+    /// unavailable again, so no agent input reaches this state from a real connection. Its arms
+    /// for an agent are a fallback: a line or an oversized line closes its connection with no
+    /// answer; a count of refusals and a disconnect are dropped.
     fn handle_unavailable(
         &mut self,
         input: Input,
