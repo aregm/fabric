@@ -327,11 +327,21 @@ fn the_read() -> Action {
     read(10, 20, &[EventField::Title])
 }
 
+/// `the_availability`.
+fn the_availability() -> Action {
+    availability(&["primary"], 0, 100)
+}
+
 fn create(account: &str, calendar: &str) -> Action {
     Action::CreateEvent {
         account: s(account),
         calendar: s(calendar),
     }
+}
+
+/// `the_create`.
+fn the_create() -> Action {
+    create("acct-1", "team")
 }
 
 fn update(calendar: &str, send_updates: SendUpdates) -> Action {
@@ -1644,6 +1654,15 @@ fn cases() -> Vec<Case> {
         ended: true,
         ..list_grant()
     };
+    let ended = |grant: Grant| Grant {
+        ended: true,
+        ..grant
+    };
+    let relying_on_once = |context: Context| with(context, |c| c.relied = vec![s("g-read-once")]);
+    let without_window = || Grant {
+        window: None,
+        ..read_grant()
+    };
     let mut new = vec![
         (
             "an_edit_that_reaches_attendees_rests_on_two_grants (1, 2, 3)",
@@ -1860,6 +1879,263 @@ fn cases() -> Vec<Case> {
             Some(Ask),
             None,
             Some(vec![false]),
+        ),
+        // The release of a result (phase 2 design, B.5).
+        (
+            "a_read_and_its_release_under_one_approval (1, 2)",
+            base(),
+            the_read(),
+            Some(Ask),
+            Some(Rule::Authority),
+            Some(vec![]),
+        ),
+        (
+            "a_read_and_its_release_under_one_approval (3, 4)",
+            relying_on_once(grants(vec![one_read()])),
+            the_read(),
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "a_read_and_its_release_under_one_approval (5)",
+            held(vec![one_read()]),
+            the_read().disclosed(),
+            None,
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "a_read_and_its_release_under_one_approval (6)",
+            relying_on_once(held(vec![one_read()])),
+            the_read().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "a_read_and_its_release_under_one_approval (7, 8)",
+            held(vec![]),
+            the_read().disclosed(),
+            Some(Ask),
+            Some(Rule::Authority),
+            Some(vec![]),
+        ),
+        (
+            "a_result_that_is_not_held_is_not_released (1, 2)",
+            grants(vec![read_grant()]),
+            the_read().disclosed(),
+            Some(Block),
+            Some(Rule::ResultHeld),
+            Some(vec![true]),
+        ),
+        (
+            "a_result_that_is_not_held_is_not_released (3, 4)",
+            relying_on_once(grants(vec![ended(one_read())])),
+            the_read().disclosed(),
+            Some(Block),
+            Some(Rule::ReliedGrantLive),
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (1, 2)",
+            held(vec![Grant {
+                duration: one_request(D_OTHER, false),
+                ..one_read()
+            }]),
+            the_read().disclosed(),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (3)",
+            held(vec![ended(one_read())]),
+            the_read().disclosed(),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (4)",
+            held(vec![Grant {
+                duration: one_request(D_THIS, true),
+                ..one_read()
+            }]),
+            the_read().disclosed(),
+            None,
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (5)",
+            held(vec![read_grant()]),
+            the_read().disclosed(),
+            None,
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (6)",
+            held(vec![read_grant()]),
+            read(10, 20, &[EventField::Title, EventField::Attendees]).disclosed(),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (7)",
+            held(vec![without_window()]),
+            the_read().disclosed(),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (8)",
+            grants(vec![without_window()]),
+            the_read(),
+            Some(Ask),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "the_grant_a_released_read_rests_on (9, 10, 11)",
+            held(vec![availability_grant(), one_read()]),
+            the_read().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![false, true]),
+        ),
+        (
+            "the_release_of_a_read_follows_the_reads_row (1)",
+            held(vec![availability_grant()]),
+            the_availability().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "the_release_of_a_read_follows_the_reads_row (2, 3)",
+            with(held(vec![availability_grant()]), |c| c.profile = asking()),
+            the_availability().disclosed(),
+            Some(Ask),
+            Some(Rule::Authority),
+            Some(vec![false]),
+        ),
+        (
+            "the_release_of_a_read_follows_the_reads_row (4)",
+            with(held(vec![approval()]), |c| c.profile = asking()),
+            the_availability().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![true]),
+        ),
+        (
+            "the_release_of_a_read_follows_the_reads_row (5)",
+            with(held(vec![one_read()]), |c| {
+                c.profile = Profile {
+                    read: Mode::Blocks,
+                    ..Profile::CAREFUL
+                };
+            }),
+            the_read().disclosed(),
+            None,
+            Some(Rule::ModeNotBlocked),
+            Some(vec![true]),
+        ),
+        (
+            "the_release_of_a_read_follows_the_reads_row (6)",
+            with(held(vec![one_read()]), |c| c.calendars = Vec::new()),
+            the_read().disclosed(),
+            None,
+            Some(Rule::CalendarSelected),
+            Some(vec![true]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (1)",
+            with(system(), |c| c.result_held = true),
+            the_create().disclosed(),
+            None,
+            Some(Rule::Actor),
+            Some(vec![]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (2)",
+            with(held(vec![]), |c| c.paused = true),
+            the_create().disclosed(),
+            None,
+            Some(Rule::AgentNotPaused),
+            Some(vec![]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (3)",
+            with(held(vec![]), |c| c.connected = Vec::new()),
+            the_create().disclosed(),
+            None,
+            Some(Rule::AccountConnected),
+            Some(vec![]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (4)",
+            with(held(vec![]), |c| c.calendars = Vec::new()),
+            the_create().disclosed(),
+            None,
+            Some(Rule::CalendarSelected),
+            Some(vec![]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (5)",
+            with(held(vec![]), |c| c.relied = vec![s("g-gone")]),
+            the_create().disclosed(),
+            None,
+            Some(Rule::ReliedGrantLive),
+            Some(vec![]),
+        ),
+        (
+            "what_blocks_the_release_of_a_change (6)",
+            base(),
+            the_create().disclosed(),
+            None,
+            Some(Rule::ResultHeld),
+            Some(vec![]),
+        ),
+        (
+            "what_does_not_block_the_release_of_a_change (1, 2)",
+            held(vec![ended(create_grant())]),
+            the_create().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![false]),
+        ),
+        (
+            "what_does_not_block_the_release_of_a_change (3)",
+            with(held(vec![]), |c| {
+                c.profile = Profile {
+                    existing: Mode::Blocks,
+                    ..Profile::CAREFUL
+                };
+            }),
+            the_create().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![]),
+        ),
+        (
+            "what_does_not_block_the_release_of_a_change (4)",
+            held(vec![]),
+            create("acct-1", "readonly").disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![]),
+        ),
+        (
+            "what_does_not_block_the_release_of_a_change (5)",
+            held(vec![]),
+            delete_own().disclosed(),
+            Some(Permit),
+            None,
+            Some(vec![]),
         ),
     ];
     for (name, context, action, outcome, failing, authorizes) in new.drain(..) {
