@@ -2,9 +2,10 @@
 //!
 //! A version 1 store comes from the frozen fixtures that main wrote (`tests/fixtures`, phase 2
 //! design A.8.1); the rehearsal opens each with migrations 1 and 2 and migrates it to version 2,
-//! and one open by this build takes it to version 3. The s08 tests build a version 3 store at test
-//! time through `Store::open` with the test key and ordinary writes, and a test-only migration 4
-//! runs through `Store::open_with_migrations`.
+//! and one open by this build takes it to version 3. A version 2 store comes from the frozen
+//! fixtures of `62173af`, and one open by this build migrates it to version 3. The s08 tests
+//! build a version 3 store at test time through `Store::open` with the test key and ordinary
+//! writes, and a test-only migration 4 runs through `Store::open_with_migrations`.
 
 mod common;
 
@@ -15,12 +16,12 @@ use common::{
     new_store, open, preferences, query_i64, raw, seed_agent, seed_meta, ts, verify,
 };
 use fabric_desktop_contracts::owner::{AgentClient, GrantEnd, GrantEndReason};
-use fabric_desktop_contracts::scalar::{Digest, Label, PublicKey};
+use fabric_desktop_contracts::scalar::{Digest, IanaZone, Label, PublicKey};
 use fabric_storage::{
     Actor, AuthorizationRecord, AuthorizationState, BACKUP_DIR, DATABASE_FILE, EnrollmentRow,
     EnrollmentState, Fence, HeldResultRow, MIGRATIONS, Migration, Mutation, OpenOptions,
-    PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, RequestRow, SCHEMA_VERSION, Store,
-    TestKey,
+    ProviderAccountRow, ProviderCalendarRow, PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind,
+    RequestRow, SCHEMA_VERSION, Store, TestKey,
 };
 use serde_json::Value;
 
@@ -1106,6 +1107,333 @@ fn a_version_1_store_goes_to_version_3_in_one_open() {
     one_open_to_version_3("store-v1-20eb2d8.sql");
     #[cfg(target_os = "macos")]
     one_open_to_version_3("store-v1-20eb2d8.macos.db");
+}
+
+/// The ledger head of the version 2 fixtures.
+const V2_HEAD: u64 = 353;
+
+/// The time of the last commit of the version 2 fixtures (2026-11-23T16:05:50Z).
+const V2_LAST_COMMIT_MS: i64 = 1_795_449_950_000;
+
+/// The one held result of the version 2 fixtures whose payload is still stored.
+const V2_HELD: &str = "held-218";
+
+/// The `meta` values a migration changes: the version and the ledger head it appends to.
+const META_A_MIGRATION_CHANGES: [&str; 3] =
+    ["schema_version", "ledger_head_seq", "ledger_head_hash"];
+
+/// Every table of a database with its rows, as `(table, rows)` in table name order.
+fn all_rows(connection: &rusqlite::Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    tables(connection)
+        .into_iter()
+        .map(|table| {
+            let rows = rows(connection, &table);
+            (table, rows)
+        })
+        .collect()
+}
+
+/// The rows of `meta` but the ones a migration changes.
+fn meta_kept(rows: &[Vec<rusqlite::types::Value>]) -> Vec<Vec<rusqlite::types::Value>> {
+    rows.iter()
+        .filter(|row| {
+            !matches!(&row[0], rusqlite::types::Value::Text(key)
+                if META_A_MIGRATION_CHANGES.contains(&key.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The writes of version 3 the core makes for a new Google account (phase 2 design D.8.1, D.8.2,
+/// D.9.2), from `now_ms` on: `owner.connect_google` makes the account awaiting consent and its
+/// provider account with no subject; `provider.connect` sets the subject and the account
+/// `connected`; `provider.calendars` lists two calendars.
+fn connect_google(store: &mut Store, now_ms: i64) {
+    let account_id = "account-google-1";
+    let account = |revision: u64, state: &str, calendars: &[&str]| {
+        let calendars: Vec<Value> = calendars
+            .iter()
+            .map(|calendar_id| {
+                serde_json::json!({
+                    "calendar_id": calendar_id,
+                    "name": "Google",
+                    "access": "owner",
+                    "selected": false,
+                    "agent_drafts": false
+                })
+            })
+            .collect();
+        Mutation::AccountPut {
+            account: contract(serde_json::json!({
+                "account_id": account_id,
+                "revision": revision,
+                "state": state,
+                "email": null,
+                "calendars": calendars
+            })),
+        }
+    };
+    let new = ProviderAccountRow {
+        account_id: id(account_id),
+        revision: 1,
+        provider: "google".to_owned(),
+        subject: None,
+        granted_scopes: Vec::new(),
+        token_ref: None,
+        connect_generation: 1,
+        state_before_connect: None,
+        connected_at_ms: None,
+        refresh_token_ends_at_ms: None,
+        calendars_listed_at_ms: None,
+        last_connect_problem: None,
+        auth_lost: None,
+        revocation: None,
+        last_list_problem: None,
+        missing_scope: None,
+    };
+    let signed_in = ProviderAccountRow {
+        revision: 2,
+        subject: Some("google-subject-1".to_owned()),
+        token_ref: Some(format!("refresh-token-v1.{account_id}")),
+        connected_at_ms: Some(now_ms + 1),
+        ..new.clone()
+    };
+    let listed = ProviderAccountRow {
+        revision: 3,
+        calendars_listed_at_ms: Some(now_ms + 2),
+        ..signed_in.clone()
+    };
+    let calendar =
+        |calendar_id: &str, google_id: &str, is_primary: bool| Mutation::ProviderCalendarPut {
+            row: ProviderCalendarRow {
+                account_id: id(account_id),
+                calendar_id: id(calendar_id),
+                provider_calendar_id: google_id.to_owned(),
+                revision: 1,
+                access_role: "owner".to_owned(),
+                is_primary,
+                time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+                listed: true,
+                first_seen_ms: now_ms + 2,
+                last_seen_ms: now_ms + 2,
+            },
+        };
+    let provider = |row: &ProviderAccountRow| Mutation::ProviderAccountPut { row: row.clone() };
+    let writes = [
+        (
+            "owner.connect_google",
+            Actor::owner(),
+            vec![account(1, "awaiting_consent", &[]), provider(&new)],
+        ),
+        (
+            "provider.connect",
+            Actor::broker(),
+            vec![provider(&signed_in), account(2, "connected", &[])],
+        ),
+        (
+            "provider.calendars",
+            Actor::broker(),
+            vec![
+                calendar("cal-google-1", "google@example.com", true),
+                calendar("cal-google-2", "team@group.calendar.google.com", false),
+                account(3, "connected", &["cal-google-1", "cal-google-2"]),
+                provider(&listed),
+            ],
+        ),
+    ];
+    for (n, (operation_type, actor, mutations)) in writes.into_iter().enumerate() {
+        let at = now_ms + i64::try_from(n).unwrap();
+        apply_all(store, meta(operation_type, actor, at), mutations)
+            .unwrap_or_else(|e| panic!("the write {operation_type} was refused: {e:?}"));
+    }
+}
+
+/// One case of the rehearsal of migration 3 (phase 2 design A.8, ruling R7-18 a): the frozen
+/// version 2 store `name`, opened by this build's `Store::open`. The open takes one backup, of
+/// version 2, which verifies and holds the held results but no payload, while the store keeps its
+/// one payload. It appends one migration row, 2 to 3. Every row of a version 2 table is as a second
+/// load of the fixture opened at version 2 has it, but for that row and the `meta` values a
+/// migration changes, and the two tables of migration 3 are empty. Then the writes of a new Google
+/// account, and the replay verifies again across the migration row.
+fn rehearse_v2(name: &str) {
+    let dir = TempDir::new("rehearsal-v2");
+    let data = dir.data_dir();
+    load_frozen(&data, name);
+    let before = raw(&data);
+    assert_eq!(query_i64(&before, "PRAGMA user_version"), 2, "{name}");
+    let store_id: String = before
+        .query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        query_i64(&before, "SELECT max(seq) FROM ledger"),
+        i64::try_from(V2_HEAD).unwrap(),
+        "{name}"
+    );
+    assert_eq!(
+        query_i64(&before, "SELECT max(committed_at_ms) FROM ledger"),
+        V2_LAST_COMMIT_MS,
+        "{name}"
+    );
+    let held_results = rows(&before, "held_results");
+    let payload: Vec<u8> = before
+        .query_row(
+            "SELECT content FROM held_result_payloads WHERE held_result_id = ?1",
+            [V2_HELD],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        query_i64(&before, "SELECT count(*) FROM held_result_payloads"),
+        1,
+        "{name}"
+    );
+    drop(before);
+
+    // A second load of the same fixture, opened as it is at version 2.
+    let second = TempDir::new("rehearsal-v2-fixture");
+    let second_data = second.data_dir();
+    load_frozen(&second_data, name);
+    open_v2(&second_data, LATER).close().unwrap();
+    let fixture = all_rows(&raw(&second_data));
+
+    let store = open(&data, LATER);
+    let meta = store.read(|r| r.meta()).unwrap();
+    assert_eq!(meta.schema_version, 3, "{name}");
+    assert_eq!(meta.ledger_head_seq, V2_HEAD + 1, "{name}");
+    assert_eq!(verify(&store), V2_HEAD + 1, "{name}");
+    assert_eq!(
+        store.read(|r| r.held_payload(&id(V2_HELD))).unwrap(),
+        Some(payload.clone()),
+        "{name}"
+    );
+    store.close().unwrap();
+
+    // One backup, of version 2, that verifies and holds the held results without a payload.
+    let backup = only_backup(&data);
+    assert_eq!(
+        backup.file_name().unwrap().to_str().unwrap(),
+        format!("broker-v2-{store_id}-h{V2_HEAD}-{LATER}.db"),
+        "{name}"
+    );
+    let copy = TempDir::new("rehearsal-v2-backup");
+    let copy_data = copy.data_dir();
+    make_data_dir(&copy_data);
+    std::fs::copy(&backup, copy_data.join(DATABASE_FILE)).unwrap();
+    let copy_store = open_v2(&copy_data, LATER);
+    assert_eq!(
+        copy_store.read(|r| r.meta()).unwrap().schema_version,
+        2,
+        "{name}"
+    );
+    assert_eq!(verify(&copy_store), V2_HEAD, "{name}");
+    copy_store.close().unwrap();
+    let copy_connection = raw(&copy_data);
+    assert_eq!(query_i64(&copy_connection, "PRAGMA user_version"), 2);
+    assert_eq!(
+        rows(&copy_connection, "held_results"),
+        held_results,
+        "{name}"
+    );
+    assert_eq!(
+        query_i64(
+            &copy_connection,
+            "SELECT count(*) FROM held_result_payloads"
+        ),
+        0,
+        "{name}"
+    );
+    drop(copy_connection);
+    // Off macOS the test key leaves the files unencrypted: no byte of the payload is in the backup.
+    if !cfg!(target_os = "macos") {
+        let bytes = std::fs::read(&backup).unwrap();
+        assert!(
+            !bytes
+                .windows(payload.len())
+                .any(|w| w == payload.as_slice()),
+            "{name}: the backup file holds the held payload"
+        );
+    }
+
+    // Exactly one ledger row past the fixture's head: the migration from 2 to 3.
+    let (seq, operation_type, committed_at_ms, ledger_payload) = last_ledger_row(&data);
+    assert_eq!(seq, V2_HEAD + 1, "{name}");
+    assert_eq!(operation_type, "schema.migrated", "{name}");
+    assert!(committed_at_ms >= V2_LAST_COMMIT_MS, "{name}");
+    assert_eq!(
+        ledger_payload["mutations"],
+        serde_json::json!([{ "from": 2, "op": "schema_migrated", "to": 3 }]),
+        "{name}"
+    );
+
+    // Every row of every version 2 table is the fixture's, but the migration row and the `meta`
+    // values a migration changes; the tables of migration 3 exist and are empty.
+    let after = raw(&data);
+    assert_eq!(query_i64(&after, "PRAGMA user_version"), 3, "{name}");
+    assert_eq!(
+        meta_value(&after, "schema_version"),
+        "3",
+        "{name}: meta.schema_version"
+    );
+    for (table, old_rows) in &fixture {
+        let new_rows = rows(&after, table);
+        match table.as_str() {
+            "meta" => assert_eq!(meta_kept(&new_rows), meta_kept(old_rows), "{name}: meta"),
+            "ledger" => {
+                assert_eq!(new_rows.len(), old_rows.len() + 1, "{name}: ledger");
+                assert_eq!(&new_rows[..old_rows.len()], &old_rows[..], "{name}: ledger");
+            }
+            _ => assert_eq!(&new_rows, old_rows, "{name}: {table}"),
+        }
+    }
+    for table in PROJECTION_OF_V3 {
+        assert!(table_exists(&after, table), "{name}: {table}");
+        assert_eq!(
+            query_i64(&after, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{name}: {table}"
+        );
+    }
+    assert_eq!(
+        tables(&after).len(),
+        fixture.len() + PROJECTION_OF_V3.len(),
+        "{name}"
+    );
+    drop(after);
+
+    // The writes of version 3 after the migration row; the replay takes them across it.
+    let mut store = open(&data, LATER + 1_000);
+    connect_google(&mut store, LATER + 1_000);
+    assert_eq!(verify(&store), V2_HEAD + 4, "{name}");
+    assert_eq!(
+        store
+            .read(|r| r.provider_calendars(&id("account-google-1")))
+            .unwrap()
+            .len(),
+        2,
+        "{name}"
+    );
+    store.close().unwrap();
+    let store = open(&data, LATER + 2_000);
+    assert_eq!(verify(&store), V2_HEAD + 4, "{name}");
+    store.close().unwrap();
+}
+
+/// One value of `meta`.
+fn meta_value(connection: &rusqlite::Connection, key: &str) -> String {
+    connection
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .unwrap()
+}
+
+/// The rehearsal of migration 3 on each frozen version 2 store written by main (ruling R7-18 a):
+/// the text dump on every platform, and the SQLCipher file on macOS.
+#[test]
+fn a_version_2_store_migrates_and_replays() {
+    rehearse_v2("store-v2-62173af.sql");
+    #[cfg(target_os = "macos")]
+    rehearse_v2("store-v2-62173af.macos.db");
 }
 
 /// The normalized form of one schema statement: SQL comments removed, whitespace collapsed, no

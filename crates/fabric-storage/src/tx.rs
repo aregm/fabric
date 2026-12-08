@@ -453,13 +453,16 @@ impl WriteTx<'_> {
 /// evidence finds its row, which an earlier write may have made; and every evidence row this
 /// write put is named by one of them. A failure commits nothing.
 ///
-/// At store version 2 it also refuses a write whose end state an open invariant of version 2 would
-/// refuse at the next open (ruling R-16), on the rows the write touched only, each check the
-/// invariant's query restricted to one id: (a) I10 and I11 for each `EnrollmentPut`, (b) I8 for each
+/// It also refuses a write whose end state an open invariant would refuse at the next open (ruling
+/// R-16), on the rows the write touched only, each check the invariant's query restricted to one id.
+/// At store version 2 and later: (a) I10 and I11 for each `EnrollmentPut`, (b) I8 for each
 /// `AgentPut`, (c) I15 for each `ResultReleased` (its releasing request) and each `RequestMoved` to
 /// `completed`, (d) I28 for each `RequestMoved` to `needs_owner_resolution`, `resolved_as_applied` or
 /// `resolved_as_absent`, and (e) I18 for each `HeldResultStored`, `HeldResultPurged` and
-/// `put_held_payload` (`held_payload_ids`). It runs at the end of the write, so the order inside a
+/// `put_held_payload` (`held_payload_ids`). At store version 3 and later: (f) I22 and (g) I23 for
+/// each `AccountPut` and each `ProviderAccountPut`, on its account. A `ProviderCalendarPut` triggers
+/// neither: it only adds a row I22 asks for. Below version 3 no `AccountPut` reaches the queries of
+/// (f) and (g), whose tables do not exist there. It runs at the end of the write, so the order inside a
 /// write stays free, and never in replay, so no ledger row can fail it later. In (e) the
 /// `HeldResultStored` trigger alone catches every case today, since `put_held_payload` needs a
 /// `HeldResultStored` of its id in the same write and a purge deletes the payload; the other two
@@ -479,6 +482,7 @@ pub(crate) fn check_commit(
             .map_err(|e| sql_fault(op, &e))
     };
     let version_2 = ReadTx::new(connection).schema_at_least(2)?;
+    let version_3 = ReadTx::new(connection).schema_at_least(3)?;
     // (e) I18 for one held result.
     let keeps_no_payload = |held_result_id: &Id| -> Result<(), StoreFault> {
         if version_2
@@ -586,6 +590,15 @@ pub(crate) fn check_commit(
             },
             _ => {}
         }
+        // (f) and (g), I22 and I23 for one account.
+        let account_id = match mutation {
+            Mutation::AccountPut { account } if version_3 => Some(&account.account_id),
+            Mutation::ProviderAccountPut { row } if version_3 => Some(&row.account_id),
+            _ => None,
+        };
+        if let Some(account_id) = account_id {
+            google_account_commits_whole(&found, account_id)?;
+        }
     }
     for held_result_id in held_payload_ids {
         keeps_no_payload(held_result_id)?;
@@ -593,6 +606,38 @@ pub(crate) fn check_commit(
     if evidence_ids.iter().any(|id| !named.contains(&id)) {
         return Err(invariant(
             "evidence is put only with the change that names it",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks (f) and (g) of [`check_commit`]: I22 and I23 restricted to one account.
+fn google_account_commits_whole(
+    found: &impl Fn(&str, &'static str, &Id) -> Result<bool, StoreFault>,
+    account_id: &Id,
+) -> Result<(), StoreFault> {
+    // (f) I22.
+    if found(
+        "SELECT 1 FROM accounts a JOIN provider_accounts p ON p.account_id = a.account_id, \
+         json_each(a.record, '$.calendars') c WHERE a.account_id = ?1 AND NOT EXISTS \
+         (SELECT 1 FROM provider_calendars pc WHERE pc.account_id = a.account_id \
+         AND pc.calendar_id = json_extract(c.value, '$.calendar_id'))",
+        "read provider calendars",
+        account_id,
+    )? {
+        return Err(invariant(
+            "a Google account's calendars commit with their provider rows",
+        ));
+    }
+    // (g) I23.
+    if found(
+        "SELECT 1 FROM accounts a JOIN provider_accounts p ON p.account_id = a.account_id \
+         WHERE a.account_id = ?1 AND a.state = 'connected' AND p.subject IS NULL",
+        "read provider accounts",
+        account_id,
+    )? {
+        return Err(invariant(
+            "a connected Google account commits with its subject",
         ));
     }
     Ok(())

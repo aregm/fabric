@@ -20,20 +20,22 @@ use fabric_desktop_contracts::owner::{
     AgentClient, AttemptOutcome, CustomProfile, GrantEnd, GrantEndReason, LifecycleStatus,
     ProfileRows, ProofOutcome,
 };
-use fabric_desktop_contracts::scalar::{CustomProfileId, Digest, Label, PositiveCount, PublicKey};
+use fabric_desktop_contracts::scalar::{
+    CustomProfileId, Digest, IanaZone, Label, PositiveCount, PublicKey,
+};
 use fabric_storage::{
-    Actor, AttemptRow, AuthorizationRecord, AuthorizationState, CommandRow, Counter, EffectRow,
-    EnrollmentRow, EnrollmentState, Fence, HeldResultRow, IdempotencyScope, Mutation, Notification,
-    ObservationOutcome, ObservationPurpose, ObservationRow, OpMeta, ProofRecord, ProverKind,
-    PurgeCause, ReadAttemptRow, ReadOutcome, ReleaseKind, ReleaseRow, RequestRow, ResolutionCause,
-    SessionEndReason, SessionRow, Store, SystemAction, SystemActionKind, SystemProofRecord,
-    SystemProofRow, UndecidedCause,
+    Actor, AttemptRow, AuthLostCause, AuthorizationRecord, AuthorizationState, CommandRow, Counter,
+    EffectRow, EnrollmentRow, EnrollmentState, Fence, HeldResultRow, IdempotencyScope, Mutation,
+    Notification, ObservationOutcome, ObservationPurpose, ObservationRow, OpMeta, ProofRecord,
+    ProverKind, ProviderAccountRow, ProviderCalendarRow, PurgeCause, ReadAttemptRow, ReadOutcome,
+    ReleaseKind, ReleaseRow, RequestRow, ResolutionCause, SessionEndReason, SessionRow, Store,
+    SystemAction, SystemActionKind, SystemProofRecord, SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
 /// Every projection table the model writes (3.5: every table except `meta`, `ledger` and `audit`;
-/// phase 2 design A.8.3: every table of migration 2 but the two kept outside the ledger).
-const PROJECTION_TABLES: [&str; 24] = [
+/// phase 2 design A.8.3: every table of migrations 2 and 3 but the two kept outside the ledger).
+const PROJECTION_TABLES: [&str; 26] = [
     "runs",
     "counters",
     "profile_versions",
@@ -58,7 +60,22 @@ const PROJECTION_TABLES: [&str; 24] = [
     "read_attempts",
     "system_proofs",
     "observations",
+    "provider_accounts",
+    "provider_calendars",
 ];
+
+/// The tables of a store outside the projection: `meta`, `ledger` and `audit` (3.5), and the two
+/// kept outside the ledger (phase 2 design A.7).
+const NOT_PROJECTION: [&str; 5] = [
+    "meta",
+    "ledger",
+    "audit",
+    "held_result_payloads",
+    "observation_evidence",
+];
+
+/// The model's one Google account.
+const GOOGLE_ACCOUNT: &str = "acct-google";
 
 /// A small deterministic generator (xorshift64*).
 struct Rng(u64);
@@ -174,6 +191,57 @@ struct Model {
     /// Changes Google applied with content that differs (V23), and changes reconciled.
     differing: usize,
     reconciled: usize,
+    /// The Google account once connected (phase 2 design D.8, D.9). It is not in `accounts`: only
+    /// its own writes change it, and each keeps its provider rows in step with its record.
+    google: Option<Google>,
+}
+
+/// What the model knows of its Google account.
+struct Google {
+    account_revision: u64,
+    connected: bool,
+    provider: ProviderAccountRow,
+    /// Each calendar's last row, listed or not.
+    calendars: Vec<ProviderCalendarRow>,
+}
+
+impl Google {
+    /// The account record: its state, and one calendar per listed provider calendar row.
+    fn account_put(&self) -> Mutation {
+        let calendars: Vec<Value> = self
+            .calendars
+            .iter()
+            .filter(|row| row.listed)
+            .map(|row| {
+                json!({
+                    "calendar_id": row.calendar_id.as_str(),
+                    "name": "Google",
+                    "access": row.access_role,
+                    "selected": false,
+                    "agent_drafts": false
+                })
+            })
+            .collect();
+        Mutation::AccountPut {
+            account: contract(json!({
+                "account_id": GOOGLE_ACCOUNT,
+                "revision": self.account_revision,
+                "state": if self.connected { "connected" } else if self.provider.subject.is_some() {
+                    "reauthentication_required"
+                } else {
+                    "awaiting_consent"
+                },
+                "email": self.provider.subject.as_ref().map(|_| "google@example.com"),
+                "calendars": calendars
+            })),
+        }
+    }
+
+    fn provider_put(&self) -> Mutation {
+        Mutation::ProviderAccountPut {
+            row: self.provider.clone(),
+        }
+    }
 }
 
 /// One write: its metadata, its mutations and what it is, for the failure message. A held read's
@@ -212,6 +280,7 @@ impl Model {
             releases: 0,
             differing: 0,
             reconciled: 0,
+            google: None,
         }
     }
 
@@ -621,6 +690,144 @@ impl Model {
             vec![Mutation::AccountPut { account }],
             format!("account {account_id} -> {revision}"),
         )
+    }
+
+    /// The Google account made, signed in and listed, as the core does it (phase 2 design D.8.1,
+    /// D.8.2, D.9.2): `owner.connect_google` writes the account awaiting consent and its provider
+    /// account with no subject; `provider.connect` sets the subject and the account `connected`;
+    /// then its first calendar list.
+    fn connect_google(&mut self) -> Vec<Step> {
+        let (mut m, answered) = self.command("owner.connect_google", "connect_google");
+        m.now_ms = self.tick();
+        let mut google = Google {
+            account_revision: 1,
+            connected: false,
+            provider: ProviderAccountRow {
+                account_id: id(GOOGLE_ACCOUNT),
+                revision: 1,
+                provider: "google".to_owned(),
+                subject: None,
+                granted_scopes: Vec::new(),
+                token_ref: None,
+                connect_generation: 1,
+                state_before_connect: None,
+                connected_at_ms: None,
+                refresh_token_ends_at_ms: None,
+                calendars_listed_at_ms: None,
+                last_connect_problem: None,
+                auth_lost: None,
+                revocation: None,
+                last_list_problem: None,
+                missing_scope: None,
+            },
+            calendars: Vec::new(),
+        };
+        let made = self.step(
+            m,
+            vec![answered, google.account_put(), google.provider_put()],
+            "connect google",
+        );
+        let now = self.tick();
+        google.account_revision += 1;
+        google.connected = true;
+        google.provider.revision += 1;
+        google.provider.subject = Some("google-subject-1".to_owned());
+        google.provider.token_ref = Some(format!("refresh-token-v1.{GOOGLE_ACCOUNT}"));
+        google.provider.connected_at_ms = Some(now);
+        let signed_in = self.step(
+            meta("provider.connect", Actor::broker(), now),
+            vec![google.provider_put(), google.account_put()],
+            "google signed in",
+        );
+        self.google = Some(google);
+        let listed = self.google_step();
+        vec![made, signed_in, listed]
+    }
+
+    /// One write of the Google account, the provider rows in step with the record in it: a calendar
+    /// list that adds the primary calendar, or lists or unlists a second one (`provider.calendars`),
+    /// the account's sign-in lost (`provider.auth_lost`), or its sign-in again (`provider.connect`).
+    fn google_step(&mut self) -> Step {
+        let now = self.tick();
+        let mut google = self.google.take().expect("the Google account exists");
+        google.account_revision += 1;
+        google.provider.revision += 1;
+        let step = if !google.connected {
+            google.connected = true;
+            google.provider.auth_lost = None;
+            google.provider.connected_at_ms = Some(now);
+            self.step(
+                meta("provider.connect", Actor::broker(), now),
+                vec![google.provider_put(), google.account_put()],
+                "google signed in again",
+            )
+        } else if !google.calendars.is_empty() && self.rng.chance(25) {
+            google.connected = false;
+            google.provider.auth_lost = Some(AuthLostCause::GrantEnded);
+            self.step(
+                meta("provider.auth_lost", Actor::broker(), now),
+                vec![google.provider_put(), google.account_put()],
+                "google sign-in lost",
+            )
+        } else {
+            let (calendar_id, google_id) = if google.calendars.is_empty() {
+                ("cal-google-primary", "google@example.com")
+            } else {
+                ("cal-google-team", "team@group.calendar.google.com")
+            };
+            let changed = match google
+                .calendars
+                .iter_mut()
+                .find(|row| row.calendar_id.as_str() == calendar_id)
+            {
+                Some(row) => {
+                    row.revision += 1;
+                    row.listed = !row.listed;
+                    // An unlisted calendar was last seen at the list before this one (D.9.2).
+                    row.last_seen_ms = if row.listed {
+                        now
+                    } else {
+                        google.provider.calendars_listed_at_ms.unwrap_or(now)
+                    };
+                    row.clone()
+                }
+                None => {
+                    let row = ProviderCalendarRow {
+                        account_id: id(GOOGLE_ACCOUNT),
+                        calendar_id: id(calendar_id),
+                        provider_calendar_id: google_id.to_owned(),
+                        revision: 1,
+                        access_role: "owner".to_owned(),
+                        is_primary: google.calendars.is_empty(),
+                        time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+                        listed: true,
+                        first_seen_ms: now,
+                        last_seen_ms: now,
+                    };
+                    google.calendars.push(row.clone());
+                    row
+                }
+            };
+            google.provider.calendars_listed_at_ms = Some(now);
+            let what = format!("google list: {calendar_id} listed {}", changed.listed);
+            let mut mutations = vec![
+                Mutation::ProviderCalendarPut { row: changed },
+                google.provider_put(),
+            ];
+            // The commit check runs at the end of the write: the record may come first or last.
+            if self.rng.chance(50) {
+                mutations.insert(0, google.account_put());
+            } else {
+                mutations.push(google.account_put());
+            }
+            self.step(
+                meta("provider.calendars", Actor::broker(), now),
+                mutations,
+                what,
+            )
+        };
+        self.google = Some(google);
+        step
     }
 
     /// One `save_profile` commit: maybe a new custom version, and exactly one
@@ -1588,6 +1795,9 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
     // A prologue that writes each simple kind once, so no table depends on chance.
     commit(&mut store, model.add_agent());
     commit(&mut store, model.put_account());
+    for step in model.connect_google() {
+        commit(&mut store, step);
+    }
     let session = model.start_session().unwrap();
     commit(&mut store, session);
     commit(&mut store, model.save_preferences());
@@ -1604,7 +1814,7 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
         commit(&mut store, step);
     }
     for _ in 0..steps {
-        let step = match model.rng.below(20) {
+        let step = match model.rng.below(21) {
             0 => Some(model.add_agent()),
             1 => model.pause_agent(),
             2 => model.start_session(),
@@ -1629,6 +1839,7 @@ fn run_sequence(data_dir: &Path, seed: u64, steps: usize) -> Store {
                 }
                 None
             }
+            17 => Some(model.google_step()),
             _ => {
                 if let Some(index) = model.open_pipeline() {
                     advance(&mut store, &mut model, index);
@@ -1697,6 +1908,40 @@ fn replay_rebuilds_every_projection_table() {
     }
 }
 
+/// The tables of a store made by this build are exactly `PROJECTION_TABLES` and `NOT_PROJECTION`,
+/// so a table a later migration adds cannot be left out of the lists unseen; and the list of
+/// `tests/fitness.rs` names the same projection tables as this file's.
+#[test]
+fn the_lists_name_every_table_of_a_new_store() {
+    let dir = TempDir::new("tables");
+    let data = dir.data_dir();
+    open(&data, T0).close().unwrap();
+    let connection = raw(&data);
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    let stored: std::collections::BTreeSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let listed: std::collections::BTreeSet<String> = PROJECTION_TABLES
+        .iter()
+        .chain(NOT_PROJECTION.iter())
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(stored, listed);
+    assert_eq!(listed.len(), PROJECTION_TABLES.len() + NOT_PROJECTION.len());
+    // The other list, read from its source: the quoted names of its `PROJECTION_TABLES`.
+    let fitness = include_str!("fitness.rs");
+    let start = fitness
+        .find("const PROJECTION_TABLES")
+        .expect("fitness.rs lists the projection tables");
+    let end = start + fitness[start..].find("];").unwrap();
+    let names: Vec<&str> = fitness[start..end].split('"').skip(1).step_by(2).collect();
+    assert_eq!(names, PROJECTION_TABLES);
+}
+
 /// s13 (4): replay compares the projection; a projection row changed outside `apply` (by a
 /// second connection with the key) makes `verify_replay` fail, while the chain still verifies.
 #[test]
@@ -1731,6 +1976,14 @@ fn replay_detects_a_projection_changed_outside_apply() {
             "UPDATE observations SET observed_at_ms = observed_at_ms + 1",
         ),
         ("effects", "UPDATE effects SET resolution_cause = NULL"),
+        (
+            "provider_accounts",
+            "UPDATE provider_accounts SET subject = subject || '-changed'",
+        ),
+        (
+            "provider_calendars",
+            "UPDATE provider_calendars SET provider_calendar_id = provider_calendar_id || '-changed'",
+        ),
     ] {
         let dir = TempDir::new(&format!("s13-tamper-{table}"));
         let data = dir.data_dir();
