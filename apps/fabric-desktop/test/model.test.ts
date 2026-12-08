@@ -1002,3 +1002,65 @@ test("a card that is no longer waiting says the state by the request's tool", ()
     kind: "closed", text: "This request is no longer waiting for you: Done: the list of your selected calendars was released to the agent.",
   });
 });
+
+// ---- The release or purge of a held result: no notice of its own, so open details are read again ----
+
+// A live model and a way to add a request of `tool` and `agent`, its details open and read once, or closed.
+function releases() {
+  const s = live();
+  let sequence = 0;
+  const notice = (c: Parameters<typeof s.host.notice>[1]): void => s.host.notice(++sequence, c);
+  const add = (id: string, tool: Request["tool"], agent = "spike-agent", open = true, state: Request["status"]["state"] = "applied"): Request => {
+    const list = tool === "fabric_calendar_list" || tool === "fabric_request_result";
+    const r: Request = { ...request(state, 5, DIGEST_A, id), tool, agent_id: agent, account_id: list ? null : "spike-account" };
+    notice({ kind: "request", request: r });
+    if (open) {
+      s.model.openDetails(id, true);
+      s.host.reply("get_request_details", { ...details(r), card: null });
+    }
+    return r;
+  };
+  const reads = (id: string): number => s.host.sent.filter((f) => f.method === "get_request_details" && f.params.request_id === id).length;
+  return { ...s, notice, add, reads };
+}
+
+test("the end of a permission given for a request does not by itself read that request's open details again", () => {
+  const { host, notice, add, reads } = releases();
+  add("request-open", "fabric_calendar_read");
+  assert.equal(reads("request-open"), 1);
+  notice({ kind: "grant", grant: { ...ENDED, grant_id: "grant-request-open", origin: { request_id: "request-open", approval_digest: DIGEST_B } } });
+  assert.equal(reads("request-open"), 1, "a release is told by its result request, a purge changes no details");
+  assertRequestsValid(host);
+});
+
+test("a completed result request reads again the open details of its agent's reads and changes only", () => {
+  const { host, notice, add, reads } = releases();
+  add("request-read", "fabric_calendar_read");
+  add("request-change", "fabric_calendar_propose_create");
+  add("request-list", "fabric_calendar_list", "spike-agent", true, "completed");
+  add("request-status", "fabric_request_status", "spike-agent", true, "completed");
+  add("request-closed", "fabric_calendar_availability", "spike-agent", false);
+  add("request-other", "fabric_calendar_read", "agent-other");
+  const before = host.methods().filter((m) => m === "get_request_details").length;
+  const result: Request = { ...request("dispatching", 2, DIGEST_A, "request-result"), tool: "fabric_request_result", account_id: null };
+  notice({ kind: "request", request: result });
+  assert.equal(host.methods().filter((m) => m === "get_request_details").length, before, "not before it completed");
+  notice({ kind: "request", request: { ...result, revision: 3, status: { state: "completed" } } });
+  assert.deepEqual(["request-read", "request-change", "request-list", "request-status", "request-closed", "request-other"].map(reads), [2, 2, 1, 1, 0, 1]);
+  assertRequestsValid(host);
+});
+
+test("a release told while a read is in flight leads to exactly one more read after it", () => {
+  const { host, model, notice, add, reads } = releases();
+  const r = add("request-read", "fabric_calendar_read", "spike-agent", false);
+  model.openDetails("request-read", true);
+  assert.equal(reads("request-read"), 1, "in flight");
+  const result: Request = { ...request("completed", 3, DIGEST_A, "request-result"), tool: "fabric_request_result", account_id: null };
+  notice({ kind: "request", request: result });
+  assert.equal(reads("request-read"), 1, "not while the read is in flight");
+  host.reply("get_request_details", { ...details(r), card: null });
+  assert.equal(reads("request-read"), 2, "one more read after it");
+  host.reply("get_request_details", { ...details(r), card: null });
+  assert.equal(reads("request-read"), 2, "and no further one");
+  assert.equal(entry(model, "request-read").reading, false);
+});

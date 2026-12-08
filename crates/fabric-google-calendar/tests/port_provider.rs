@@ -215,6 +215,16 @@ fn refused(explanation: &str) -> AttemptReport {
     }
 }
 
+/// The core's bound on a view in canonical form (its `MAX_BEFORE_VIEW_BYTES`). Written out,
+/// because the adapter names the core only through `ports`, and the bound is not there.
+const CORE_MAX_VIEW_BYTES: usize = 393_216;
+
+/// The size of a view in canonical form.
+fn canonical_len(view: &fabric_desktop_contracts::agent::EventView) -> usize {
+    fabric_desktop_contracts::canonical(&serde_json::to_value(view).expect("a view serializes"))
+        .len()
+}
+
 const PROOF: &str = "The order does not match its proof.";
 const MISMATCH: &str = "The order does not fit its calendar.";
 
@@ -628,6 +638,51 @@ fn a_create_answered_in_another_form_carries_the_returned_event() {
     world.check_log();
 }
 
+/// The view of a create answered in another form (R5-55): the returned event with every field,
+/// its id the order's reserved id and its revision the report's, within the core's bound; the
+/// call sends nothing.
+#[test]
+fn the_view_of_a_create_returned_in_another_form_is_one_the_core_keeps() {
+    let (mut world, alice) = World::with_alice();
+    let mut provider = provider(&world);
+    let p = alice.primary.clone();
+    world.fake.arm(Fault::on(
+        "POST",
+        "/calendar/v3/calendars/",
+        FaultAction::RewriteDescriptionTrimmed,
+    ));
+    let event_id = reserved(4);
+    let action = create_with(&p, "Planning", Some("Agenda  "), Some("Room 1"));
+    let order = dispatch_order(&p, action, Some(event_id.clone()));
+    let done = world.as_account_on(&alice, || provider.dispatch(&order, in_time()));
+    let AttemptReport::Applied {
+        event, returned, ..
+    } = done.report
+    else {
+        panic!("applied, not {:?}", done.report);
+    };
+    let event = event.expect("the event");
+    let returned = returned.expect("the returned event");
+
+    let sent = world.fake.log().len();
+    let view = provider.view(&order.target, &returned.raw).expect("a view");
+    assert_eq!(world.fake.log().len(), sent, "the view sent nothing");
+    assert_eq!(view.event_id.as_str(), event_id);
+    assert_eq!(view.revision, event.revision);
+    assert_eq!(view.calendar_id, p.calendar.calendar_id);
+    assert!(!view.fabric_created);
+    assert_eq!(view.title.as_ref().map(|t| t.as_str()), Some("Planning"));
+    assert_eq!(view.location.as_ref().map(|l| l.as_str()), Some("Room 1"));
+    assert_eq!(
+        view.description.as_ref().map(|d| d.as_str()),
+        Some("Agenda"),
+        "the returned description, not the approved one"
+    );
+    assert!(view.time.is_some());
+    assert!(canonical_len(&view) <= CORE_MAX_VIEW_BYTES);
+    world.check_log();
+}
+
 /// A delete: applied with no event, confirmed by the read after it, no returned event.
 #[test]
 fn a_delete_maps_member_by_member() {
@@ -702,6 +757,52 @@ fn an_observe_maps_the_facts_the_before_image_and_the_evidence() {
     });
     let done = world.as_account_on(&alice, || provider.observe(&order, in_time()));
     assert_eq!(done.answer, ObserveAnswer::Absent);
+    world.check_log();
+}
+
+/// The view of an observe's evidence is its before-image: the view is built by the code of the
+/// before-image (6.5).
+#[test]
+fn the_view_of_an_observes_evidence_is_its_before_image() {
+    let (mut world, alice, event_id, _etag) = with_meeting();
+    let mut provider = provider(&world);
+    let p = alice.primary.clone();
+    let order = observe_order(&p, &event_id);
+    assert!(!order.fabric_created);
+    let done = world.as_account_on(&alice, || provider.observe(&order, in_time()));
+    let ObserveAnswer::Found {
+        before, evidence, ..
+    } = done.answer
+    else {
+        panic!("found, not {:?}", done.answer);
+    };
+    let sent = world.fake.log().len();
+    assert_eq!(provider.view(&order.target, &evidence), Some(before));
+    assert_eq!(world.fake.log().len(), sent, "the view sent nothing");
+    world.check_log();
+}
+
+/// Bytes that are no event, or a target whose calendar id fails 5.3 (C3), give no view, and
+/// nothing is sent.
+#[test]
+fn bytes_that_are_no_event_or_a_target_that_is_no_calendar_have_no_view() {
+    let (mut world, alice, event_id, _etag) = with_meeting();
+    let mut provider = provider(&world);
+    let p = alice.primary.clone();
+    let order = observe_order(&p, &event_id);
+    let done = world.as_account_on(&alice, || provider.observe(&order, in_time()));
+    let ObserveAnswer::Found { evidence, .. } = done.answer else {
+        panic!("found, not {:?}", done.answer);
+    };
+    let sent = world.fake.log().len();
+    let good = port_target(&p);
+    assert!(provider.view(&good, &evidence).is_some(), "the good case");
+    assert_eq!(provider.view(&good, b"not json"), None);
+    assert_eq!(provider.view(&good, b"[]"), None);
+    let mut slashed = port_target(&p);
+    slashed.provider_calendar_id = "a/b@example.com".to_owned();
+    assert_eq!(provider.view(&slashed, &evidence), None);
+    assert_eq!(world.fake.log().len(), sent, "nothing was sent");
     world.check_log();
 }
 
@@ -856,6 +957,61 @@ fn a_reconcile_after_a_lost_answer_finds_the_create() {
         1,
         "never sent again"
     );
+    world.check_log();
+}
+
+/// The view of a create read back with other content (R5-55): the event as someone else left
+/// it, its id the order's reserved id and its revision the read-back's, within the core's
+/// bound; the call sends nothing.
+#[test]
+fn the_view_of_a_create_read_back_with_other_content_is_one_the_core_keeps() {
+    let (mut world, alice) = World::with_alice();
+    let mut provider = provider(&world);
+    let p = alice.primary.clone();
+    world.fake.arm(Fault::on(
+        "POST",
+        "/calendar/v3/calendars/",
+        FaultAction::ApplyThenClose,
+    ));
+    let event_id = reserved(5);
+    let action = create(&p);
+    let order = dispatch_order(&p, action.clone(), Some(event_id.clone()));
+    let done = world.as_account_on(&alice, || provider.dispatch(&order, in_time()));
+    assert_eq!(done.report, AttemptReport::NoAnswer);
+
+    let changed = world
+        .fake
+        .with_state(|s| {
+            s.change_event(
+                p.provider_id.as_str(),
+                &event_id,
+                json!({"summary": "Another title"}),
+            )
+        })
+        .expect("changed");
+    let order = reconcile_order(&p, &event_id, action);
+    let done = world.as_account_on(&alice, || provider.reconcile(&order, in_time()));
+    let ports::ReadBack::Found {
+        revision,
+        matches_approved: false,
+        evidence,
+    } = done.read_back
+    else {
+        panic!("found and not as approved, not {:?}", done.read_back);
+    };
+    assert_eq!(revision, changed);
+
+    let sent = world.fake.log().len();
+    let view = provider.view(&order.target, &evidence).expect("a view");
+    assert_eq!(world.fake.log().len(), sent, "the view sent nothing");
+    assert_eq!(view.event_id.as_str(), order.event_id.as_str());
+    assert_eq!(view.event_id.as_str(), event_id);
+    assert_eq!(view.revision.as_str(), revision);
+    assert_eq!(
+        view.title.as_ref().map(|t| t.as_str()),
+        Some("Another title")
+    );
+    assert!(canonical_len(&view) <= CORE_MAX_VIEW_BYTES);
     world.check_log();
 }
 

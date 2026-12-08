@@ -61,8 +61,8 @@ Abbreviations (paths relative to the repository root):
 | D7 | Write failure mid-run | Answer the frame in hand (`store_unavailable` owner, `internal` agent), one stderr line, exit 75. The jobs of the halted step are dropped, also those an earlier commit of the same step queued; a committed `dispatching` becomes `outcome_unknown` at the next start. After a halt every call answers the halt again. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A committed `dispatching` change becomes `outcome_unknown` at the next start; a committed `dispatching` read has its attempt finished `no_answer_in_time`, and BD8 decides between `retry_wait` and `terminal_failure` (`retry_budget_exhausted`) (section 5.8; phase 2 design, ruling R5-155). After a halt main stops the shell and then closes the store; a fault of the close writes one more stderr line (section 10.6; ruling R5-160) | No in-memory state the store lacks; deterministic. |
 | D8 | Store unavailable at start | Stay up; `hello` answers; every other owner method `store_unavailable` with a message naming cause and recovery; an agent connect is closed and an agent call answered `internal` | The page ignores `health` and shows error text (`model.ts` 323-341). |
 | D9 | Retrying the open | Only `InUse`, `KeychainLocked` (which includes `KeyError::Failed`), `KeyGeneration` (the system random source failed, `KeyError::Random`) and `Io` (a passing I/O condition: SQLite `CANTOPEN`, `IOERR`, `FULL` or `NOMEM`, or an unreadable store file), at most once per 5 s, when an owner frame needing the store arrives. A successful reopen goes through `Core::open`, the only constructor, which runs the 5.8 recovery and the first pump before the broker leaves the unavailable mode | A retry after `KeychainRefused` re-prompts. A reopen without recovery would let a dead run's authority live on. A passing I/O failure is not an integrity failure, whose recovery is to move the store aside. |
-| D10 | Key sources | `FABRIC_BROKER_KEY_SOURCE` required: `keychain` (macOS) or `test` (debug builds only; public constant key; SQLCipher on macOS, plaintext elsewhere). No key file. `key_kind` in `meta`; a mismatch refuses | Explicit (DEF-2), no silent plaintext (PLAN 11), a test-key store never becomes a Keychain store. |
-| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR` | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
+| D10 | Key sources | `FABRIC_BROKER_KEY_SOURCE` required: `keychain` (macOS) or `test` (debug builds only; public constant key; SQLCipher on macOS, plaintext elsewhere). No key file. `key_kind` in `meta`; a mismatch refuses. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). `FABRIC_BROKER_KEY_SOURCE` may also be `keychain-debug` (macOS, debug builds only): the Keychain under the debug service, sent by the debug host for a scratch directory; a release build refuses it. `key_kind` stays `keychain`. Off macOS it is refused as `keychain` is (phase 2 design, ED14, ruling R6-7) | Explicit (DEF-2), no silent plaintext (PLAN 11), a test-key store never becomes a Keychain store. |
+| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR`. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). Also the key source `keychain-debug` and its Keychain services, on macOS only. The broker has one such service, `ai.paracels.fabric.calendar.store.debug`, for the store's key (ruling R6-7); the phase 2 design gives Google's token items theirs in step P7b (LK9, LK12) | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
 | D12 | Fault injection | No product hooks: SQL triggers and a held `BEGIN IMMEDIATE` from a second test connection; a crash child that re-executes its test binary; in-process drop of `Broker` for "killed after commit" | Nothing test-only ships. |
 | D13 | Prover kind | Fixed at start from `Attachments.prover.kind`, never taken from a result. Only an `Isabelle` permit can lead to an authorization. No prover or provider double in product code; tests read `Output.jobs` and feed `Input::ProofDone` / `Input::Attempt`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: one debug-only exception, the practice calendar (`apps/fabric-broker/src/practice.rs`), an in-memory provider on the synthetic account, compiled only in debug builds and attached only with the synthetic agent (so the test key) and a configured Isabelle; it carries out only dispatch orders the core makes after a consumed authorization resting on an Isabelle permit, and never counts as evidence for a Google gate (`docs/plans/calendar-desktop-prover-wiring-design.md`, sections 4.1 and 9.3 O1). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The practice calendar also carries out read orders, each after a consumed authorization resting on an Isabelle permit (phase 2 design, ruling R5-151), and observe and reconcile orders, each after a system proof that Isabelle permits. Only a dispatch order changes it. | A port result could claim any kind; a synthetic proof never authorizes (PLAN 1 C05, PLAN 14). |
 | D14 | No prover attached | Request goes `undecided` with no proof report. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). With no prover attached, or while its status is not Ready (the synthetic classifier of a debug build counts as ready), a call that would create a request is refused `prover_unavailable` and nothing is recorded (phase 2, P8). A request already open when a proof is due and no prover is attached ends `undecided` at once with no report, as before. With no prover attached such a request is one left open by an earlier run. The check comes after the check of a repeated call id and before the limits; a repeat, a status call and `agent_cancel` are answered as before (phase 2 design B.10, rulings R5-109 and R5-110) | Inventing a report would be a fake proof. |
@@ -79,7 +79,7 @@ Abbreviations (paths relative to the repository root):
 | D25 | Agent entry | `AgentInput::{Connect, Call(AgentRequest), Disconnect}`; `UNIQUE(agent_id, call_id)`: a repeated call returns its request and writes nothing (another action under the same call id: `invalid_params` at `/params`). Only the transaction that inserts a request carries `agent_call` idempotency. `fabric_request_status` is implemented and writes nothing | PLAN 7 "a retry returns the existing lifecycle"; a repeat must not hit the ledger's UNIQUE key and halt. |
 | D26 | Synthetic agent | `apps/fabric-broker/src/synthetic.rs`, debug builds, opt-in `FABRIC_BROKER_SYNTHETIC_AGENT=1`, refused unless `FABRIC_BROKER_KEY_SOURCE=test`; the host passes it only with the test key and an explicit `FABRIC_DESKTOP_DATA_DIR`. It starts after the run's first successful `subscribe`; its classifier answers only `need_approval` or `undecided`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: with Isabelle configured as well, the classifier is not attached; the agent runs a practice script against the practice calendar, the debug-only exception to D13 (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 5) | No synthetic record in a product store; the packaged check sees its notices. Open: Q4. |
 | D27 | Broker variables | The broker reads exactly three names and refuses any other `FABRIC_BROKER_*` name with exit 78. Test helpers and the host remove inherited `FABRIC_BROKER_*` names before setting their own. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: the broker reads six names, the three above and `FABRIC_BROKER_ISABELLE_HOME`, `FABRIC_BROKER_ISABELLE_USER_HOME` and `FABRIC_BROKER_RULES_DIR` (all three or none), and still refuses any other `FABRIC_BROKER_*` name (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 3.1) | A misspelt name is an error, not a silent default (DEF-2; L2). |
-| D28 | Locations and names | `<app_data_dir>/broker/broker.db`; Keychain service `ai.paracels.fabric.calendar.store`, account `database-key-v1`; `<data_dir>/prover` reserved for the prover's work directory (L7) | Keeps the host's `instance.lock` apart. Open: Q2. |
+| D28 | Locations and names | `<app_data_dir>/broker/broker.db`; Keychain service `ai.paracels.fabric.calendar.store`, account `database-key-v1`; `<data_dir>/prover` reserved for the prover's work directory (L7). Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). With `keychain-debug`, service `ai.paracels.fabric.calendar.store.debug`, the same account (`shell::store_key_names`; phase 2 design, ruling R6-7). Question Q2 on the names was answered with its default on 2026-11-17 (11.2) | Keeps the host's `instance.lock` apart. Open: Q2. |
 | D29 | `locking_mode = EXCLUSIVE` | Not used | Untested in SPIKE; blocks the second test connection. |
 | D30 | Recovery | One transaction (`broker.started`) at every `Core::open`: at start and at every successful reopen | Atomic; a reopen is a restart. |
 | D31 | Rate window | Counted from `requests.received_at_ms` | Durable, no extra state. |
@@ -240,6 +240,11 @@ opened or read for this check is `Unavailable::Io`.
 - Sources: `keychain` (macOS only; generic password, service `ai.paracels.fabric.calendar.store`, account
   `database-key-v1`; code copied from `crates/fabric-token/src/keys.rs`, not a dependency) and `test`
   (`TEST_KEY = [0x46; 32]`; accepted by the broker only in debug builds).
+  Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request).
+  With `keychain-debug` (macOS, debug builds only), service `ai.paracels.fabric.calendar.store.debug`, the same
+  account. The broker's `shell::store_key_names` gives the service and account of each Keychain value, and its
+  opener builds the key with `KeychainKey::with_names` for both; the broker's source does not name
+  `KeychainKey::product()` (phase 2 design, ruling R6-7).
 - No `broker.db`: call `read()` first. A key that exists (left by a crash between creating the key and creating the
   file) is reused. Only when `read()` answers `None`: generate 32 bytes, `create`, then create the file. A file never
   exists without its key, and a crash in that window never locks the store.
@@ -265,6 +270,10 @@ opened or read for this check is `Unavailable::Io`.
 - Tests never touch the Keychain: library tests use `TestKey` or a scripted `KeyProvider`; every binary test sets
   `FABRIC_BROKER_KEY_SOURCE=test`. The one Keychain test is `#[ignore]`d, uses service
   `ai.paracels.fabric.calendar.store.test`, and is the owner's manual check M1 (7.3).
+  Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request).
+  One binary test starts the broker with `keychain-debug` and the synthetic agent
+  (`keychain_debug_with_the_synthetic_agent_exits_78_before_any_store`): the configuration check refuses it with
+  exit 78 before any store opens, so the Keychain is never asked (phase 2 design, ruling R6-10).
 
 ### 3.3 Configuration and files (DEF-2)
 
@@ -275,7 +284,7 @@ reason (never the value of a variable other than a path), **exit 78**.
 | Variable | Values | Refused when |
 |---|---|---|
 | `FABRIC_BROKER_DATA_DIR` | absolute directory | unset, relative, an existing non-directory; a directory that cannot be created, or whose mode is open to others, is refused by the store at open (`OpenError::Config`, also exit 78) |
-| `FABRIC_BROKER_KEY_SOURCE` | `keychain`, `test` | unset; another value; `keychain` off macOS; `test` in a release build |
+| `FABRIC_BROKER_KEY_SOURCE` | `keychain`, `test` | unset; another value; `keychain` off macOS; `test` in a release build. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). The values are `keychain`, `keychain-debug` and `test`; `keychain-debug` is refused in a release build and off macOS (D10; phase 2 design, ruling R6-7) |
 | `FABRIC_BROKER_SYNTHETIC_AGENT` | absent or `1` | another value; set in a release build; `1` with a key source other than `test` |
 | any other name starting `FABRIC_BROKER_` | none | always (D27) |
 
@@ -1553,10 +1562,17 @@ other-model-family reviewer (PLAN 15.1 CD-W00d).
   --locked -p fabric-broker` (compile only) and `cargo test --release --locked -p fabric-broker --lib` (the release
   configuration refuses the test key and the synthetic agent; parsing only, no store, no Keychain). CD-W11 tests the
   shipped release broker.
+  Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request).
+  The key source `keychain-debug` is under `cfg(all(target_os = "macos", debug_assertions))` in the broker and under
+  `cfg(debug_assertions)` in the host. The release library tests also show that a release build refuses it
+  (`a_release_build_refuses_keychain_debug`; phase 2 design, ruling R6-10).
 - `cfg(unix)`: modes 0700/0600 and the data-directory mode check; the unreadable-file tests. No owner-uid check.
 - Everything else (schema, migrations, ledger, replay, reducer, owner channel, crash harness, process tests) runs on
   all three runners. Process tests use `FABRIC_BROKER_KEY_SOURCE=test` everywhere (SQLCipher with the test key on
   macOS, plain SQLite elsewhere) and never start a macOS broker with `keychain`.
+  Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request).
+  One process test starts a broker with `keychain-debug` and the synthetic agent; it is refused with exit 78
+  before any store opens (3.2).
 - `OPENSSL_DIR`, `OPENSSL_LIB_DIR`, `OPENSSL_INCLUDE_DIR` silently switch SQLCipher to OpenSSL. `scripts/build-desktop.sh`
   and `scripts/verify-desktop.sh` unset them before building the broker; CI never sets them; the `cipher_provider`
   assertion catches any other path (exit 78).
@@ -2313,6 +2329,11 @@ the loop, on every path that reaches it, main stops the shell, so the Isabelle w
 and then calls `Broker::close`, so the store's lock covers that stop. A fault of the close writes one line to stderr and
 leaves the exit code as it is (ruling R5-160).
 
+Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). The
+opener is from the Keychain key under the product's names, under the debug names with `keychain-debug`, or
+`TestKey`. `shell::opener` takes the key from `shell::store_key_names` alone: names give the Keychain key under those
+names, built with `KeychainKey::with_names`, and no names give `TestKey` (phase 2 design, rulings R6-7 and R6-30).
+
 Host (`apps/fabric-desktop/src-tauri/src/host.rs`): `BrokerStore::from_environment(app_data_dir, vars)` returns the
 root (the lock directory) and the store settings (`data_dir = root/broker`). Release builds: root = `app_data_dir`,
 Keychain, no synthetic agent, the three names ignored. Debug builds: root = `FABRIC_DESKTOP_DATA_DIR` if set (it must
@@ -2322,6 +2343,26 @@ the test key, and unknown values are refused; a refusal is a configuration error
 `Host::start(lock_directory, broker, store)` keeps the settings for `restart()` and builds the broker's environment
 from the host's own without any `FABRIC_BROKER_*` name (compared without case on Windows), then the store's
 variables. The trace's connected line gains ` key=<keychain|test>[ synthetic]`.
+
+Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request).
+`FABRIC_DESKTOP_DATA_DIR` in a debug build: alone it moves the store and keeps the Keychain key source, sent as
+`keychain-debug`, with the store's key under the service `ai.paracels.fabric.calendar.store.debug`; it must not be the
+application's data directory or lie inside it. With `FABRIC_BROKER_KEY_SOURCE=keychain` the host sends `keychain-debug`
+too, and with `test` it sends `test`. Without a scratch directory it sends `keychain`, and it refuses `test` as before.
+The host refuses `FABRIC_BROKER_KEY_SOURCE=keychain-debug` in its own environment, with or without a scratch directory.
+It checks a scratch directory with any key source. A path with a `..` component is refused. Both paths are resolved, a
+path that does not exist through its nearest existing ancestor, and nothing is created; a path that cannot be resolved
+is refused, and the text says so. The comparison is component by component on lower-cased text, as given against as
+given, resolved against resolved, and across. A scratch directory with an existing ancestor that is the same file
+(device and inode) as the application's data directory lies inside it too; when that directory does not exist, its
+nearest existing ancestor and the rest of its path stand for it. When the application's data directory does not exist,
+two spellings of its missing components that differ only in Unicode normalization are not seen as equal. The host also
+refuses a scratch directory whose path, as given or as resolved, holds next to each other and in this order the
+components `Library`, `Application Support` and the application's identifier, on lower-cased text: that is the
+product's directory under any home (ruling R6-28). It checks the store's entry `broker` under the scratch directory
+by the same rule, so a link there into the application's directory is refused (ruling R6-29). Each refusal
+is a configuration error, and nothing is locked or started. A release host ignores these variables, as before. The
+trace's key is `keychain`, `keychain-debug` or `test` (phase 2 design, LK9 and LK10, rulings R6-8 and R6-9).
 
 Relay (`apps/fabric-desktop/relay/src/config.rs`): `ENVIRONMENT_ALLOWLIST` holds the three broker variables (and
 `SystemRoot` on Windows), built from the shared constants of 3.3.

@@ -45,7 +45,9 @@ pub const EXIT_CONFIG: u8 = 78;
 pub const VARIABLE_PREFIX: &str = "FABRIC_BROKER_";
 /// The absolute path of the data directory.
 pub const DATA_DIR: &str = "FABRIC_BROKER_DATA_DIR";
-/// Where the store key comes from: `keychain` (macOS) or `test` (debug builds).
+/// Where the store key comes from: `keychain` (macOS), `keychain-debug` (macOS, debug builds:
+/// the Keychain under the debug names, which the debug host sends for a scratch directory) or
+/// `test` (debug builds).
 pub const KEY_SOURCE: &str = "FABRIC_BROKER_KEY_SOURCE";
 /// `1` starts the synthetic agent (debug builds, test key only).
 pub const SYNTHETIC_AGENT: &str = "FABRIC_BROKER_SYNTHETIC_AGENT";
@@ -65,9 +67,13 @@ pub const APP_SUPPORT_DIR: &str = "FABRIC_BROKER_APP_SUPPORT_DIR";
 /// Where the store key comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
-    /// The generic password in the login Keychain.
+    /// The generic password in the login Keychain, under the product's names.
     #[cfg(target_os = "macos")]
     Keychain,
+    /// The generic password in the login Keychain, under the debug names
+    /// (`shell::store_key_names`). Debug builds on macOS only; it is the Keychain in every rule.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    KeychainDebug,
     /// The public test key. Debug builds only.
     #[cfg(debug_assertions)]
     Test,
@@ -169,11 +175,26 @@ pub struct Config {
 }
 
 impl Config {
-    /// True when this run uses the practice calendar: a debug build, the synthetic agent and a
-    /// configured Isabelle.
+    /// True when this run uses the practice calendar: a debug build, the test key, the synthetic
+    /// agent and a configured Isabelle. A Keychain value is never practice.
     #[must_use]
     pub fn practice(&self) -> bool {
-        cfg!(debug_assertions) && self.synthetic_agent && self.isabelle.is_some()
+        cfg!(debug_assertions)
+            && self.key_source_is_test()
+            && self.synthetic_agent
+            && self.isabelle.is_some()
+    }
+
+    /// True when the key source is the public test key, which only a debug build has.
+    fn key_source_is_test(&self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            matches!(self.key_source, KeySource::Test)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
     }
 }
 
@@ -498,7 +519,7 @@ fn key_source_from(value: Option<OsString>) -> Result<KeySource, ConfigError> {
     let Some(value) = value else {
         return Err(refuse(
             KEY_SOURCE,
-            "is not set; it must be keychain (macOS) or test (debug builds)",
+            "is not set; it must be keychain (macOS), keychain-debug (macOS, debug builds) or test (debug builds)",
         ));
     };
     if value == "keychain" {
@@ -508,6 +529,20 @@ fn key_source_from(value: Option<OsString>) -> Result<KeySource, ConfigError> {
         return Err(refuse(
             KEY_SOURCE,
             "is keychain, which exists only on macOS; this platform has the test key in debug builds only",
+        ));
+    }
+    if value == "keychain-debug" {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        return Ok(KeySource::KeychainDebug);
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        return Err(refuse(
+            KEY_SOURCE,
+            "is keychain-debug, which a release build refuses; it opens stores with the product's Keychain item only",
+        ));
+        #[cfg(not(target_os = "macos"))]
+        return Err(refuse(
+            KEY_SOURCE,
+            "is keychain-debug, which exists only on macOS; this platform has the test key in debug builds only",
         ));
     }
     if value == "test" {
@@ -521,7 +556,7 @@ fn key_source_from(value: Option<OsString>) -> Result<KeySource, ConfigError> {
     }
     Err(refuse(
         KEY_SOURCE,
-        "has a value the broker does not know; it must be keychain (macOS) or test (debug builds)",
+        "has a value the broker does not know; it must be keychain (macOS), keychain-debug (macOS, debug builds) or test (debug builds)",
     ))
 }
 
@@ -547,13 +582,21 @@ fn synthetic_from(value: Option<OsString>, key_source: KeySource) -> Result<bool
     match key_source {
         KeySource::Test => Ok(true),
         #[cfg(target_os = "macos")]
-        KeySource::Keychain => Err(refuse(
-            SYNTHETIC_AGENT,
-            &format!(
-                "is 1, which needs {KEY_SOURCE}=test: synthetic records never go into a Keychain store"
-            ),
-        )),
+        KeySource::Keychain => Err(synthetic_in_the_keychain()),
+        #[cfg(target_os = "macos")]
+        KeySource::KeychainDebug => Err(synthetic_in_the_keychain()),
     }
+}
+
+/// The refusal of the synthetic agent with a Keychain value of the key source.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn synthetic_in_the_keychain() -> ConfigError {
+    refuse(
+        SYNTHETIC_AGENT,
+        &format!(
+            "is 1, which needs {KEY_SOURCE}=test: synthetic records never go into a Keychain store"
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1305,5 +1348,101 @@ mod tests {
         let dir = absolute();
         let config = config_from(vars(&[(DATA_DIR, &dir), (KEY_SOURCE, "keychain")])).unwrap();
         assert_eq!(config.key_source, KeySource::Keychain);
+    }
+
+    /// e22: a debug build on macOS takes the Keychain under the debug names. Only the variables
+    /// are read; nothing here opens a store.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn keychain_debug_is_a_key_source_of_a_debug_build_on_macos() {
+        let dir = absolute();
+        let config =
+            config_from(vars(&[(DATA_DIR, &dir), (KEY_SOURCE, "keychain-debug")])).unwrap();
+        assert_eq!(config.key_source, KeySource::KeychainDebug);
+        assert!(!config.synthetic_agent);
+    }
+
+    /// e22: the synthetic agent is refused with `keychain-debug` as with `keychain`.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn the_synthetic_agent_is_refused_with_keychain_debug() {
+        let dir = absolute();
+        let line = refused(&[
+            (DATA_DIR, &dir),
+            (KEY_SOURCE, "keychain-debug"),
+            (SYNTHETIC_AGENT, "1"),
+        ]);
+        assert_eq!(
+            line,
+            "fabric-broker: FABRIC_BROKER_SYNTHETIC_AGENT is 1, which needs FABRIC_BROKER_KEY_SOURCE=test: synthetic records never go into a Keychain store"
+        );
+        let keychain = refused(&[
+            (DATA_DIR, &dir),
+            (KEY_SOURCE, "keychain"),
+            (SYNTHETIC_AGENT, "1"),
+        ]);
+        assert_eq!(line, keychain);
+    }
+
+    /// e22: a run with `keychain-debug` is never a practice run, even with Isabelle configured.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn keychain_debug_is_never_practice() {
+        let dir = absolute();
+        let layout = Layout::new("keychain-debug");
+        let all = layout.variables();
+        let mut list: Vec<(&str, &str)> = vec![(DATA_DIR, &dir), (KEY_SOURCE, "keychain-debug")];
+        list.extend(all.iter().map(|(k, v)| (*k, v.as_str())));
+        let config = config_from(vars(&list)).unwrap();
+        assert!(config.isabelle.is_some());
+        assert!(!config.practice());
+        list.push((SYNTHETIC_AGENT, "1"));
+        assert!(refused(&list).contains(SYNTHETIC_AGENT));
+
+        // A configuration built by hand, which the rules never build, is not practice either.
+        let by_hand = Config {
+            key_source: KeySource::KeychainDebug,
+            synthetic_agent: true,
+            ..config
+        };
+        assert!(by_hand.isabelle.is_some());
+        assert!(!by_hand.practice());
+        let keychain = Config {
+            key_source: KeySource::Keychain,
+            ..by_hand.clone()
+        };
+        assert!(!keychain.practice());
+        let test = Config {
+            key_source: KeySource::Test,
+            ..by_hand
+        };
+        assert!(
+            test.practice(),
+            "the test key with the same fields is practice"
+        );
+    }
+
+    /// e22: a release build refuses `keychain-debug` with its own line; main maps every refusal
+    /// to exit 78. Only the variables are read; nothing here opens a store.
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    #[test]
+    fn a_release_build_refuses_keychain_debug() {
+        let dir = absolute();
+        let line = refused(&[(DATA_DIR, &dir), (KEY_SOURCE, "keychain-debug")]);
+        assert_eq!(
+            line,
+            "fabric-broker: FABRIC_BROKER_KEY_SOURCE is keychain-debug, which a release build refuses; it opens stores with the product's Keychain item only"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn keychain_debug_is_refused_off_macos() {
+        let dir = absolute();
+        let line = refused(&[(DATA_DIR, &dir), (KEY_SOURCE, "keychain-debug")]);
+        assert!(
+            line.contains(KEY_SOURCE) && line.contains("keychain-debug") && line.contains("macOS"),
+            "{line}"
+        );
     }
 }

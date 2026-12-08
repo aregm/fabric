@@ -22,6 +22,9 @@
 //! every request is bounded by what is left of it when it is sent (phase 2 design B.13). A read
 //! asks its flag after the checks, before its first request, and answers `Stopped` when it is
 //! false (R4-27). `finished_at_ms` is the transport's clock when the method returns.
+//!
+//! `view` is the one method without an order. It sends nothing, so it has no bound and no
+//! proof, and runs only C3 on its target.
 
 use std::fmt;
 use std::sync::Arc;
@@ -34,7 +37,7 @@ use fabric_broker_core::ports::{
     Provider, ReadDone, ReadOrder, ReadSpan, ReconcileDone, ReconcileOrder, ReturnedEvent,
     SystemAction, system_action_digest,
 };
-use fabric_desktop_contracts::agent::Action;
+use fabric_desktop_contracts::agent::{Action, EventView};
 use fabric_desktop_contracts::common::{CalendarRef, FailureCode};
 use fabric_desktop_contracts::scalar::{Id, ProviderRef};
 
@@ -49,7 +52,7 @@ use crate::oauth::GoogleAccess;
 use crate::outcome::{ChangeOutcome, Notification, ReadFailure, Sentence, SideResult};
 use crate::reconcile::{Effect, ReadBack};
 use crate::tokens::{AccessTokens, AuthLostCause, TokenStore};
-use crate::translate::access_text;
+use crate::translate::{access_text, returned_view};
 
 /// The Google Calendar provider of the broker core (phase 2 design D.2). Runs on the provider
 /// worker.
@@ -635,6 +638,13 @@ impl Provider for GoogleProvider {
             finished_at_ms: self.transport.now_ms(),
             account_signal,
         }
+    }
+
+    /// The owner's view of an event Google returned (R5-55): row C3 on the target, then
+    /// `returned_view`. It has no order, so no bound and no proof; it sends nothing. `None`
+    /// when the target's calendar id is not one, or when the bytes give no view.
+    fn view(&mut self, calendar: &ports::CalendarTarget, raw: &[u8]) -> Option<EventView> {
+        returned_view(raw, &target(calendar).ok()?)
     }
 }
 

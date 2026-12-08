@@ -19,6 +19,10 @@ the session what differed.
 Added 2026-12-07: section 12, how you start the live run of gate `CD-G2b` and how you clean up after it. Those
 steps are yours too. They were ruled on 2026-11-30 and are here so that they are in one place before the run.
 
+Corrected 2026-12-08: step 12.4 said to allow a Keychain dialog at the AI client's first tool call. That was
+wrong. macOS asks nothing at that moment, and a dialog that does appear then is one to deny (the lead's ruling
+R6-11).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. What you have at the end
@@ -362,6 +366,8 @@ ED14 and rows LK5 to LK12 of its phase 2 design; your decision OD23).
 2. The rule checker (Isabelle) is installed in the checkout, as for the practice run (`apps/fabric-desktop/README.md`,
    "The practice run").
 3. Choose a **new, empty folder** for the run's data, for example `$HOME/fc-live`.
+   - It is new. A folder an earlier build used can hold a store locked with another key, and this build then
+     cannot open it.
    - Its full path is at most 81 bytes long. A longer one does not leave room for the path of the socket the AI
      client connects to.
    - It is not the application's own data folder and not inside it. The debug build refuses that.
@@ -398,9 +404,16 @@ since it made the key.
 1. On the Agents screen, add the agent and copy its configuration text. In this run the text names only
    `--socket`; no key file is made.
 2. Start the AI client with that text.
-3. At the client's first tool call macOS shows **one Keychain dialog** for the debug bridge. Allow it.
-4. The agent's first answer shows a pairing code, and so does the Agents screen. **Compare the two. Approve the
-   agent only when they are the same.**
+3. At the client's first tool call **macOS asks nothing**. The debug bridge finds no Keychain item for the new
+   agent and adds its own, and macOS does not ask an application about an item it creates.
+   - **If a Keychain dialog does appear at that moment, deny it and stop.** It means an item for that agent's id
+     was already there, made by another program or by an earlier build. Tell the session.
+4. The agent's first answer after the bridge reaches the broker shows a pairing code, and so does the Agents
+   screen. **Compare the two. Approve the agent only when they are the same.**
+
+A Keychain dialog for the bridge can appear later in the run, for an agent you have already approved: after the
+debug bridge or the debug build was rebuilt, when it reads an item an earlier build made. That one is expected,
+and you can allow it.
 
 ### 12.5 The run
 
