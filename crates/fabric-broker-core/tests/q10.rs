@@ -29,6 +29,7 @@ use fabric_desktop_contracts::agent::Action;
 use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::ToolName;
 use fabric_desktop_contracts::owner::{ProofOutcome, ProofPurpose};
+use fabric_desktop_contracts::scalar::Timestamp;
 use fabric_storage::{BACKUP_DIR, MIGRATIONS, Migration, OpenOptions, Store, TestKey};
 use serde_json::{Value, json};
 
@@ -78,8 +79,41 @@ fn named_calendars(action: &Action) -> Vec<(String, String)> {
         .collect()
 }
 
-/// True when the standing grant `grant` covers `action`: it names the action's tool, every
-/// calendar the action names, and every field it asks for when it limits the fields.
+/// The milliseconds of the instant `value`, a timestamp as the contract writes one.
+fn millis(value: &Value) -> i64 {
+    serde_json::from_value::<Timestamp>(value.clone())
+        .expect("a timestamp")
+        .unix_millis()
+        .expect("a day that exists")
+}
+
+/// True when the scope `scope` has a window that contains the window `asked` of a read
+/// (`covers_window`): its start is at or before the read's start and its end at or after the
+/// read's end. A scope with no window covers no read.
+fn covers_window(scope: &Value, asked: &Value) -> bool {
+    let granted = &scope["window"];
+    if granted.is_null() {
+        return false;
+    }
+    millis(&granted["start"]) <= millis(&asked["start"])
+        && millis(&asked["end"]) <= millis(&granted["end"])
+}
+
+/// True when every field in `asked` is in the scope's fields (`covers_fields`). Null fields in
+/// the scope cover no field.
+fn covers_fields(scope: &Value, asked: &Value) -> bool {
+    let granted = scope["fields"].as_array().cloned().unwrap_or_default();
+    asked
+        .as_array()
+        .expect("the fields asked for")
+        .iter()
+        .all(|f| granted.contains(f))
+}
+
+/// True when the standing grant `grant` covers `action`, as the theory's `scope_covers` says:
+/// a list needs only the list tool; an availability read needs its tool, every calendar it
+/// names and a window that contains its window; an event read needs the same and every field it
+/// asks for. No case proves a change under a standing grant, so a change panics here.
 fn covers(grant: &Value, action: &Action) -> bool {
     let tools = grant["tools"].as_array().expect("the grant's tools");
     if !tools.contains(&json!(action.tool())) {
@@ -92,12 +126,19 @@ fn covers(grant: &Value, action: &Action) -> bool {
     let every_calendar = named_calendars(action).iter().all(|(account, calendar)| {
         calendars.contains(&json!({"account_id": account, "calendar_id": calendar}))
     });
-    let fields = action.arguments()["fields"].clone();
-    let every_field = match (&scope["fields"], fields) {
-        (Value::Array(granted), Value::Array(asked)) => asked.iter().all(|f| granted.contains(f)),
-        _ => true,
-    };
-    every_calendar && every_field
+    let arguments = action.arguments();
+    match action.tool() {
+        ToolName::CalendarList => true,
+        ToolName::CalendarAvailability => {
+            every_calendar && covers_window(scope, &arguments["window"])
+        }
+        ToolName::CalendarRead => {
+            every_calendar
+                && covers_window(scope, &arguments["window"])
+                && covers_fields(scope, &arguments["fields"])
+        }
+        other => panic!("the cases prove no {other:?} under a standing grant"),
+    }
 }
 
 /// True when the offered grant `fact` authorizes the proof `job` of `subject`: it is live and
@@ -120,6 +161,12 @@ fn authorizes(fact: &GrantFact, job: &ProofJob, subject: &Action) -> bool {
 /// `calendar_selected`, `relied_grant_live`, `result_held` (a disclosure only). Then a change's
 /// outcome is permitted with no grant; a read and the disclosure of a read are permitted on
 /// every offered grant that authorizes them, and need approval (`authority`) when none does.
+/// A calendar list is a read of the list tool, so its disclosure needs a grant that names that
+/// tool. No case reaches that branch: validation refuses a result request that names a list.
+/// A grant is live when its fact is neither ended nor used; the broker marks a session grant
+/// ended once its session is no longer live (`session_live`). No case blocks on the mode
+/// (`mode_not_blocked`) or on a calendar's writability (`calendar_writable`), so the function
+/// leaves both rules out.
 fn theory(job: &ProofJob) -> ProofDone {
     let facts = &job.facts;
     let (subject, disclosed) = match &job.action {
@@ -155,7 +202,7 @@ fn theory(job: &ProofJob) -> ProofDone {
     }
     let read = matches!(
         subject.tool(),
-        ToolName::CalendarAvailability | ToolName::CalendarRead
+        ToolName::CalendarList | ToolName::CalendarAvailability | ToolName::CalendarRead
     );
     if disclosed && !read {
         return ruled(job, Outcome::Permit, &[], "");
@@ -246,7 +293,8 @@ fn held_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> (String, Stri
 }
 
 /// The read of the plant on connection 1 under the until-revoked grant `grant-read`, which
-/// covers the titles of `CALENDAR`, answered with `answer`; returns the read. No command makes
+/// covers the titles of `CALENDAR`, answered with `answer`; returns the read. The grant's window
+/// contains the read's, because a grant with no window covers no read. No command makes
 /// such a grant: a read's card proposes `one_request` (ruling R5-157), so the grant is written
 /// with the broker stopped, its origin an earlier read the owner denied.
 fn lasting_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> String {
@@ -264,7 +312,8 @@ fn lasting_read(h: &mut Harness, marker: &str, answer: ReadAnswer) -> String {
         "tools": [READ],
         "scope": {
             "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
-            "window": null, "fields": ["title"], "recipients": null, "send_updates": null
+            "window": {"start": WINDOW_START, "end": WINDOW_END},
+            "fields": ["title"], "recipients": null, "send_updates": null
         },
         "term": {"kind": "until_revoked", "expires_at": null},
         "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
@@ -603,6 +652,31 @@ fn the_scan_finds_a_marker_planted_in_each_kind_of_place() {
     }
     assert!(scan(&mut h, &[&unplanted], Some(backup.path())).is_empty());
     h.verify();
+}
+
+/// `covers` follows the theory's `scope_covers`: a grant with no window covers no read, and one
+/// whose window contains the read's does; a window that ends before the read's end does not;
+/// a grant with null fields covers no field.
+#[test]
+fn covers_needs_a_window_that_contains_the_read_and_the_fields_it_asks_for() {
+    let read = Action::from_parts::<serde_json::Error>(ToolName::CalendarRead, planted_read())
+        .expect("a read")
+        .expect("an action");
+    let grant = |window: Value, fields: Value| {
+        json!({
+            "tools": [READ],
+            "scope": {
+                "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
+                "window": window, "fields": fields, "recipients": null, "send_updates": null
+            }
+        })
+    };
+    let whole = json!({"start": WINDOW_START, "end": WINDOW_END});
+    let short = json!({"start": WINDOW_START, "end": instant(WINDOW_END_MS - HOUR_MS)});
+    assert!(!covers(&grant(Value::Null, json!(["title"])), &read));
+    assert!(covers(&grant(whole.clone(), json!(["title"])), &read));
+    assert!(!covers(&grant(short, json!(["title"])), &read));
+    assert!(!covers(&grant(whole, Value::Null), &read));
 }
 
 /// Q1, the positive control with a one-request grant: the read of the plant, approved for one

@@ -1405,7 +1405,9 @@ fn the_disclose_job_carries_the_target_digest_and_result_held() {
 /// written with the broker stopped, its origin an earlier read the owner denied; then an
 /// availability read of `CALENDAR` on connection 1 permitted on that grant, dispatched and
 /// answered with one busy hour, so it is `reconciled` with its result held. Returns the read.
-/// No command makes such a grant: a read's card proposes `one_request` (R5-157).
+/// No command makes such a grant: a read's card proposes `one_request` (R5-157). The grant's
+/// window contains the read's, because a grant with no window covers no read; an availability
+/// read asks for no fields, so the grant names none.
 fn lasting_held(h: &mut Harness) -> String {
     let (origin, output) =
         h.propose_call(1, "call-0", AVAILABILITY, availability_params(&[CALENDAR]));
@@ -1423,7 +1425,8 @@ fn lasting_held(h: &mut Harness) -> String {
         "tools": [AVAILABILITY],
         "scope": {
             "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
-            "window": null, "fields": null, "recipients": null, "send_updates": null
+            "window": {"start": WINDOW_START, "end": WINDOW_END},
+            "fields": null, "recipients": null, "send_updates": null
         },
         "term": {"kind": "until_revoked", "expires_at": null},
         "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},

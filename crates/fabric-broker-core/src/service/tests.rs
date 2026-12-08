@@ -4061,7 +4061,8 @@ enum SessionEnd {
 /// duration (R5-157). A grant written with the broker stopped can never be valid either: a
 /// session id is made only by a connect in a running broker, and every start ends every live
 /// session and its grants. So this test writes the grant in one commit of its own in a running
-/// core, naming the live session (R5-187). The scan of the whole store for the other rows of
+/// core, naming the live session (R5-187). The grant's window contains the read's, because a
+/// grant with no window covers no read. The scan of the whole store for the other rows of
 /// B.16.1 is in `tests/q10.rs`.
 ///
 /// The read of a random title rests on the session grant, its proofs answered as the theory
@@ -4090,7 +4091,8 @@ fn q04_session_ended(end: SessionEnd) {
         "purpose": "See what is on Friday.",
         "tools": ["fabric_calendar_read"],
         "scope": {"calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
-                  "window": null, "fields": ["title"], "recipients": null, "send_updates": null},
+                  "window": {"start": "2026-11-27T00:00:00.000Z", "end": "2026-11-28T00:00:00.000Z"},
+                  "fields": ["title"], "recipients": null, "send_updates": null},
         "term": {"kind": "session", "session_id": session},
         "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
         "policy": {"profile_id": "careful", "version": 1},

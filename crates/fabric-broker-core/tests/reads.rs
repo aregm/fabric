@@ -1099,7 +1099,8 @@ fn lines(output: &Output) -> Vec<(u64, String)> {
 /// in the step of the storing commit, with the read's status and a null result: the bytes of
 /// the frame are checked. The read rests on an until-revoked grant, so no card answers its call
 /// earlier. No command makes such a grant: a read's card proposes `one_request` (R5-157), so the
-/// test writes it with the broker stopped.
+/// test writes it with the broker stopped. Its window contains the read's, because a grant with
+/// no window covers no read.
 #[test]
 fn a_read_call_is_answered_at_reconciled_with_its_status_and_no_result() {
     let mut h = Harness::new("read-answer", isabelle());
@@ -1118,7 +1119,8 @@ fn a_read_call_is_answered_at_reconciled_with_its_status_and_no_result() {
         "tools": [READ],
         "scope": {
             "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
-            "window": null, "fields": ["title"], "recipients": null, "send_updates": null
+            "window": {"start": WINDOW_START, "end": WINDOW_END},
+            "fields": ["title"], "recipients": null, "send_updates": null
         },
         "term": {"kind": "until_revoked", "expires_at": null},
         "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
@@ -1611,7 +1613,9 @@ fn closing_after_a_busy_checkpoint_leaves_no_purged_payload_and_releases_the_loc
 /// live, and the purge commit holds the purge alone. The read rests on an until-revoked grant
 /// whose origin is an earlier request, and a second until-revoked grant has the read itself as
 /// its origin, so only the term keeps that one live. No command makes either grant: a read's
-/// card proposes `one_request` (R5-157), so the test writes each with the broker stopped.
+/// card proposes `one_request` (R5-157), so the test writes each with the broker stopped. The
+/// window of `grant-read` contains the read's, because a grant with no window covers no read;
+/// no read rests on `grant-own`, so it names no window.
 #[test]
 fn a_purge_keeps_a_lasting_grant_the_read_rested_on() {
     let mut h = Harness::new("purge-lasting", isabelle());
@@ -1630,7 +1634,8 @@ fn a_purge_keeps_a_lasting_grant_the_read_rested_on() {
         "tools": [READ],
         "scope": {
             "calendars": [{"account_id": ACCOUNT, "calendar_id": CALENDAR}],
-            "window": null, "fields": ["title"], "recipients": null, "send_updates": null
+            "window": {"start": WINDOW_START, "end": WINDOW_END},
+            "fields": ["title"], "recipients": null, "send_updates": null
         },
         "term": {"kind": "until_revoked", "expires_at": null},
         "origin": {"request_id": origin, "approval_digest": format!("sha256:{}", "c".repeat(64))},
