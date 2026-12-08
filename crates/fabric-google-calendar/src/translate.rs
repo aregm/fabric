@@ -696,6 +696,25 @@ pub(crate) fn event_view(
     })
 }
 
+/// The owner's view of an event Google returned in an answer (the port's `Provider::view`,
+/// phase 2 design D.2, ruling R5-55): `raw` is the body of an insert or a PATCH, or of the GET
+/// of a read-back, exactly as received. It is built by the code of the before-image (6.5):
+/// every field, the target's calendar and zone, `fabric_created` false, as the bytes do not
+/// say; the core sets its own value.
+///
+/// `None` when `raw` is not JSON or not an event [`GoogleEvent::read`] accepts; when the event
+/// is cancelled, as a view has no member for the status and would show the event as a live
+/// one; and when [`event_view`] refuses it (an attendee list that is cut or longer than the
+/// contract holds, a time or a reference that does not fit).
+pub(crate) fn returned_view(raw: &[u8], target: &CalendarTarget) -> Option<EventView> {
+    let body: Value = serde_json::from_slice(raw).ok()?;
+    let event = GoogleEvent::read(&body).ok()?;
+    if event.cancelled {
+        return None;
+    }
+    event_view(&event, Granted::ALL, target, false).ok()
+}
+
 /// The size of a value in the canonical form, for the bound of 768 KiB (6.4).
 pub(crate) fn canonical_len<T: serde::Serialize>(value: &T) -> Option<usize> {
     serde_json::to_value(value)
@@ -1471,6 +1490,49 @@ mod tests {
         assert_eq!(all.own_response, Some(ResponseStatus::Tentative));
         let shared = event_view(&e, Granted::ALL, &target(false), false).expect("a view");
         assert_eq!(shared.own_response, None);
+    }
+
+    #[test]
+    fn a_returned_view_is_the_view_of_every_field_or_none() {
+        let value = json!({
+            "id": "ev1", "etag": "\"2\"", "summary": "Planning",
+            "location": "Room 1", "description": "Agenda",
+            "start": {"dateTime": "2026-11-20T10:00:00+01:00", "timeZone": "Europe/Berlin"},
+            "end": {"dateTime": "2026-11-20T11:00:00+01:00", "timeZone": "Europe/Berlin"},
+            "organizer": {"email": "owner@example.com", "self": true},
+            "attendees": [{"email": "ann@example.com", "responseStatus": "needsAction"}],
+        });
+        let bytes = serde_json::to_vec(&value).expect("bytes");
+        let view = returned_view(&bytes, &target(true));
+        assert_eq!(
+            view,
+            event_view(
+                &GoogleEvent::read(&value).expect("an event"),
+                Granted::ALL,
+                &target(true),
+                false
+            )
+            .ok()
+        );
+        let view = view.expect("a view");
+        assert!(!view.fabric_created);
+        assert_eq!(view.title.as_ref().expect("title").as_str(), "Planning");
+
+        let none = |value: Value| {
+            returned_view(&serde_json::to_vec(&value).expect("bytes"), &target(true))
+        };
+        assert!(returned_view(b"not json", &target(true)).is_none());
+        assert!(none(json!([])).is_none());
+        let mut no_id = value.clone();
+        crate_merge(&mut no_id, json!({"id": null}));
+        assert!(none(no_id).is_none());
+        let mut cancelled = value.clone();
+        crate_merge(&mut cancelled, json!({"status": "cancelled"}));
+        assert!(GoogleEvent::read(&cancelled).is_ok_and(|e| e.cancelled));
+        assert!(none(cancelled).is_none());
+        let mut omitted = value;
+        crate_merge(&mut omitted, json!({"attendeesOmitted": true}));
+        assert!(none(omitted).is_none());
     }
 
     #[test]
