@@ -291,6 +291,8 @@ pub struct Broker {
     /// The attachments the next `Core::open` starts from; while the store is unavailable, the
     /// prover's health is the latest status told (R5-93).
     attachments: Attachments,
+    /// The configuration texts of agents, for `get_agent_configuration` (C.10).
+    texts: ConfigurationTexts,
     /// The fault of a failed write: the run is over (D7); every later call answers it again.
     halted: Option<StoreFault>,
     /// True after `quit`: no input is taken and no job begins.
@@ -324,6 +326,7 @@ fn needs_store(line: &[u8]) -> bool {
 fn step_ready(
     core: &mut Core,
     owner: &mut OwnerChannel,
+    texts: &ConfigurationTexts,
     input: Input,
     raw_now_ms: u64,
     out: &mut Output,
@@ -333,7 +336,7 @@ fn step_ready(
     drain(core, owner, out);
     match input {
         Input::OwnerLine(line) => {
-            let (frames, fault) = owner.answer(core, &line, now);
+            let (frames, fault) = owner.answer(core, texts, &line, now);
             drain(core, owner, out);
             out.owner.extend(frames);
             if let Some(fault) = fault {
@@ -361,6 +364,7 @@ fn step_ready(
 
 impl Broker {
     /// `Core::open` (store, clock, recovery 5.8, first pump); the unavailable mode on `OpenError::Unavailable`.
+    /// `texts` gives the configuration text of an agent (C.10); the broker keeps it for its life.
     ///
     /// # Errors
     ///
@@ -370,6 +374,7 @@ impl Broker {
         mut opener: Opener,
         settings: Settings,
         attachments: Attachments,
+        texts: ConfigurationTexts,
         now_ms: u64,
     ) -> Result<(Broker, Output), StartError> {
         let mut owner = OwnerChannel::new(settings.build.clone());
@@ -394,6 +399,7 @@ impl Broker {
                 opener,
                 settings,
                 attachments,
+                texts,
                 halted: None,
                 stopped: false,
             },
@@ -431,11 +437,16 @@ impl Broker {
         now_ms: u64,
         out: &mut Output,
     ) -> Result<(), StoreFault> {
-        let Broker { state, owner, .. } = self;
+        let Broker {
+            state,
+            owner,
+            texts,
+            ..
+        } = self;
         let State::Ready(core) = state else {
             return Ok(());
         };
-        let result = step_ready(core, owner, input, now_ms, out);
+        let result = step_ready(core, owner, texts, input, now_ms, out);
         if result.is_err() {
             drain(core, owner, out);
         }

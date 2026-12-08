@@ -1,7 +1,10 @@
 //! The owner's agent commands (design C.3; ruling R6-23): `add_agent`, its destination by the
 //! contract's table of clients, its notice, its repeat through the command deduplication and
 //! its budget; `approve_agent`, its refusals in their order, its one commit and the list grant
-//! it gives (C.3.2, C.4.1).
+//! it gives (C.3.2, C.4.1); `remove_agent`, its refusals and what a removed agent can still
+//! do (C.3.3); the query `get_agent_configuration` (C.3.4); and the list grant at work (ct29).
+//! The removal's whole commit with requests in every state is tested in the crate, where a
+//! request can be left `queued` (ct17).
 
 #![cfg(debug_assertions)]
 
@@ -10,10 +13,11 @@ mod common;
 use std::path::Path;
 
 use common::*;
+use fabric_broker_core::HANDSHAKE_AUDIT_WINDOW_MS;
+use fabric_broker_core::ports::ConnectionId;
 use fabric_desktop_contracts::MAX_FRAME_BYTES;
-use fabric_desktop_contracts::owner::{AgentClient, Destination};
-use fabric_desktop_contracts::scalar::{Label, PublicKey};
-use fabric_storage::{AgentRow, EnrollmentRow, EnrollmentState, Mutation};
+use fabric_desktop_contracts::owner::{AgentClient, GrantOrigin, ProofPurpose};
+use fabric_desktop_contracts::scalar::{ConfigurationText, Id};
 use serde_json::{Value, json};
 
 /// The members an added agent has null: no key, no approval, no removal and no session.
@@ -274,71 +278,14 @@ const NO_KEY: &str =
 const WRONG_CODE: &str =
     "The pairing code is not the one this agent shows, so it was not approved.";
 
-/// The rows of an agent the owner approved with `key` and then removed, written by hand in one
-/// write: the enrollment `add_agent` writes, the key a proof writes, the agents row and the
-/// approval `approve_agent` writes, and the removal `remove_agent` writes. `remove_agent` makes
-/// this state and does not run in this core, so nothing but a write by hand can.
-fn removed_by_hand(h: &mut Harness, agent_id: &str, key: &str) {
-    let name = Label::new("By hand").expect("a label");
-    let destination = Destination::Cloud {
-        processor: Label::new("Anthropic").expect("a label"),
-    };
-    let at = i64::try_from(h.now).expect("a time");
-    let pending = EnrollmentRow {
-        enrollment_id: id(agent_id),
-        revision: 1,
-        registered_name: name.clone(),
-        destination: destination.clone(),
-        client: AgentClient::ClaudeCode,
-        state: EnrollmentState::Pending,
-        public_key: None,
-        added_at_ms: at,
-        key_proven_at_ms: None,
-        approved_at_ms: None,
-        removed_at_ms: None,
-    };
-    let proved = EnrollmentRow {
-        revision: 2,
-        public_key: Some(PublicKey::new(key).expect("a key")),
-        key_proven_at_ms: Some(at),
-        ..pending.clone()
-    };
-    let approved = EnrollmentRow {
-        revision: 3,
-        state: EnrollmentState::Approved,
-        approved_at_ms: Some(at),
-        ..proved.clone()
-    };
-    let removed = EnrollmentRow {
-        revision: 4,
-        state: EnrollmentState::Removed,
-        removed_at_ms: Some(at),
-        ..approved.clone()
-    };
-    h.kill();
-    h.write(vec![
-        Mutation::EnrollmentPut {
-            enrollment: pending,
-        },
-        Mutation::EnrollmentPut { enrollment: proved },
-        Mutation::AgentPut {
-            agent: AgentRow {
-                agent_id: id(agent_id),
-                revision: 1,
-                registered_name: name,
-                destination,
-                paused: false,
-                enrolled_at_ms: at,
-            },
-        },
-        Mutation::EnrollmentPut {
-            enrollment: approved,
-        },
-        Mutation::EnrollmentPut {
-            enrollment: removed,
-        },
-    ]);
-    let _ = h.start();
+/// An agent the owner added, that proved `key` on `connection`, was approved and then
+/// removed by `remove_agent`; returns its id.
+fn removed(h: &mut Harness, key: &AgentKey, connection: u64) -> String {
+    let agent_id = h.enroll("Removed", key, connection);
+    let (response, output) = h.remove_agent(&agent_id);
+    assert!(output.halt.is_none());
+    assert_eq!(result(&response)["agent"]["enrollment"], json!("removed"));
+    agent_id
 }
 
 /// ct11 (C.3.2, CD4): `approve_agent` refuses, first one wins: an id nothing has `not_found`;
@@ -355,7 +302,7 @@ fn approve_agent_refuses_in_its_order() {
     let pointer = json!({"pointer": "/params/pairing_code"});
     let key = AgentKey::fixture_2();
 
-    removed_by_hand(&mut h, "agent-removed", &AgentKey::fixture_3().public_key());
+    let removed_id = removed(&mut h, &AgentKey::fixture_3(), 90);
 
     let response = approve(&mut h, "agent-unknown", &json!(1), &key.pairing_code());
     let _ = refused_with(
@@ -396,9 +343,9 @@ fn approve_agent_refuses_in_its_order() {
     let response = approve(&mut h, AGENT, &seeded, &key.pairing_code());
     let refusal = refused_with(&response, "conflict", NOT_WAITING);
     assert_eq!(refusal["detail"], json!({"current_revision": seeded}));
-    let removed = h.agent_view("agent-removed")["revision"].clone();
+    let removed = h.agent_view(&removed_id)["revision"].clone();
     let code = AgentKey::fixture_3().pairing_code();
-    let response = approve(&mut h, "agent-removed", &removed, &code);
+    let response = approve(&mut h, &removed_id, &removed, &code);
     let refusal = refused_with(&response, "conflict", NOT_WAITING);
     assert_eq!(refusal["detail"], json!({"current_revision": removed}));
 
@@ -565,5 +512,390 @@ fn an_approval_past_the_owner_budget_is_refused() {
     assert_eq!(rows, ["owner.refused"]);
     assert_eq!(h.agent_view(&agent)["enrollment"], json!("pending"));
     assert_eq!(h.list_grant(&agent), None);
+    h.verify();
+}
+
+/// The message of a removal of a seeded agent (ruling R6-18).
+const SEEDED: &str = "This agent is built into this test build and cannot be removed.";
+/// The message of a removal of an agent removed already (C.3.3).
+const REMOVED_ALREADY: &str = "This agent was removed already.";
+
+/// The operation types of the ledger rows after `head`.
+fn operation_types_after(h: &Harness, head: i64) -> Vec<String> {
+    h.ledger()
+        .into_iter()
+        .filter(|r| r.seq > head)
+        .map(|r| r.operation_type)
+        .collect()
+}
+
+/// The value of the store's counter `name`.
+fn counter(h: &Harness, name: &str) -> i64 {
+    h.raw()
+        .query_row(
+            "SELECT value FROM counters WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .expect("read the counter")
+}
+
+/// C.3.3 and CD6: `remove_agent` refuses, first one wins: an id nothing has `not_found`; a
+/// seeded agent `invalid_params` at `/params/agent_id` with ruling R6-18's message, at any
+/// revision; another revision than the agent's `conflict` with the current one; an agent
+/// removed already `conflict` with its current revision and its own message, after the
+/// revision check. Each refusal writes only its own `owner.refused` row.
+#[test]
+fn remove_agent_refuses_in_its_order() {
+    let mut h = Harness::new("remove-refusals", isabelle());
+    let _ = h.seed(&[AGENT], vec![]);
+    let agent = h.enroll("Approved", &AgentKey::numbered(1), 90);
+    let remove = |h: &mut Harness, agent_id: &str, revision: &Value| {
+        h.owner(
+            "remove_agent",
+            json!({"agent_id": agent_id, "expected_revision": revision}),
+        )
+        .0
+    };
+
+    let head = h.ledger_head();
+    let response = remove(&mut h, "agent-unknown", &json!(1));
+    let _ = refused_with(
+        &response,
+        "not_found",
+        "The broker has no agent with this id.",
+    );
+    for revision in [json!(0), h.agent_view(AGENT)["revision"].clone()] {
+        let response = remove(&mut h, AGENT, &revision);
+        let refusal = refused_with(&response, "invalid_params", SEEDED);
+        assert_eq!(refusal["detail"], json!({"pointer": "/params/agent_id"}));
+    }
+    let revision = h.agent_view(&agent)["revision"].clone();
+    let response = remove(&mut h, &agent, &json!(1));
+    let refusal = refused_with(&response, "conflict", CHANGED);
+    assert_eq!(refusal["detail"], json!({"current_revision": revision}));
+    assert_eq!(operation_types_after(&h, head), ["owner.refused"; 4]);
+    assert_eq!(h.agent_view(&agent)["enrollment"], json!("approved"));
+    assert_eq!(h.agent_view(AGENT)["enrollment"], json!("approved"));
+
+    let (response, _) = h.remove_agent(&agent);
+    let _ = result(&response);
+    let revision = h.agent_view(&agent)["revision"].clone();
+    let response = remove(&mut h, &agent, &json!(1));
+    let refusal = refused_with(&response, "conflict", CHANGED);
+    assert_eq!(refusal["detail"], json!({"current_revision": revision}));
+    let head = h.ledger_head();
+    let response = remove(&mut h, &agent, &revision);
+    let refusal = refused_with(&response, "conflict", REMOVED_ALREADY);
+    assert_eq!(refusal["detail"], json!({"current_revision": revision}));
+    assert_eq!(operation_types_after(&h, head), ["owner.refused"]);
+    h.verify();
+}
+
+/// ct19 (C.3.3, CD5): removing a pending agent, one that proved its key, writes steps 5 to 7
+/// only: one raise of `revocation_epoch`, the enrollment removed with its key, and the agent's
+/// notice, the result's sequence. No session, grant or request is touched, and the result
+/// ends no grant. The removed record keeps its pairing code and its times.
+#[test]
+fn removing_a_pending_agent_raises_the_revocation_epoch_once() {
+    let mut h = Harness::new("ct19", isabelle());
+    let agent = added(&mut h, "Pending");
+    let key = AgentKey::numbered(1);
+    let _ = h.prove_on(1, &agent, &key);
+    let _ = h.disconnect(1);
+    let _ = h.subscribe();
+    let before = h.agent_view(&agent);
+    assert_eq!(before["enrollment"], json!("pending"));
+    let epoch = counter(&h, "revocation_epoch");
+    let pause = counter(&h, "pause_epoch");
+    let head = h.ledger_head();
+
+    let (response, output) = h.remove_agent(&agent);
+    assert!(output.halt.is_none());
+    let removed = result(&response);
+    assert_eq!(removed["ended_grant_ids"], json!([]));
+    assert_eq!(operation_types_after(&h, head), ["owner.remove_agent"]);
+    assert_eq!(
+        h.operations(head + 1),
+        ["counter_raised", "enrollment_put", "command_answered"]
+    );
+    assert_eq!(counter(&h, "revocation_epoch"), epoch + 1);
+    assert_eq!(counter(&h, "pause_epoch"), pause);
+    let agent_notices = notices_of(&output, "agent");
+    assert_eq!(notices(&output).len(), 1);
+    assert_eq!(agent_notices[0]["sequence"], removed["commit_sequence"]);
+    let record = &removed["agent"];
+    assert_eq!(record, &agent_notices[0]["change"]["agent"]);
+    assert_eq!(record["enrollment"], json!("removed"));
+    assert_eq!(record["revision"], json!(3));
+    assert_eq!(record["pairing_code"], json!(key.pairing_code()));
+    assert_eq!(record["removed_at"], timestamp(h.now));
+    assert_eq!(record["approved_at"], Value::Null);
+    for (member, value) in before.as_object().expect("a record") {
+        if !["enrollment", "revision", "removed_at"].contains(&member.as_str()) {
+            assert_eq!(&record[member], value, "{member}");
+        }
+    }
+    assert_eq!(h.agent_view(&agent), *record);
+    let count = |table: &str| -> i64 {
+        h.raw()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count")
+    };
+    for table in [
+        "sessions",
+        "grants",
+        "enrollment_grants",
+        "agents",
+        "requests",
+    ] {
+        assert_eq!(count(table), 0, "{table}");
+    }
+    h.verify();
+}
+
+/// C.3.3, C.6.4 row c, C.2.1 and C.3.2: a removed agent can do nothing again. Removing the agent
+/// in session on connection 1 closes that connection in the removal's output. Its later
+/// handshake is refused at the proof as `removed`, counted with its id, and binds nothing; its
+/// debug connect is closed with an `unknown_agent` audit row and starts no session; its
+/// approval is `conflict`; and the snapshot keeps it, removed, with no session.
+#[test]
+fn a_removed_agent_is_refused_at_every_door() {
+    let mut h = Harness::new("removed-doors", isabelle());
+    let key = AgentKey::numbered(1);
+    let agent = h.enroll("Assistant", &key, 90);
+    let output = h.prove_on(1, &agent, &key);
+    assert_eq!(output.bound, vec![ConnectionId(1)]);
+    let (response, output) = h.remove_agent(&agent);
+    let _ = result(&response);
+    assert_eq!(output.close, vec![ConnectionId(1)]);
+    assert!(agent_replies(&output, 1).is_empty());
+    let _ = h.disconnect(1);
+
+    let head = h.ledger_head();
+    let output = h.prove_on(2, &agent, &key);
+    let replies = agent_replies(&output, 2);
+    let refusal = replies.last().expect("the proof's answer");
+    assert_eq!(
+        refusal["error"]["code"],
+        json!("not_permitted"),
+        "{refusal}"
+    );
+    assert_eq!(output.close, vec![ConnectionId(2)]);
+    assert!(output.bound.is_empty());
+    let unknown = h
+        .audit()
+        .iter()
+        .filter(|r| r.kind == "unknown_agent")
+        .count();
+    let output = h.connect(3, &agent);
+    assert_eq!(output.close, vec![ConnectionId(3)]);
+    assert!(output.agent.is_empty());
+    assert_eq!(
+        h.audit()
+            .iter()
+            .filter(|r| r.kind == "unknown_agent")
+            .count(),
+        unknown + 1
+    );
+    assert_eq!(h.ledger_head(), head);
+    h.advance(u64::try_from(HANDSHAKE_AUDIT_WINDOW_MS).expect("a window"));
+    let _ = h.tick();
+    let rows = h.handshake_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].detail["cause"], json!("removed"));
+    assert_eq!(rows[0].detail["enrollment_id"], json!(agent));
+
+    let shown = h.agent_view(&agent);
+    let response = approve(&mut h, &agent, &shown["revision"], &key.pairing_code());
+    let _ = refused_with(&response, "conflict", NOT_WAITING);
+    let shown = h.agent_view(&agent);
+    assert_eq!(shown["enrollment"], json!("removed"));
+    assert_eq!(shown["session"], Value::Null);
+    h.verify();
+}
+
+/// C.3.1 step 1, C.6.4 row g: an agent added again after its removal, under the same name and
+/// client, is a new agent with a new id, waiting. Its old key is refused `key_in_use` (the
+/// removed enrollment keeps it for good), so the new agent proves a new key and is approved by
+/// that key's code. The removed record stays, removed.
+#[test]
+fn an_agent_added_again_after_its_removal_is_a_new_agent_with_a_new_key() {
+    let mut h = Harness::new("added-again", isabelle());
+    let old_key = AgentKey::numbered(1);
+    let old = h.enroll("Assistant", &old_key, 90);
+    let (response, _) = h.remove_agent(&old);
+    let _ = result(&response);
+
+    let again = added(&mut h, "Assistant");
+    assert_ne!(again, old);
+    let shown = h.agent_view(&again);
+    assert_eq!(shown["registered_name"], json!("Assistant"));
+    assert_eq!(shown["enrollment"], json!("pending"));
+    let head = h.ledger_head();
+    let output = h.prove_on(1, &again, &old_key);
+    let refusal = agent_replies(&output, 1)
+        .last()
+        .cloned()
+        .expect("an answer");
+    assert_eq!(
+        refusal["error"]["code"],
+        json!("not_permitted"),
+        "{refusal}"
+    );
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.agent_view(&again)["pairing_code"], Value::Null);
+
+    let new_key = AgentKey::numbered(2);
+    let output = h.prove_on(2, &again, &new_key);
+    let answer = agent_replies(&output, 2)
+        .last()
+        .cloned()
+        .expect("an answer");
+    assert_eq!(answer["result"]["enrollment"], json!("pending"), "{answer}");
+    let _ = h.disconnect(2);
+    let (response, _) = h.approve_agent(&again);
+    assert_eq!(result(&response)["agent"]["enrollment"], json!("approved"));
+    assert_eq!(h.agent_view(&old)["enrollment"], json!("removed"));
+    h.advance(u64::try_from(HANDSHAKE_AUDIT_WINDOW_MS).expect("a window"));
+    let _ = h.tick();
+    let causes: Vec<Value> = h
+        .handshake_rows()
+        .iter()
+        .map(|r| r.detail["cause"].clone())
+        .collect();
+    assert_eq!(causes, [json!("key_in_use")]);
+    h.verify();
+}
+
+/// The text the test's configuration closure gives: the client and the id.
+fn test_texts(id: &Id, client: AgentClient) -> Option<ConfigurationText> {
+    let client = serde_json::to_value(client).expect("a client");
+    ConfigurationText::new(format!("{} {}", client.as_str()?, id.as_str())).ok()
+}
+
+/// ct32 (C.3.4, C.10, P2-35): `get_agent_configuration` gives a pending and an approved agent
+/// the one text of the binary's closure for its id and its stored client: a Codex agent the
+/// Codex text, a Claude Code agent the Claude Code text. A removed, a seeded and an unknown id
+/// are `not_found`. A broker whose closure names no bridge answers null. No query writes a
+/// ledger row or an audit row.
+#[test]
+fn get_agent_configuration_gives_the_text_of_the_stored_client() {
+    let mut h = Harness::new("ct32", isabelle());
+    let _ = h.seed(&[AGENT], vec![]);
+    let pending = h.add_agent("Codex", "codex_desktop")["agent"]["agent_id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let approved = h.enroll("Code", &AgentKey::numbered(1), 90);
+    let removed = removed(&mut h, &AgentKey::numbered(2), 91);
+    h.kill();
+    h.texts = test_texts;
+    let _ = h.start();
+
+    let head = h.ledger_head();
+    let audit = h.audit().len();
+    let answer = h.configuration_of(&pending);
+    assert_eq!(
+        result(&answer)["configuration"],
+        json!(format!("codex_desktop {pending}"))
+    );
+    let answer = h.configuration_of(&approved);
+    assert_eq!(
+        result(&answer)["configuration"],
+        json!(format!("claude_code {approved}"))
+    );
+    for agent in [removed.as_str(), AGENT, "agent-unknown"] {
+        let answer = h.configuration_of(agent);
+        let _ = refused_with(
+            &answer,
+            "not_found",
+            "The broker has no agent with this id.",
+        );
+    }
+    assert_eq!(h.ledger_head(), head);
+    assert_eq!(h.audit().len(), audit);
+
+    h.kill();
+    h.texts = no_texts;
+    let _ = h.start();
+    let head = h.ledger_head();
+    for agent in [&pending, &approved] {
+        let answer = h.configuration_of(agent);
+        assert_eq!(result(&answer)["configuration"], Value::Null, "{answer}");
+    }
+    assert_eq!(h.ledger_head(), head);
+    h.verify();
+}
+
+/// ct33 (V13, P2-35, CD6): a seeded agent has no client in the snapshot, cannot be removed
+/// (`invalid_params` at `/params/agent_id`) and has no configuration text (`not_found`).
+#[test]
+fn a_seeded_agent_has_no_client_and_can_be_neither_removed_nor_configured() {
+    let mut h = Harness::new("ct33", isabelle());
+    let _ = h.seed(&[AGENT], vec![]);
+    let shown = h.agent_view(AGENT);
+    assert_eq!(shown["client"], Value::Null);
+    let (response, _) = h.remove_agent(AGENT);
+    let refusal = refused_with(&response, "invalid_params", SEEDED);
+    assert_eq!(refusal["detail"], json!({"pointer": "/params/agent_id"}));
+    let answer = h.configuration_of(AGENT);
+    let _ = refused_with(
+        &answer,
+        "not_found",
+        "The broker has no agent with this id.",
+    );
+    assert_eq!(h.agent_view(AGENT), shown);
+    h.verify();
+}
+
+/// ct29 (C.4.1, P5): the list grant of an agent the owner approved is offered to its list and
+/// to no proof of a change. Under Careful and again under Flexible, a list's classification is
+/// offered the list grant; a Permit that names it is accepted and the list completes with one
+/// release that names it, and the grant is still live. A create's classification is offered
+/// no grant whose origin is an enrollment.
+#[test]
+fn the_list_grant_of_an_approved_agent_permits_its_list() {
+    let mut h = Harness::new("ct29", isabelle());
+    let _ = h.seed(&[], vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)]);
+    let key = AgentKey::numbered(1);
+    let agent = h.enroll("Assistant", &key, 90);
+    let output = h.prove_on(1, &agent, &key);
+    assert_eq!(output.bound, vec![ConnectionId(1)]);
+    let grant = h.list_grant(&agent).expect("the list grant");
+    let enrolled = |job: &fabric_broker_core::ports::ProofJob| -> Vec<String> {
+        job.facts
+            .grants
+            .iter()
+            .filter(|f| matches!(f.grant.origin, GrantOrigin::Enrollment { .. }))
+            .map(|f| f.grant.grant_id.as_str().to_owned())
+            .collect()
+    };
+
+    for (n, profile) in ["careful", "flexible"].into_iter().enumerate() {
+        if profile == "flexible" {
+            let _ = h.activate("flexible");
+        }
+        let call_id = format!("call-list-{n}");
+        let (list, output) = h.propose_call(1, &call_id, "fabric_calendar_list", json!({}));
+        let job = job_for(&output, &list, ProofPurpose::Classification);
+        assert_eq!(enrolled(&job), std::slice::from_ref(&grant), "{profile}");
+        let output = h.prove(&job, Outcome::Permit, &[&grant]);
+        let fresh = job_for(&output, &list, ProofPurpose::FreshPermit);
+        assert_eq!(enrolled(&fresh), std::slice::from_ref(&grant), "{profile}");
+        let output = h.prove(&fresh, Outcome::Permit, &[&grant]);
+        assert!(output.halt.is_none());
+        assert_eq!(h.state(&list), "completed", "{profile}");
+        let releases = h.details(&list)["releases"].clone();
+        assert_eq!(releases[0]["grant_ids"], json!([grant]), "{profile}");
+        let reply = reply_to(&output, 1, &call_id).expect("the held answer leaves");
+        assert_eq!(reply["result"]["result"]["kind"], json!("calendars"));
+        assert_eq!(h.list_grant(&agent), Some(grant.clone()));
+    }
+    let (created, output) = h.propose(1, "call-create");
+    let job = job_for(&output, &created, ProofPurpose::Classification);
+    assert!(enrolled(&job).is_empty(), "{:?}", enrolled(&job));
     h.verify();
 }

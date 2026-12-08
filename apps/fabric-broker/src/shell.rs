@@ -19,11 +19,16 @@
 //! status and the results that the shell itself learns wait in the shell until the next
 //! [`Shell::turn`].
 //!
+//! The configuration text of an agent names the bridge that sits beside the broker's own
+//! executable ([`configuration_texts`]); a debug build adds the debug paths of its key source
+//! (`debug_paths`).
+//!
 //! "PW" numbers, such as PW 2.2 or the test ids PW sh01 to PW sh11, refer to
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`; bare numbers, such as (D34),
 //! cite the CD-W04 design (`docs/plans/calendar-desktop-w04-design.md`).
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
@@ -31,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
+use fabric_broker_core::ports::ConfigurationTexts;
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::Prover;
 use fabric_broker_core::ports::{
@@ -41,13 +47,14 @@ use fabric_broker_core::ports::{
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::ToolName;
-use fabric_desktop_contracts::owner::{ProofPurpose, ProverHealth, ProverProblem};
-use fabric_desktop_contracts::scalar::Id;
+use fabric_desktop_contracts::owner::{AgentClient, ProofPurpose, ProverHealth, ProverProblem};
+use fabric_desktop_contracts::scalar::{ConfigurationText, Id};
+use fabric_mcp_bridge::config_text::{Client, DebugPaths, PathRule, config_text};
 // A release build off macOS has no key source, so `opener` uses none of these.
 #[cfg(any(debug_assertions, target_os = "macos"))]
 use fabric_storage::{OpenOptions, Store};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", debug_assertions))]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
 use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
@@ -221,6 +228,138 @@ pub fn store_key_names(key_source: KeySource) -> Option<(&'static str, &'static 
         #[cfg(debug_assertions)]
         KeySource::Test => None,
     }
+}
+
+/// The bridge's executable, which sits beside the broker's own (C.10).
+pub const BRIDGE_EXECUTABLE: &str = "fabric-mcp-bridge";
+
+/// The directory under the data directory that holds the bridge's key files: a debug build
+/// with the test key names it in the configuration text (C.9.1 step 5, I.13 LK3).
+#[cfg(debug_assertions)]
+pub const BRIDGE_KEY_DIR: &str = "bridge-keys";
+
+/// The agent socket under the data directory (C.9.1 step 1).
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn agent_socket(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("agent.sock")
+}
+
+/// The configuration texts of this broker (C.10), made once at start: each names the bridge
+/// beside the broker's own executable ([`bridge_beside`]); with no bridge there every answer
+/// is null.
+#[must_use]
+pub fn configuration_texts(config: &Config) -> ConfigurationTexts {
+    let bridge = std::env::current_exe()
+        .ok()
+        .and_then(|exe| bridge_beside(&exe));
+    texts_for(bridge, config)
+}
+
+/// The bridge beside the executable `exe`: the file `fabric-mcp-bridge` in its directory, or
+/// `None` when there is no such file.
+#[must_use]
+pub fn bridge_beside(exe: &Path) -> Option<PathBuf> {
+    let bridge = exe.parent()?.join(BRIDGE_EXECUTABLE);
+    bridge.is_file().then_some(bridge)
+}
+
+/// The configuration texts for the bridge at `bridge` and the build of this broker: a release
+/// build names no debug path and only a bridge in an application folder; a debug build names
+/// any absolute path and the debug paths of `config`'s key source (`debug_paths`). Every
+/// answer is null when there is no bridge, or when a path is not text. A text is made for one
+/// id and the agent's stored client at each call (P2-35).
+#[must_use]
+pub fn texts_for(bridge: Option<PathBuf>, config: &Config) -> ConfigurationTexts {
+    let Some(bridge) = bridge.and_then(|path| path.into_os_string().into_string().ok()) else {
+        return Box::new(|_, _| None);
+    };
+    #[cfg(debug_assertions)]
+    let (rule, extras) = match debug_paths(config) {
+        Some(paths) => (
+            PathRule {
+                debug_build: true,
+                home: None,
+            },
+            Some(paths),
+        ),
+        None => return Box::new(|_, _| None),
+    };
+    #[cfg(not(debug_assertions))]
+    let (rule, extras) = {
+        // A release build has no debug path, whatever the configuration.
+        let _ = config;
+        (
+            PathRule {
+                debug_build: false,
+                home: None,
+            },
+            None,
+        )
+    };
+    Box::new(move |id, client| {
+        configuration_text(client_of(client), &bridge, id, extras.as_ref(), &rule)
+    })
+}
+
+/// The bridge's name for the contract's kind of client.
+#[must_use]
+pub const fn client_of(client: AgentClient) -> Client {
+    match client {
+        AgentClient::ClaudeDesktop => Client::ClaudeDesktop,
+        AgentClient::ClaudeCode => Client::ClaudeCode,
+        AgentClient::CodexDesktop => Client::Codex,
+    }
+}
+
+/// One configuration text from the bridge's own function, or `None` when that function
+/// refuses or the text would not fit the contract's bound ([`fitting`]).
+#[must_use]
+pub fn configuration_text(
+    client: Client,
+    bridge: &str,
+    id: &Id,
+    extras: Option<&DebugPaths>,
+    rule: &PathRule,
+) -> Option<ConfigurationText> {
+    config_text(client, bridge, id, extras, rule)
+        .ok()
+        .and_then(fitting)
+}
+
+/// The text as the contract's configuration text, or `None` when it is longer than the
+/// contract's bound of 8,192 characters (ruling R6-21), so the owner's answer always fits the
+/// contract.
+#[must_use]
+pub fn fitting(text: String) -> Option<ConfigurationText> {
+    ConfigurationText::new(text).ok()
+}
+
+/// The debug paths of a debug build's configuration text, a function of the key source alone
+/// (C.10; I.13 LK2, LK3): with the test key the agent socket and the bridge's key directory,
+/// both under the data directory; with a Keychain value the socket alone, so the bridge keeps
+/// the agent's key in its own debug Keychain service. `None` when a path is not text, which no
+/// configuration text can carry.
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn debug_paths(config: &Config) -> Option<DebugPaths> {
+    let socket = agent_socket(&config.data_dir)
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    let key_dir = match config.key_source {
+        KeySource::Test => Some(
+            config
+                .data_dir
+                .join(BRIDGE_KEY_DIR)
+                .into_os_string()
+                .into_string()
+                .ok()?,
+        ),
+        #[cfg(target_os = "macos")]
+        KeySource::Keychain | KeySource::KeychainDebug => None,
+    };
+    Some(DebugPaths { socket, key_dir })
 }
 
 /// Opens the store of `config` with its key; called at start and for every reopen attempt.
@@ -932,8 +1071,6 @@ mod tests {
 
     use super::*;
     use crate::config::IsabelleSettings;
-    #[cfg(all(debug_assertions, not(target_os = "macos")))]
-    use crate::config::KeySource;
     #[cfg(debug_assertions)]
     use fabric_broker_core::ports::ProverKind;
     use std::path::{Path, PathBuf};
@@ -1076,6 +1213,7 @@ mod tests {
             opener(config),
             fabric_broker_core::Settings::cd_w04(build_label(config)),
             plan.attachments(),
+            Box::new(|_, _| None),
             now_ms(),
         )
         .unwrap_or_else(|e| panic!("the broker starts: {e}"))
@@ -2184,6 +2322,7 @@ mod tests {
             opener(&config),
             fabric_broker_core::Settings::cd_w04(build_label(&config)),
             attachments,
+            Box::new(|_, _| None),
             t0,
         )
         .unwrap_or_else(|e| panic!("the broker starts: {e}"));
@@ -2508,6 +2647,7 @@ mod tests {
             opener(&config),
             fabric_broker_core::Settings::cd_w04(build_label(&config)),
             attachments,
+            Box::new(|_, _| None),
             t0,
         )
         .unwrap_or_else(|e| panic!("the broker starts: {e}"));
@@ -3386,5 +3526,184 @@ mod tests {
         assert!(product_at.is_empty(), "{product_at:?}");
         assert_eq!(with_names_at.len(), 1, "{with_names_at:?}");
         assert!(with_names_at[0].contains("shell.rs"), "{with_names_at:?}");
+    }
+
+    /// The bridge of an installed application, as a release build names it. The bridge accepts
+    /// only paths that start with `/`, so the tests that compose a text run on Unix alone.
+    #[cfg(all(unix, any(debug_assertions, target_os = "macos")))]
+    const INSTALLED_BRIDGE: &str =
+        "/Applications/Fabric Calendar.app/Contents/MacOS/fabric-mcp-bridge";
+
+    /// The text of `texts` for a Claude Code agent with the id `agent-text`.
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    fn text_of(texts: &ConfigurationTexts, client: AgentClient) -> Option<String> {
+        texts(&Id::new("agent-text").unwrap(), client).map(ConfigurationText::into_string)
+    }
+
+    /// e20 and e22 (C.10; I.13 LK2, LK3): the debug paths of the configuration text follow the
+    /// key source alone. With the test key they name the agent socket and the bridge's key
+    /// directory, both under the data directory; with `keychain` and `keychain-debug` the
+    /// socket alone. Nothing is created.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_paths_follow_the_key_source() {
+        let dir = TempDir::new("debug-paths");
+        let data = dir.data();
+        let test_key = config(&data, false, None);
+        let socket = data.join("run").join("agent.sock");
+        assert_eq!(
+            debug_paths(&test_key),
+            Some(DebugPaths {
+                socket: socket.to_str().unwrap().to_owned(),
+                key_dir: Some(data.join("bridge-keys").to_str().unwrap().to_owned()),
+            })
+        );
+        #[cfg(target_os = "macos")]
+        for source in [KeySource::Keychain, KeySource::KeychainDebug] {
+            let keychain = Config {
+                key_source: source,
+                ..config(&data, false, None)
+            };
+            assert_eq!(
+                debug_paths(&keychain),
+                Some(DebugPaths {
+                    socket: socket.to_str().unwrap().to_owned(),
+                    key_dir: None,
+                }),
+                "{source:?}"
+            );
+        }
+        assert!(!data.exists(), "a debug path was created");
+    }
+
+    /// e22 (C.10; I.13 LK2): a debug build's text starts with the bridge's test line and
+    /// carries the debug paths of its key source: with the test key `--socket` and
+    /// `--key-dir`, with `keychain-debug` `--socket` alone. Each kind of client gets its own
+    /// text for the agent's id.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_debug_text_carries_the_debug_paths_of_its_key_source() {
+        let dir = TempDir::new("debug-text");
+        let data = dir.data();
+        let socket = data.join("run").join("agent.sock");
+        let keys = data.join("bridge-keys");
+        let test_key = config(&data, false, None);
+        let bridge = dir.0.join("fabric-mcp-bridge");
+        let texts = texts_for(Some(bridge.clone()), &test_key);
+        let text = text_of(&texts, AgentClient::ClaudeCode).expect("a text");
+        assert!(
+            text.starts_with(fabric_mcp_bridge::config_text::TEST_LINE),
+            "{text}"
+        );
+        for needle in [
+            "--enrollment",
+            "agent-text",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--key-dir",
+            keys.to_str().unwrap(),
+            bridge.to_str().unwrap(),
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        let texts: Vec<String> = [
+            AgentClient::ClaudeDesktop,
+            AgentClient::ClaudeCode,
+            AgentClient::CodexDesktop,
+        ]
+        .into_iter()
+        .map(|client| text_of(&texts, client).expect("a text"))
+        .collect();
+        assert!(
+            texts[2].contains("[mcp_servers.fabric-calendar]"),
+            "{}",
+            texts[2]
+        );
+        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
+
+        #[cfg(target_os = "macos")]
+        {
+            let keychain_debug = Config {
+                key_source: KeySource::KeychainDebug,
+                ..config(&data, false, None)
+            };
+            let texts = texts_for(Some(bridge), &keychain_debug);
+            let text = text_of(&texts, AgentClient::ClaudeCode).expect("a text");
+            assert!(text.contains("--socket"), "{text}");
+            assert!(text.contains(socket.to_str().unwrap()), "{text}");
+            assert!(!text.contains("--key-dir"), "{text}");
+        }
+    }
+
+    /// C.10: the bridge is the file `fabric-mcp-bridge` beside the broker's executable; with no
+    /// such file, or a directory of that name, there is none, and every text is null.
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[test]
+    fn with_no_bridge_beside_the_broker_every_text_is_null() {
+        let dir = TempDir::new("no-bridge");
+        let exe = dir.0.join("fabric-broker");
+        assert_eq!(bridge_beside(&exe), None);
+        std::fs::create_dir(dir.0.join("fabric-mcp-bridge")).unwrap();
+        assert_eq!(bridge_beside(&exe), None);
+        std::fs::remove_dir(dir.0.join("fabric-mcp-bridge")).unwrap();
+        std::fs::write(dir.0.join("fabric-mcp-bridge"), b"").unwrap();
+        assert_eq!(bridge_beside(&exe), Some(dir.0.join("fabric-mcp-bridge")));
+
+        let config = config(&dir.data(), false, None);
+        let texts = texts_for(None, &config);
+        for client in [
+            AgentClient::ClaudeDesktop,
+            AgentClient::ClaudeCode,
+            AgentClient::CodexDesktop,
+        ] {
+            assert_eq!(text_of(&texts, client), None, "{client:?}");
+        }
+    }
+
+    /// Ruling R6-21: a text is given only within the contract's bound of 8,192 characters; a
+    /// longer one is null, so the owner's answer always fits the contract. A bridge whose path
+    /// is long enough makes the Claude Code text, which names it twice, pass the bound.
+    #[cfg(all(unix, any(debug_assertions, target_os = "macos")))]
+    #[test]
+    fn a_text_past_the_contracts_bound_is_null() {
+        assert!(fitting("a".repeat(8_192)).is_some());
+        assert_eq!(fitting("a".repeat(8_193)), None);
+        assert_eq!(fitting("é".repeat(8_193)), None);
+        assert!(fitting("é".repeat(8_192)).is_some());
+
+        let dir = TempDir::new("bound");
+        let config = config(&dir.data(), false, None);
+        let long = format!("/Applications/{}/fabric-mcp-bridge", "a".repeat(4_200));
+        let texts = texts_for(Some(PathBuf::from(&long)), &config);
+        assert!(text_of(&texts, AgentClient::ClaudeDesktop).is_some());
+        assert_eq!(text_of(&texts, AgentClient::ClaudeCode), None);
+        let texts = texts_for(Some(PathBuf::from(INSTALLED_BRIDGE)), &config);
+        assert!(text_of(&texts, AgentClient::ClaudeCode).is_some());
+    }
+
+    /// C.10, C.11: a release build's text names no debug path and has no test line, and is
+    /// given only for a bridge in an application folder; a debug build's names the socket
+    /// for the same bridge.
+    #[cfg(all(unix, any(debug_assertions, target_os = "macos")))]
+    #[test]
+    fn a_release_text_names_no_debug_path() {
+        let dir = TempDir::new("release-text");
+        let config = config(&dir.data(), false, None);
+        let texts = texts_for(Some(PathBuf::from(INSTALLED_BRIDGE)), &config);
+        let text = text_of(&texts, AgentClient::ClaudeDesktop).expect("a text");
+        assert!(text.contains(INSTALLED_BRIDGE), "{text}");
+        let elsewhere = texts_for(Some(dir.0.join("fabric-mcp-bridge")), &config);
+        if cfg!(debug_assertions) {
+            assert!(text.contains("--socket"), "{text}");
+            assert!(text_of(&elsewhere, AgentClient::ClaudeDesktop).is_some());
+        } else {
+            assert!(!text.contains("--socket"), "{text}");
+            assert!(!text.contains("--key-dir"), "{text}");
+            assert!(
+                !text.contains(fabric_mcp_bridge::config_text::TEST_LINE),
+                "{text}"
+            );
+            assert_eq!(text_of(&elsewhere, AgentClient::ClaudeDesktop), None);
+        }
     }
 }

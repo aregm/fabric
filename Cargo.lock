@@ -480,6 +480,7 @@ dependencies = [
  "fabric-broker-policy",
  "fabric-desktop-contracts",
  "fabric-desktop-relay",
+ "fabric-mcp-bridge",
  "fabric-storage",
  "serde_json",
 ]

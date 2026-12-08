@@ -38,10 +38,12 @@ use fabric_desktop_contracts::agent::ToolResult;
 use fabric_desktop_contracts::agent::{Action, AgentCall, AgentRequest, EventView, ResponseTarget};
 use fabric_desktop_contracts::common::{EventRef, FailureCode, ToolName};
 use fabric_desktop_contracts::owner::{
-    Account, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport, ProverProblem,
-    Ruling,
+    Account, AgentClient, Authorization, Destination, ProofOutcome, ProofPurpose, ProofReport,
+    ProverProblem, Ruling,
 };
-use fabric_desktop_contracts::scalar::{Date, Digest, Explanation, Id, Label, ProviderRef};
+use fabric_desktop_contracts::scalar::{
+    ConfigurationText, Date, Digest, Explanation, Id, Label, ProviderRef,
+};
 use fabric_desktop_contracts::{Entry, Frame, decode, decode_record};
 use fabric_storage::{
     Actor, DATABASE_FILE, Mutation, OpMeta, OpenOptions, ReadTx, Store, StoreFault, TEST_KEY,
@@ -1403,6 +1405,15 @@ pub fn assert_marker_only_where_allowed(
     found
 }
 
+/// The configuration text of an agent as the harness's broker gives it (C.10).
+pub type Texts = fn(&Id, AgentClient) -> Option<ConfigurationText>;
+
+/// Configuration texts that name no bridge, as a broker with no bridge beside it gives.
+#[must_use]
+pub fn no_texts(_: &Id, _: AgentClient) -> Option<ConfigurationText> {
+    None
+}
+
 /// One broker in one data directory, with a clock the test moves.
 pub struct Harness {
     tmp: TempDir,
@@ -1410,6 +1421,9 @@ pub struct Harness {
     pub attachments: Attachments,
     /// The settings every start of this harness uses.
     pub settings: Settings,
+    /// The configuration texts every start of this harness passes; [`no_texts`] unless a test
+    /// sets another and starts again.
+    pub texts: Texts,
     broker: Option<Broker>,
     /// The raw wall clock passed to the broker.
     pub now: u64,
@@ -1437,6 +1451,7 @@ impl Harness {
             data_dir,
             attachments,
             settings,
+            texts: no_texts,
             broker: None,
             now: T0,
             counter: 0,
@@ -1465,6 +1480,7 @@ impl Harness {
             data_dir,
             attachments,
             settings: Harness::settings(),
+            texts: no_texts,
             broker: None,
             now,
             counter: 0,
@@ -1487,6 +1503,7 @@ impl Harness {
             opener(self.data_dir.clone()),
             self.settings.clone(),
             self.attachments.clone(),
+            Box::new(self.texts),
             self.now,
         )
         .unwrap_or_else(|e| panic!("the broker does not start: {e}"));
@@ -1884,6 +1901,22 @@ impl Harness {
         assert!(output.halt.is_none());
         let _ = result(&response);
         agent_id
+    }
+
+    /// `remove_agent` of `agent_id` at its current revision; returns the response and the whole
+    /// output.
+    pub fn remove_agent(&mut self, agent_id: &str) -> (Value, Output) {
+        let agent = self.agent_view(agent_id);
+        self.owner(
+            "remove_agent",
+            json!({"agent_id": agent_id, "expected_revision": agent["revision"]}),
+        )
+    }
+
+    /// `get_agent_configuration` of `agent_id`; returns the response.
+    pub fn configuration_of(&mut self, agent_id: &str) -> Value {
+        self.owner("get_agent_configuration", json!({"agent_id": agent_id}))
+            .0
     }
 
     /// The audit rows of failed handshakes (C.6.5), in order.

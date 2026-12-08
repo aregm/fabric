@@ -410,6 +410,7 @@ impl Live {
             shell::opener(config),
             Settings::cd_w04(shell::build_label(config)),
             plan.attachments(),
+            shell::configuration_texts(config),
             now_ms(),
         )
         .unwrap_or_else(|e| panic!("the broker starts: {e}"));

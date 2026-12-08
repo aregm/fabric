@@ -238,6 +238,7 @@ impl Core {
             opener,
             Settings::cd_w04("0.1.0 CD-W04 test".to_owned()),
             attachments,
+            Box::new(|_, _| None),
             T0,
         )
         .unwrap_or_else(|e| panic!("the core does not start: {e}"));

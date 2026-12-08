@@ -16,11 +16,11 @@ use fabric_desktop_contracts::agent::{Action, EventView, ToolResult};
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode};
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
-    Authorization, Grant, ProfileRows, ProofOutcome, ProofPurpose, ProofReport, ProverHealth,
-    ProverProblem, RecipientSet, Ruling,
+    AgentClient, Authorization, Grant, ProfileRows, ProofOutcome, ProofPurpose, ProofReport,
+    ProverHealth, ProverProblem, RecipientSet, Ruling,
 };
 use fabric_desktop_contracts::scalar::{
-    Date, Digest, Email, Explanation, IanaZone, Id, Label, ProviderRef,
+    ConfigurationText, Date, Digest, Email, Explanation, IanaZone, Id, Label, ProviderRef,
 };
 use fabric_desktop_contracts::{Frame, RequestState, canonical};
 pub use fabric_storage::{
@@ -944,6 +944,12 @@ pub fn system_action_digest(action: &SystemAction) -> Digest {
     let hex = sha256_hex(&format!("{SYSTEM_ACTION_DOMAIN}{}", canonical(&value)));
     Digest::new(format!("sha256:{hex}")).expect("a SHA-256 in lowercase hex is a digest")
 }
+
+/// The configuration text of an agent (C.10): the text that starts the bridge for the agent's
+/// id in its kind of client, or `None` when the broker cannot name an installed bridge or the
+/// text would not fit the contract's bound. The process shell makes it once at start and
+/// `Broker::start` keeps it; the owner's `get_agent_configuration` calls it.
+pub type ConfigurationTexts = Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>;
 
 /// One agent connection of the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

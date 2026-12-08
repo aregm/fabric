@@ -832,11 +832,16 @@ pub(crate) mod testing {
     #[cfg(debug_assertions)]
     use crate::broker::ProviderKind;
     use crate::broker::{Attachments, Opener, Settings};
-    use crate::ports::{ProverIdentity, ProverStatus};
+    use crate::ports::{ConfigurationTexts, ProverIdentity, ProverStatus};
     use fabric_storage::ProverKind;
 
     /// The test epoch of design 9.
     pub(crate) const T0: u64 = 1_795_190_400_000;
+
+    /// Configuration texts that name no bridge: every answer is null.
+    pub(crate) fn no_texts() -> ConfigurationTexts {
+        Box::new(|_, _| None)
+    }
 
     /// A directory under the system temporary directory, removed on drop.
     pub(crate) struct TempDir(PathBuf);

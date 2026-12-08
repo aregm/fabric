@@ -16,6 +16,7 @@ use fabric_desktop_contracts::{Entry, decode};
 use fabric_desktop_contracts::{Frame, Limits, MAX_FRAME_BYTES};
 use fabric_storage::StoreFault;
 
+use crate::ports::ConfigurationTexts;
 use crate::service::core::Core;
 
 pub(crate) mod agents;
@@ -84,10 +85,12 @@ impl OwnerChannel {
 
     /// One owner line against a ready core: notices committed by it first, then the response; the fault on a halt.
     ///
-    /// `_now_ms` is the step's `now`, which the core already holds for every write.
+    /// `_now_ms` is the step's `now`, which the core already holds for every write. `texts`
+    /// answers `get_agent_configuration`.
     pub(crate) fn answer(
         &mut self,
         core: &mut Core,
+        texts: &ConfigurationTexts,
         line: &[u8],
         _now_ms: i64,
     ) -> (Vec<Frame>, Option<StoreFault>) {
@@ -96,7 +99,7 @@ impl OwnerChannel {
             Err(refusal) => return (vec![*refusal], None),
         };
         let mut out = Vec::new();
-        match self.serve(core, &request, &mut out) {
+        match self.serve(core, texts, &request, &mut out) {
             Ok(()) => (out, None),
             Err(fault) => {
                 out.push(frames::halted(&request.id, request.call.method()));
@@ -109,6 +112,7 @@ impl OwnerChannel {
     fn serve(
         &mut self,
         core: &mut Core,
+        texts: &ConfigurationTexts,
         request: &OwnerRequest,
         out: &mut Vec<Frame>,
     ) -> Result<(), StoreFault> {
@@ -125,6 +129,10 @@ impl OwnerChannel {
                 out.push(views::details(core, frame_id, params)?);
             }
             OwnerCall::GetProof(params) => out.push(views::proof(core, frame_id, params)?),
+            // A query: not stored, and no row is written (C.3.4).
+            OwnerCall::GetAgentConfiguration(params) => {
+                out.push(agents::configuration(core, texts, frame_id, params)?);
+            }
             OwnerCall::Subscribe(params) => {
                 let notice_sequence = core.read(|r| r.meta())?.notice_sequence;
                 match self.subscribe_at(params.cursor.get(), notice_sequence) {
@@ -153,17 +161,17 @@ impl OwnerChannel {
                 frames::CONNECT_GOOGLE_MESSAGE,
             )),
             // not implemented in this build (contract schema version 3)
-            OwnerCall::RefreshCalendars(_)
-            | OwnerCall::RemoveAgent(_)
-            | OwnerCall::GetAgentConfiguration(_)
-            | OwnerCall::ListEndedRequests(_) => out.push(frames::refuse(
-                &frame_id,
-                request.call.method(),
-                OwnerFault::UnknownMethod,
-                frames::NOT_IN_THIS_BUILD_MESSAGE,
-            )),
+            OwnerCall::RefreshCalendars(_) | OwnerCall::ListEndedRequests(_) => {
+                out.push(frames::refuse(
+                    &frame_id,
+                    request.call.method(),
+                    OwnerFault::UnknownMethod,
+                    frames::NOT_IN_THIS_BUILD_MESSAGE,
+                ))
+            }
             OwnerCall::AddAgent(_)
             | OwnerCall::ApproveAgent(_)
+            | OwnerCall::RemoveAgent(_)
             | OwnerCall::SaveProfile(_)
             | OwnerCall::SavePreferences(_)
             | OwnerCall::SaveGroup(_)

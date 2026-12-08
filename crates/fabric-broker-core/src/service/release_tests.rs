@@ -32,6 +32,7 @@ impl Release {
             testing::opener(&dir),
             Settings::cd_w04("release test".to_owned()),
             testing::isabelle(),
+            testing::no_texts(),
             T0,
         )
         .unwrap_or_else(|e| panic!("the broker does not start: {e}"));

@@ -93,6 +93,34 @@ pub(in crate::service) fn advance(
     move_request_with(tx, cx, request_id, to, due_at_ms, None).map(|_| ())
 }
 
+/// Cancels a request of an agent that is not approved: the reducer event `AgentRemoved` moves
+/// it to `cancelled`, and its work in memory ends once the commit is made (C.3.3 step 3, X22,
+/// R5-184). The request must rest in one of the event's states.
+pub(crate) fn cancel_for_removal(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    advance(tx, cx, request_id, Event::AgentRemoved, None, None)?;
+    cx.after.end(request_id.clone());
+    Ok(())
+}
+
+/// X22, in the commit that has just moved the request `dispatching -> retry_wait`: a request
+/// whose agent is not approved never retries, so it moves on to `cancelled` in the same commit
+/// ([`cancel_for_removal`]). Nothing changes for any other agent.
+pub(in crate::service) fn no_retry_when_removed(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    request_id: &Id,
+) -> Result<(), StoreFault> {
+    let agent_id = record_of(tx, request_id)?.row.request.agent_id;
+    if agent_not_approved(&tx.read(), &agent_id)? {
+        cancel_for_removal(tx, cx, request_id)?;
+    }
+    Ok(())
+}
+
 /// Moves the request to `undecided` with `cause`, stored on the move in the same commit: the
 /// only way into `undecided`. The commit is correlated to the request (`Core::meta`), where the
 /// owner's details read the cause back.
@@ -1331,9 +1359,7 @@ fn settle(
                 Accepted::Release if release_to_removed(tx, request_id)? => {
                     // The agent is not approved: nothing is released, so the store's guard on
                     // `ResultReleased` is never reached (R5-184).
-                    advance(tx, cx, request_id, Event::AgentRemoved, None, None)?;
-                    cx.after.end(request_id.clone());
-                    Ok(())
+                    cancel_for_removal(tx, cx, request_id)
                 }
                 Accepted::Release => match &terms.call {
                     Some(_) if terms.source_absent => {
@@ -1731,7 +1757,10 @@ fn finish_attempt(
                 retry_after_ms,
                 cx.now_ms,
             ) {
-                Some(due) => advance(tx, cx, request_id, Event::Retry, None, Some(due)),
+                Some(due) => {
+                    advance(tx, cx, request_id, Event::Retry, None, Some(due))?;
+                    no_retry_when_removed(tx, cx, request_id)
+                }
                 None => advance(
                     tx,
                     cx,

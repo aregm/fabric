@@ -18,9 +18,8 @@ use fabric_broker_core::{
     MAX_KEY_CHANGES, Output, SESSION_START_WINDOW_MS, SESSIONS_PER_AGENT_WINDOW,
 };
 use fabric_desktop_contracts::owner::ProofPurpose;
-use fabric_desktop_contracts::owner::{AgentClient, Destination};
-use fabric_desktop_contracts::scalar::{Label, PublicKey};
-use fabric_storage::{AgentRow, EnrollmentRow, EnrollmentState, Mutation, SCHEMA_VERSION};
+use fabric_desktop_contracts::scalar::PublicKey;
+use fabric_storage::SCHEMA_VERSION;
 use serde_json::{Value, json};
 
 /// The message of every `not_permitted` of the handshake (ruling R6-15).
@@ -115,71 +114,14 @@ fn nonce_of(output: &Output, connection: u64) -> String {
     nonce
 }
 
-/// The rows of an agent the owner approved with `key` and then removed, written by hand in one
-/// write: the enrollment `add_agent` writes, the key a proof writes, the agents row and the
-/// approval `approve_agent` writes, and the removal `remove_agent` writes. `remove_agent` makes
-/// this state and does not run in this core, so nothing but a write by hand can.
-fn removed_by_hand(h: &mut Harness, agent_id: &str, key: &str) {
-    let name = Label::new("By hand").expect("a label");
-    let destination = Destination::Cloud {
-        processor: Label::new("Anthropic").expect("a label"),
-    };
-    let at = i64::try_from(h.now).expect("a time");
-    let pending = EnrollmentRow {
-        enrollment_id: id(agent_id),
-        revision: 1,
-        registered_name: name.clone(),
-        destination: destination.clone(),
-        client: AgentClient::ClaudeCode,
-        state: EnrollmentState::Pending,
-        public_key: None,
-        added_at_ms: at,
-        key_proven_at_ms: None,
-        approved_at_ms: None,
-        removed_at_ms: None,
-    };
-    let proved = EnrollmentRow {
-        revision: 2,
-        public_key: Some(PublicKey::new(key).expect("a key")),
-        key_proven_at_ms: Some(at),
-        ..pending.clone()
-    };
-    let approved = EnrollmentRow {
-        revision: 3,
-        state: EnrollmentState::Approved,
-        approved_at_ms: Some(at),
-        ..proved.clone()
-    };
-    let removed = EnrollmentRow {
-        revision: 4,
-        state: EnrollmentState::Removed,
-        removed_at_ms: Some(at),
-        ..approved.clone()
-    };
-    h.kill();
-    h.write(vec![
-        Mutation::EnrollmentPut {
-            enrollment: pending,
-        },
-        Mutation::EnrollmentPut { enrollment: proved },
-        Mutation::AgentPut {
-            agent: AgentRow {
-                agent_id: id(agent_id),
-                revision: 1,
-                registered_name: name,
-                destination,
-                paused: false,
-                enrolled_at_ms: at,
-            },
-        },
-        Mutation::EnrollmentPut {
-            enrollment: approved,
-        },
-        Mutation::EnrollmentPut {
-            enrollment: removed,
-        },
-    ]);
-    let _ = h.start();
+/// An agent the owner added, that proved `key` on `connection`, was approved and then
+/// removed by `remove_agent`; returns its id.
+fn removed(h: &mut Harness, key: &AgentKey, connection: u64) -> String {
+    let agent_id = h.enroll("Removed", key, connection);
+    let (response, output) = h.remove_agent(&agent_id);
+    assert!(output.halt.is_none());
+    assert_eq!(result(&response)["agent"]["enrollment"], json!("removed"));
+    agent_id
 }
 
 /// ct02 (C.6.3). `agent_hello` for an unknown, a pending, an approved, a removed and a seeded
@@ -195,7 +137,7 @@ fn a_hello_answers_every_id_alike_and_writes_nothing() {
         .expect("an id")
         .to_owned();
     let approved = h.enroll("Approved", &AgentKey::fixture_3(), 90);
-    removed_by_hand(&mut h, "agent-removed", OTHER_KEY);
+    let removed = removed(&mut h, &AgentKey::fixture_2(), 91);
     let _ = h.subscribe();
     let head = h.ledger_head();
     let audit = h.audit().len();
@@ -204,7 +146,7 @@ fn a_hello_answers_every_id_alike_and_writes_nothing() {
         "agent-unknown",
         pending.as_str(),
         approved.as_str(),
-        "agent-removed",
+        removed.as_str(),
         AGENT,
     ];
     let mut nonces = BTreeSet::new();
@@ -1090,11 +1032,11 @@ fn a_waiting_agent_changes_its_key_once_a_minute_and_twenty_times_at_most() {
 /// ct10 (C.6.4 row g). A key another enrollment holds, whether that one waits, is approved or
 /// was removed, is refused `key_in_use` for the waiting agent that proves it: nothing is
 /// written, so the store's one key per enrollment is never refused and the broker does not
-/// halt. The removed holder's rows are written by hand (`removed_by_hand`).
+/// halt. `remove_agent` removes the removed holder.
 #[test]
 fn a_key_another_enrollment_holds_is_refused_and_the_broker_runs_on() {
     let mut h = Harness::new("ct10", isabelle());
-    removed_by_hand(&mut h, "agent-removed", &AgentKey::numbered(3).public_key());
+    let _ = removed(&mut h, &AgentKey::numbered(3), 90);
     let holder = added(&mut h, "Holder");
     assert_proved(
         &h.prove_on(1, &holder, &AgentKey::numbered(1)),
@@ -1128,18 +1070,18 @@ fn a_key_another_enrollment_holds_is_refused_and_the_broker_runs_on() {
 /// C.6.4 rows a, b and c. A proof that holds for an id nothing has is counted `unknown_id`
 /// with no id; for a seeded agent, which has no key and connects only by the debug connect,
 /// `unknown_id` with its id; for a removed agent `removed` with its id. Each is the
-/// handshake's `not_permitted` and a close, and nothing is written. The removed agent's rows
-/// are written by hand (`removed_by_hand`).
+/// handshake's `not_permitted` and a close, and nothing is written. `remove_agent` removes the
+/// removed agent.
 #[test]
 fn unknown_seeded_and_removed_ids_are_refused_with_their_causes() {
     let mut h = Harness::new("rows-a-to-c", isabelle());
     let _ = h.seed(&[AGENT], vec![]);
-    removed_by_hand(&mut h, "agent-removed", &AgentKey::numbered(3).public_key());
+    let removed = removed(&mut h, &AgentKey::numbered(3), 90);
     let head = h.ledger_head();
     for (connection, agent, key) in [
         (1, "agent-unknown", AgentKey::rfc_8032()),
         (2, AGENT, AgentKey::numbered(1)),
-        (3, "agent-removed", AgentKey::numbered(3)),
+        (3, removed.as_str(), AgentKey::numbered(3)),
     ] {
         let output = h.prove_on(connection, agent, &key);
         assert_refused(
@@ -1156,7 +1098,7 @@ fn unknown_seeded_and_removed_ids_are_refused_with_their_causes() {
     assert_eq!(
         windows(&h),
         vec![
-            ("removed".to_owned(), json!("agent-removed"), 1),
+            ("removed".to_owned(), json!(removed), 1),
             ("unknown_id".to_owned(), Value::Null, 1),
             ("unknown_id".to_owned(), json!(AGENT), 1),
         ]
