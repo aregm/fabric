@@ -569,9 +569,9 @@ impl SyntheticAgent {
         let (call_id, status) = match response {
             AgentResponse::Result { id, result, .. } => (Some(id), Some(&result.request)),
             AgentResponse::Error { id, .. } => (id.as_ref(), None),
-            // the synthetic agent sends neither a handshake nor a cancel; a debug call that
-            // carries a handshake frame is refused with the handshake's one message, so an
-            // answer to one is taken as a refusal
+            // the synthetic agent sends neither a handshake nor a cancel, so it never gets their
+            // answers; one that came would be taken as a refusal. A debug call that carries a
+            // handshake frame is refused with an error (not_permitted), which the arm above reads.
             AgentResponse::Hello { id, .. }
             | AgentResponse::Prove { id, .. }
             | AgentResponse::Cancel { id, .. } => (Some(id), None),

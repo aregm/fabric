@@ -1307,6 +1307,11 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
 - Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request).
   After `shell.stop`, on every exit path after the shell exists, `main.rs` calls `broker.close()`, which closes the
   store; a fault of the close writes one stderr line and leaves the exit code (2.5; ruling R5-160).
+- Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+  `shell` also holds the items of the configuration text: `BRIDGE_EXECUTABLE`, `BRIDGE_KEY_DIR` (debug builds),
+  `agent_socket` (debug builds), `configuration_texts`, `bridge_beside`, `texts_for`, `client_of`,
+  `configuration_text`, `fitting` and `debug_paths` (debug builds). `main.rs` passes the shell's function
+  `shell::configuration_texts(&config)` to `Broker::start` (phase 2 design C.10).
 - Relay (`apps/fabric-desktop/relay`): `BROKER_ISABELLE_HOME`, `BROKER_ISABELLE_USER_HOME`, `BROKER_RULES_DIR`,
   re-exported from the crate root; `ENVIRONMENT_ALLOWLIST` with six names (and `SystemRoot` on Windows; eight since
   2026-11-22, with `BROKER_APP_RESOURCES_DIR` and `BROKER_APP_SUPPORT_DIR`, 10.2); `BrokerConfig::command` adds the

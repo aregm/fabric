@@ -3625,7 +3625,11 @@ always sets `added_at`: null appears only in an answer given again. The page acc
 a replayed answer's agent over the snapshot's (ruled 2026-11-22, X3-2).
 
 `e` is the `enrollments` row, `a` the `agents` row. `pairing_code` is `fabric_desktop_contracts::handshake::
-pairing_code` (DRAFT CC `handshake.rs:83-93`); the code is never stored, only the key. The reader is
+pairing_code` (DRAFT CC `handshake.rs:83-93`). The store keeps the key and has no column or mutation of its
+own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the
+store only inside the stored answers of owner commands that carry the agent's record: `approve_agent`,
+`remove_agent` and `pause_agent` (`add_agent` carries the record too, but a new agent has proved no key, so its
+code is null). The code is no secret: it is a short form of the public key (ruling R6-50). The reader is
 `ReadTx::agent_views()` (0.5.2): pending, approved, removed and seeded agents, ordered by `added_at` (for a
 seeded agent `enrolled_at_ms`), then by id.
 
@@ -8295,8 +8299,8 @@ enrollment, removal, the practice mode for a real agent, and ED14's part for the
 main `62173af`, after a reading pass by twelve readers and a critic. Step P6 is built as four pull requests, called
 P6a to P6d below (ruling R6-1). This section records the rulings as each pull request builds what they rule; the
 first pull request records R6-1 to R6-12, and R6-28 to R6-32 after its review. The second records R6-13 to R6-24,
-R6-37 to R6-44 made during its build, and R6-45 to R6-49 after its review. The section I.20 is taken by step
-P7a, which is built at the same time.
+R6-37 to R6-44 made during its build, R6-45 to R6-49 after its review, and R6-50 and R6-51 after a second
+look. The section I.20 is taken by step P7a, which is built at the same time.
 Where a ruling and the design differ, the ruling wins, and the design is corrected in the pull request that builds
 the thing. The design cites them as "ruling R6-n". The rulings of the earlier steps (I.14 to I.19) still hold,
 except where a ruling below says it amends one. Ids in parentheses, such as N-3 and K-1, name the open points of
@@ -8390,3 +8394,10 @@ used, which cannot happen because nothing listens before the store is open (CD15
 | R6-47 | For the listener (P6c). The shell binds the listener only after the store is ready, and a check on the shell's side makes sure no agent input reaches the broker before that (the refuted findings' better fix) | C.9, E.2.2 P6 |
 | R6-48 | Two page texts wait for the screens session. With no bridge beside the broker the page says the bridge cannot be found and advises moving the application into the Applications folder; before P6c that advice is wrong, because no build has a bridge beside its broker. A pending agent's line tells the owner to paste the text and use the program, which cannot work before something listens. Both are the page's texts; the pull request names them as wording still to come, and the screens session is asked | C.15.2 SR-1, SR-2, E.2.2 P6 |
 | R6-49 | The README in P6b (R6-24, as worded). The broker answers the four agent commands. An agent can be added and shows as waiting, and it can be removed. No agent can be approved in this build, because no program can prove a key until something listens. The text for a program is null unless a bridge sits beside the broker, which no build has before P6c | `apps/fabric-desktop/README.md` |
+
+**After the second look at the second pull request (R6-50 and R6-51).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R6-50 | Where the pairing code is (corrects C.2.1; closes the reading's point A-3). The store keeps the key and has no column or mutation of its own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the store only inside the stored answers of owner commands that carry the agent's record (`approve_agent`, `remove_agent`, `pause_agent`). The code is no secret: it is a short form of the public key, shown so the owner can compare it | C.2.1 |
+| R6-51 | The second look's other points. The test of the owner's budget pins the widest form by a figure written in the test, not by the function it tests. The built-in agent's comment says which arm reads the refusal of a handshake frame. W04 gains three amendments: 10.4 (the start of the broker takes the function for the configuration text; the next due time includes a challenge's deadline and the end of a handshake window; the new numbers and the list of bound connections), 5.5 with D24 and section 4 (a line on a connection with no binding is refused, closed and counted; the audit row `not_permitted` is written only for a debug build's call), and 5.6 (`remove_agent` raises the revocation epoch once when it ends no grant). The prover wiring design's list of what the shell holds gains the configuration text's items | C.14.1; BR `synthetic.rs`; W04 10.4, 5.5, 5.6, D24, section 4; PW |

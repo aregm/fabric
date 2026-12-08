@@ -75,7 +75,7 @@ Abbreviations (paths relative to the repository root):
 | D21 | Methods implemented | All except `connect_google` (`unknown_method`, CCR-1); `save_preferences`, `disconnect_google` store halves implemented. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). `add_agent`, `approve_agent`, `remove_agent` and `get_agent_configuration` are implemented (6.1; phase 2 design C.3). Of the methods of contract schema version 3, `refresh_calendars` and `list_ended_requests` answer `unknown_method` | `connect_google` needs OAuth (CD-W05). |
 | D22 | Edge answers | `selected` non-null `invalid_params` (acceptable only with CCR-7 and before CD-W08); `revoke_grant` on an ended grant `conflict`; `pause_agent all_agents` with no agents `not_found`; `decide_request` with a duration longer than the card's `proposed_duration` `invalid_params` at `/params/duration/kind` ("The duration is not one the broker offers.", the contract's fixture), checked after `selected` and before the session check (D40); `session` duration without a live session `invalid_params` at `/params/duration`, reachable only on an `until_revoked` card; `decide_request` revision mismatch `stale_request` | No false success; the page relies on `stale_request`. |
 | D23 | Command dedup | Success row in the command's transaction; a refusal in its own transaction (`owner.refused`); `store_unavailable`/`internal` never stored; never pruned | Commit-before-answer and durable dedup. |
-| D24 | Access audit | `audit` table: full-detail reads (`request_details_full`), `command_reused`, unknown agents (`unknown_agent`), `not_permitted`; `busy` refusals aggregated to one `agent_busy` row per agent per one-minute window with a count. Audit-only writes go through `Store::write_audit` and append no ledger row. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Failed handshakes are aggregated too: one `handshake_failed` row per cause and known agent id per 60 s window, with a count (phase 2 design C.6.5). `unknown_agent` is written only by a debug build's connect, for an id that is not a seeded agent's (ruling R6-14) | ADR107 D1 keeps audit apart from the ledger; a flooding agent cannot turn the limit into a write amplifier (L2). |
+| D24 | Access audit | `audit` table: full-detail reads (`request_details_full`), `command_reused`, unknown agents (`unknown_agent`), `not_permitted`; `busy` refusals aggregated to one `agent_busy` row per agent per one-minute window with a count. Audit-only writes go through `Store::write_audit` and append no ledger row. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Failed handshakes are aggregated too: one `handshake_failed` row per cause and known agent id per 60 s window, with a count (phase 2 design C.6.5). `unknown_agent` is written only by a debug build's connect, for an id that is not a seeded agent's (ruling R6-14). `not_permitted` is written only for a debug build's call (`AgentInput::Call`) on a connection with no live session. On a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an `agent_prove` after a challenge is refused `not_permitted` with the handshake's one message; a line that does not decode gets its own refusal. Either way the connection is closed, the line is counted `frame_before_hello` in a `handshake_failed` window, and no `not_permitted` row is written (phase 2 design C.6.2, ruling R6-51) | ADR107 D1 keeps audit apart from the ledger; a flooding agent cannot turn the limit into a write amplifier (L2). |
 | D25 | Agent entry | `AgentInput::{Connect, Call(AgentRequest), Disconnect}`; `UNIQUE(agent_id, call_id)`: a repeated call returns its request and writes nothing (another action under the same call id: `invalid_params` at `/params`). Only the transaction that inserts a request carries `agent_call` idempotency. `fabric_request_status` is implemented and writes nothing. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). `AgentInput::{Line, Oversized, Refused, Disconnect}`; `Connect` and `Call` in debug builds only, for the synthetic agent and the tests. `UNIQUE(agent_id, call_id)` as before: a repeated call returns its request and writes nothing, across sessions (phase 2 design C.5 and C.12, ruling R6-14) | PLAN 7 "a retry returns the existing lifecycle"; a repeat must not hit the ledger's UNIQUE key and halt. |
 | D26 | Synthetic agent | `apps/fabric-broker/src/synthetic.rs`, debug builds, opt-in `FABRIC_BROKER_SYNTHETIC_AGENT=1`, refused unless `FABRIC_BROKER_KEY_SOURCE=test`; the host passes it only with the test key and an explicit `FABRIC_DESKTOP_DATA_DIR`. It starts after the run's first successful `subscribe`; its classifier answers only `need_approval` or `undecided`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: with Isabelle configured as well, the classifier is not attached; the agent runs a practice script against the practice calendar, the debug-only exception to D13 (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 5) | No synthetic record in a product store; the packaged check sees its notices. Open: Q4. |
 | D27 | Broker variables | The broker reads exactly three names and refuses any other `FABRIC_BROKER_*` name with exit 78. Test helpers and the host remove inherited `FABRIC_BROKER_*` names before setting their own. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: the broker reads six names, the three above and `FABRIC_BROKER_ISABELLE_HOME`, `FABRIC_BROKER_ISABELLE_USER_HOME` and `FABRIC_BROKER_RULES_DIR` (all three or none), and still refuses any other `FABRIC_BROKER_*` name (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 3.1) | A misspelt name is an error, not a silent default (DEF-2; L2). |
@@ -719,7 +719,11 @@ of 60 s in memory that counts that cause's failures for one agent id, or for non
 or at quit one row `{cause, enrollment_id, window_start_ms, window_end_ms, count}` is written, in the same audit write
 as the ended `agent_busy` windows (phase 2 design C.6.5). A failure is counted under an agent id only when the store
 holds that id. `unknown_agent` is written only by a debug build's connect, for an id that is not a seeded agent's
-(ruling R6-14).
+(ruling R6-14). `not_permitted` is written only for a debug build's call (`AgentInput::Call`) on a connection with no
+live session. On a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an
+`agent_prove` after a challenge is refused `not_permitted` with the handshake's one message; a line that does not
+decode gets its own refusal. Either way the connection is closed, the line is counted `frame_before_hello` in a
+`handshake_failed` window, and no `not_permitted` row is written (phase 2 design C.6.2, ruling R6-51).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -884,6 +888,16 @@ disconnect (ruling R5-159). A one-request grant of any other origin is valid as 
   ends the agent's live session and every live grant of the agent `agent_removed` (phase 2 design C.3.3 and C.12).
 
 - A call on a connection with no live session of its agent is answered `not_permitted` and audited (`not_permitted`).
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). On
+  a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an `agent_prove`
+  after a challenge is refused `not_permitted` with the handshake's one message, "The broker refused this
+  connection." The connection is closed, and the line is counted `frame_before_hello` in a `handshake_failed` window
+  (phase 2 design C.6.2). A line that does not decode gets its own refusal, and is closed and counted the same way.
+  Neither writes a `not_permitted` audit row. A bound connection whose session ends is closed in the step that ends
+  it, and a line on a closing connection is dropped. The audit row `not_permitted` is written only for a debug
+  build's call (`AgentInput::Call`) on a connection with no live session (ruling R6-51).
+
 - Activity (D35): every other `AgentInput::Call`, `fabric_request_status` included, sets the session's
   `last_active_ms` and the agent's `last_tool_call_ms` in memory. Nothing is written and no revision changes. A status
   poll therefore keeps a session alive (R20); a poll of a request of another agent is `not_found`. A session's
@@ -930,6 +944,10 @@ disconnect (ruling R5-159). A one-request grant of any other origin is valid as 
   flag of a calendar and ends no grant (a grant's end raises it itself), and once in a `save_preferences` commit that
   changes the set of warning calendars; a reordered list is no change (phase 2 design D.9.3, D.9.4 and DD10, rulings
   R5-70, R5-71 and R5-86). The raises for a sign-in outcome and a calendar list come with step P7b.
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+  revocation epoch also rises once in a `remove_agent` commit that ends no grant; a grant's end raises it itself
+  (phase 2 design C.3.3, ruling R6-18).
 
 - `Fence { pause_epoch, revocation_epoch, event_revision }` is read with the facts of each proof (one read
   transaction) and stored with the proof and the authorization. A proof result is accepted only when the current
@@ -2367,6 +2385,16 @@ is unavailable closes nothing (ruling R5-160). `next_due_ms` also includes the e
 (ruling R5-162). The core now makes `Job::Read` and handles `Input::ReadDone` (phase 2 design B.3.3 and B.3.4); it still
 makes no `List` job and ignores `Listed`. The constants also include `MAX_READ_RESULT_BYTES` (786 432),
 `HELD_RESULT_LIFETIME_MS` (86 400 000) and `ZONE_SLACK_MS` (50 400 000, 14 hours).
+
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+`Broker::start(opener, settings, attachments, texts, now_ms)` also takes `texts: ConfigurationTexts`, the function
+`Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>` that gives an agent's configuration text. The
+process shell makes it once at start, and the owner's `get_agent_configuration` calls it (phase 2 design C.10).
+`next_due_ms` also includes the earliest deadline of a challenge and the end of the earliest `handshake_failed`
+window, on the core clock (phase 2 design C.6.5, ruling R6-15). An `Output` also holds `bound`: the connections
+whose handshake ended `approved` in that call, each now with a session. The constants also include `HANDSHAKE_MS`
+(5 000), `MAX_HANDSHAKES` (8), `NONCE_BYTES` (32), `HANDSHAKE_AUDIT_WINDOW_MS` (60 000), `KEY_CHANGE_INTERVAL_MS`
+(60 000), `MAX_KEY_CHANGES` (20), `SESSIONS_PER_AGENT_WINDOW` (6) and `SESSION_START_WINDOW_MS` (60 000).
 
 ### 10.5 Service and owner channel (crate-private)
 

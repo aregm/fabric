@@ -4815,9 +4815,35 @@ mod enrolled {
     /// budget counts are the canonical lengths of the recipient sets, the profiles and the live
     /// grants, plus the canonical length of each agent's widest form; that total is more than
     /// the same sum over the agents' present forms, so a budget that counted the present form
-    /// fails here.
+    /// fails here. Each agent's widest form is pinned by a figure worked out here from the
+    /// contract's members, not by the function under test.
     #[test]
     fn the_owner_budget_counts_every_agent_at_its_widest_form() {
+        // The canonical length of an agent record with every member present at its largest
+        // value, less the values of `agent_id`, `registered_name` and `destination`. Each term
+        // is one member: the name in quotes, a colon, then the value. A timestamp is 24
+        // characters, 26 with its quotes. Canonical JSON has no spaces.
+        const WIDEST_FIXED: usize = 2 + 13 // the braces and the commas between 14 members
+            + (10 + 1 + 26) // "added_at":"<timestamp>"
+            + (10 + 1) // "agent_id": (the value is the stored id)
+            + (13 + 1 + 26) // "approved_at":"<timestamp>"
+            + (8 + 1 + 16) // "client":"claude_desktop", the longest client
+            + (13 + 1) // "destination": (the value is the stored destination)
+            + (12 + 1 + 10) // "enrollment":"approved", the longest state
+            + (15 + 1 + 26) // "key_proven_at":"<timestamp>"
+            + (19 + 1 + 26) // "last_tool_call_at":"<timestamp>"
+            + (14 + 1 + 16) // "pairing_code":"XXXX-XXXX-XXXX"
+            + (8 + 1 + 5) // "paused":false
+            + (17 + 1) // "registered_name": (the value is the stored name)
+            + (12 + 1 + 26) // "removed_at":"<timestamp>"
+            + (10 + 1 + 16) // "revision":9007199254740991, 2^53 - 1
+            + (9 + 1) // "session":
+            + 2 + 2 // the session's braces and the commas between its 3 members
+            + (16 + 1 + 26) // "last_active_at":"<timestamp>"
+            + (12 + 1 + 42) // "session_id":"session-<32 hex>"
+            + (12 + 1 + 26); // "started_at":"<timestamp>"
+        assert_eq!(WIDEST_FIXED, 533);
+
         let mut run = Run::new();
         let b = agent_in_session(&mut run);
         let waiting = [add(&mut run, "C"), add(&mut run, "D"), add(&mut run, "E")];
@@ -4839,6 +4865,16 @@ mod enrolled {
                         .as_ref()
                         .is_some_and(|e| e.enrollment_id.as_str() == b.as_str());
                     let wide = len(serde_json::to_value(widest_agent(&view)?).unwrap());
+                    let (stored_id, name, destination) = match (&view.enrollment, &view.agent) {
+                        (Some(e), _) => (&e.enrollment_id, &e.registered_name, &e.destination),
+                        (None, Some(a)) => (&a.agent_id, &a.registered_name, &a.destination),
+                        (None, None) => panic!("an agent has a row"),
+                    };
+                    let expected = WIDEST_FIXED
+                        + len(serde_json::to_value(stored_id).unwrap())
+                        + len(serde_json::to_value(name).unwrap())
+                        + len(serde_json::to_value(destination).unwrap());
+                    assert_eq!(wide, expected, "{stored_id:?}");
                     let shown = crate::service::sessions::agent_of(r, core.activity(), view)?;
                     let shown = len(serde_json::to_value(shown).unwrap());
                     if is_b {
