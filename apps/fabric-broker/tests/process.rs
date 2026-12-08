@@ -9,7 +9,8 @@
 //! names its own new data directory under the system's temporary directory and the public test
 //! key. No broker here opens a store with the Keychain: the only starts without
 //! `FABRIC_BROKER_KEY_SOURCE=test` are the configuration refusals, whose key source is unset,
-//! unknown, or `keychain` on a platform that has no Keychain.
+//! unknown, `keychain` on a platform that has no Keychain, or `keychain-debug` with the synthetic
+//! agent, which the configuration check refuses before any store opens.
 //!
 //! Bare numbers and the test ids p01 to p08 cite the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`); "PW" numbers, such as PW p40 to PW p48,
@@ -1467,6 +1468,56 @@ fn configuration_errors_exit_78_before_any_frame() {
         assert!(!stderr.contains("plaintext"), "{case}: {stderr}");
         assert!(!data.exists(), "{case}: the store was created");
     }
+}
+
+/// e22: `keychain-debug` with the synthetic agent ends the broker with exit 78 and one stderr
+/// line, before any frame and before any store opens: on macOS a debug build refuses the
+/// synthetic agent with any Keychain value, and elsewhere the key source itself is refused. The
+/// refusal comes from the configuration check, which main runs before it builds the store's
+/// opener, so the Keychain is never asked. `FABRIC_BROKER_APP_RESOURCES_DIR` set alone is a
+/// guard: the configuration check refuses it after the synthetic agent's check, so if that
+/// refusal stopped working, this test would fail on another line, still with exit 78 and
+/// still before any store opens. The exact line shows which refusal came first.
+#[test]
+fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
+    let dir = TempDir::new("keychain-debug");
+    let data = dir.data();
+    let mut command = bare_command();
+    command
+        .env(DATA_DIR, &data)
+        .env(KEY_SOURCE, "keychain-debug")
+        .env(SYNTHETIC_AGENT, "1")
+        .env(APP_RESOURCES_DIR, dir.0.join("resources"));
+    let mut child = spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let status = wait_with_bound(&mut child, LAUNCH_AND_EXIT);
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(78), "{stderr}");
+    assert!(stdout.is_empty(), "a frame was written");
+    let expected = if cfg!(target_os = "macos") {
+        "fabric-broker: FABRIC_BROKER_SYNTHETIC_AGENT is 1, which needs FABRIC_BROKER_KEY_SOURCE=test: synthetic records never go into a Keychain store\n"
+    } else {
+        "fabric-broker: FABRIC_BROKER_KEY_SOURCE is keychain-debug, which exists only on macOS; this platform has the test key in debug builds only\n"
+    };
+    assert_eq!(stderr, expected);
+    assert!(!data.exists(), "the store was created");
 }
 
 /// p02: the store's lock keeps a second broker out; it stays up, answers `hello`, and answers

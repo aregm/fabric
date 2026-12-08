@@ -9,9 +9,9 @@ import type {
 import { REQUEST_STATES } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { ReviewModel, requestTitle } from "../ui/src/review.ts";
 import {
-  MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_RESOLUTION_REASON, RESOLVE_NOTE,
+  MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, READ_RESULT_KEPT, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_RESOLUTION_REASON, RESOLVE_NOTE,
   RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RETURNED_MISSING, STATE_TEXT, SYSTEM_ACTION_TEXT, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, SYSTEM_PROOFS_HEADING,
-  UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts, systemProofLine,
+  UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts, requestStateLine, stateText, systemProofLine,
 } from "../ui/src/text.ts";
 import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup, snapshot } from "./support.ts";
 
@@ -255,7 +255,7 @@ test("the details of an undecided request say why it was not decided; another st
   const why = (d: RequestDetails) => review.details({ ...base, details: d })?.general.find((f) => f.term === "Why it was not decided")?.values;
   assert.deepEqual(why(UNDECIDED("prover-unavailable")), ["The rule checker was starting or not running."]);
   assert.deepEqual(why(UNDECIDED("out-of-time")), ["The rule checker did not finish within its time limit."]);
-  assert.deepEqual(why(UNDECIDED("failed")), ["The rule checker ran and did not decide the request, or its report could not be used."]);
+  assert.deepEqual(why(UNDECIDED("failed")), [UNDECIDED_REASON.failed]);
   assert.deepEqual(why(UNDECIDED("reason-unknown")), ["The broker did not record why."]);
   assert.equal(why(APPLIED), undefined);
   assert.equal(why(FAILED), undefined);
@@ -273,6 +273,26 @@ test("provider_unreachable: the row's reason line and the details' fact say the 
   assert.equal(review.lines(e).reason, `Reason: ${sentence}`);
   assert.deepEqual(review.details({ ...e, details: d })?.general.find((f) => f.term === "Why it was not decided")?.values, [sentence]);
   assertRequestsValid(host);
+});
+
+test("failed: the row's reason line and the details' fact say that Fabric's check did not end in a decision, not only the rule checker", () => {
+  const { host, model, review, notice } = live();
+  const d = UNDECIDED("failed");
+  notice({ kind: "request", request: d.request });
+  host.reply("get_request_details", d);
+  const e = entry(model, "request-30");
+  const sentence = "Fabric's check did not end in a decision it could act on. The rule checker did not decide, its report could not be used, or something the request needs was missing or too large.";
+  assert.equal(UNDECIDED_REASON.failed, sentence);
+  assert.equal(review.lines(e).reason, `Reason: ${sentence}`);
+  assert.deepEqual(review.details({ ...e, details: d })?.general.find((f) => f.term === "Why it was not decided")?.values, [sentence]);
+});
+
+test("a result request that ended undecided says the result was not released to the agent", () => {
+  const r: Request = { ...request("undecided", 5), tool: "fabric_request_result", account_id: null };
+  const words = "Not done: the result was not released to the agent";
+  assert.equal(stateText("undecided", "fabric_request_result"), words);
+  assert.equal(requestStateLine(r), `Read the result of an earlier request: ${words}.`);
+  assert.equal(stateText("undecided", "fabric_calendar_read"), STATE_TEXT.undecided, "a read keeps the state's words");
 });
 
 test("an unknown outcome says what the owner can do today", () => {
@@ -657,7 +677,7 @@ test("no release: said only for a read or availability in applied or reconciled;
   for (const tool of ["fabric_calendar_availability", "fabric_calendar_read"] as const) {
     for (const state of ["applied", "reconciled"] as const) {
       const o = opened(tool, null, state);
-      assert.deepEqual(o.review.details(o.e)?.releases, { lines: [], empty: NO_RELEASE, more: null }, `${tool} ${state}`);
+      assert.deepEqual(o.review.details(o.e)?.releases, { lines: [], empty: `${NO_RELEASE} ${READ_RESULT_KEPT}`, more: null }, `${tool} ${state}`);
     }
     for (const state of ["dispatching", "terminal_failure", "blocked"] as const) {
       const o = opened(tool, null, state);
@@ -668,7 +688,9 @@ test("no release: said only for a read or availability in applied or reconciled;
     const o = opened(tool, null, "applied");
     assert.equal(o.review.details(o.e)?.releases, null, tool);
   }
+  // Another request shows the part only when a release is recorded, so NO_RELEASE alone is shown for none today.
   assert.equal(NO_RELEASE, "No release of this result is recorded.");
+  assert.equal(READ_RESULT_KEPT, "Fabric keeps what a read found for the agent for at most 24 hours and deletes it once it is released.");
 });
 
 test("older releases left out add one line under the list", () => {

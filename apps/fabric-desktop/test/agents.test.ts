@@ -733,6 +733,39 @@ test("a removed agent's permission that did not end is shown in full, with Take 
   ]);
 });
 
+test("a read's one-request permission: how long it lasts while its result is held, and why it ended", () => {
+  const { agents, notice } = live();
+  const g4 = RICH.grants.find((x) => x.grant_id === "grant-4");
+  assert.ok(g4 !== undefined && g4.term.kind === "one_request");
+  const at = "2026-11-20T16:00:00.000Z";
+  const when = "Friday, November 20, 2026 at 10:00 AM Central Standard Time";
+  for (const tool of ["fabric_calendar_availability", "fabric_calendar_read"] as const) {
+    const read: Grant = { ...g4, grant_id: `grant-${tool}`, agent_id: REMOVED, tools: [tool] };
+    assert.deepEqual(facts(agents.grantFacts(read))["How long it lasts"], [
+      "Only the one request it was given for",
+      "If that request reads something, the permission stays in force until the result is released to the agent, for at most 24 hours",
+      "If you take it back before then, the agent gets the result only if another of its permissions covers it",
+    ], tool);
+    const ended: Grant = { ...read, revision: 2, ended: { at, reason: "consumed" } };
+    const f = facts(agents.grantFacts(ended));
+    assert.deepEqual(f["How long it was given for"], ["Only the one request it was given for"], tool);
+    assert.deepEqual(f["Ended"], [`${when}. The one request it was given for has ended. Fabric holds no result of it for the agent.`], tool);
+    notice({ kind: "grant", grant: ended });
+  }
+  // The line of an ended permission under a removed agent says the same.
+  assert.deepEqual(agents.removed[0]?.ended, (["See when you are free or busy", "Read the details of events"]).map((what) =>
+    `Permission: ${what}, for one request. Ended ${when}. The one request it was given for has ended. Fabric holds no result of it for the agent.`));
+  // Any other one-request permission keeps its words.
+  const change: Grant = { ...g4, revision: 2, ended: { at, reason: "consumed" } };
+  assert.deepEqual(facts(agents.grantFacts(change))["Ended"], [`${when}. The one request it was given for has ended.`]);
+  assert.deepEqual(facts(agents.grantFacts({ ...g4 }))["How long it lasts"], ["Only the one request it was given for"]);
+  // A held result that was not released within 24 hours.
+  const expired: Grant = fixture("accept-record-grant-ended-result-expired.json");
+  assert.deepEqual(facts(agents.grantFacts(expired))["Ended"], [
+    "Friday, November 20, 2026 at 12:00 PM Central Standard Time. The result of the request it was given for was not released to the agent within 24 hours, and Fabric deleted it.",
+  ]);
+});
+
 test("with no removed agent the part is not shown", () => {
   const { agents } = live(snapshot(0));
   assert.equal(agents.removedTitle, null);
