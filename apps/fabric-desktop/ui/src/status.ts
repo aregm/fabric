@@ -3,7 +3,7 @@ import type { Calendar } from "../../../../contracts/desktop/v1/typescript/src/c
 import type { Model } from "./model.ts";
 import {
   ACCESS_TEXT, ACCOUNT_TEXT, AGENT_CHANNEL_PROBLEM, AGENT_CHANNEL_TEXT, CHANNEL_DOWN, PROVER_TEXT, STORE_PROBLEM, STORE_TEXT, accessLine, bannerText,
-  formatTimeOfDay, proverProblemText,
+  PROVER_STARTING_TEXT, formatTimeOfDay, proverProblemText, proverUnavailableText,
 } from "./text.ts";
 
 export interface AttentionItem {
@@ -63,12 +63,12 @@ export function attention(m: Model): AttentionItem[] {
   if (health?.prover === "unavailable") {
     items.push({
       key: "prover", kind: "notice", title: "The rule checker is not running.",
-      text: `${proverProblemText(health.prover_problem)} Fabric allows nothing it cannot prove. Until the rule checker runs, an agent's request ends as not done, also after you allow it.`,
+      text: proverUnavailableText(health.prover_problem),
       detail: null, action: null,
     });
   } else if (health?.prover === "starting") {
     items.push({
-      key: "prover", kind: "notice", title: "The rule checker is starting.", text: "Requests wait until it is ready.", detail: null, action: null,
+      key: "prover", kind: "notice", title: "The rule checker is starting.", text: PROVER_STARTING_TEXT, detail: null, action: null,
     });
   }
   // Only with a named cause: without one the channel is not available in this run at all (SR-15).
