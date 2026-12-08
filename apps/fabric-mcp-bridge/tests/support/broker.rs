@@ -574,9 +574,9 @@ fn contract_call(line: &[u8]) -> Result<AgentCall, String> {
 }
 
 fn serve(stream: UnixStream, index: usize, shared: &Arc<Shared>) {
-    // macOS refuses the option (EINVAL) on a socket whose peer closed before the accept, as
-    // the first connection of design 14.2 may have. Such a socket reads its end at once, so
-    // the thread still notices it without the timeout.
+    // macOS refuses the option (EINVAL) on a socket whose peer has closed, before the accept
+    // (as the first connection of design 14.2 may) or after it. Such a socket reads its end at
+    // once, so the thread still notices it without the timeout.
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone().expect("clone stream")));
     let mut lines = Lines {
