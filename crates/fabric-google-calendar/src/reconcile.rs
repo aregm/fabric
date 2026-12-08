@@ -336,8 +336,10 @@ impl fmt::Debug for Verdict {
 }
 
 /// The table of section 7. The broker core decides after a read-back (phase 2 design D.7.3);
-/// this function is the oracle the tests compare with (W5-3). It does not read the evidence of
-/// [`ReadBack::Found`].
+/// this function is the oracle the tests compare with (W5-3). The core's own table (the
+/// function `verdict` in its `service/reconcile.rs`) is written to be the same table as this
+/// one and says so, so a change to this table must be told to whoever owns the core. It does
+/// not read the evidence of [`ReadBack::Found`].
 ///
 /// `approved_revision` is the revision the approval names (`None` for
 /// a create); `may_notify` is [`Effect::may_notify`]; `earlier_not_yet_at_ms` is the time of
