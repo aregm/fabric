@@ -4,10 +4,10 @@ use std::fmt;
 
 use fabric_desktop_contracts::common::{CalendarRef, ToolName};
 use fabric_desktop_contracts::owner::{
-    AgentClient, Approval, ApprovalCard, Attempt, Authorization, Destination, ProofOutcome,
-    ProofReport, Request, Ruling, Scope,
+    AccountState, AgentClient, Approval, ApprovalCard, Attempt, Authorization, Destination,
+    ProofOutcome, ProofReport, Request, Ruling, Scope,
 };
-use fabric_desktop_contracts::scalar::{Digest, Id, Label, ProviderRef, PublicKey};
+use fabric_desktop_contracts::scalar::{Digest, IanaZone, Id, Label, ProviderRef, PublicKey};
 
 use crate::key::KeyKind;
 use crate::mutation::SessionEndReason;
@@ -553,8 +553,9 @@ impl Notification {
     }
 }
 
-/// Why the latest sign-in to an account failed; a fixed label, never Google's text. Its column comes with
-/// migration 3. The store's own copy of the contract's enum of the same name.
+/// Why the latest sign-in to an account failed; a fixed label, never Google's text. A member of the provider
+/// account's record (`ProviderAccountRow::last_connect_problem`). The store's own copy of the contract's enum of
+/// the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectProblem {
@@ -625,7 +626,8 @@ impl ConnectProblem {
     }
 }
 
-/// Why an account lost its authorization. Its column comes with migration 3.
+/// Why an account lost its authorization. A member of the provider account's record
+/// (`ProviderAccountRow::auth_lost`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthLostCause {
@@ -657,8 +659,9 @@ impl AuthLostCause {
     }
 }
 
-/// Why the latest calendar list of an account failed; a fixed label, never Google's text. Its column comes
-/// with migration 3. The store's own copy of the contract's enum of the same name.
+/// Why the latest calendar list of an account failed; a fixed label, never Google's text. A member of the
+/// provider account's record (`ProviderAccountRow::last_list_problem`). The store's own copy of the contract's
+/// enum of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListProblem {
@@ -1187,6 +1190,162 @@ pub struct ObservationRow {
     pub observed_at_ms: i64,
 }
 
+// The types below are new with store version 3: the Google side of an account. The rules of the types of
+// version 2 hold for them, except that `state_before_connect` holds the contract's `AccountState`, as the
+// account record does.
+
+/// Whether Google confirmed a revocation of an account's connection. A member of the provider account's record
+/// (`ProviderAccountRow::revocation`). The store's own copy of the contract's `Revocation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevocationState {
+    /// No revocation was asked for.
+    NotRequested,
+    /// A revocation was asked for and has no answer yet.
+    Pending,
+    /// Google confirmed the revocation.
+    Revoked,
+    /// Google did not confirm the revocation.
+    NotConfirmed,
+}
+
+impl RevocationState {
+    /// Every state, in declaration order.
+    pub const ALL: [RevocationState; 4] = [
+        RevocationState::NotRequested,
+        RevocationState::Pending,
+        RevocationState::Revoked,
+        RevocationState::NotConfirmed,
+    ];
+
+    /// The stored text, the same as serde's.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            RevocationState::NotRequested => "not_requested",
+            RevocationState::Pending => "pending",
+            RevocationState::Revoked => "revoked",
+            RevocationState::NotConfirmed => "not_confirmed",
+        }
+    }
+
+    /// The state a stored text names; `None` for a text this build does not know.
+    #[must_use]
+    pub fn of_name(text: &str) -> Option<RevocationState> {
+        RevocationState::ALL
+            .into_iter()
+            .find(|value| value.name() == text)
+    }
+}
+
+/// The Google side of an account, stored in `provider_accounts.record`. An account with no such row is not a
+/// Google account. It holds no token.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderAccountRow {
+    /// The account.
+    pub account_id: Id,
+    /// The record's revision.
+    pub revision: u64,
+    /// The provider: `google`.
+    pub provider: String,
+    /// Google's subject of the signed-in identity; `None` until the first connected outcome. Once set it never
+    /// changes.
+    pub subject: Option<String>,
+    /// Google's names of the scopes granted; empty before a complete grant.
+    pub granted_scopes: Vec<String>,
+    /// The name of the refresh token in the token store, `refresh-token-v1.` followed by the account id; never
+    /// the token. `None` while no token is named.
+    pub token_ref: Option<String>,
+    /// The number of the account's latest sign-in; the outcome of an older one is ignored.
+    pub connect_generation: u64,
+    /// The account's state before the sign-in under way.
+    pub state_before_connect: Option<AccountState>,
+    /// When the account was last connected.
+    pub connected_at_ms: Option<i64>,
+    /// When the refresh token ends, if known.
+    pub refresh_token_ends_at_ms: Option<i64>,
+    /// When the account's calendars were last listed.
+    pub calendars_listed_at_ms: Option<i64>,
+    /// Why the latest sign-in failed.
+    pub last_connect_problem: Option<ConnectProblem>,
+    /// Why the account lost its authorization.
+    pub auth_lost: Option<AuthLostCause>,
+    /// Whether Google confirmed a revocation of the connection.
+    pub revocation: Option<RevocationState>,
+    /// Why the latest calendar list failed; `None` after a list that succeeded.
+    pub last_list_problem: Option<ListProblem>,
+    /// Google's name of the scope a partial grant lacked.
+    pub missing_scope: Option<String>,
+}
+
+/// Prints whether a subject is set, never the subject. Every other member prints.
+impl fmt::Debug for ProviderAccountRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderAccountRow")
+            .field("account_id", &self.account_id)
+            .field("revision", &self.revision)
+            .field("provider", &self.provider)
+            .field("subject_set", &self.subject.is_some())
+            .field("granted_scopes", &self.granted_scopes)
+            .field("token_ref", &self.token_ref)
+            .field("connect_generation", &self.connect_generation)
+            .field("state_before_connect", &self.state_before_connect)
+            .field("connected_at_ms", &self.connected_at_ms)
+            .field("refresh_token_ends_at_ms", &self.refresh_token_ends_at_ms)
+            .field("calendars_listed_at_ms", &self.calendars_listed_at_ms)
+            .field("last_connect_problem", &self.last_connect_problem)
+            .field("auth_lost", &self.auth_lost)
+            .field("revocation", &self.revocation)
+            .field("last_list_problem", &self.last_list_problem)
+            .field("missing_scope", &self.missing_scope)
+            .finish()
+    }
+}
+
+/// A calendar of a Google account, stored in `provider_calendars.record`. Its name stays in the account record.
+/// Rows are never deleted; a calendar Google no longer lists is `listed: false`.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderCalendarRow {
+    /// The account.
+    pub account_id: Id,
+    /// The calendar, as the core named it.
+    pub calendar_id: Id,
+    /// Google's id of the calendar; it never reaches an agent or the page. Once stored it never changes.
+    pub provider_calendar_id: String,
+    /// The record's revision.
+    pub revision: u64,
+    /// The owner's access to the calendar: the contract's `CalendarAccess` in its snake_case text.
+    pub access_role: String,
+    /// True for the account's primary calendar.
+    pub is_primary: bool,
+    /// The calendar's time zone.
+    pub time_zone: IanaZone,
+    /// True while Google lists the calendar.
+    pub listed: bool,
+    /// When a list first showed the calendar.
+    pub first_seen_ms: i64,
+    /// When a list last showed the calendar.
+    pub last_seen_ms: i64,
+}
+
+/// Never prints `provider_calendar_id`: Google's id of a primary calendar is the owner's address. Every other
+/// member prints.
+impl fmt::Debug for ProviderCalendarRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderCalendarRow")
+            .field("account_id", &self.account_id)
+            .field("calendar_id", &self.calendar_id)
+            .field("revision", &self.revision)
+            .field("access_role", &self.access_role)
+            .field("is_primary", &self.is_primary)
+            .field("time_zone", &self.time_zone)
+            .field("listed", &self.listed)
+            .field("first_seen_ms", &self.first_seen_ms)
+            .field("last_seen_ms", &self.last_seen_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1701,6 +1860,182 @@ mod tests {
             &matched,
             r#"{"account_id":"account-1","calendar_id":"cal-1","event_id":"event-1","evidence_id":null,"facts":null,"matches_approved":true,"observation_id":"obs-3","observed_at_ms":1795190400000,"outcome":"found","proof_id":"proof-1","purpose":"reconcile","request_id":"request-1","revision":"\"etag-2\""}"#,
         );
+    }
+
+    #[test]
+    fn every_revocation_state_has_its_stored_text() {
+        assert_stored_texts(
+            &[
+                (RevocationState::NotRequested, "not_requested"),
+                (RevocationState::Pending, "pending"),
+                (RevocationState::Revoked, "revoked"),
+                (RevocationState::NotConfirmed, "not_confirmed"),
+            ],
+            &RevocationState::ALL,
+            RevocationState::name,
+            RevocationState::of_name,
+        );
+    }
+
+    /// The member names of a stored JSON object, in its order.
+    fn members_of(text: &str) -> Vec<String> {
+        match serde_json::from_str::<serde_json::Value>(text).unwrap() {
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// A new provider account: no subject, no token named, every `Option` null.
+    fn new_provider_account() -> ProviderAccountRow {
+        ProviderAccountRow {
+            account_id: id("account-1"),
+            revision: 1,
+            provider: "google".to_owned(),
+            subject: None,
+            granted_scopes: Vec::new(),
+            token_ref: None,
+            connect_generation: 1,
+            state_before_connect: None,
+            connected_at_ms: None,
+            refresh_token_ends_at_ms: None,
+            calendars_listed_at_ms: None,
+            last_connect_problem: None,
+            auth_lost: None,
+            revocation: None,
+            last_list_problem: None,
+            missing_scope: None,
+        }
+    }
+
+    const PROVIDER_ACCOUNT_NULL: &str = r#"{"account_id":"account-1","auth_lost":null,"calendars_listed_at_ms":null,"connect_generation":1,"connected_at_ms":null,"granted_scopes":[],"last_connect_problem":null,"last_list_problem":null,"missing_scope":null,"provider":"google","refresh_token_ends_at_ms":null,"revision":1,"revocation":null,"state_before_connect":null,"subject":null,"token_ref":null}"#;
+
+    const PROVIDER_ACCOUNT_SET: &str = r#"{"account_id":"account-1","auth_lost":"grant_ended","calendars_listed_at_ms":1795190460000,"connect_generation":2,"connected_at_ms":1795190400000,"granted_scopes":["email","https://www.googleapis.com/auth/calendar.events"],"last_connect_problem":"timed_out","last_list_problem":"too_large","missing_scope":"https://www.googleapis.com/auth/calendar.events","provider":"google","refresh_token_ends_at_ms":1795795200000,"revision":3,"revocation":"pending","state_before_connect":"partial_grant","subject":"108234567890123456789","token_ref":"refresh-token-v1.account-1"}"#;
+
+    /// Ruling R7-7, R7-22: the stored JSON of a provider account, with every `Option` null and with every one
+    /// set. Its sixteen members are fixed, and none holds a token: `token_ref` is the token's name and
+    /// `refresh_token_ends_at_ms` a time.
+    #[test]
+    fn a_provider_account_row_keeps_its_stored_json() {
+        assert_stored_json(&new_provider_account(), PROVIDER_ACCOUNT_NULL);
+        let set = ProviderAccountRow {
+            revision: 3,
+            subject: Some("108234567890123456789".to_owned()),
+            granted_scopes: vec![
+                "email".to_owned(),
+                "https://www.googleapis.com/auth/calendar.events".to_owned(),
+            ],
+            token_ref: Some("refresh-token-v1.account-1".to_owned()),
+            connect_generation: 2,
+            state_before_connect: Some(AccountState::PartialGrant),
+            connected_at_ms: Some(1_795_190_400_000),
+            refresh_token_ends_at_ms: Some(1_795_795_200_000),
+            calendars_listed_at_ms: Some(1_795_190_460_000),
+            last_connect_problem: Some(ConnectProblem::TimedOut),
+            auth_lost: Some(AuthLostCause::GrantEnded),
+            revocation: Some(RevocationState::Pending),
+            last_list_problem: Some(ListProblem::TooLarge),
+            missing_scope: Some("https://www.googleapis.com/auth/calendar.events".to_owned()),
+            ..new_provider_account()
+        };
+        assert_stored_json(&set, PROVIDER_ACCOUNT_SET);
+        for literal in [PROVIDER_ACCOUNT_NULL, PROVIDER_ACCOUNT_SET] {
+            let row: ProviderAccountRow = serde_json::from_str(literal).unwrap();
+            assert_eq!(to_text(&row), literal);
+            let members = members_of(literal);
+            assert_eq!(
+                members,
+                [
+                    "account_id",
+                    "auth_lost",
+                    "calendars_listed_at_ms",
+                    "connect_generation",
+                    "connected_at_ms",
+                    "granted_scopes",
+                    "last_connect_problem",
+                    "last_list_problem",
+                    "missing_scope",
+                    "provider",
+                    "refresh_token_ends_at_ms",
+                    "revision",
+                    "revocation",
+                    "state_before_connect",
+                    "subject",
+                    "token_ref",
+                ]
+            );
+            let tokens: Vec<&str> = members
+                .iter()
+                .map(String::as_str)
+                .filter(|name| name.contains("token"))
+                .collect();
+            assert_eq!(tokens, ["refresh_token_ends_at_ms", "token_ref"]);
+        }
+    }
+
+    const PROVIDER_CALENDAR: &str = r#"{"access_role":"owner","account_id":"account-1","calendar_id":"cal-1","first_seen_ms":1795190400000,"is_primary":true,"last_seen_ms":1795190460000,"listed":true,"provider_calendar_id":"owner@example.com","revision":2,"time_zone":"Europe/Berlin"}"#;
+
+    fn provider_calendar() -> ProviderCalendarRow {
+        ProviderCalendarRow {
+            account_id: id("account-1"),
+            calendar_id: id("cal-1"),
+            provider_calendar_id: "owner@example.com".to_owned(),
+            revision: 2,
+            access_role: "owner".to_owned(),
+            is_primary: true,
+            time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+            listed: true,
+            first_seen_ms: 1_795_190_400_000,
+            last_seen_ms: 1_795_190_460_000,
+        }
+    }
+
+    /// Ruling R7-8, R7-22: the stored JSON of a provider calendar and its ten members.
+    #[test]
+    fn a_provider_calendar_row_keeps_its_stored_json() {
+        assert_stored_json(&provider_calendar(), PROVIDER_CALENDAR);
+        let row: ProviderCalendarRow = serde_json::from_str(PROVIDER_CALENDAR).unwrap();
+        assert_eq!(to_text(&row), PROVIDER_CALENDAR);
+        assert_eq!(
+            members_of(PROVIDER_CALENDAR),
+            [
+                "access_role",
+                "account_id",
+                "calendar_id",
+                "first_seen_ms",
+                "is_primary",
+                "last_seen_ms",
+                "listed",
+                "provider_calendar_id",
+                "revision",
+                "time_zone",
+            ]
+        );
+    }
+
+    /// Ruling R7-10: the debug form says whether a subject is set and never prints it.
+    #[test]
+    fn a_provider_account_row_prints_no_subject() {
+        let row = ProviderAccountRow {
+            subject: Some("MARKER-SUBJECT".to_owned()),
+            ..new_provider_account()
+        };
+        let text = format!("{row:?}");
+        assert!(!text.contains("MARKER-SUBJECT"), "{text}");
+        assert!(text.contains("subject_set: true"), "{text}");
+        assert!(text.contains("account-1"), "{text}");
+    }
+
+    /// Ruling R7-10: the debug form never prints Google's id of a calendar.
+    #[test]
+    fn a_provider_calendar_row_prints_no_google_id() {
+        let row = ProviderCalendarRow {
+            provider_calendar_id: "MARKER-GOOGLE-ID".to_owned(),
+            ..provider_calendar()
+        };
+        let text = format!("{row:?}");
+        assert!(!text.contains("MARKER-GOOGLE-ID"), "{text}");
+        assert!(text.contains("cal-1"), "{text}");
+        assert!(text.contains("Europe/Berlin"), "{text}");
     }
 
     /// s19. 3.6: every cause keeps its stored text; serde writes the same text, and `ALL` holds each once.
