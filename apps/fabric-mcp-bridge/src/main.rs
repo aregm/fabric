@@ -373,6 +373,10 @@ mod net {
             sent
         }
 
+        /// Ends the connection. The reader thread still holds its handle, so the descriptor
+        /// closes only when that thread ends: when its read has returned, within about a
+        /// second (W06 14.10, B16), and it has handed what it read to the loop. A broker that
+        /// waits in a read can miss this shutdown; no close was seen missed.
         pub fn close(&mut self) {
             if let Some(writer) = self.writer.take() {
                 let _ = writer.shutdown(Shutdown::Both);
