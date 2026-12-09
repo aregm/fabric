@@ -884,7 +884,8 @@ Binary:
 
 `scripts/build-desktop.sh` builds `fabric-mcp-bridge` with the broker and puts it in `Contents/MacOS/` beside
 `fabric-broker`. `scripts/verify-desktop.sh` checks and tests the bridge in release too, as it does the broker
-(the release half of test a01 runs only there), and `--packaged` checks that the bridge is in the bundle, that
+(since phase 2 test a01 takes the build as a value and runs both halves in every build, so nothing of the
+library's tests runs only there), and `--packaged` checks that the bridge is in the bundle, that
 `--version` answers, and that the configuration text names the bundle's path. A debug bundle holds a debug
 bridge, so the practice run can use `--socket` and `--key-dir`, or `--socket` alone (14.1 B6). Signing is
 CD-W11's.
