@@ -760,18 +760,18 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | Constant | Value | Where | Source |
 |---|---|---|---|
 | `AGENT_ANSWER_HOLD_MS` | 20_000 | CORE `broker.rs` | P7 |
-| `MAX_HELD_PER_CONNECTION` | 16 | CORE `service/held.rs` | P7 |
-| `WRITER_QUEUE_FRAMES` | 32 (`MAX_HELD_PER_CONNECTION + 16`) | BR `listener.rs` | P7 |
+| `MAX_HELD_PER_CONNECTION` | 16 | CORE `service/held.rs`. As built (ruling R6-62): CORE `broker.rs`, public, so that the binary derives `WRITER_QUEUE_FRAMES` from it | P7 |
+| `WRITER_QUEUE_FRAMES` | 32 (`MAX_HELD_PER_CONNECTION + 16`). As built (ruling R6-62): the writer's channel holds one message more, so a close always fits | BR `listener.rs` | P7 |
 | `WRITER_QUEUE_BYTES` | 4_194_304 (4 x `MAX_FRAME_BYTES`) | BR `listener.rs` | P7 "bounded by bytes"; value accepted by the lead 2026-11-17 (OP13) |
-| `QUIT_WRITE_BOUND_MS` | 500 | BR | C.9.6 (CD19): how long the main thread waits at quit for the writers |
+| `QUIT_WRITE_BOUND_MS` | 500 | BR | C.9.6 (CD19): how long the main thread waits at quit for the writers. As built (rulings R6-61, R6-72): in BR `shell.rs`, it bounds the whole agent channel's part of `Shell::stop`: every wait there ends by one deadline that the stop takes when it begins. In that part the accept thread refuses every new stream, every writer is sent its close, the writers are awaited, the ones left are shut down and the socket is removed; then the connections' entries are dropped, before the rule checker's stop (ruling R6-84) |
 | `QUIT_SUPERSEDE_WAIT_MS` | 250 | BR | D.8.1 (DD18; I.9 row 13): how long `Shell::stop` waits for the acknowledgement of the quit's `Supersede` job, counted inside `QUIT_WRITE_BOUND_MS`. An unblocked supersede returns at once; only a token write that waits for the person, or a revocation ahead of it on the unlink worker, takes longer, and no bound that fits a quit covers those |
 | `SESSIONS_PER_AGENT_WINDOW` | 6 | CORE `broker.rs` (`usize`) | P7 |
 | `SESSION_START_WINDOW_MS` | 60_000 | CORE `broker.rs` (`i64`) | P7 |
-| `HANDSHAKE_MS` | 5_000 | BR `listener.rs`, CORE `broker.rs` (`i64`, the challenge deadline) | P9 |
-| `MAX_HANDSHAKES` | 8 | CORE `broker.rs` (`usize`) and BR | P9 |
+| `HANDSHAKE_MS` | 5_000 | BR `listener.rs`, CORE `broker.rs` (`i64`, the challenge deadline). As built (ruling R6-58): defined in CORE `broker.rs` alone; BR `listener.rs` imports it for the reader's deadline, counted from the accept | P9 |
+| `MAX_HANDSHAKES` | 8 | CORE `broker.rs` (`usize`) and BR; BR `listener.rs` imports the core's constant | P9 |
 | `MAX_AGENT_CONNECTIONS` | 32 | BR `listener.rs` | PART-agents 3.1; ruled by the lead 2026-11-17 (OP9) |
 | `FIRST_LISTENER_CONNECTION` | `1 << 32` | BR `listener.rs` | P4 (the synthetic agent keeps `ConnectionId(1)`) |
-| `SUN_PATH_MAX` | 103 on macOS, 107 on Linux | BR `listener.rs` | C.9.1 |
+| `SUN_PATH_MAX` | 103 on macOS, 107 on Linux. As built (ruling R6-66): 107 on Linux and 103 on every other unix target, since the listener is compiled for each | BR `listener.rs` | C.9.1 |
 | `HANDSHAKE_AUDIT_WINDOW_MS` | 60_000 (= `BUSY_AUDIT_WINDOW_MS`) | CORE `broker.rs` (`i64`) | P9 |
 | `KEY_CHANGE_INTERVAL_MS` | 60_000 | CORE `broker.rs` (`i64`) | PART-agents 2.3 |
 | `MAX_KEY_CHANGES` | 20, counted as `enrollments.revision - 2` while pending, by checked arithmetic (ruling R6-15) | CORE `broker.rs` (`u64`) | C.6.4 row j; open OPC10 |
@@ -790,8 +790,9 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `MAX_LIST_PAGES` | 20; a calendar list past it fails as a whole | GC and CORE | W05 6.2; D.2 |
 | `MAX_READ_RESULT_BYTES` | 786_432; a read result past it is `rejected` | CORE `broker.rs` (`usize`) | W05 PD23, 6.4; B.3.4 step 2.1 |
 | `ZONE_SLACK_MS` | 50_400_000 (14 h, the widest UTC offset); an all-day span is widened by it each way for the overlap check of a read only, never stored or released | CORE `broker.rs` (`i64`) | the lead's ruling of 2026-11-18 (DD17; B.3.4 step 2.1); exact bounds wait for a zone database, CD-W09's (I.5 D-18) |
-| `AGENT_WRITE_TIMEOUT_MS` | 5_000, the write timeout of a connection's writer thread | BR `listener.rs` | C.9.6 |
+| `AGENT_WRITE_TIMEOUT_MS` | 5_000, the write timeout of a connection's writer thread. As built (ruling R6-62): not the socket's write timeout but a deadline for each frame in all, kept by one watcher thread that ends the stream when it passes; once the connection is closed, the frames still queued get it in all | BR `listener.rs` | C.9.6 |
 | `ACCEPT_RETRY_MS` | 100, the accept thread's sleep after an accept error | BR `listener.rs` | C.9.2 |
+| `READ_POLL_MS` | 1_000, the longest a reader waits in one read, before and after the proof; after a read that waited this long the reader reads again and counts nothing | BR `listener.rs` | C.9.4; ruling R6-75 (a) |
 | `MAX_EVIDENCE_BYTES` | 1_048_576, the whole evidence `{"before", "raw"}` of one observation, and the evidence of a V23 attempt; past it an observation is refused (D.6.2) and a V23 attempt keeps no evidence (B.14). As built, the evidence of a V23 attempt or of a read-back falls back from the three-member form with `after` to the two-member form when the first passes it; past it in the two-member form a V23 attempt keeps no evidence and a read-back is a failed read (ruling R5-57) | ST `lib.rs`; the core re-exports it in a later step (rulings S-2) | the lead's ruling of 2026-11-18, replacing W05 ST3's 262_144; owner OD26 |
 | `MAX_BEFORE_VIEW_BYTES` | 393_216 (384 KiB), the before-view in canonical form, and on its own the after-view of V23 (P2-32). Each view alone is bounded by it, and the two together by `MAX_DETAIL_VIEWS_BYTES`. Two views at this bound would take 786_432 bytes; the design first counted 262_144 for the rest of one `get_request_details` answer, but the frame test of D.6.2 found that rest to be 608_522 bytes at schema maxima with the lists at 50, so two such views do not fit `MAX_FRAME_BYTES`. The owner's limit stays; the lists and the pair of views are bounded instead (ruling R5-34) | CORE `broker.rs` | the lead's rulings of 2026-11-18 (the second lowered it from 524_288); owner OD26 |
 | `MAX_DETAIL_VIEWS_BYTES` | 458_752 (448 KiB), the before-view and the after-view of one request's details together, in canonical form. When the two pass it, `private.after` is null and the before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 224 KiB can show both views. Added in the first half of step P5a; the second half applies it where it fills `private.after` | CORE `broker.rs` | rulings R5-34 and R5-48 (R5-34 first gave 524_288) |
@@ -3967,7 +3968,8 @@ handshake are ordinary `AgentReply` frames: `Frame::AgentResponse(AgentResponse:
 `AgentResponse::Prove { id, result }` (DRAFT CC `agent.rs`), or `AgentResponse::Error`.
 
 As built (rulings R6-14, R6-38): the four inputs of a real connection are `Line`, `Oversized`, `Refused` and
-`Disconnect`; no binary produces the first three. `Connect` and `Call` exist only in a debug build and serve the
+`Disconnect`; on unix the shell makes all four from the listener's events and counts (rulings R6-63, R6-64).
+`Connect` and `Call` exist only in a debug build and serve the
 synthetic agent and the tests. A debug `Connect` first does what a `Disconnect` does for its connection id, then
 starts a session only for a seeded agent; it is not counted among the handshake's session starts, and its connection
 is not in `Output.bound`. A debug `Call` that carries `agent_hello` or `agent_prove` is answered `not_permitted` with
@@ -3977,6 +3979,11 @@ the handshake's one message, and the connection stays open. `HandshakeFailure` a
 `out.close` and answer nothing; `Refused` and `Disconnect` are dropped; the debug `Connect` closes as today
 (`broker.rs:387`) and the debug `Call` answers `internal` as today. The listener binds only while the store is open
 (CD15), so this path serves only tests (ct26).
+
+As built (ruling R6-57): `Input::AgentChannel(Result<(), AgentChannelProblem>)` is new. The binary feeds the listener's
+state with it: `Ok` while the listener listens, or one of the six problems of C.9.1. The core keeps the last value,
+reports it in `health`, and commits one health notice for each change, with no ledger row. The unavailable broker drops
+the input.
 
 `Broker::start` takes one more parameter, `texts: ConfigurationTexts` (C.10): a boxed function from an agent id and
 its client to an optional configuration text, defined in CORE `ports.rs`. BR `shell.rs` makes it once at start with
@@ -4213,6 +4220,11 @@ R5-110).
 New file `BR listener.rs`, `#[cfg(unix)]`. On other platforms no listener exists and the bridge answers
 `broker_not_running` (W06 9).
 
+As built (rulings R6-56, R6-66, R6-79): the listener is compiled for every unix target, and `Plan::of` names its plan
+in every unix build, so a broker on unix that opens its store binds it in a debug and in a release build. Today a
+release build runs only on macOS: Linux has no release key source. Only macOS and Linux read the peer's user id; on
+every other unix target every peer is refused, counted `peer_user` (C.9.3). On Windows nothing binds.
+
 #### C.9.1 The path and its checks (bind)
 
 `AgentSocket::bind(data_dir: &Path, euid: u32, key_dir: Option<&Path>) -> Result<AgentSocket, SocketProblem>`,
@@ -4224,19 +4236,46 @@ called from `Shell::route` at the first call where `broker.store_ready()` is tru
    Linux); otherwise `PathTooLong`. The installed path is 85 bytes plus the user's short name (W06 4.1), so a name of
    more than 18 bytes is refused (W06 R7; OPC5). The broker never changes its working directory, so it binds by
    the absolute path.
+   As built (ruling R6-66): `SUN_PATH_MAX` is 103 on every unix target but Linux. When the path is too long, the
+   configuration text (C.10) stays, and `health` names the cause.
 2. `run/`: absent, created with `DirBuilder::new().mode(0o700)`, not recursive (the data directory exists: the store
    is open). Present, `symlink_metadata` must show a directory, not a link, and `mode & 0o777 == 0o700`;
    otherwise `RunDirUnsafe`. Then `uid() == euid`; otherwise `RunDirOwner` (X3-15). The broker never changes a mode.
+   As built (rulings R6-25, R6-66): the mode is read under the full mask, `mode & 0o7777 == 0o700`. A `run/` this run
+   made is read again at once with the same checks; when it fails them, it is removed if it is empty, and its problem is
+   reported. A `run/` that cannot be made or read is `BindFailed`.
 3. A file at `agent.sock`: if `symlink_metadata` shows a socket (`FileTypeExt::is_socket`) owned by `euid`, it is a
    stale socket and is removed; the store's lock says no other broker serves this directory (CD15). Anything else:
    `StaleNotSocket`, and nothing is removed.
 4. `UnixListener::bind(&path)`; `set_permissions(0o600)`; read the metadata again: a socket, mode `0o600`, owner
    `euid`. Otherwise remove it and `SocketMode`. Between bind and chmod the socket has the umask's mode, inside a
    `run/` that only this user can enter.
+   As built (rulings R6-25, R6-73 (a)): `set_permissions` takes a path and would follow a link, so the path is first
+   read without following a link and must be a socket of `euid`; otherwise `SocketMode`, and nothing is removed. A
+   failed `set_permissions` removes the socket and is `BindFailed`. The check after it reads the mode under the mask
+   `0o7777`. Then `run/` is read again without following a link: it must be the directory of step 2, by device and
+   inode, and still pass its check. Otherwise `RunDirUnsafe`, and the socket file is left, since the path no longer
+   names it.
 5. When `key_dir` is given (a debug build with the test key source, ED10), create it, `data_dir/bridge-keys`,
    with mode 0700 if absent, with the same checks as `run/`. It is the bridge's `--key-dir` of the configuration
    text (C.10). With the Keychain key source `key_dir` is `None` and no build makes the directory (ED13).
+   As built (ruling R6-81): the key directory is checked after step 6, once the listener has started, and not when it
+   failed to start. A failure is one line with its own text for each fault, of the form
+   `the bridge's key directory cannot be used: <fault>: <path>; the agent channel listens`. Neither the listener nor
+   `health` changes.
 6. Spawn the accept thread.
+   As built (ruling R6-59): with `thread::Builder`; when the thread cannot be started, the socket file is removed and
+   the result is `BindFailed`.
+
+As built (rulings R6-47, R6-56, R6-57): there is no `AgentSocket` and no `SocketProblem`. The bind is
+`listener::listen(data_dir, key_dir, events, errors) -> Result<AgentListener, AgentChannelProblem>` in BR `listener.rs`.
+It calls `bind(data_dir, euid) -> Result<BoundSocket, BindProblem>` for steps 1 to 4, with `private_dir` for `run/`,
+then `start` for step 6, then checks the key directory of step 5. `BindProblem` holds the contract's
+`AgentChannelProblem` and the path it concerns. `Shell::bind` calls `listen` once, from `Shell::route` after the step
+that starts the Isabelle worker, at the first call that sees `broker.store_ready()`, and only when `Plan.listener` names
+a plan. `Plan::of` names one on unix in every build, debug and release; it names the key directory only in a debug build
+with the test key. The shell keeps the result and feeds it at the start of the next turn as `Input::AgentChannel` (C.5);
+that turn is due at once.
 
 A `SocketProblem` (`PathTooLong`, `RunDirUnsafe`, `RunDirOwner`, `StaleNotSocket`, `SocketMode`, `BindFailed`; six
 values, reported as `path_too_long`, `run_dir_unsafe`, `run_dir_owner`, `stale_not_socket`, `socket_mode`,
@@ -4253,8 +4292,18 @@ listener (ruled 2026-11-22, X3-25). A second broker on the same directory gets `
 never ready, and never binds or removes anything (bt03). While the store is unavailable there is no listener, and
 the bridge answers `broker_not_running` (W06 4.4 expected `internal` there; this form needs no second lock).
 
+As built (rulings R6-57, R6-59, R6-65, R6-80): the one line has the form
+`the agent channel is not listening (<name>): <check>: <path>`. The error output gets nothing for a connection.
+The core starts from no value, which `health` shows as `not_listening` with a null problem. So on unix `health` shows
+that for one step after a start or a reopen, until the shell feeds the bind's result. The accept thread
+ends only by a panic (C.9.2); the next turn's start then feeds `not_listening` with `bind_failed`. On Windows nothing
+binds, and `health` keeps `not_listening` with a null problem.
+
 At quit, after the last frames (CD19), `Shell::stop` removes `run/agent.sock` if it is still a socket. The store,
 and so its lock, is still held: `broker` lives until the end of `main` (BR `main.rs:92-95`).
+
+As built (ruling R6-61): `Shell::stop` does so on a quit and on the exits after a fault alike, and removes the file only
+while it is a socket of this user. It does so after the writers' phase (C.9.6) and before the rule checker's stop.
 
 #### C.9.2 Accept
 
@@ -4270,6 +4319,22 @@ stream, in this order:
 The accept thread never sends on the main channel. The main thread reads and zeroes the atomics at the start of
 each `turn` and feeds each non-zero count as `Input::Agent(AgentInput::Refused { cause, count })` (CD17).
 
+As built (rulings R6-58, R6-59, R6-60, R6-61, R6-64, R6-65, R6-75 (b)): the thread loops over `listener.accept()`. An
+interrupted accept is tried again at once. Any other error sleeps `ACCEPT_RETRY_MS` and goes on; the error output gets
+one line when accepting starts to fail and one when it works again, and nothing while the state stays. For each stream
+the thread first takes the handshake's deadline, `HANDSHAKE_MS` from that instant, and later hands it to the reader, so
+a flood cannot stretch it. Then, in this order: once `Shell::stop` has called `stop_accepting`, the stream is refused
+with no count; then `admission` refuses a peer whose user id cannot be read or is not `euid` (`peer_user`), then a
+stream over either cap (`too_many`). Every refused stream is ended, write half first and then both directions, and then
+dropped; it takes no id. The reader's thread is made with `thread::Builder`; when it cannot be started, the accept
+thread lowers both counts again, counts no refusal and refuses the stream. The main thread also takes the counts once
+more before the quit's commit, and feeds them only while the store is ready.
+
+As built (ruling R6-80): the accept thread ends only by a panic. Its guard then raises `accept_ended` and sends one
+`AgentEvent::AcceptEnded` with `try_send`, so the thread never waits on the channel (CD17): a full channel already means
+a turn is coming. This is the one event the accept thread sends. The shell maps it to no input and makes `bind_failed`
+pending once; the turn then due at once feeds it at its start.
+
 #### C.9.3 The peer's user id
 
 `fn peer_uid(stream: &UnixStream) -> io::Result<u32>` and `fn own_euid() -> u32` in `listener.rs`, through `nix`
@@ -4279,6 +4344,12 @@ sockopt::PeerCredentials)?.uid()`; `nix::unistd::geteuid()`. `apps/fabric-broker
 release when P6 is built, pinned by `Cargo.lock`. It adds `nix` and `cfg_aliases` to the lock (`bitflags` and
 `libc` are there already, PART-agents 3.7). The same `euid` checks the owner of `run/`, of a stale socket and of the
 bound socket (C.9.1). The check is not deferred: P9 asks for it on every accepted connection.
+
+As built (rulings R6-33, R6-35, R6-36, R6-79): `nix` 0.32.0. The lock gains `nix` 0.32.0, `cfg_aliases` 0.2.2 and
+`memoffset` 0.9.1, and changes no package it had. On Linux only the user id of `PeerCredentials` is used; the peer's
+process id is never read. Only macOS and Linux read the peer's user id, the systems this project builds and tests. On
+every other unix target the listener is compiled and binds, `peer_uid` always fails, and so every peer is refused and
+counted `peer_user`.
 
 #### C.9.4 One reader per connection
 
@@ -4298,6 +4369,39 @@ Each reader thread:
 
 The reader changes no counter (CD17).
 
+As built (rulings R6-58, R6-59, R6-73 (c)): the reader is `Reader::run` in BR `listener.rs`, and its events are
+`Event::Agent` with `AgentEvent::Opened { connection, writer }`, `Line`, `Oversized` and `Closed`. It starts the writer
+thread, then sends `Opened`, with `writer: None` when the writer could not be started (the closing then follows at
+once), and then reads. `Deadline` holds the stream, the instant the accept thread took plus `HANDSHAKE_MS`, and the
+connection's two flags, `proven` and `closing`, which it shares with the writer. The reader's end is announced by a
+guard, `Announce`, also when the reader panics: it ends the stream, write half first and then both directions, sends the
+opening with `writer: None` if it was not sent, and then `Closed`. The shell's `From<AgentEvent>` must not panic,
+because the guard calls it during an unwind.
+
+As built (rulings R6-58, R6-75 (a), R6-78 (f)): no read waits without a timeout, in either phase. Before the proof each
+read waits the smaller of what is left of the deadline and `READ_POLL_MS`; a deadline that has passed is a timeout at
+once and is never armed. After the proof each read waits `READ_POLL_MS`. A read that waited its time reads again and
+counts nothing; before the proof the deadline alone gives the timeout. So "after `proven` no timeout applies" holds for
+the deadline only. When setting the timeout fails with the system's invalid-argument code, which it gives once the peer
+has closed, the stream is read once without waiting, so what the peer wrote before it closed is still read. If that read
+would wait, it is a timeout before the proof; after the proof the reader sleeps one poll and reads again.
+
+The reason is a behaviour of macOS, measured on a Mac with Darwin 27.0.0 (rulings R6-75, R6-78). A thread that waits in
+a blocking read of a unix stream with no timeout can miss the end when its peer shuts the stream down and keeps its
+descriptor open. With `shutdown(Both)` and the descriptor kept, such a reader never woke in 4 of 25,689, 4 of 25,288 and
+4 of 39,656 rounds. With a read timeout it woke only at its timeout in 3 of 20,000 and 1 of 20,000 rounds, and its next
+read gave the end. A reader that already waits when the frames arrive missed the end in 14 of 2,000, 20 of 456 and 20 of
+1,272 rounds when the write half was shut first and then both, and missed it as well with the write half alone or both
+at once. The close of the last descriptor never missed: none in 6,000 rounds of that case and none in 80,000 of the
+first. So the reader's own timeout is its protection, and the broker gives a waiting peer the end by closing its last
+descriptor of the stream (C.9.6). Every place that ends a stream still shuts the write half first: with nothing in
+flight it removed the miss (none in 60,000 rounds), but it is no protection.
+
+As built (rulings R6-64, R6-83): a timeout is counted in `timed_out` only when the connection is neither proven nor
+being closed. Once the closing flag is set, by the shell's `close` or `shutdown` of the writer, the reader sends no line
+and no oversized line. It reads on to the end, so the writer's queued frames still leave, and the closing is still
+announced.
+
 #### C.9.5 How frames enter the single loop, and back-pressure
 
 All agent events go on the main loop's one `sync_channel(QUEUED_EVENTS)` of 4 (BR `shell.rs:47`, `main.rs:89`).
@@ -4310,8 +4414,28 @@ each writer's queue. The main thread never sends on that channel (BR `shell.rs:1
 lowered `open` (and `in_handshake` when the connection was still in it). `AgentOpened` inserts the writer into
 `Shell.connections: HashMap<ConnectionId, AgentWriter>` and makes no input.
 
+As built (rulings R6-47, R6-63, R6-73 (c)): the listener's events reach the shell as one variant,
+`Event::Agent(AgentEvent)`, and `shell::input_of` maps it to no input. `Shell::input` gives the input of every event,
+and on unix it hands an agent event to `Shell::agent_input`, which works through `Shell.connections:
+HashMap<ConnectionId, AgentConnection>`. An entry holds the connection's `phase` (`Handshake` or `Bound`), its
+`writer` (`None` when the writer could not be started), `told` (a line or an oversized line of it reached the core),
+`closing` (the shell acted on its close) and `disconnect_fed`. `AgentEvent::Opened` makes the entry, with `closing`
+set when it has no writer, and gives no input. `Line` and `Oversized` give their input only while the connection has
+an entry whose `closing` is not set and the store is ready, and then set `told`; otherwise they are dropped. `Closed`
+removes the entry, lowers the open count, and the handshake count when the connection was still in its handshake, and
+gives `Disconnect` only when the store is ready, the core was told of the connection and its disconnect was not fed.
+`AcceptEnded` gives no input (C.9.2). So a disconnect is fed exactly once for each connection the core knows: by
+`Shell::settle` after a close the shell acted on (C.9.6), or at the closing. In `turn`, a line or an oversized line
+whose entry is gone, or whose close an earlier step of the same turn acted on, is fed as `Input::Tick` (`still_open`).
+
 Owner lines and agent lines share the queue; a flooding agent can delay an owner line by the events ahead of it
 (risk, OPC7; test bt12 bounds it).
+
+As built (ruling R6-61): a flood of agent lines cannot keep a quit waiting in the queue. The thread that reads the
+owner's input raises a flag, `ending`, just before it queues `Event::End`; a failed read does not raise it. `main`'s
+loop looks at the flag before each turn. Once it is raised, `finish` takes at most `QUEUED_EVENTS` more events without
+waiting, each through `Shell::input` and `turn` as usual, since every owner line was queued before the flag. It stops
+at `End` or an empty channel, and then the broker quits (C.9.6); a failed read exits 74.
 
 #### C.9.6 The writer queue (P7)
 
@@ -4319,6 +4443,28 @@ Owner lines and agent lines share the queue; a flooding agent can delay an owner
 Arc<AtomicBool>, handshaking: bool }`, `WriterMsg = Frame(String) | Close`. The writer thread owns a `try_clone` of the
 stream with `set_write_timeout` of `AGENT_WRITE_TIMEOUT_MS` (5 s), writes each frame and subtracts its length from
 `queued_bytes`; on a write error, or on `Close` after the frames before it, it calls `shutdown(Both)` and ends.
+
+As built (rulings R6-62, R6-73 (b), R6-75 (b), R6-82): `AgentWriter` holds `sender: Option<SyncSender<WriterMsg>>`,
+`queue: Arc<Queue>` (the frames and the bytes queued, and `closed_at`, the instant of the close), `stream:
+Arc<UnixStream>`, `flags: Arc<Flags>` (`proven` and `closing`, which the reader reads) and the writer thread's handle.
+The reader starts it on the accepted stream (C.9.4). `send` refuses a frame (`NotQueued`) when the queue holds
+`WRITER_QUEUE_FRAMES` frames, when the frame would take its bytes past `WRITER_QUEUE_BYTES`, or when the connection is
+closed or the writer gone. The writer's channel holds `WRITER_QUEUE_FRAMES + 1` messages, so a close always fits
+behind a full queue.
+
+There is no `set_write_timeout`: a socket's write timeout starts again each time the peer reads a little. Each frame
+has `AGENT_WRITE_TIMEOUT_MS` in all; once the connection is closed, the frames still queued get that time in all from
+the close. One watcher thread for the whole process, `WriteDeadlines`, ends the stream of a frame still being written
+at its deadline, which ends the write. It is started at the first frame that needs it. When it cannot be started, that
+frame's write fails before anything is written, so its writer thread ends the stream; the first such failure writes
+one fixed line to the error output, the next frame tries again, and at most one watcher runs (ruling R6-82).
+
+The writer thread ends the stream when it is told to close, after the frames before the close, when a write fails or
+passes its deadline, and when its sender is dropped. `close` sets `closing`, records the instant and sends `Close`;
+when the channel does not take it, it ends the stream at once. `shutdown` sets `closing`, drops the sender and ends
+the stream; what is queued is not written. Dropping an `AgentWriter` that was neither closed nor shut down closes it
+as `close` does. Every place that ends a stream does it with `end_stream`: the write half is shut down first, then
+both directions.
 
 In `Shell::emit` (BR `shell.rs:321-341`), which today writes only `owner` frames, after the synthetic agent took
 `ConnectionId(1)`'s replies:
@@ -4340,10 +4486,55 @@ and `shutdown`, so it never blocks on a peer. The queue holds `WRITER_QUEUE_FRAM
 `MAX_HELD_PER_CONNECTION + 16`) frames and `WRITER_QUEUE_BYTES` (4 MiB) (0.6). A release whose answer is
 dropped by a full queue was recorded but not received (OP13): "a release row means the result left the core".
 
+As built (rulings R6-47, R6-63): the rows are `Shell::deliver`, which `Shell::emit` calls after its `output.halt`
+test. A frame or a close for a connection with no entry, or whose `closing` is set, is dropped; the built-in agent's
+connection has none. A frame its writer refuses shuts the writer down (`AgentWriter::shutdown`), sets the entry's
+`closing` and pushes the id on the worklist `Shell.closed`; the entry and its writer stay until the reader announces
+the closing. A bound id leaves its handshake once: its phase becomes `Bound`, the handshake count is lowered, and the
+writer's `prove` lifts the reader's deadline. A closed id gets `AgentWriter::close`, after the frames queued before
+it; its entry's `closing` is set and its id goes on the worklist too, so a close of the core is followed by its
+disconnect at once. No writer is removed there.
+
+`Shell::settle`, not `turn`, works off the worklist: it calls `emit`, then feeds each id's `Disconnect` straight to
+`broker.handle`, once and only when the core was told of the connection and the store is ready, and settles that
+output the same way, until the worklist is empty. Every step's output goes through `settle`: in `turn`, in
+`Shell::quit`, at the feed of the listener's state and of the refusals, and for the start's output in `main`.
+
 At quit (CD19) `Shell::quit` emits the core's last answers and closes, then `Shell::stop` joins each writer thread for
 at most `QUIT_WRITE_BOUND_MS` (500 ms) in all, then removes the socket file. Inside that bound (from step P7b) it also
 waits at most `QUIT_SUPERSEDE_WAIT_MS` (250 ms) for the acknowledgement of the quit's `Supersede` job (D.8.1; I.9 row
 13).
+
+As built (rulings R6-61, R6-72, R6-84): `Shell::stop` does not join the writers. It runs on a quit and on every exit
+after a fault alike, and takes one deadline when it begins: `QUIT_WRITE_BOUND_MS` (500 ms, BR `shell.rs`) from that
+instant. No wait of the agent channel's part goes past it. Its steps, in this order (`stop_agent_channel`): (1)
+`stop_accepting`: the accept thread refuses every new stream, with no count; (2) every writer is sent its close, after
+the frames it holds, and its sender is dropped, so from here every close is sent; (3) the writers are awaited
+together, looked at every 5 ms (`WRITER_LOOK_MS`), until the deadline; (4) the writers still running are shut down,
+and what they hold is not written; (5) the socket file is removed if it is still a socket of this user. Then
+`end_agent_channel` drops every connection's entry, and with it each writer's descriptor of its stream, before the
+rule checker's stop (ruling R6-84). Then the provider's channel and the shell's sender are dropped, and the Isabelle
+worker, when one runs, is stopped within `QUIT_BOUND` (1,500 ms, BR `prover/mod.rs`) while the queued events are
+drained. The agent channel's steps come before that drain, because the drain discards queued events; an `Opened`
+discarded there drops its `AgentWriter`, which closes the connection. Then `main` closes the store. Step P7b puts its
+wait for the quit's `Supersede` job between steps 2 and 3 (ruling R6-72); step P6 builds nothing for it.
+
+So the broker's stop takes at most about 2,000 ms after the quit's commit: 500 ms for the agent channel and 1,500 ms
+for the rule checker. The relay gives the broker `QUIT_DRAIN`, 2 s (relay `session.rs`), from the close of its input,
+and then kills it. That leaves no margin for the wait for the end of input in the queue, the quit's commit and the
+store's close, so in the worst case the margin is below zero; it is recorded for step P7b, which owns the relay
+(ruling R6-26; C.16 OPC16).
+
+As built (ruling R6-78 (a), (c)): what gives a peer that waits in a blocking read with no timeout the end of its
+stream is the close of the broker's last descriptor of the stream. A shutdown does not, and neither does the order of
+its two halves (the measurement is in C.9.4). The listener reaches that close on every path. A refused stream is
+dropped by the accept thread at once. For an accepted stream, the writer thread ends the stream and drops its
+descriptor when it ends; the reader then reads the end within one poll at the latest (`READ_POLL_MS`, C.9.4), drops
+its descriptor and announces the closing; the shell removes the entry and so drops the `AgentWriter`, the last holder.
+The write deadline's watcher holds a descriptor only while the write it watches lasts, or until it has ended the
+stream. So a peer that waits with no timeout sees the end at the latest about one poll after the broker ended the
+stream, and usually at once (bt20). At a stop the entries are dropped before the rule checker's stop, so the same
+holds there (ruling R6-84). A stream that a child process inherited is a residual (C.16 OPC13).
 
 #### C.9.7 Handshake limits in the binary
 
@@ -4353,6 +4544,13 @@ waits at most `QUIT_SUPERSEDE_WAIT_MS` (250 ms) for the acknowledgement of the q
 | Connections in a handshake | `MAX_HANDSHAKES` 8 | accept thread, counted by the main thread (CD17); the core again at hello |
 | Open connections | `MAX_AGENT_CONNECTIONS` 32 (OP9) | accept thread |
 | Line size | `MAX_FRAME_BYTES` 1 MiB | `LineReader` |
+| Longest wait in one read | `READ_POLL_MS` 1 s, before and after the proof; before it, at most what is left of `HANDSHAKE_MS` (ruling R6-75 (a)) | reader's `Deadline` |
+
+As built (rulings R6-58, R6-59, R6-64): the handshake's time is counted from the instant the accept thread takes at
+the accept. The open count and the handshake count are atomics of the listener's `Counters`: the accept thread raises
+both, and lowers both again when it cannot start the reader (C.9.2). The shell lowers the handshake count when the
+core binds the connection, and at the closing it lowers the open count, and the handshake count when the connection
+was still in its handshake. A timeout is counted only when the connection is neither proven nor closing.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -4410,6 +4608,15 @@ every answer is null; the agent channel is unix only (C.9). A release build give
 `a_text_past_the_contracts_bound_is_null`, which pins the bound, and `a_release_text_names_no_debug_path`; the
 core's side is ct32.
 
+As built (rulings R6-26, R6-53, R6-66): the text does not depend on the bind. When the socket's path is too long to
+bind, the text stays, naming that socket, and `health` names the cause, `path_too_long` (bt06). The application's
+bundle holds the bridge beside the broker (W06 7.5; E.2.4), so a debug bundle gives a text, and a release build still
+gives one only for a bridge under `/Applications/`. With the test key on the installed data directory, a debug broker
+started by hand gives a text with the installed socket and `--key-dir`, and the bridge refuses that pair
+(`--key-dir cannot go with the installed socket`). The host never makes that run: a debug host refuses the
+application's data directory as a scratch directory (I.13 LK10). The broker does not resolve links in the bridge's
+path and the bridge's own `config` does; the two differ only when the application is reached through a link.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ### C.11 What a release build must not contain
@@ -4455,6 +4662,16 @@ and the ledger has no `agent.connect` row. A proof of the approved key on anothe
 with `practice` false, binds that connection and starts the session. It runs in the release step of
 `scripts/verify-desktop.sh`, through the line `sh "$RUN" cargo test --release --locked -p fabric-broker-core --lib`
 that step P5b added (ruling R5-126), so step P6 adds no line there (ruling R6-6).
+
+As built (rulings R6-3, R6-56, R6-68, R6-71): `Plan::of` names the listener plan on unix in every build, so a broker
+that opens its store listens in release as in debug, and a release plan names no key directory. Today a release
+build runs only on macOS: Linux has no release key source. The release library test
+`the_plan_names_the_listener_on_unix_in_every_build` in BR `shell.rs` shows it where a configuration can be made: in a
+debug build, and in a release build on macOS. The listener's unit tests are not gated on a debug build, so the release
+run of the broker's library tests runs them. The third pull request of step P6 adds three lines to the release step of
+`scripts/verify-desktop.sh`: `cargo clippy --release --locked -p fabric-broker --all-targets -- -D warnings`,
+`cargo check --release --locked -p fabric-mcp-bridge` and `cargo test --release --locked -p fabric-mcp-bridge --lib`.
+The ignored tests never run there: the only bridge test that opens the Keychain, k06, is ignored.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -4506,7 +4723,7 @@ the Keychain. Keys are fixed test seeds (DRAFT `fixtures/handshake.json` and the
 
 #### C.14.1 Core (`CORE service/tests.rs`, `owner/tests.rs`)
 
-As built (ruling R6-23), the tests of this step's rows (ct01 to ct26, ct29 to ct33, ct39, ct40) are in CORE
+As built (ruling R6-23), the tests of this step's rows (ct01 to ct26, ct29 to ct33, ct39 to ct41) are in CORE
 `tests/handshake.rs` and `tests/agents.rs`, in the module `enrolled` of CORE `service/tests.rs`, and ct30 in CORE
 `service/release_tests.rs`; each row names its tests.
 ct40 is added by ruling R6-17.
@@ -4538,7 +4755,7 @@ ct40 is added by ruling R6-17.
 | ct23 | oversized during the handshake: close and count; on a bound connection: `malformed_frame`, stays open, no count (CORE `tests/handshake.rs` `an_oversized_line_closes_a_handshake_and_spares_a_session`) | |
 | ct24 | a line on a connection the core closed, before its `Disconnect`: dropped, no count (CORE `tests/handshake.rs` `a_line_on_a_closing_connection_is_dropped`) | CD13 |
 | ct25 | a challenge past 5 s on the core clock: closed at the next pump, `timed_out`. As built (ruling R6-15), the pump closes it with no answer and counts nothing, because the adapter counts `timed_out` (CORE `tests/handshake.rs` `a_late_challenge_is_closed_by_the_pump_and_not_counted`) | CD14 |
-| ct26 | unavailable mode: `Line` and `Oversized` close, `Refused` dropped, nothing answered; as built, a `Disconnect` dropped too and nothing written (CORE `tests/handshake.rs` `an_unavailable_broker_closes_lines_and_drops_counts`) | |
+| ct26 | unavailable mode: `Line` and `Oversized` close, `Refused` dropped, nothing answered; as built, a `Disconnect` dropped too and nothing written, and `Input::AgentChannel` dropped too (ruling R6-57) (CORE `tests/handshake.rs` `an_unavailable_broker_closes_lines_and_drops_counts`) | |
 | ct27 | prover `Starting`: a new action gets `prover_unavailable` and no row; a repeated call id gets its status; `fabric_request_status` answered; as built, also `agent_cancel` answered, and a new action makes a request once the prover is ready again (CORE `tests/ready.rs` `a_new_action_while_the_prover_starts_is_refused_and_a_repeat_and_a_status_call_are_answered`) | P8 |
 | ct28 | a list request after the list grant was revoked, under `allow`: a card whose scope names no calendar, proposing `until_revoked` with Isabelle-kind attachments, with a provider or without one, and `one_request` with the synthetic kind (ruling R5-113); approving it makes a grant with purpose `""` in `grants`; the broker does not halt (step P5b; CORE `tests/lists.rs` `a_list_after_its_grant_was_revoked_gets_a_card_that_names_no_calendar`) | CD21; the list cell of C.4.2 item 3 |
 | ct29 | the list grant of an approved agent permits a list under Careful and Flexible; it serves no tool that names a calendar (CORE `tests/agents.rs` `the_list_grant_of_an_approved_agent_permits_its_list`) | P5 |
@@ -4553,6 +4770,7 @@ ct40 is added by ruling R6-17.
 | ct38 | a card under `allow` proposing `until_revoked`; the custom profile with list `ask` is made active before the decision; `until_revoked` approved: the request ends `cancelled` with no fresh proof and no second card, the grant live; the next list opens a card proposing `one_request` (step P5b; CORE `tests/lists.rs` `a_stale_until_revoked_list_card_ends_cancelled_with_no_second_card`) | a second card for a call that has left (the stale ceiling, G3 of the duration rule's design) |
 | ct39 | the core's table of C.3.1 step 2 equals the contract's `data/agent-clients.json`: the same clients, each with the same `destination` (X3-23) (CORE `tests/agents.rs` `the_destination_of_each_client_is_the_contract_s`) | a copy that drifts from the contract's rule |
 | ct40 | the check before a release (rulings R5-184, R6-17): a release of a list, of a read's held result and of a change's outcome in `proving_fresh_permit` whose agent's enrollment is removed ends `cancelled` by `AgentRemoved` when its fresh Permit arrives, with no `ResultReleased`; the held result is not purged and the change stays `reconciled`. No command makes this state, so the test sets the enrollment removed in the database and does not replay the store (CORE `service/tests.rs` `a_list_of_an_agent_not_approved_is_cancelled_before_its_release`, `a_release_of_a_read_of_an_agent_not_approved_is_cancelled_before_it` and `a_release_of_a_change_outcome_of_an_agent_not_approved_is_cancelled_before_it`) | the store's guard on a release to an agent that is not approved halting the broker |
+| ct41 | built (ruling R6-57): `Input::AgentChannel` gives one health notice for each change, which carries the new state, and no ledger row; the same state again gives nothing; a health notice for a change of the rule checker carries the listener's state; each of the six problems shows as `not_listening` with that problem; before the first value, and again after a quit and a start, `health` shows `not_listening` with a null problem; the unavailable broker drops the input (ct26) (CORE `tests/handshake.rs` `the_listener_s_state_is_one_health_notice_per_change`) | a missed or repeated notice, a ledger row for the listener's state, a stale state after a start |
 
 As built (rulings R5-111, R5-115, R5-120 and R5-144), CORE `tests/lists.rs` also holds the X16 tests
 `the_list_grant_has_no_origin_request`, `the_list_grant_is_offered_to_a_list_and_to_no_change`,
@@ -4597,24 +4815,38 @@ As built (rulings R6-23, R6-45), step P6 also adds these tests of CORE, which no
 
 | Id | Shows | Catches |
 |---|---|---|
-| bt01 | after start `run/` is 0700 and `run/agent.sock` a 0600 socket of this user; after a clean quit the socket is gone | modes, leftovers |
+| bt01 | after start `run/` is 0700 and `run/agent.sock` a 0600 socket of this user; after a clean quit the socket is gone. As built: also `bridge-keys` at 0700 in this debug build with the test key, `health` says `listening`, and nothing is written to stderr | modes, leftovers |
 | bt02 | a broker killed with SIGKILL leaves the socket; the next broker removes it and binds; a client completes a handshake | stale socket kept |
-| bt03 | a second broker on the same directory neither binds nor removes; the first broker's client still connects | removal without the lock |
-| bt04 | a regular file at `run/agent.sock`: left as is, one stderr line, owner `hello` answered | removing a non-socket |
-| bt05 | `run/` at 0755: refused, mode unchanged | widening or fixing modes |
-| bt06 | a socket path over `SUN_PATH_MAX`: no bind, one stderr line, owner channel works | a bind error that halts |
-| bt07 | a silent client and a client that drips a byte a second: both closed at 5 s (1 s margin) | per-read timeout |
-| bt08 | 8 silent connections: the 9th closed at once; after one closes, a new one is accepted | a leaking counter |
+| bt03 | a second broker on the same directory neither binds nor removes; the first broker's client still connects. As built (rulings R6-47, R6-57, R6-67): once the first broker quits, the second opens the store at its next attempt, binds, says `listening`, and a client completes a handshake with it | removal without the lock |
+| bt04 | a regular file at `run/agent.sock`: left as is, one stderr line, owner `hello` answered. As built: `health` says `stale_not_socket` | removing a non-socket |
+| bt05 | `run/` at 0755: refused, mode unchanged. As built (ruling R6-25): also at 0o1700, the sticky bit, which a mask of 0o777 would not see; each is refused as `run_dir_unsafe` with one stderr line, and the owner's channel works | widening or fixing modes |
+| bt06 | a socket path over `SUN_PATH_MAX`: no bind, one stderr line, owner channel works. As built (ruling R6-66): `health` says `path_too_long`, and the configuration text stays, naming that socket | a bind error that halts |
+| bt07 | a silent client and a client that drips a byte a second: both closed at 5 s (1 s margin). As built (ruling R6-58): each is timed from just before its connect, as the test client's helper does (ruling R6-77 for bt08), so the lower bound is exact: closed no earlier than 5 s and no later than 6 s | per-read timeout |
+| bt08 | 8 silent connections: the 9th closed at once; after one closes, a new one is accepted. As built (rulings R6-59, R6-64, R6-85 (d)): then eight connections fail one at a time, each way a handshake or a session fails (a proof that does not hold, for an unknown id and for an approved agent's id; a frame before the hello; a writer that filled), and the counts are back: eight handshakes are accepted again, the ninth is closed at once, and a freed place is taken within 1 s. A count lowered twice is caught only when another connection is open at that moment | a leaking counter |
 | bt09 | a client enrolls end to end over the owner and agent channels (`add_agent`, prove: `pending`, `approve_agent` with the code, prove: `approved`, `fabric_request_status` answered) | `Output.agent` dropped by `emit` |
 | bt10 | two agents on two connections each get only their own replies; closing one leaves the other working | id mix-up |
 | bt11 | a client that never reads while flooding status calls: its writer fills, it is closed, owner `hello` answered within 1 s | the main thread blocking |
-| bt12 | an agent flooding lines while owner `hello`s are sent: every owner `hello` answered within 1 s | starvation (OPC7) |
-| bt13 | the owner removes an agent: its socket reads EOF in the same turn | LR-C6 at the socket |
-| bt14 | 15 held answers settle in one step: all arrive, the connection stays open | the writer queue bound |
-| bt15 | quit with held answers: each arrives before the process exits | CD19 |
-| bt16 | `peer_uid` of one end of `UnixStream::pair()` equals `own_euid()` (a peer of another user needs root; stated, not faked) | reading the wrong id |
-| bt17 | `get_agent_configuration` from a debug broker beside a built bridge: the text of the agent's stored client, with the test line and the scratch socket and key paths | C.10 |
-| bt18 (CI) | the Windows build compiles without `listener.rs` and without `nix` | unix code in shared paths |
+| bt12 | an agent flooding lines while owner `hello`s are sent: every owner `hello` answered within 1 s. As built (rulings R6-26, R6-67, R6-85 (c)): one approved agent, bound first, floods status calls and reads its answers, with at most `MAX_HELD_PER_CONNECTION` calls unanswered, while eight peers without a key loop through a hello for an unknown id, a proof that does not hold, the close and a new connection. Every owner `hello` is answered within 1 s, the agent's connection stays open and its answers keep coming, and a quit during the flood ends within the relay's `QUIT_DRAIN` (2 s) | starvation (OPC7) |
+| bt13 | the owner removes an agent: its socket reads EOF in the same turn. As built: its connection reads the end within 1 s of the owner's answer, and a new proof of its key is refused `not_permitted` | LR-C6 at the socket |
+| bt14 | 15 held answers settle in one step: all arrive, the connection stays open. As built (ruling R6-67): a unit test of the shell (BR `src/shell.rs`, module `agent_channel`) with a real listener and a prover double that holds jobs; the hold of fifteen answers passes on the core's clock, and all fifteen arrive in the order they were held, with no turn after that step | the writer queue bound |
+| bt15 | quit with held answers: each arrives before the process exits. As built (ruling R6-67): in two halves. The first is a unit test of the shell, as bt14: the quit answers each held call, the stop's writers' phase ends within its bound, and the peer reads all fifteen answers and then the end. The second is a process test in `agent_socket.rs`: an approved agent of a synthetic run sends as many proposals as it may have open approval cards, the owner's input ends, and every answer was written before the process exited | CD19 |
+| bt16 | `peer_uid` of one end of `UnixStream::pair()` equals `own_euid()` (a peer of another user needs root; stated, not faked). As built: a unit test of the listener (BR `src/listener.rs`) | reading the wrong id |
+| bt17 | `get_agent_configuration` from a debug broker beside a built bridge: the text of the agent's stored client, with the test line and the scratch socket and key paths. As built (ruling R6-67): the broker is a copy beside a stand-in file for the bridge; the text equals the bridge's own text for the stored client, with the stand-in's absolute path, and the key directory, which the bind made at 0700 | C.10 |
+| bt18 (CI) | the Windows build compiles without `listener.rs` and without `nix`. As built: CI's Windows build; `agent_socket.rs` is compiled only for unix in a debug build, so none of its tests runs there | unix code in shared paths |
+| bt19 | connections closed before their first frame, as the bridge's first connect is, are closed quietly: nothing is written to stderr, and the counts are back, so eight handshakes are accepted, a ninth is closed at once, and a client then enrolls; a proof written just before its client closes is not lost: the owner sees the session start and then end (rulings R6-17, R6-33, R6-34) | a closed peer counted as a failure; a last frame lost |
+| bt20 | the end of a connection the broker closes reaches a client that waits for it in a blocking read with no timeout: in each of 100 rounds a call before the hello is answered `not_permitted` and its connection closed, and a thread that has waited in its read since before the call reads the answer and then the end within twice `READ_POLL_MS` plus 1 s; the test prints how many rounds took longer than 100 ms (rulings R6-75, R6-78 (e)) | a descriptor of an ended stream kept by the broker |
+| real bridge (ignored) | `the_real_debug_bridge_enrolls_and_reaches_the_broker`: the debug bridge named by `FABRIC_BRIDGE_UNDER_TEST`, started with `--socket` and `--key-dir` in the scratch directory and a home there, so it never opens the Keychain. Its first tool call answers with the pairing code the owner sees; after the owner approves, its next call reaches the broker, which has no rule prover, and is answered `prover_unavailable`. `scripts/verify-desktop.sh` runs it by name, against the broker Cargo builds and, with `--packaged`, against the bundle's broker and bridge (rulings R6-67, R6-88) | the bridge and the broker disagreeing on the socket, the key directory or the handshake |
+
+As built (rulings R6-67, R6-75 (c), R6-78 (d), R6-85, R6-86): the rows bt01 to bt13, bt15's second half, bt17, bt19,
+bt20 and the real bridge's test are in BR `tests/agent_socket.rs`, compiled for unix in a debug build. Its scratch
+directories are short, taken from the system's temporary directory, and their length is asserted. bt14 and bt15's
+first half are unit tests of the shell; bt16 is a unit test of the listener; bt18 is CI's Windows build. The
+listener's unit tests also show the chain of C.9.6 with a peer that waits in a blocking read with no timeout, one test
+for each way the listener ends a stream (`a_waiting_peer_sees_the_end_once_the_listener_lets_go_of_a_refused_stream`,
+and `..._after_a_close`, `..._after_a_shutdown`, `..._after_the_write_deadline` and `..._after_the_reader_ends`), and
+that every read waits at most the poll (`every_read_waits_at_most_the_poll_before_and_after_the_proof`). One ignored
+stress test, `a_peer_that_shuts_down_both_directions_and_keeps_its_descriptor_is_closed_in_time`, runs 30,000 rounds
+in which the reader must close within two polls; the lead runs it by name.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -4668,7 +4900,7 @@ The status of each is in section G; the texts below are the requests as they wer
 
 | # | Point | Recommendation | Owner |
 |---|---|---|---|
-| OPC1 | `nix` is a new dependency of the broker binary (with `cfg_aliases`) | Accept, unix targets, features `user` and `socket` only | owner (dependency review, OD21) |
+| OPC1 | `nix` is a new dependency of the broker binary (with `cfg_aliases`). As built (ruling R6-35): `nix` 0.32.0, which brings `cfg_aliases` 0.2.2 and `memoffset` 0.9.1 | Accept, unix targets, features `user` and `socket` only | owner (dependency review, OD21) |
 | OPC2 | `fabric-mcp-bridge` becomes a dependency of the broker binary for `config_text` | Accept; if its weight matters, the bridge session moves `config_text` into a small crate of its own. Ruled 2026-11-17: accepted; the smaller crate only if the weight matters; OD21 stays open. Answered 2026-11-30: both dependencies accepted (OD21; PLAN 15.5) | lead with the CD-W06 session; owner for the dependency (OD21) |
 | OPC3 | No `HOME` in the broker's environment, so a bridge under `$HOME/Applications/` gets no text | Keep: the installer puts the app in `/Applications`; adding `HOME` to the relay's allowlist is the alternative | owner (OD22) |
 | OPC4 | Repeated `wrong_key` or `bad_signature` against an approved agent are visible only in the audit | Accept for version 1; a later health or agent member can show it | owner (OD22), with the screens session |
@@ -4678,6 +4910,13 @@ The status of each is in section G; the texts below are the requests as they wer
 | OPC8 | The pairing code is 48 bits. A key whose code matches the real bridge's code, proved before the owner looks, would be approved; the real bridge then fails with `wrong_key` | Residual of DRAFT choice 62; the revision check stops a swap after the owner looked | owner (OD22; contract) |
 | OPC9 | Same-user software that runs the bundled bridge with the agent's id has its key and passes every check (W06 T3) | Residual of PLAN 4.3 | owner (OD22) |
 | OPC10 | `MAX_KEY_CHANGES` (20) lets a process that knows a pending id force the owner to remove and add the agent again | Accept: the alternative is unbounded ledger growth; only the owner creates ids, and the id is in the client's configuration only | owner (OD22) |
+| OPC11 | Software running as the owner without a key can keep every bridge out by holding the eight handshake places and reopening them every five seconds (ruling R6-69) | Accept: a residual of the same kind as those accepted on 2026-11-30 (software of the same user is inside the trust boundary). A limit per peer needs the peer's process id, which the listener must not read (ruling R6-33) | owner (OD22) |
+| OPC12 | Software of the same user can swap the run directory after the second look at it that follows the bind (C.9.1 step 4; ruling R6-73 (a)) | Accept: only this user can enter `run/`, and that user is inside the trust boundary | lead |
+| OPC13 | On macOS an accepted stream can be inherited by a child that the rule checker's worker starts at the same instant: the system has no accept that sets close-on-exec in one step. The broker's close is then not the last one, and a bridge that waits with no timeout could miss the end until that child ends (ruling R6-87 (a)) | Accept, not built: the bridge's own read timeout closes it (the bridge session's pull request 86). The order of a shutdown's halves is no protection (ruling R6-78 (g)) | lead, with the CD-W06 session |
+| OPC14 | A proof that the reader handed to the queue in the last moments of the handshake's time can lose its connection when the core handles it after the reader's deadline: the core starts the session, the connection is already closed, the disconnect ends the session, and the audit counts a timeout (ruling R6-87 (b)) | Accept, not built: only a peer that waits almost five seconds before proving, under a flood, reaches it. The shell test `a_proof_handled_after_the_reader_s_deadline_ends_in_a_clean_state` pins that the disconnect is fed once and the counts return | lead |
+| OPC15 | What only CI and the owner show (ruling R6-70): the lead never runs `scripts/build-desktop.sh` or the `--packaged` mode of `scripts/verify-desktop.sh`, so the bundle with the bridge is shown by CI's desktop job and by the owner's packaged check. Linux is first exercised by CI (ruling R6-36), and Windows builds only in CI. The copy check of the packaged window (SR-1) stays pending; no copy command is built ahead of it | Accept; the bridge's Keychain forms and its test k06 are the owner's | owner; CI |
+| OPC16 | The stop has no margin: 500 ms for the agent channel and 1,500 ms for the rule checker against the relay's `QUIT_DRAIN` of 2 s, before the wait for the end of input, the quit's commit and the store's close (C.9.6; ruling R6-26) | Recorded for step P7b, which owns the relay | step P7b |
+| OPC17 | On a unix system other than macOS and Linux the listener binds and refuses every peer, counted `peer_user`: only macOS and Linux read the peer's user id (ruling R6-79) | Accept: the project builds and tests macOS and Linux only | lead |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -5628,6 +5867,8 @@ One commit, `owner.connect_google`; DRAFT's params carry only `account_id` (CC `
    person, or a supersede queued behind a revocation) is removed at the next start by D.8.4: a new account is cancelled
    and unlinked, and a reconnect's token is of the same subject (W05 3.7). Ruled 2026-11-18 by the lead (DD18; I.9 row
    13).
+   As built (rulings R6-61, R6-72): the stop does not join the writers; it awaits them until one deadline (C.9.6), and
+   step P7b's wait goes between "every close is sent" and "the writers are awaited".
 
 A `connected` account given to `connect_google` is not connected until the sign-in ends, is cancelled or times out
 (at most `CONNECT_WATCHDOG_MS`, 455 000, D.8.6; a restart restores its state, D.8.4): every proof sees it as not
@@ -6519,7 +6760,7 @@ For the agent:
 | `AgentInput::Connect` and `Call` are debug-only, so a release session starts only through `agent_prove` | V11 (section C) |
 | The release host ignores the six names and uses the Keychain | `host.rs:161-171`, `290-292` |
 | The release bridge refuses `--socket` and `--key-dir`, exit 64 | W06 A23 |
-| `verify-desktop.sh` compiles the release broker and runs its configuration tests and, from step P6, the core's release tests (ct30) in release | W04 D11; PW c42r |
+| `verify-desktop.sh` compiles the release broker and runs its configuration tests and, from step P6, the core's release tests (ct30) in release. Built (rulings R6-68, R6-71): it also lints the release broker, checks the release bridge and runs the bridge's release library tests, never the ignored ones | W04 D11; PW c42r |
 
 The tests are e01 to e04 of E.1.12.
 
@@ -6686,7 +6927,7 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 | P3 | Migration 2 (section A): the tables, mutations, operation types 23 to 34, invariants with `since`, the gated branches G1 to G9, the v2 fixture, the rehearsal on an encrypted v1 fixture; `EffectEventRecorded` with its optional `evidence_id` and the column `effects.evidence_id_after` (V23's evidence, B.14; A.4.3, A.4.4); the shared types of X21 (`SystemAction`, `SystemActionKind`, `ObservedEvent`, `Notification`, `ConnectProblem`, `AuthLostCause`, `ListProblem`) in ST `rows.rs` with serde; `EnrollmentRow.client` (P2-35); the column `effects.resolution_cause`, `ResolutionCauseRecorded`, `ResolutionCause`, the reader `resolution_cause`, I27 widened and I28 (D.7.6); the five undecided causes of 0.4.4 in the stored cause type, `SessionEndReason::AgentRemoved` and `VoidReason::AgentRemoved` (A.4.5); the ADR-115 and W04 amendments of A.3 as approved (OD5, OD20) | `crates/fabric-storage/**`; two test files that pin version numbers (`crates/fabric-broker-core/tests/faults.rs`, `apps/fabric-broker/tests/process.rs`, A.8.4); the core test s18 (c40 in the W04 design, which has its own s18; rulings D-4) in `crates/fabric-broker-core/tests/` (A.8.2, X3-4); CORE `owner/views.rs` (`reason_of` and its test: the match over the stored cause is exhaustive on the step P0 branch, so the five causes get the values of 0.4.4 in the same pull request); `docs/adr/ADR-115-broker-ledger-envelope.md`; W04 D3, 3.5, 3.6, section 4, 5.3 step 3, 9.2 and R22 (A.3) | P2 merged (`EnrollmentGrantInserted` carries a version 3 `Grant`; `EnrollmentRow.client` is the contract's `AgentClient`, P2-35); OD5, OD7 and OD20 (its A.3 part) answered (2026-11-22, PLAN 15.4); P2-26 is met in the draft at `97b315d` (X3-1) | lead |
 | P4 | The provider port and the practice provider: D.2 types (with `Applied.returned`, V23's returned event, B.14) and `Job`/`Input` variants, with `until` on every `Provider` method (X23); `system_action_digest` and the re-exports of X21 in CORE `ports.rs`; `Attachments.provider`; the core ignores the new inputs (no order of those kinds exists yet); the practice provider of E.1.4; the shell routes the new jobs to the provider worker and stamps each job (B.13); the dispatch side of DD1 to DD3 in the core: `dispatch()` builds D.2's `DispatchOrder` with `order_id` from `next_order_id`, `proof: OrderProof::Agent(authorization)` and `target` from `resolve_target` (D.3, practice row); `attempt_done` and `finish_attempt` read D.2's `AttemptDone` and treat `Applied { event, confirmed, notification, returned }` as today's `Applied { event }` (V9, BD16 and B.14 land in step P5, V23 in P5a); `can_carry_out` (0.5.3) replaces `provider_present` | CORE `ports.rs`, `broker.rs`, `service/pipeline.rs` (`:581-634`, `:667`, `:696-720`, `:917-989`), new `service/provider.rs` (`resolve_target`, D.3), `service/core.rs` (the field `next_order_id`; the test attachments at `:464-472`), `service/mod.rs` (`mod provider`); BR `practice.rs`, `shell.rs`; where the new shapes force it (ruling R4-3), CORE `tests/common/mod.rs`, `tests/*.rs`, `service/tests.rs`, `owner/tests.rs`, `service/durations.rs` (comments), BR `synthetic.rs`, `tests/support/mod.rs`, `tests/live.rs`; the one doc comment on `ObservedEvent` in ST `rows.rs` (ruling R4-47); W04 9.3, 10.3 and 10.4 and PW 3.3, 4.3 and practice rule P4 (rulings R4-30 to R4-32) | P0, P2 and P3 merged (P0 and P2 write `broker.rs`, `pipeline.rs`, `ports.rs`; D.2 names `Notification`, `ConnectProblem`, `AuthLostCause` and `SystemAction`, which P3 ships, X21) | lead |
 | P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8). P5a itself is built as two pull requests (ruling R5-1). P5a-1 holds the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the removal of the shell's observation hook; `system_proofs` and `private.before` in `get_request_details` with the frame test; and the hook's amendments in PW (new CORE `service/observe.rs`, `service/system.rs` and `tests/observe.rs`). P5a-2 holds B.14 (V7, V9, V23, the unconfirmed delete), the recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3 and the D.9.4 test. As built (ruling R5-49), P5a-2 also holds the after-view (the default method `Provider::view`, ruling R5-55), `notification` and `provider_event` in `get_request_details`, and the practice provider's and the practice script's part (rulings R5-75 to R5-77); it builds no result, held answer, release (the `releases` member stays empty), purge, read, list order or account signal, and neither `remove_agent` nor `connect_google`. B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's (ruling R5-2). P5b is built as two pull requests too (ruling R5-95). P5b-1 holds held answers, the answer `prover_unavailable`, the list's authority (the enrollment grant, CD21, the list cell of the duration rule, BD5) and the release of a list (`Accepted::Release`, the commit `request.release`, the release record, `releases` in request details). P5b-2 is built from main after P5b-1 merges and holds reads and read orders, held results, `ProofAction::Disclose` and `fabric_request_result`, the release of a read's result and of a change's outcome, the D18 and `used` amendments, the purges, the checkpoint and the close at quit, and the tests of question 10. P5b-1 left `fabric_request_result` ending `terminal_failure` at validation, a read's fresh permit ending `undecided` with the cause `read_tool`, and CORE `ports.rs` unchanged (ruling R5-96). As built, P5b-2 holds reads carried out end to end and stored as held results; the release request `fabric_request_result` with its own `Disclose` proof (VC1 to VC4, `result_source`, the release of a read's result and of a change's outcome); the D18 and `used` amendments; the purges at a release, at `disconnect_google`, after 24 hours and at a start; the checkpoint after a purge and `Broker::close` at quit; and the tests of question 10 but Q18 (rulings R5-146, R5-176). It leaves to step P6 everything about a removed agent (X22, `AgentRemoved`, the purge at removal, Q18) and the check before a release that the agent's enrollment is approved (rulings R5-147, R5-184) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), new `service/reads.rs` and `service/purge.rs` (P5b-2), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
-| P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 is built with ct17 (ruling R6-23). From step P5b it takes over everything about a removed agent: X22 at its three sites (the commits `request.read`, `broker.started` and `request.attempt`), the reducer event `AgentRemoved`, the purge at removal and Q18 (ruling R5-147); and the check before `ResultReleased` that the agent's enrollment, when one exists, is approved, for the release of a list, of a read and of a change (ruling R5-184). Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead). Step P6 is built as four pull requests, each safe to merge alone, in this order (ruling R6-1): ED14's part for the host and the store's key; the agent channel in the core with no listener (the agent record, the ports, the handshake, the owner's agent commands, removal and the configuration text); the listener in the binary and the bridge in the bundle; the practice mode for a real agent and the wording the owner approves by merge (OD9, OD19). The first pull request builds ED14's part (I.13 LK9, LK10; tests e21 and e22 but for e22's part on the configuration text (the second pull request) and on the token service (step P7b)) in BR `config.rs`, `shell.rs` and `tests/process.rs` and the host's `host.rs`, and nothing about agents. The second pull request builds the agent channel in the core with no listener: C.2.1, C.3, C.5, C.6 and C.7 in the core, removal with X22, `AgentRemoved`, the check before a release and Q18, the configuration text of C.10, and e22's part on it. After it the owner can add an agent, read its configuration text and remove it; no agent can connect, because nothing listens, so no agent can be approved in a run (rulings R6-1, R6-2). It leaves the listener (C.9), the peer check and the bridge in the bundle to the third pull request, and the practice mode for a real agent (E.1) and the wording of OD9 and OD19 to the fourth | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), `service/{reads,purge}.rs` (X22 and the purge at removal, ruling R6-6), `service/tests.rs`, new `tests/{agents,handshake}.rs`, `tests/{common/mod,q10}.rs` (ruling R6-23), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod,tests}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `lib.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id), `tests/{live,process,support/mod}.rs`; root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` needs no change: its release step already runs the core's library tests, ct30 among them (ruling R6-6); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D8, D10, D11, D13, D21, D24, D25, D26, D28, D38, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
+| P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 is built with ct17 (ruling R6-23). From step P5b it takes over everything about a removed agent: X22 at its three sites (the commits `request.read`, `broker.started` and `request.attempt`), the reducer event `AgentRemoved`, the purge at removal and Q18 (ruling R5-147); and the check before `ResultReleased` that the agent's enrollment, when one exists, is approved, for the release of a list, of a read and of a change (ruling R5-184). Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead). Step P6 is built as four pull requests, each safe to merge alone, in this order (ruling R6-1): ED14's part for the host and the store's key; the agent channel in the core with no listener (the agent record, the ports, the handshake, the owner's agent commands, removal and the configuration text); the listener in the binary and the bridge in the bundle; the practice mode for a real agent and the wording the owner approves by merge (OD9, OD19). The first pull request builds ED14's part (I.13 LK9, LK10; tests e21 and e22 but for e22's part on the configuration text (the second pull request) and on the token service (step P7b)) in BR `config.rs`, `shell.rs` and `tests/process.rs` and the host's `host.rs`, and nothing about agents. The second pull request builds the agent channel in the core with no listener: C.2.1, C.3, C.5, C.6 and C.7 in the core, removal with X22, `AgentRemoved`, the check before a release and Q18, the configuration text of C.10, and e22's part on it. After it the owner can add an agent, read its configuration text and remove it; no agent can connect, because nothing listens, so no agent can be approved in a run (rulings R6-1, R6-2). It leaves the listener (C.9), the peer check and the bridge in the bundle to the third pull request, and the practice mode for a real agent (E.1) and the wording of OD9 and OD19 to the fourth. As built (rulings R6-55, R6-56, R6-70): the third pull request builds the listener (C.9), the peer check and the bridge in the bundle (C.10). After it a broker on unix listens once its store is open, in a debug and in a release build, and a program of an agent can connect, prove its key and be approved; on Windows nothing listens. Its bundle is shown by CI's desktop job and by the owner's packaged check | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), `service/{reads,purge}.rs` (X22 and the purge at removal, ruling R6-6), `service/tests.rs`, new `tests/{agents,handshake}.rs`, `tests/{common/mod,q10}.rs` (ruling R6-23), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod,tests}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `lib.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id), `tests/{live,process,support/mod}.rs`; root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` needs no change: its release step already runs the core's library tests, ct30 among them (ruling R6-6). As built (rulings R6-26, R6-67, R6-68, R6-71): the third pull request changes it: it builds and stages the bridge, runs the real bridge's test by name in both modes, lints the release broker, checks the release bridge and runs its release library tests, and with `--packaged` checks the bridge in the bundle; `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D8, D10, D11, D13, D21, D24, D25, D26, D28, D38, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4. As built (rulings R6-6, R6-26, R6-35, R6-57, R6-62, R6-67): the third pull request changes CORE `broker.rs`, `service/core.rs`, `service/held.rs` and `crates/fabric-broker-core/tests/handshake.rs`; BR new `listener.rs`, `lib.rs`, `shell.rs`, `main.rs`, `reader.rs`, `Cargo.toml` (`nix`), new `tests/agent_socket.rs` and `tests/{live,process,relay_round_trip}.rs`; `Cargo.lock`; `apps/fabric-desktop/src-tauri/tauri.conf.json` and `apps/fabric-desktop/.gitignore`; `scripts/build-desktop.sh` and `scripts/verify-desktop.sh`; the designs and `apps/fabric-desktop/README.md` | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
 | P7a | Migration 3 (ST1, ST2; V1): `provider_accounts`, `provider_calendars`, operation types 35 to 40 (40 is `owner.refresh_calendars`: P2-11 is in the draft at `97b315d`, so store version 3 has 40 types once pull request 36 merges with it; X3-6), invariants I22, I23, the v3 fixture and a v2 to v3 rehearsal | `crates/fabric-storage/**` only | P3 merged; runs beside P5 and P6 (they do not edit storage, E.2.3) | lead |
 | P7b | The Google core and binary (section D): CO1 to CO3, and steps 4 and 5 of D.8.3 (CO4: `provider_accounts.revocation`, `connect_generation`, `Unlink`, `provider.revoke`) with the unlinks at start of D.8.4 (DD18), CO7, CO10, CO11, `refresh_calendars` (D.9.5), `can_carry_out` for Google, the sign-in, unlink and provider workers, the Google variables and ED2, the token service of ED14, the relay's and the host's names, process tests against FAKE. CO12 (re-observe a waiting card) stays deferred (D.13) | CORE `service/*`, `owner/*`, `broker.rs`; BR `config.rs`, `shell.rs`, `main.rs`, new workers, `Cargo.toml`, tests; `apps/fabric-desktop/relay/src/config.rs`, `apps/fabric-desktop/src-tauri/src/host.rs`; `apps/fabric-desktop/README.md` ("The store" and "Identifiers": the token service of ED14); W04 D27; PW X2's Google clause | P6, P7a, the CD-W05 session's GC phase 2 merged; TH1 merged (P2-6); OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered (2026-11-30, PLAN 15.5) | lead, with the CD-W05 session |
 
@@ -6774,11 +7015,13 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | CORE `service/observe.rs`, `service/system.rs`, `crates/fabric-broker-core/tests/observe.rs` (new) | P5 (P5a, ruling R5-1; `tests/observe.rs` again in P5b, ruling R5-97; in P5b-2 `service/observe.rs` gives a read the test `created_by` of DD12, and `tests/observe.rs` gains v01, ruling R5-176) |
 | CORE `owner/tests.rs`, `crates/fabric-broker-core/tests/{common/mod,dispatch,durations}.rs`; `apps/fabric-broker/tests/support/mod.rs`, `tests/live.rs` | P4 (ruling R4-3), P5 (P5a, ruling R5-4; P5b, ruling R5-97), P6 (`owner/tests.rs`, `tests/common/mod.rs`, `support/mod.rs`, `live.rs`), and the steps that add tests |
 | `crates/fabric-broker-core/tests/{agents,handshake}.rs` (new), CORE `service/release_tests.rs` (new) | P6 (ruling R6-23), and the steps that add tests |
-| CORE `service/held.rs` (new), `service/results.rs` (new) | P5 (P5b: held answers, B.8; the release of a list, B.4.1; in P5b-2 `result_source` and the release of a read's result and of a change's outcome in `results.rs`), P6 (the enrollment check before a release, ruling R5-184; as built it is in `service/pipeline.rs`, ruling R6-17) |
+| CORE `service/held.rs` (new), `service/results.rs` (new) | P5 (P5b: held answers, B.8; the release of a list, B.4.1; in P5b-2 `result_source` and the release of a read's result and of a change's outcome in `results.rs`), P6 (the enrollment check before a release, ruling R5-184; as built it is in `service/pipeline.rs`, ruling R6-17; the third pull request moves `MAX_HELD_PER_CONNECTION` from `service/held.rs` to CORE `broker.rs`, public, ruling R6-62) |
 | CORE `service/reads.rs` (new), `service/purge.rs` (new), `crates/fabric-broker-core/tests/{q10,reads}.rs` (new) | P5 (P5b-2: reads, held results and the purges, B.3.3, B.3.4, B.9; question 10, B.16.1), P6 (X22 and the purge at removal, ruling R5-147), and the steps that add tests |
 | `crates/fabric-broker-core/tests/{held,lists,ready,results}.rs` (new), `tests/{load,proofs,sessions}.rs` | P5 (P5b, ruling R5-97), and the steps that add tests |
-| BR `lib.rs` (the crate's doc), `apps/fabric-broker/tests/relay_round_trip.rs` | P5 (P5b, rulings R5-97 and R5-141), P6 (`lib.rs`) |
-| `scripts/verify-desktop.sh` | P5 (P5b: the core's library tests in a release build, ruling R5-126) |
+| BR `lib.rs` (the crate's doc), `apps/fabric-broker/tests/relay_round_trip.rs` | P5 (P5b, rulings R5-97 and R5-141), P6 (`lib.rs`; the third pull request also changes `relay_round_trip.rs`: a short scratch path and the first cursor per platform, rulings R6-26, R6-57) |
+| `scripts/verify-desktop.sh` | P5 (P5b: the core's library tests in a release build, ruling R5-126), P6 (the third pull request: the bridge built and staged, the real bridge's test by name in both modes, the release lint of the broker, the release check and the release library tests of the bridge, and the bridge's checks in the `--packaged` mode, rulings R6-26, R6-67, R6-68, R6-71) |
+| `scripts/build-desktop.sh` | P6 (the third pull request: the bridge built by its package name and staged beside the broker, and checked in the bundle: arm64 only and an answer to `--version`, rulings R6-26, R6-53) |
+| `apps/fabric-desktop/src-tauri/tauri.conf.json` | P6 (the third pull request: `bundle.externalBin` names `binaries/fabric-mcp-bridge` beside `binaries/fabric-broker`, rulings R6-6, R6-26) |
 | CORE `service/durations.rs` | P0 (the duration rule), P4 (comments, ruling R4-11), P5 (the list cell, P5b; the read cell's comment, P5b-2, ruling R5-157) |
 | CORE `owner/{dedup,mod,frames,views,commands}.rs` | P0 (`views.rs`), P2, P3 (`views.rs`, `reason_of`), P5 (`resolve_outcome`, `select_calendars`; `views.rs`: `resolution_reason_of`, `private.after`; `notification` and `system_proofs` in P5a, `releases` in P5b, X3-9; in P5b-2 the purge of D.8.3 step 2 in `commands.rs`, ruling R5-163), P6, P7b |
 | ST `apply.rs`, `store.rs` | P0 (`apply.rs`), P2, P3, P7a |
@@ -7098,7 +7341,7 @@ the design gives what each screen must mean, and the exact words are the screens
 | SR-12 | The README of the app (`apps/fabric-desktop/README.md`): the lead owns "The synthetic demonstration", "The practice run" and the harness lines on the broker's variables (`harness/serve.ts:10-19`), and changes them with the wording of E.1.9 in step P6; the screens session owns "The screens" and "What a person has to check" and reviews the page strings quoted anywhere. Whoever changes a behaviour corrects its README sentence in the same pull request. The two sentences the duration rule makes untrue (step 3 of "The practice run" and the until-revoked grants of "The synthetic demonstration") are corrected in the lead's duration rule pull request (step P0), whose scope says so (ruled 2026-11-18 by the lead) | a review before P0 and P6 merge | E.1.9 |
 | SR-13 | `absence_confirmed` is worded "not found", not "confirmed absent". A request in `needs_owner_resolution`, `resolved_as_applied` or `resolved_as_absent` shows `owner_resolution_reason` (P2-31) with the meaning D.7.6 gives each value; the state's own label is true for every reason. Its resolve screen is SR-18 (ruled 2026-11-18 by the lead) | with SR-18, before P6 | D.7.3, D.7.6 |
 | SR-14 | `awaiting_consent` is the state of a first connect and of a reconnect alike; the page does not infer a reconnect and shows no number of seconds. Beside "Sign in again" on a `connected` account, before the press: while he signs in again no agent can use this account, and this lasts until the sign-in ends, is cancelled or times out. On every account in `awaiting_consent`: Fabric opens Google's sign-in in his browser and waits for him to finish there, and until then no agent can use the account; when `email` is not null, also that he signs in as {email} (a different Google account is refused, D.8.2). The broker opens the browser; the page and the host open nothing (D.8.1). OP7, owner OD13; ruled 2026-11-18 by the lead | before P7b | D.8.1, D.8.6 |
-| SR-15 | The Google screens: S01 account states, `provider_accounts` (P2-9), `undecided_reason` `provider_unreachable` (P2-7), `notification` (P2-10), `refresh_calendars` (P2-11), system proofs in request details (P2-5); after `connect_google`, that the browser opens Google's sign-in and to finish there, and the wording of `browser_not_opened` (D.8.1). The list problem (`last_list_problem`, P2-9; D.9.2): while it is set, S01 shows its meaning beside the account, and for `too_many_calendars` and `too_large` says that asking again will not help (ruled 2026-11-18 by the lead). After `refresh_calendars` the page does not wait for a change: a list that changes nothing sends nothing, and a failed one shows through `last_list_problem` (D.9.5; ruled 2026-11-22 by the lead, X3-6). Also `health.agent_channel` and `agent_channel_problem` (P2-18), before P6; `not_listening` with a null problem means that the channel is not available in this run (the store is not ready, or the build has no listener) and is worded without a cause; once step P6 is built and the store is ready, `not_listening` always names one of the six problems (C.9.1; X3-25) | before the G2b live run | E.2.1, D, B.11.4 |
+| SR-15 | The Google screens: S01 account states, `provider_accounts` (P2-9), `undecided_reason` `provider_unreachable` (P2-7), `notification` (P2-10), `refresh_calendars` (P2-11), system proofs in request details (P2-5); after `connect_google`, that the browser opens Google's sign-in and to finish there, and the wording of `browser_not_opened` (D.8.1). The list problem (`last_list_problem`, P2-9; D.9.2): while it is set, S01 shows its meaning beside the account, and for `too_many_calendars` and `too_large` says that asking again will not help (ruled 2026-11-18 by the lead). After `refresh_calendars` the page does not wait for a change: a list that changes nothing sends nothing, and a failed one shows through `last_list_problem` (D.9.5; ruled 2026-11-22 by the lead, X3-6). Also `health.agent_channel` and `agent_channel_problem` (P2-18), before P6; `not_listening` with a null problem means that the channel is not available in this run (the store is not ready, or the build has no listener) and is worded without a cause; once step P6 is built and the store is ready, `not_listening` always names one of the six problems (C.9.1; X3-25). As built (rulings R6-57, R6-59, R6-80): on unix the problem is also null for one step after a start or a reopen, until the shell feeds the bind's result; when the accept thread ends, `health` shows `not_listening` with `bind_failed` | before the G2b live run | E.2.1, D, B.11.4 |
 | SR-16 | The page offers what the card proposes, with `one_request` selected first (NOV17-DURATION, pull request 40). A list card proposes `until_revoked` under a row `list_and_availability` in mode `allow` when the attached prover's kind is Isabelle, and `one_request` otherwise; no provider is asked for, since a list reads only the broker's own records (C.4.2 item 3, step P5b; ruling R5-113); nothing to build beyond SR-7 (ruled 2026-11-18 by the lead) | before P6 | C.4.2 |
 | SR-17 | Selecting calendars (`select_calendars`, D.9.3). Under each account, list its calendars with name and access, a choice per calendar of whether agents may use it (`selected`), and one choice of the Agent Drafts calendar among the selected calendars whose access is `owner` or `writer`, or none. A calendar whose access is `writer_without_private_access` is shown with its own label and the sentence that Fabric does not write to it in version 1, and is never offered as Agent Drafts (OD27; X3-7). One save sends the whole selection with the account's revision. Before the save, say what it does: a calendar taken out ends the permissions that name it, and waiting approvals for it become out of date; naming another Agent Drafts calendar, or none, makes waiting approvals for those calendars out of date; calls already allowed and not yet sent are checked again; nothing changes in Google Calendar, so an Agent Drafts calendar is made there first and then named here. A calendar newly listed from Google is shown not selected. Answers: `conflict`, read the account again and show what changed; `invalid_params`, the Agent Drafts calendar must be selected and writable (the page should not allow it); `not_found`, the account or a calendar is gone, read again. Every calendar of one account can be selected: at most 250, equal to `MAX_CALENDARS_PER_ACCOUNT` (CQ-D4, answered; X3-5). The practice calendar is seeded selected and not Agent Drafts (E.1.3), so the practice run needs this screen to try the Agent Drafts rows (ruled 2026-11-18 by the lead) | before P6 | D.9.3, E.2.1 |
 | SR-18 | Resolving an outcome (`resolve_outcome`, D.7.5). A request in `needs_owner_resolution` shows what it asked, its reason (SR-13, P2-31) and two choices worded by tool: that the change is in the calendar (`applied`) or is not (`absent`); for a delete "applied" means the event is gone from the calendar and "absent" that it is still there. For `applied_differs` only "applied" is offered, with what he approved (the action, and for an update, invitation or response the before-view) beside `private.after` (P2-32, P2-34); when `private.after` is null (its evidence was not kept, or its view passes the bound), no comparison is shown and the reason still holds; for every other reason `private.after` is null (P2-32). No wording says that Fabric gave up. The controls are offered only from loaded details, never from the snapshot row. Before the press, say that Fabric sends nothing to the calendar and does not try again, that this records what the owner saw, and that the agent gets no result for this request either way. `stale_request`: read the request again. `resolved_as_applied` and `resolved_as_absent` are worded as the owner's statement, not as what Fabric saw. A removed agent's request is resolved the same way (ruled 2026-11-18 by the lead) | before P6 | D.7.5, D.7.6 |
@@ -7241,7 +7484,7 @@ collected in E.3 (OD1 to OD27); where a row is the lead's and the owner's, only 
 
 | # | Point | Whose | Recommendation |
 |---|---|---|---|
-| OPC1 | `nix` is a new dependency of the broker binary (unix only, features `user` and `socket`, with `cfg_aliases`); P9 needs it; it is not in `Cargo.lock` | owner (dependency review, OD21) | Accept. Answered 2026-11-30: accepted (OD21; PLAN 15.5) |
+| OPC1 | `nix` is a new dependency of the broker binary (unix only, features `user` and `socket`, with `cfg_aliases`); P9 needs it; it is not in `Cargo.lock` | owner (dependency review, OD21) | Accept. Answered 2026-11-30: accepted (OD21; PLAN 15.5). As built (ruling R6-35): `nix` 0.32.0, which brings `cfg_aliases` 0.2.2 and `memoffset` 0.9.1 |
 | OPC2 | The broker binary depends on the `fabric-mcp-bridge` library for `config_text` | lead with the CD-W06 session; owner for the dependency (OD21) | Accept; a small crate if its weight matters (W6-9). **Ruled 2026-11-17:** accepted; the smaller crate only if the weight matters; the dependency stays open as OD21. Answered 2026-11-30: accepted (OD21; PLAN 15.5) |
 | OPC3 | The broker's environment has no `HOME` (relay allowlist, `apps/fabric-desktop/relay/src/config.rs:40-79`), so a bridge under `$HOME/Applications` gets a null configuration | owner (OD22) | Keep; the alternative is `HOME` in the allowlist. Answered 2026-11-30: kept (OD22; PLAN 15.5) |
 | OPC4 | Repeated `wrong_key` and `bad_signature` against an approved agent show only in the audit | owner (OD22) with the screens session | Accept for version 1. Answered 2026-11-30: kept (OD22; PLAN 15.5) |
@@ -7433,7 +7676,7 @@ the sections D.8.7 and D.9.5. Section G's status column now says what the draft 
 | X3-22 | What a null `approval` means | Null in `pending_approval` and for an expired request; otherwise the last decision, and a `stale` request keeps its last approval (README choice 67) | A.2, A.10 AO3, I.2 AO3 |
 | X3-23 | The destination of each client (P2-22) | C.3.1 step 2 cites the contract's `data/agent-clients.json` as the rule; the core keeps its copy and test ct39 asserts they are equal; P2-22 met | C.3.1, C.14.1, G P2-22 |
 | X3-24 | The page cannot tell that older system proofs or releases were left out (SR-10) | `request_details` gains the required booleans `more_system_proofs` and `more_releases` (P2-43, asked into pull request 36), each true exactly when the broker left out older entries of that list; the view reads one entry more than the limit from `system_proofs_of` and `releases_of_subject`, sends the newest 50 (20 since ruling R5-34) and sets the flag; the page says that older entries are not shown only when the flag is true; P2-37 stays | head, 0.6, B.4.3, B.11.4, D.6.2, E.2.1 P2 and P5, E.2.2 P2, G, G P2-37, P2-43, H.1 SR-10 |
-| X3-25 | Whether `not_listening` with a null `agent_channel_problem` can occur after step P6 with the store ready (P2-18) | Not on unix: `BindFailed` is also every failure of C.9.1 that had no value of its own (creating `run/`, removing a stale socket, an error of the bind or of `set_permissions`, spawning the accept thread), and a failure of step 5 does not stop the listener. The problem is null only while the store is not ready, in a build before step P6, and on a platform without the listener; the page words that case without a cause | C.9.1, H.1 SR-15 |
+| X3-25 | Whether `not_listening` with a null `agent_channel_problem` can occur after step P6 with the store ready (P2-18) | Not on unix: `BindFailed` is also every failure of C.9.1 that had no value of its own (creating `run/`, removing a stale socket, an error of the bind or of `set_permissions`, spawning the accept thread), and a failure of step 5 does not stop the listener. The problem is null only while the store is not ready, in a build before step P6, and on a platform without the listener; the page words that case without a cause. As built (rulings R6-57, R6-59, R6-80): on unix the problem is also null for one step after a start or a reopen, until the shell feeds the bind's result; when the accept thread ends, `health` shows `not_listening` with `bind_failed`; `listening` always has a null problem | C.9.1, H.1 SR-15 |
 
 Three findings were refuted and changed nothing: O-3 (the README already names the six members; only the wording of
 P2-42 (a) is left), the agent lens's S-4 (a rejected observe and a refused system proof are nearer
@@ -8300,7 +8543,8 @@ main `62173af`, after a reading pass by twelve readers and a critic. Step P6 is 
 P6a to P6d below (ruling R6-1). This section records the rulings as each pull request builds what they rule; the
 first pull request records R6-1 to R6-12, and R6-28 to R6-32 after its review. The second records R6-13 to R6-24,
 R6-37 to R6-44 made during its build, R6-45 to R6-49 after its review, and R6-50 and R6-51 after a second
-look. The section I.20 is taken by step P7a, which is built at the same time.
+look. The third records R6-25, R6-26, R6-33 to R6-36 and R6-52 to R6-88.
+The section I.20 is taken by step P7a, which is built at the same time.
 Where a ruling and the design differ, the ruling wins, and the design is corrected in the pull request that builds
 the thing. The design cites them as "ruling R6-n". The rulings of the earlier steps (I.14 to I.19) still hold,
 except where a ruling below says it amends one. Ids in parentheses, such as N-3 and K-1, name the open points of
@@ -8401,3 +8645,51 @@ used, which cannot happen because nothing listens before the store is open (CD15
 |---|---|---|
 | R6-50 | Where the pairing code is (corrects C.2.1; closes the reading's point A-3). The store keeps the key and has no column or mutation of its own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the store only inside the stored answers of owner commands that carry the agent's record (`approve_agent`, `remove_agent`, `pause_agent`). The code is no secret: it is a short form of the public key, shown so the owner can compare it | C.2.1 |
 | R6-51 | The second look's other points. The test of the owner's budget pins the widest form by a figure written in the test, not by the function it tests. The built-in agent's comment says which arm reads the refusal of a handshake frame. W04 gains three amendments: 10.4 (the start of the broker takes the function for the configuration text; the next due time includes a challenge's deadline and the end of a handshake window; the new numbers and the list of bound connections), 5.5 with D24 and section 4 (a line on a connection with no binding is refused, closed and counted; the audit row `not_permitted` is written only for a debug build's call), and 5.6 (`remove_agent` raises the revocation epoch once when it ends no grant). The prover wiring design's list of what the shell holds gains the configuration text's items | C.14.1; BR `synthetic.rs`; W04 10.4, 5.5, 5.6, D24, section 4; PW |
+
+**The third pull request: the listener and the bundle (R6-25, R6-26, R6-33 to R6-36, R6-52 to R6-88).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R6-25 | The listener. Mode bits are checked under the full mask (octal 7777) and a directory the broker makes is checked again; the reader's deadline treats "would block" as a timeout and never arms a deadline that has passed; the shell keeps one entry per connection and lowers each count once, at the closing; the listener's state reaches health through a new input. At a stop the writers are closed and awaited within their bound, the socket is removed, then the rule checker stops and the store closes (made exact by R6-33, R6-34, R6-57, R6-58 and R6-61) | C.9.1, C.9.4 to C.9.6, 0.6 |
+| R6-26 | The bundle and the flood test. The bridge is a second external binary of the application, staged by both scripts and checked in the packaged check (W06 7.5); the process tests use short scratch paths, because a socket path has a limit of about 103 bytes on macOS; the flood test floods from one approved agent and eight peers without a key and asks that the owner's `hello` be answered within a second. The relay's two-second kill and the stop's budget have no margin, recorded for step P7b | C.9.6, C.10, C.14.2 bt12, C.16 OPC16, E.2.1, E.2.4 |
+| R6-33 | The accept thread reads the peer's user id alone, never its process id: a call that reads both fails on the bridge's first connect (amends R6-4 and R6-25) | C.9.3 |
+| R6-34 | A read timeout that cannot be set on a closed peer is no reason to skip the read: what the peer wrote before it closed is still read. The writer treats the same failure as the end of the connection (amends R6-25; made exact by R6-58) | C.9.4 |
+| R6-35 | The owner gave the word to download `nix` on 2026-12-08. The broker gains, for unix only, `nix` 0.32.0 with the features `socket` and `user`; the lock gains `nix` 0.32.0, `cfg_aliases` 0.2.2 and `memoffset` 0.9.1 and changes no package it had | C.9.3, C.16 OPC1 |
+| R6-36 | The call (confirms R6-33 and R6-34): `nix::unistd::getpeereid` on macOS, and on Linux `SO_PEERCRED` through `getsockopt` with `PeerCredentials`, of which only the user id is used. A probe on this Mac read the user id of a peer that had already closed in 200 of 200 rounds when it closed before the accept and in 200 of 200 when it closed after | C.9.3, C.9.4 |
+| R6-52 | The README after the screens session's review of the second pull request: part G's step 3 gives the buttons in the page's order, and part G's introduction counts step 3 among the steps seen once by script | `apps/fabric-desktop/README.md` |
+| R6-53 | From the bridge session's review. The bundle builds the bridge by its package name with the broker's profile, because a dependency on the package builds only its library. With the test key on the installed socket a debug broker started by hand gives a text with `--key-dir`, which the bridge refuses; the host never makes that run. The broker does not resolve links in the bridge's path and the bridge's own `config` does | C.10, E.2.4 |
+| R6-54 | The page's texts for a build with no listener stay as they are (the screens session's decision); the third pull request makes them true. One gap stays: when the agent channel does not listen for one of its six causes, a waiting agent still promises a code; the screens session plans a small page pull request | C.15.2, H.1 |
+| R6-55 | The stages: C1 the core's half; C2 `nix` and the listener as a library that nothing calls; C3 the shell's wiring behind a switch that no run sets; C4 the switch set, and the socket's tests; C5 the bridge in the bundle and the scripts. No committed stage leaves a socket that accepts connections without the user check, the caps and the deadline; a release build listens from C4 | C.9, E.2.1 |
+| R6-56 | The switch. `Plan` gains an optional listener plan (the data directory and, in a debug build with the test key, the key directory); `None` binds nothing. `Plan::of` fills it on unix in debug and in release; it is code, not an environment variable | C.9.1, C.11 |
+| R6-57 | The listener's state (completes R6-25). `Input::AgentChannel` carries "listening" or one of the six problems; the core shows the unknown state before the first value as not listening with no problem, commits a health notice and no ledger row for each change, and the unavailable broker drops the input. The shell feeds it at its next turn, so tests that named the first cursor or notice are relative per platform; new core test ct41; on Windows nothing binds | C.5, C.9.1, C.14.1, X3-25 |
+| R6-58 | A timeout that cannot be set (makes R6-34 exact). The reader knows that failure only by the invalid-argument code and then reads once without waiting, where "would block" is a timeout; a zero or passed deadline is a timeout at once; the deadline is an instant the accept thread takes at the accept and passes to the reader | C.9.2, C.9.4, C.9.7 |
+| R6-59 | Counters stay exact when a thread fails. Threads are made with the builder form; the accept thread undoes its own increment when a spawn fails; a reader announces its connection and its end from a guard that also runs when it panics. If the accept thread ends, the core is told `bind_failed` | C.9.1, C.9.2, C.9.4 |
+| R6-60 | At the accept. A peer whose user id cannot be read is refused and counted as a peer of another user; every refused stream is ended before it is dropped | C.9.2 |
+| R6-61 | The stop, on a quit and after a fault alike: the accept thread refuses new streams with no count, every writer gets its close, the writers are awaited within their bound, the rest are shut down, the socket is removed while it is this user's, then the rule checker stops and the events drain, then `main` closes the store. The reader of the owner's input raises a flag before it queues the end, so a flood of agent lines cannot keep a quit waiting | C.9.1, C.9.5, C.9.6, 0.6 |
+| R6-62 | The writer. The write deadline is per frame, not per write call, and after a close the queued frames get the same time in all; the queue holds what a connection may have held plus what the handshake needs, and its channel one message more, so a close always fits. `MAX_HELD_PER_CONNECTION` becomes public | C.9.6, 0.6, E.2.4 |
+| R6-63 | Events become inputs through the shell's table: the connection's entry (its phase, its writer, whether its disconnect was fed). A line queued behind a close the shell acted on is dropped, a disconnect is fed exactly once per connection the core knows, and after every step's output the shell works off the closes, the bound connections and the agent frames, after the test for a halt | C.5, C.9.5, C.9.6 |
+| R6-64 | Refusal counts sit in atomics and are fed at the start of each turn and once more before the quit's commit; a reader counts a timeout only when its connection is neither proven nor being closed | C.9.2, C.9.4, C.9.7 |
+| R6-65 | Nothing per connection on the error output: one fixed line at the bind when it has a problem, and one line when the accept loop's error state changes | C.9.1, C.9.2 |
+| R6-66 | Small points of the bind. The configuration text stays when the socket's path is too long to bind (settles R6-53); the listener is compiled for every unix target; a directory this run made and found with the wrong mode is removed again if it is empty; no mode is ever changed. Its words on which systems read the user id are amended by R6-79 | C.9, C.9.1, C.10 |
+| R6-67 | Tests. The socket's tests are in a new `tests/agent_socket.rs` with a client of its own and short scratch directories whose length is asserted; bt14 and the first half of bt15 are unit tests of the shell, bt15's second half a process test; bt17 runs a copy of the broker with a stand-in beside it; one ignored test runs the real debug bridge; bt03 also covers a bind after the first broker quit; the flood test's shape; no bound is widened | C.14.2 |
+| R6-68 | The release listener and the scripts. The listener's unit tests are not gated on a debug build, so the release run of the library tests runs them; the desktop check gains a release lint of the broker and a release check of the bridge | C.11, E.2.1, E.2.4 |
+| R6-69 | A residual, stated for the owner: software running as the owner without a key can keep every bridge out by holding the eight handshake places and reopening them every five seconds. A limit per peer needs the peer's process id, which the listener must not read (R6-33) | C.16 OPC11 |
+| R6-70 | What only the owner or CI can show. The lead never runs the script that builds the bundle; the bundle is shown by CI's desktop job and by the owner's packaged check. The copy check of the packaged window (SR-1) stays pending, and the bridge's Keychain forms and its test k06 are the owner's | C.16 OPC15, E.2.1 |
+| R6-71 | The bridge's release library tests join the desktop check (settles R6-68): they open no Keychain in a release build, and the only test that does, k06, is ignored and never run there | C.11, E.2.1, E.2.4 |
+| R6-72 | The stop's time. `Shell::stop` takes one deadline when it begins, every wait in it is bounded by that deadline, and its phases are separate steps in R6-61's order, so that step P7b can put its wait for a superseded sign-in between "every close is sent" and "the writers are awaited" | C.9.6, 0.6 |
+| R6-73 | What stage C2 built beyond the design, accepted: (a) the second look at the run directory after the bind, with a residual; (b) dropping an `AgentWriter` closes its connection; (c) the shell's `From<AgentEvent>` must not panic; (d) the key directory's line says that the agent channel listens; (e) the module doc of `reader.rs` | C.9.1, C.9.4 to C.9.6, C.16 OPC12 |
+| R6-74 | Beside step P7b. The P7b session writes in `broker.rs` only the `Listed` arm of `step_ready`, and in `service/core.rs` one field, the `Job::List` arm of `after_commit`, one call in `pump` and one term in `next_due_raw_ms`. Its section I.22 follows I.21, and rows of I.21 added later go before the heading of I.22 | I.21 |
+| R6-75 | A blocking read can miss the end of a stream on macOS (measured). (a) No read waits without a timeout: at most `READ_POLL_MS` (1,000), before and after the proof; (b) every place that ends a stream shuts down the write half first, then both directions; (c) tests, among them an ignored stress test. Its sentence in (b) on a waiting peer is amended, and (c)(ii) replaced, by R6-78 | C.9.4, C.9.6, C.9.7, C.14.2, 0.6 |
+| R6-76 | The test helpers the fixer of stage C4 changed are accepted: no bound and no assertion changed, and the cause is R6-75's measured behaviour on the test's side of the pair | C.14.2 |
+| R6-77 | Small points left by the checkers of C3 and C4: a third refused client before the quit in one shell test, two doc lines wrapped, and the test client takes its instant before the connect, so the bound of bt08 is exact | C.14.2 |
+| R6-78 | What gives a waiting peer the end (amends R6-75 (b) and replaces R6-75 (c)(ii)): the close of the broker's last descriptor of the stream, which the listener reaches on every path, so such a peer sees the end at the latest about one poll after the broker ended the stream; the order of the halves is no protection. Five waiting-peer tests of the listener, bt20, and a sleep of one poll after the proof where no timeout can be set | C.9.4, C.9.6, C.14.2 |
+| R6-79 | Who reads the peer's user id (amends R6-66's wording): only macOS and Linux. On every other unix the listener is compiled, binds and refuses every peer, counted `peer_user` | C.9, C.9.3, C.16 OPC17 |
+| R6-80 | The accept thread's end reaches the core at once: its guard also sends one event, with `try_send`, which the shell maps to no input; the turn's start feeds `bind_failed` | C.9.1, C.9.2 |
+| R6-81 | The key directory is checked after the listener has started, so its line always says that the agent channel listens, and it has its own text for each problem | C.9.1 |
+| R6-82 | A failed start of the write deadline's watcher is not kept: the next frame tries again, one watcher at most, under a lock; the first failure writes one fixed line | C.9.6 |
+| R6-83 | Once a connection's closing flag is set, its reader sends no line and no oversized line; it reads on to the end, so the queued frames still leave and the closing is still announced | C.9.4 |
+| R6-84 | `Shell::stop` drops the connections' entries, and with them the writers' descriptors of the streams, right after the agent channel's steps and before the rule checker's stop | C.9.6, 0.6 |
+| R6-85 | Tests made exact or robust, with no bound and no assertion's meaning changed: `read_to_end_within` in the listener's tests, the test of a slow reader, a window of `MAX_HELD_PER_CONNECTION` calls in bt12, and one more connection kept open in the tests of a count lowered once | C.14.2 |
+| R6-86 | Tests added where a small seam fits: the second look at the run directory, the accept loop's lines, the undo of the counts when a reader cannot be started, and the accept thread's end. R6-78 (f)'s sleep of one poll is not tested, because the system gives no way to reach it | C.14.2 |
+| R6-87 | Residuals, not built. (a) On macOS an accepted stream can be inherited by a child the rule checker's worker starts at the same instant, so a bridge that waits with no timeout could miss the end until that child ends; the bridge's own read timeout closes it. (b) A proof handed to the queue in the last moments of the handshake's time can lose its connection when the core handles it after the reader's deadline; a shell test pins a clean end state | C.16 OPC13, OPC14 |
+| R6-88 | Small corrections: the doc of `Shell::input`, the doc and the ignore reason of the real bridge's test, which `scripts/verify-desktop.sh` runs by name, and the comment in `apps/fabric-desktop/.gitignore` | C.14.2 |

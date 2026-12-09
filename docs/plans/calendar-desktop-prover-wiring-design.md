@@ -551,6 +551,18 @@ plus `QUIT_BOUND` less `KILL_ALLOWANCE` (0.3 s), at most `GATE_STOP_BOUND`, that
 instant) and, until the bound, waits for the acknowledgement in 20 ms slices and calls `drain` between them. Without
 an Isabelle worker it returns at once (sh03).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+unix `Shell::stop` first ends the agent channel, and only then does what the paragraph above says (phase 2 design,
+C.9.6; rulings R6-61, R6-72 and R6-84). It takes one deadline when it begins: now plus `QUIT_WRITE_BOUND_MS` (500 ms).
+The accept thread then refuses every new stream with no count; every writer is sent its close, after the frames it
+holds, and its sender is dropped; the writers are awaited together until the deadline; the ones still running are
+shut down; the socket file is removed if it is still this user's socket. Then every connection's entry is dropped,
+with its writer's descriptor of the stream, so once the listener's own threads have let go of a stream too, a peer
+that waits in a read sees its end without waiting for the rule checker's stop. Only after these steps does `stop`
+drop the provider's channel and its own sender and call `IsabelleProver::stop` with the drain; the events still
+queued wait until then. The bounds of the Isabelle stop are unchanged. The stop waits for the deadline only while a
+writer has not ended. On other systems there is no agent channel, and the stop is as the paragraph above says.
+
 Main's kill of a running check (Unix). The first time a slice ends at or after `stop_by` without an acknowledgement, so
 up to one slice after it, `stop` looks once at the shared record: if a check is running (`Shared.running`) and a gate
 start gave a kill handle (`Shared.kill`), it clones the handle, releases the lock and kills it on a short-lived thread
@@ -604,6 +616,13 @@ removes a `Check_*.thy` that a running check still holds (Unix allows removing a
 This finishes inside the relay's 2 s drain. A server may still outlive the broker in the cases K1 lists: the next start
 with the prover finds a running one by its stable name and uses it (L4). A SIGKILL from the relay leaves files; the next
 start removes them once the store is open (X10).
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+unix the agent channel's part of the stop comes first and takes up to `QUIT_WRITE_BOUND_MS` (500 ms) while a writer's
+peer does not read (above), and `QUIT_BOUND` is 1.5 s. So in the worst case, such a writer and a check still running,
+the two use the relay's whole 2 s before the quit's turns, its commit and the store's close are counted, and the
+sentence "This finishes inside the relay's 2 s drain" does not hold: the relay may kill the broker first (K1 case
+1). This lack of margin is recorded for step P7b, which owns the relay (ruling R6-26).
 
 ### 2.6 Gate configuration
 
@@ -700,6 +719,18 @@ step does not send it" and "Until then each call ends `undecided` within one tur
 A request already open when its proof is due while the checker is not ready still ends `undecided`, and its
 details give the reason `prover_unavailable`.
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+`Plan` also holds `listener`, which `Plan::of` fills on unix, in a debug and a release build, from `listener_plan`:
+the data directory, and in a debug build with the test key the bridge's key directory `<data_dir>/bridge-keys`; on
+other systems it is `None` (phase 2 design, C.9.1; ruling R6-56). The shell binds `<data_dir>/run/agent.sock` at the
+first `route` that sees the store ready, after it starts the Isabelle worker, and the next turn feeds the result to
+the core as `Input::AgentChannel`. Each change of that state commits one health notice and no ledger row; until the
+first value the core shows `not_listening` with no problem (ruling R6-57). With the result pending, the main loop's
+first turn is a tick, so on unix that health notice is committed before the first owner line is handled: the first
+snapshot of a new store has the cursor 1, with `agent_channel` `listening`, or `not_listening` with the problem when
+the bind failed. On other systems nothing binds, the health keeps `not_listening` and that snapshot has the cursor 0.
+With the store unavailable nothing binds.
+
 ### 3.4 Data directory
 
 | Path | Written by | Removed |
@@ -712,6 +743,14 @@ details give the reason `prover_unavailable`.
 | `<user_home>/.isabelle/<identifier>/tmp`, mode 0700 | Isabelle's temporary files (Unix) | never by the broker (K13, K18) |
 
 No practice file exists (X3).
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+unix the data directory also holds the agent channel's `run/`, mode 0700, made at the bind when absent, and in it the
+socket `agent.sock`, mode 0600. The bind removes a socket of this user that an earlier run left there, and the stop
+removes the socket while it is still this user's socket. In a debug build with the test key, `bridge-keys/`, mode
+0700, is made after the bind when absent; no stop removes it. A directory the bind made and then found wrong is
+removed again if empty; an existing `run/` or `bridge-keys/` that is not a private directory of this user is left as
+it is, and no mode is changed (phase 2 design, C.9.1; rulings R6-66 and R6-73).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1163,6 +1202,15 @@ layout are in 10.7.
 | p47 | `an_approval_of_a_synthetic_request_creates_a_grant_and_ends_undecided` (W4D, extended) | 3.3: the classifier's permit is not acted on; the redacted details of the `undecided` request read `prover_unavailable`, with `private` null and no proof id; its card proposes `one_request` (W4D D40) | R06 |
 | p48 | `decode_line`, on every owner line of every test in the file | CR 7: a health names a problem only while the prover is unavailable, and request details name a reason only while the request is `undecided` | - |
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). p46
+and p47 now read per platform (ruling R6-57). On unix the listener's state reaches the core at the first turn, before
+the first owner line, as one health notice: p46 expects the cursor 1 and `agent_channel` `listening`, and compares
+`agent_channel` with the fixture as well; p47's notices begin with that `health` notice, before the synthetic
+agent's. On other systems p46 expects the cursor 0 and `not_listening`, and p47 no such notice. The first cursor of
+`notices_are_pushed_over_time` in `tests/relay_round_trip.rs` is read the same way. The scratch directories of both
+files have short names, and each asserts that its broker's socket path fits the system's limit, so a long temporary
+directory fails there and not in a broker that cannot listen (rulings R6-26 and R6-67).
+
 ### 7.3 Live (real Isabelle; never in CI; P6)
 
 `apps/fabric-broker/tests/live.rs`, `#![cfg(all(unix, debug_assertions))]`. Each test is `#[ignore = "live: needs
@@ -1176,6 +1224,14 @@ and worker events through `shell::next_event`, `shell::input_of` and `Shell::tur
 The process tests among them run the built broker. Every owner
 line a live test reads is checked against the two rules of p48. Every test is a top-level function, so its name is its
 full test path and `--exact <name>` matches it.
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). The
+in-process tests' `Plan` holds `listener: None`, so they bind no socket; p51 takes the `Plan` of `Plan::of` with its
+listener replaced by `None` (ruling R6-56). `main.rs` now settles the start's output with `Shell::settle` (`Shell::turn`
+settles every other output the same way) and maps each event through `Shell::input`, which gives `shell::input_of` for
+every event but those of the agent channel; with no listener both add nothing, so the sentence above still holds for the
+owner channel and the prover. The process tests among them run the built broker, which on unix binds its socket in its
+data directory when the path fits.
 
 How to run them: all of them, after the first test alone and the rule theory's corpus, with `sh
 scripts/verify-desktop.sh --live-proofs` (7.4); one of them with `sh scripts/run.sh cargo test --locked -p fabric-broker
@@ -1263,6 +1319,18 @@ No Keychain. `.github/workflows/ci.yml` is unchanged.
 Since 2026-11-22 `verify-desktop.sh` has a fourth mode, `--installed-proofs`, run by hand and never in CI (10.7);
 the sources mode begins with the check of the archive pin, and `--packaged` checks the bundle's rule files (10.5).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+macOS the sources mode now builds the debug broker and the debug bridge (`fabric-mcp-bridge`) and stages both for
+the host's build; runs the broker's ignored test `the_real_debug_bridge_enrolls_and_reaches_the_broker` by name with
+the debug bridge (the test key, `--key-dir` and a scratch home, so no Keychain), and fails unless exactly one test
+passed; lints the release broker with clippy; and checks the release bridge and runs its library tests in release,
+never the ignored ones (rulings R6-68 and R6-71). `--packaged` also checks that the copy's `fabric-mcp-bridge` is
+beside the broker in `Contents/MacOS`, answers `--version` and names the copy's own path in its configuration text,
+and in its step 1 runs the same test against the bundle's broker and bridge. `build-desktop.sh` builds the bridge,
+bundles it as a second external binary, and checks that it is arm64 only and answers `--version` (ruling R6-26).
+`--live-proofs` and `--installed-proofs` are unchanged. The bundle steps are shown by CI's desktop job and the
+owner's packaged check (ruling R6-70).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 8. Modules and interfaces
@@ -1312,6 +1380,19 @@ crate-private gate seam needs `--document-private-items`), and `-p fabric-deskto
   `agent_socket` (debug builds), `configuration_texts`, `bridge_beside`, `texts_for`, `client_of`,
   `configuration_text`, `fitting` and `debug_paths` (debug builds). `main.rs` passes the shell's function
   `shell::configuration_texts(&config)` to `Broker::start` (phase 2 design C.10).
+- Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+  `listener` (`listener.rs`, unix only) is the agent channel's listener: the bind and its checks, the accept thread
+  with the user check and the caps, each connection's reader and writer, and `end_stream` (phase 2 design, C.9). It
+  reads the peer's user id through `nix` 0.32.0 on macOS and Linux only; on any other unix it refuses every peer
+  (ruling R6-79). `shell` also has `QUIT_WRITE_BOUND_MS`, `ListenerPlan { data_dir, key_dir }`, `listener_plan`, the
+  field `Plan.listener`, `Event::Agent` (unix) with `From<AgentEvent>`, and `Shell::settle`, `Shell::input` and
+  `Shell::agent_input` (unix); `agent_socket` is now in every build, and `BRIDGE_KEY_DIR` stays debug only.
+  `main.rs` settles the start's output with `shell.settle` and maps events through `shell.input` in place of
+  `shell::input_of`. Before each turn it looks at the end flag, which the stdin reader raises before it queues
+  `Event::End`; once it is raised, `finish` turns at most `QUEUED_EVENTS` events still queued, and then main quits
+  (ruling R6-61). The listener writes nothing to stderr for a connection: one line when the bind fails, one when the
+  key directory cannot be used, one when accepting starts to fail and one when it works again, and one when the
+  write deadline's watcher cannot be started (rulings R6-65, R6-81 and R6-82).
 - Relay (`apps/fabric-desktop/relay`): `BROKER_ISABELLE_HOME`, `BROKER_ISABELLE_USER_HOME`, `BROKER_RULES_DIR`,
   re-exported from the crate root; `ENVIRONMENT_ALLOWLIST` with six names (and `SystemRoot` on Windows; eight since
   2026-11-22, with `BROKER_APP_RESOURCES_DIR` and `BROKER_APP_SUPPORT_DIR`, 10.2); `BrokerConfig::command` adds the
