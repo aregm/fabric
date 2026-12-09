@@ -835,7 +835,11 @@ impl Core {
 /// provider account with `auth_lost` the cause, the token's name, the token's end and the
 /// scopes cleared, revision plus one, and its notice when the owner's entry changed, then the
 /// account `reauthentication_required`, revision plus one, with its notice last. The account's
-/// list ends with the commit. No job: the adapter has deleted the token already.
+/// list ends with the commit. No job (R8-64). Where a refresh failed, the adapter has deleted the
+/// stored token before it signals. Where a call was refused for a missing permission, the token
+/// stays stored under the account's name, unused, until a reconnect replaces it, a disconnect's
+/// unlink removes it or the next start's unlink forgets it; a `Forget` here would delete it
+/// without a revocation, and a later disconnect could then not revoke it.
 fn auth_lost_commit(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
