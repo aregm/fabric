@@ -842,7 +842,7 @@ else that is not a plain yes or a plain refusal is an unknown outcome. For a cha
 | 429, or 403 with reason `rateLimitExceeded` or `userRateLimitExceeded` | Transient, with `Retry-After` in whole seconds when present (at most 120 s) |
 | 403 with reason `quotaExceeded` | Rejected `provider_rejected` ("Google's usage limit for this calendar is reached") |
 | 403 with reason `forbiddenForNonOrganizer` | Rejected `provider_rejected` ("only the organizer can change this") |
-| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope |
+| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope. Nothing is deleted on this row: the stored refresh token and the cached access token stay. Only a failed refresh deletes (3.8). Google still accepts this token, so a disconnect can still revoke it; it leaves the store with a reconnect, a disconnect or the unlink of the next start (the lead's phase 2 design, D.8.3 and D.8.4). Stated 2026-12-09, after the review of the second pull request of step P7b: the row was built so and did not say it |
 | 403 with any other reason | Rejected `provider_rejected` ("Google refused the change for this account"), and `AccessChanged` for the account, so the core lists its calendars again |
 | 404, 409, 410, 412 | 6.6 to 6.8 |
 | any other status, a 3xx among them | Rejected `provider_rejected` |
