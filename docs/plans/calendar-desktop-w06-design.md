@@ -1512,6 +1512,20 @@ every such round the end was there: a read that does not wait, made through a cl
 lead's note; the output of that program is not beside it. In 13 of the rounds with a close and a timeout the
 timeout could not be set (14.9) and that probe made no read.
 
+The lead measured a second shape the same night (the note's second table, `waiting_peer_p7.rs`). The reader
+already waits in its read, with no timeout, when three small frames arrive a few microseconds apart; then the
+stream ends. A round counts as missed when the reader had not ended after 0.3 s.
+
+| How the writer ends the stream | Rounds | Rounds in which the waiting reader missed the end |
+|---|---|---|
+| the write half, then both, descriptor kept open | 2,000; 456; 1,272 | 14; 20; 20 |
+| a close; the write half, then both, then a close | 6,000 each | 0 |
+
+The three runs differ in the gap between the frames (2, 5 and 10 microseconds), and the runs with 20 stopped
+there. The lead's note also names the write half alone and one `shutdown` of both halves, kept open, with 6 of 169
+and 6 of 130 rounds; their output is not beside it. With this the lead withdrew the advice of the first note, to
+shut the write half first.
+
 **This session's measurement.** The same Mac, the same shape, a probe of this session with the bridge's own
 reader (`LineReader` over `BufReader` over `TimedReader`, no deadline). First the reader as it was, with no
 timeout once the handshake is approved:
@@ -1539,6 +1553,19 @@ every read and reads again:
 Each of those 25 rounds saw the end between 1.0007 s and 1.0011 s after it was made. Every other round saw it in
 less than 0.3 s, the probe's threshold; in the runs with no such round the longest was 6.4 ms.
 
+The reader with B16 again, in the lead's second shape: the reader already waits, and three frames arrive 5
+microseconds apart.
+
+| How the writer ends the stream | Rounds | Rounds that saw the end only when the second had passed | Did not wake |
+|---|---|---|---|
+| the write half, then both, kept open | 2,000 | 8 | 0 |
+| the write half alone, kept open | 1,000 | 10 | 0 |
+| one `shutdown` of both halves, kept open | 1,000 | 8 | 0 |
+| a close | 2,000 | 0 | 0 |
+| the write half, then both, then a close | 2,000 | 0 | 0 |
+
+Each of those 26 rounds saw the end between 1.0004 s and 1.0041 s after it was made.
+
 Last, what a socket answers in each state, with a small program in Python, three rounds, the same each time:
 
 | The state of the stream | Setting the read or the write timeout | A read that does not wait | A write |
@@ -1552,14 +1579,15 @@ Last, what a socket answers in each state, with a small program in Python, three
 **What the measurements say together.**
 
 - A read that waits can miss an end that was made by `shutdown` while the peer's descriptor stays open. No order
-  of shutdowns is safe. One `shutdown` of both halves was missed by the lead's reader, with and without a
-  timeout, and by this session's reader without one. The write half first, then both, was missed by this
-  session's reader, with and without a timeout. The lead's reader did not miss it without a timeout and was not
-  run on it with one. The write half alone was missed by this session's reader with a timeout (10 of 400,000)
-  and not by the lead's, with or without one (0 of 120,000). Which order is missed changes with what the reader
-  does before it waits.
-- No round missed an end that was made by closing the descriptor: 400,000 rounds here, all with a timeout, and
-  about 240,000 of the lead's, with and without one.
+  of shutdowns is safe: one `shutdown` of both halves, the write half alone, and the write half then both were
+  each missed, by the lead's readers and by this session's.
+- How often depends on what the reader does and on what was just written. When the reader begins its read about
+  as the stream ends (the first shape), an order was missed in one round of 4,000 to 200,000, or in none: there
+  the lead's reader did not miss the write half first, and this session's reader with a timeout did not miss one
+  `shutdown` of both halves. When the reader already waits and frames arrive just before the end (the second
+  shape), every order that was tried was missed, in one round of 20 to 250.
+- No round missed an end that was made by closing the descriptor: 404,000 rounds here, all with a timeout, and
+  about 252,000 of the lead's, with and without one.
 - A read with a timeout that is made again got the end in every round, at the timeout at the latest.
 - A write to a stream that the peer has shut down, descriptor kept open, is accepted. The writer learns nothing
   from it.
@@ -1575,13 +1603,14 @@ Last, what a socket answers in each state, with a small program in Python, three
   4) and after `pending` the descriptor closes at once, and no such ending was missed. In `Net::close`
   (`main.rs`) the reader thread's handle keeps the descriptor open until that thread ends. A broker that waits in
   a read could miss that end until then.
-- No run of the bridge showed either. The broker, as the lead builds it (ruling R6-75), reads with a timeout of
-  at most one second and closes its descriptor soon after it ends a stream. So the exposure was small. The
-  decision below makes the bridge independent of how its peer ends a stream.
+- No run of the bridge showed either. The broker, as the lead builds it (rulings R6-75 and R6-78), reads with a
+  timeout of at most one second and closes its last descriptor within about a second after it ends a stream. So
+  beside this broker the bridge would have slept past an end for about a second at most. The decision below makes
+  the bridge independent of how its peer ends a stream and of when its peer closes.
 
 | # | Decision | Reason |
 |---|---|---|
-| B16 | With no deadline a read waits in slices of one second (`IDLE_READ_SLICE`). The timeout is armed before every read, and a read whose slice has passed is made again. A slice that passes is not an error and does not reach the line reader. `clear_deadline` no longer touches the socket and cannot fail. B15 holds for these reads too | A read that missed the end wakes within a second, and the next read gives the end: 25 of 2,040,000 rounds needed it, and none stayed asleep. No read of the socket then waits without a timeout armed, in the handshake or after it. The line reader would lose a line it had read in part if a read failed, so the waiting is repeated below it. One second is the broker's value (R6-75); a bridge that waits makes two system calls a second |
+| B16 | With no deadline a read waits in slices of one second (`IDLE_READ_SLICE`). The timeout is armed before every read, and a read whose slice has passed is made again. A slice that passes is not an error and does not reach the line reader. `clear_deadline` no longer touches the socket and cannot fail. B15 holds for these reads too | A read that missed the end wakes within a second, and the next read gives the end: 51 of 2,048,000 rounds needed it (25 of 2,040,000 in the first shape, 26 of 8,000 in the second), and none stayed asleep. No read of the socket then waits without a timeout armed, in the handshake or after it. The line reader would lose a line it had read in part if a read failed, so the waiting is repeated below it. One second is the broker's value (R6-75); a bridge that waits makes two system calls a second |
 
 What changes with it:
 
@@ -1601,10 +1630,9 @@ What changes with it:
 
 Left as it is, with the reason:
 
-- The three places still end a stream with one `shutdown` of both halves. The lead's note proposes the write half
-  first, then both, and a first form of this change did that. This session's measurement took it back: with the
-  reader that has a timeout, that order was missed, as were the write half alone and the write half then the read
-  half, and one `shutdown` of both halves was not. What protects a reader is its own timeout. No close was seen
+- The three places still end a stream with one `shutdown` of both halves. The lead's first note proposed the
+  write half first, then both, and a first form of this change did that. The measurements of both sessions took
+  it back the same night: no order is safe (above). What protects a reader is its own timeout. No close was seen
   missed.
 - The tests' stand-in broker ends its streams with one `shutdown` of both halves and keeps its handles until the
   test ends. With B16 the bridge does not depend on that.
@@ -1634,7 +1662,7 @@ What this does not check:
 
 For the broker's listener (P2D C.9.4, ruling R6-75), told to the lead on 2026-12-08: its reader's timeout is what
 protects it; the order of its shutdowns does not, and a test that reads to the end without a timeout after any
-`shutdown` can still fail.
+`shutdown` can still fail. The lead's second measurement says the same (rulings R6-75 and R6-78).
 
 ---------------------------------------------------------------------------------------------------------------------
 
