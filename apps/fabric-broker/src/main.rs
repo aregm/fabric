@@ -5,13 +5,17 @@
 //! (exit 78) before it reads stdin or starts a thread; it opens the store through the authority
 //! core, reads stdin as bounded lines on a thread, runs the prover and the provider on worker
 //! threads through `fabric_broker::shell`, runs due work, and writes frames to stdout one at a
-//! time. stdout carries frames only; diagnostics go to stderr. End of input on stdin is the order
+//! time. On unix, once the store is open, the shell binds the agent channel's socket in the data
+//! directory, and its connections' frames reach the core through the same loop (C.9). stdout
+//! carries frames only; diagnostics go to stderr. End of input on stdin is the order
 //! to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write to the
-//! store ends the run with exit 75. Every exit after the shell exists first stops the Isabelle
-//! worker within its bound, then closes the store.
+//! store ends the run with exit 75. Every exit after the shell exists first stops the shell
+//! (`Shell::stop`) within its bounds, then closes the store.
 
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 
@@ -24,7 +28,9 @@ use fabric_desktop_contracts::MAX_FRAME_BYTES;
 /// The exit code for a usage error (`EX_USAGE`).
 const EXIT_USAGE: u8 = 64;
 
-fn spawn_reader(events: SyncSender<Event>) {
+/// Reads stdin as bounded lines on a thread of its own. Before it queues the end of input it
+/// raises `ending`, which the main loop looks at before each turn (R6-61).
+fn spawn_reader(events: SyncSender<Event>, ending: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut reader = LineReader::new(io::stdin().lock(), MAX_FRAME_BYTES);
         loop {
@@ -41,6 +47,9 @@ fn spawn_reader(events: SyncSender<Event>) {
                 Err(e) => Event::Failed(e),
             };
             let last = matches!(event, Event::End | Event::Failed(_));
+            if matches!(event, Event::End) {
+                ending.store(true, Ordering::SeqCst);
+            }
             if events.send(event).is_err() || last {
                 return;
             }
@@ -96,11 +105,12 @@ fn main() -> ExitCode {
     };
     let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
     let mut shell = Shell::new(io::stdout().lock(), plan, sender.clone());
-    spawn_reader(sender);
-    let code = run(&mut shell, &mut broker, started, &events);
-    // After the last frames: the Isabelle worker stops and its work directory goes. Then the
-    // store closes, so its lock covered that stop; a fault of the close is said on stderr and
-    // leaves the exit code as it is.
+    let ending = Arc::new(AtomicBool::new(false));
+    spawn_reader(sender, Arc::clone(&ending));
+    let code = run(&mut shell, &mut broker, started, &events, &ending);
+    // After the last frames: the agent channel ends, then the Isabelle worker stops and its
+    // work directory goes. Then the store closes, so its lock covered that stop; a fault of the
+    // close is said on stderr and leaves the exit code as it is.
     shell.stop(&events);
     if let Err(fault) = broker.close() {
         eprintln!("fabric-broker: the store did not close cleanly: {fault}");
@@ -109,30 +119,27 @@ fn main() -> ExitCode {
 }
 
 /// The main loop: frames and results in, frames and jobs out, until the input ends or a write
-/// fails.
+/// fails. Before each turn it looks at `ending`: once the owner's input ended, the quit does
+/// not wait behind the events that keep coming ([`finish`]).
 fn run<W: io::Write>(
     shell: &mut Shell<W>,
     broker: &mut Broker,
     started: fabric_broker_core::Output,
     events: &mpsc::Receiver<Event>,
+    ending: &AtomicBool,
 ) -> ExitCode {
-    if let Err(code) = shell.emit(broker, started) {
+    if let Err(code) = shell.settle(broker, started, now_ms()) {
         return code;
     }
     loop {
+        if ending.load(Ordering::SeqCst) {
+            return finish(shell, broker, events);
+        }
         let input = match shell::next_event(events, shell.next_due_ms(broker)) {
             None => Input::Tick,
-            Some(Event::End) => {
-                return match shell.quit(broker, now_ms()) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(code) => code,
-                };
-            }
-            Some(Event::Failed(e)) => {
-                eprintln!("fabric-broker: reading stdin failed: {e}");
-                return ExitCode::from(EXIT_IO);
-            }
-            Some(event) => match shell::input_of(event) {
+            Some(Event::End) => return quit(shell, broker),
+            Some(Event::Failed(e)) => return failed(&e),
+            Some(event) => match shell.input(broker, event) {
                 Some(input) => input,
                 None => continue,
             },
@@ -141,4 +148,43 @@ fn run<W: io::Write>(
             return code;
         }
     }
+}
+
+/// The owner's input ended. The stdin reader queued every owner line before it raised the
+/// flag, so the owner lines still waiting are among the events the channel holds now, at most
+/// [`QUEUED_EVENTS`]. Those go through as usual, and then the broker quits; events that come
+/// after them, such as a flood of agent lines, do not keep the quit waiting.
+fn finish<W: io::Write>(
+    shell: &mut Shell<W>,
+    broker: &mut Broker,
+    events: &mpsc::Receiver<Event>,
+) -> ExitCode {
+    for _ in 0..QUEUED_EVENTS {
+        let input = match events.try_recv() {
+            Ok(Event::End) | Err(_) => break,
+            Ok(Event::Failed(e)) => return failed(&e),
+            Ok(event) => match shell.input(broker, event) {
+                Some(input) => input,
+                None => continue,
+            },
+        };
+        if let Err(code) = shell.turn(broker, input, now_ms()) {
+            return code;
+        }
+    }
+    quit(shell, broker)
+}
+
+/// The quit at the end of the owner's input: exit 0, or the exit code of a failed write.
+fn quit<W: io::Write>(shell: &mut Shell<W>, broker: &mut Broker) -> ExitCode {
+    match shell.quit(broker, now_ms()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// A failed read of stdin: one line on stderr and exit 74.
+fn failed(error: &io::Error) -> ExitCode {
+    eprintln!("fabric-broker: reading stdin failed: {error}");
+    ExitCode::from(EXIT_IO)
 }

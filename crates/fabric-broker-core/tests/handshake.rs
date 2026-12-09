@@ -12,12 +12,12 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use fabric_broker_core::ports::{ConnectionId, HandshakeFailure};
+use fabric_broker_core::ports::{ConnectionId, HandshakeFailure, ProverStatus};
 use fabric_broker_core::{
-    HANDSHAKE_AUDIT_WINDOW_MS, HANDSHAKE_MS, KEY_CHANGE_INTERVAL_MS, MAX_HANDSHAKES,
+    HANDSHAKE_AUDIT_WINDOW_MS, HANDSHAKE_MS, Input, KEY_CHANGE_INTERVAL_MS, MAX_HANDSHAKES,
     MAX_KEY_CHANGES, Output, SESSION_START_WINDOW_MS, SESSIONS_PER_AGENT_WINDOW,
 };
-use fabric_desktop_contracts::owner::ProofPurpose;
+use fabric_desktop_contracts::owner::{AgentChannelProblem, ProofPurpose};
 use fabric_desktop_contracts::scalar::PublicKey;
 use fabric_storage::SCHEMA_VERSION;
 use serde_json::{Value, json};
@@ -608,9 +608,9 @@ fn the_quit_closes_the_challenged_connections() {
 }
 
 /// ct26 (C.5). While the store cannot be used, a line and an oversized line close their
-/// connection with no answer, and a count of refusals and a disconnect are dropped; nothing is
-/// written. The store is marked as written by a newer build, a state that only a newer broker
-/// makes and that this broker never writes.
+/// connection with no answer, and a count of refusals, a disconnect and the listener's state
+/// are dropped; nothing is written. The store is marked as written by a newer build, a state
+/// that only a newer broker makes and that this broker never writes.
 #[test]
 fn an_unavailable_broker_closes_lines_and_drops_counts() {
     let mut h = Harness::new("ct26", no_prover());
@@ -632,8 +632,120 @@ fn an_unavailable_broker_closes_lines_and_drops_counts() {
     assert_eq!(output.close, vec![ConnectionId(2)]);
     assert_silent(&h.refused_at_accept(HandshakeFailure::PeerUser, 3));
     assert_silent(&h.disconnect(1));
+    for state in [Ok(()), Err(AgentChannelProblem::BindFailed)] {
+        let output = h.handle(Input::AgentChannel(state));
+        assert_silent(&output);
+        assert!(output.owner.is_empty(), "{:?}", output.owner);
+    }
     assert_eq!(h.ledger_head(), head);
     assert!(h.handshake_rows().is_empty());
+}
+
+/// The contract's name of a problem of the agent channel. The match has no catch-all, so a
+/// seventh problem fails to compile here until ct41 covers it.
+fn problem_name(problem: AgentChannelProblem) -> &'static str {
+    match problem {
+        AgentChannelProblem::PathTooLong => "path_too_long",
+        AgentChannelProblem::RunDirUnsafe => "run_dir_unsafe",
+        AgentChannelProblem::RunDirOwner => "run_dir_owner",
+        AgentChannelProblem::StaleNotSocket => "stale_not_socket",
+        AgentChannelProblem::SocketMode => "socket_mode",
+        AgentChannelProblem::BindFailed => "bind_failed",
+    }
+}
+
+/// The contract's six problems of the agent channel.
+const PROBLEMS: [AgentChannelProblem; 6] = [
+    AgentChannelProblem::PathTooLong,
+    AgentChannelProblem::RunDirUnsafe,
+    AgentChannelProblem::RunDirOwner,
+    AgentChannelProblem::StaleNotSocket,
+    AgentChannelProblem::SocketMode,
+    AgentChannelProblem::BindFailed,
+];
+
+/// The agent channel's two members of the snapshot's health.
+fn channel(h: &mut Harness) -> Value {
+    let health = h.snapshot()["health"].clone();
+    json!([health["agent_channel"], health["agent_channel_problem"]])
+}
+
+/// Feeds the listener's state `state` to a subscribed broker; returns the health notices it
+/// sent, after checking that it answered no agent, closed nothing and wrote no ledger row.
+fn feed_channel(h: &mut Harness, state: Result<(), AgentChannelProblem>) -> Vec<Value> {
+    let head = h.ledger_head();
+    let output = h.handle(Input::AgentChannel(state));
+    assert_silent(&output);
+    assert_eq!(h.ledger_head(), head, "{state:?}");
+    let all = notices(&output);
+    let health = notices_of(&output, "health");
+    assert_eq!(all.len(), health.len(), "{all:?}");
+    health
+}
+
+/// ct41 (C.9.1; ruling R6-57). The listener's state reaches health through its own input. A
+/// core that has not been fed one shows not listening with no problem. A change is one health
+/// notice that carries the new state and writes no ledger row; the same state again sends
+/// nothing; a health notice for a change of the rule checker carries the listener's state; each
+/// of the six problems shows as not listening with that problem. A new core, after a quit and a
+/// start, has not been fed one again.
+#[test]
+fn the_listener_s_state_is_one_health_notice_per_change() {
+    let mut h = Harness::new("ct41", isabelle());
+    assert_eq!(channel(&mut h), json!(["not_listening", null]));
+    let cursor = h.subscribe();
+
+    let sent = feed_channel(&mut h, Ok(()));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["sequence"], json!(cursor + 1));
+    assert_eq!(
+        sent[0]["change"]["health"]["agent_channel"],
+        json!("listening")
+    );
+    assert_eq!(
+        sent[0]["change"]["health"]["agent_channel_problem"],
+        Value::Null
+    );
+    assert_eq!(channel(&mut h), json!(["listening", null]));
+    assert_eq!(h.snapshot()["health"], sent[0]["change"]["health"]);
+    assert!(feed_channel(&mut h, Ok(())).is_empty());
+
+    for status in [ProverStatus::Starting, ProverStatus::Ready] {
+        let output = h.handle(Input::ProverHealth(status));
+        let sent = notices_of(&output, "health");
+        assert_eq!(sent.len(), 1, "{status:?}: {sent:?}");
+        let health = &sent[0]["change"]["health"];
+        assert_eq!(
+            json!([health["agent_channel"], health["agent_channel_problem"]]),
+            json!(["listening", null]),
+            "{status:?}"
+        );
+    }
+
+    for problem in PROBLEMS {
+        let sent = feed_channel(&mut h, Err(problem));
+        assert_eq!(sent.len(), 1, "{problem:?}: {sent:?}");
+        let expected = json!(["not_listening", problem_name(problem)]);
+        let health = &sent[0]["change"]["health"];
+        assert_eq!(
+            json!([health["agent_channel"], health["agent_channel_problem"]]),
+            expected,
+            "{problem:?}"
+        );
+        assert_eq!(channel(&mut h), expected, "{problem:?}");
+        assert!(feed_channel(&mut h, Err(problem)).is_empty(), "{problem:?}");
+    }
+
+    let sent = feed_channel(&mut h, Ok(()));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(channel(&mut h), json!(["listening", null]));
+
+    let _ = h.quit();
+    h.advance(1_000);
+    let output = h.start();
+    assert!(output.halt.is_none());
+    assert_eq!(channel(&mut h), json!(["not_listening", null]));
+    h.verify();
 }
 
 /// C.5: the causes are the fourteen of 0.4.6, each written in the audit by its own name.

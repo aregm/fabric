@@ -3,6 +3,7 @@
 //! its reopen, and the halt after a failed write.
 
 use fabric_desktop_contracts::agent::EventView;
+use fabric_desktop_contracts::owner::AgentChannelProblem;
 #[cfg(debug_assertions)]
 use fabric_desktop_contracts::owner::{Account, Destination};
 #[cfg(debug_assertions)]
@@ -64,6 +65,8 @@ pub const SESSION_IDLE_MS: i64 = 1_800_000;
 /// How long the answer to a call that inserted a request is held for the request to settle:
 /// past it the answer leaves with the request's status of that moment.
 pub const AGENT_ANSWER_HOLD_MS: i64 = 20_000;
+/// The most answers held on one connection; past it a call is answered at once.
+pub const MAX_HELD_PER_CONNECTION: usize = 16;
 /// The window of one `busy` audit row per agent.
 pub const BUSY_AUDIT_WINDOW_MS: i64 = 60_000;
 /// How long a connection has for its handshake: a challenge's deadline is its hello's time plus
@@ -198,6 +201,9 @@ pub enum Input {
     Attempt(AttemptDone, Option<EventView>),
     /// The prover's status changed: its health, or only the problem while unavailable.
     ProverHealth(ProverStatus),
+    /// The state of the agent channel's listener: `Ok` while it listens, or the problem that
+    /// keeps it from listening.
+    AgentChannel(Result<(), AgentChannelProblem>),
     /// Due work only.
     Tick,
     /// A provider worker's answer to an observe order.
@@ -349,6 +355,7 @@ fn step_ready(
         Input::ProofDone(done) => core.proof_done(done)?,
         Input::Attempt(done, view) => core.attempt_done(done, view)?,
         Input::ProverHealth(status) => core.set_prover_health(status)?,
+        Input::AgentChannel(state) => core.set_agent_channel(state)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
         Input::Observed(done) => core.observed(done)?,
         Input::Reconciled(done, view) => core.reconciled(done, view)?,
@@ -462,7 +469,8 @@ impl Broker {
     /// exists while the store cannot be used (CD15), and a ready store never becomes
     /// unavailable again, so no agent input reaches this state from a real connection. Its arms
     /// for an agent are a fallback: a line or an oversized line closes its connection with no
-    /// answer; a count of refusals and a disconnect are dropped.
+    /// answer; a count of refusals and a disconnect are dropped. The listener's state is
+    /// dropped too.
     fn handle_unavailable(
         &mut self,
         input: Input,
@@ -532,6 +540,9 @@ impl Broker {
             | Input::Reconciled(..)
             | Input::Listed(_)
             | Input::Tick => {}
+            // No listener exists while the store cannot be used (CD15): a reopened core starts
+            // from an unknown state and takes the next one the shell feeds.
+            Input::AgentChannel(_) => {}
             // Kept for the next `Core::open` (R5-93): the reopened core starts from the latest
             // status, so the reconcile gate and R5-67 never read a stale one. The core must not
             // depend on the shell starting the Isabelle worker only once the store is open.

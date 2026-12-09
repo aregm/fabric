@@ -62,7 +62,7 @@ Abbreviations (paths relative to the repository root):
 | D8 | Store unavailable at start | Stay up; `hello` answers; every other owner method `store_unavailable` with a message naming cause and recovery; an agent connect is closed and an agent call answered `internal`. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). An agent's line or oversized line also closes its connection with no answer, and a count of refusals is dropped. The agent connect and the agent call exist in debug builds only (3.4; phase 2 design C.5, ruling R6-14) | The page ignores `health` and shows error text (`model.ts` 323-341). |
 | D9 | Retrying the open | Only `InUse`, `KeychainLocked` (which includes `KeyError::Failed`), `KeyGeneration` (the system random source failed, `KeyError::Random`) and `Io` (a passing I/O condition: SQLite `CANTOPEN`, `IOERR`, `FULL` or `NOMEM`, or an unreadable store file), at most once per 5 s, when an owner frame needing the store arrives. A successful reopen goes through `Core::open`, the only constructor, which runs the 5.8 recovery and the first pump before the broker leaves the unavailable mode | A retry after `KeychainRefused` re-prompts. A reopen without recovery would let a dead run's authority live on. A passing I/O failure is not an integrity failure, whose recovery is to move the store aside. |
 | D10 | Key sources | `FABRIC_BROKER_KEY_SOURCE` required: `keychain` (macOS) or `test` (debug builds only; public constant key; SQLCipher on macOS, plaintext elsewhere). No key file. `key_kind` in `meta`; a mismatch refuses. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). `FABRIC_BROKER_KEY_SOURCE` may also be `keychain-debug` (macOS, debug builds only): the Keychain under the debug service, sent by the debug host for a scratch directory; a release build refuses it. `key_kind` stays `keychain`. Off macOS it is refused as `keychain` is (phase 2 design, ED14, ruling R6-7) | Explicit (DEF-2), no silent plaintext (PLAN 11), a test-key store never becomes a Keychain store. |
-| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR`. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). Also the key source `keychain-debug` and its Keychain services, on macOS only. The broker has one such service, `ai.paracels.fabric.calendar.store.debug`, for the store's key (ruling R6-7); the phase 2 design gives Google's token items theirs in step P7b (LK9, LK12). Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Also `AgentInput::Connect` and `AgentInput::Call`, and the configuration text's debug paths: the agent socket `<data_dir>/run/agent.sock` and, with the key source `test`, the bridge's key directory `<data_dir>/bridge-keys` (phase 2 design C.5, C.10 and C.12, ruling R6-14) | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
+| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR`. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). Also the key source `keychain-debug` and its Keychain services, on macOS only. The broker has one such service, `ai.paracels.fabric.calendar.store.debug`, for the store's key (ruling R6-7); the phase 2 design gives Google's token items theirs in step P7b (LK9, LK12). Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Also `AgentInput::Connect` and `AgentInput::Call`, and the configuration text's debug paths: the agent socket `<data_dir>/run/agent.sock` and, with the key source `test`, the bridge's key directory `<data_dir>/bridge-keys` (phase 2 design C.5, C.10 and C.12, ruling R6-14) | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). It also lints the release broker, compiles the release bridge and runs the bridge's release library tests, never the ignored ones; the broker's release library tests also run the listener's unit tests (phase 2 design, rulings R6-68 and R6-71). |
 | D12 | Fault injection | No product hooks: SQL triggers and a held `BEGIN IMMEDIATE` from a second test connection; a crash child that re-executes its test binary; in-process drop of `Broker` for "killed after commit" | Nothing test-only ships. |
 | D13 | Prover kind | Fixed at start from `Attachments.prover.kind`, never taken from a result. Only an `Isabelle` permit can lead to an authorization. No prover or provider double in product code; tests read `Output.jobs` and feed `Input::ProofDone` / `Input::Attempt`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: one debug-only exception, the practice calendar (`apps/fabric-broker/src/practice.rs`), an in-memory provider on the synthetic account, compiled only in debug builds and attached only with the synthetic agent (so the test key) and a configured Isabelle; it carries out only dispatch orders the core makes after a consumed authorization resting on an Isabelle permit, and never counts as evidence for a Google gate (`docs/plans/calendar-desktop-prover-wiring-design.md`, sections 4.1 and 9.3 O1). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The practice calendar also carries out read orders, each after a consumed authorization resting on an Isabelle permit (phase 2 design, ruling R5-151), and observe and reconcile orders, each after a system proof that Isabelle permits. Only a dispatch order changes it. | A port result could claim any kind; a synthetic proof never authorizes (PLAN 1 C05, PLAN 14). |
 | D14 | No prover attached | Request goes `undecided` with no proof report. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). With no prover attached, or while its status is not Ready (the synthetic classifier of a debug build counts as ready), a call that would create a request is refused `prover_unavailable` and nothing is recorded (phase 2, P8). A request already open when a proof is due and no prover is attached ends `undecided` at once with no report, as before. With no prover attached such a request is one left open by an earlier run. The check comes after the check of a repeated call id and before the limits; a repeat, a status call and `agent_cancel` are answered as before (phase 2 design B.10, rulings R5-109 and R5-110) | Inventing a report would be a fake proof. |
@@ -79,7 +79,7 @@ Abbreviations (paths relative to the repository root):
 | D25 | Agent entry | `AgentInput::{Connect, Call(AgentRequest), Disconnect}`; `UNIQUE(agent_id, call_id)`: a repeated call returns its request and writes nothing (another action under the same call id: `invalid_params` at `/params`). Only the transaction that inserts a request carries `agent_call` idempotency. `fabric_request_status` is implemented and writes nothing. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). `AgentInput::{Line, Oversized, Refused, Disconnect}`; `Connect` and `Call` in debug builds only, for the synthetic agent and the tests. `UNIQUE(agent_id, call_id)` as before: a repeated call returns its request and writes nothing, across sessions (phase 2 design C.5 and C.12, ruling R6-14) | PLAN 7 "a retry returns the existing lifecycle"; a repeat must not hit the ledger's UNIQUE key and halt. |
 | D26 | Synthetic agent | `apps/fabric-broker/src/synthetic.rs`, debug builds, opt-in `FABRIC_BROKER_SYNTHETIC_AGENT=1`, refused unless `FABRIC_BROKER_KEY_SOURCE=test`; the host passes it only with the test key and an explicit `FABRIC_DESKTOP_DATA_DIR`. It starts after the run's first successful `subscribe`; its classifier answers only `need_approval` or `undecided`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: with Isabelle configured as well, the classifier is not attached; the agent runs a practice script against the practice calendar, the debug-only exception to D13 (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 5) | No synthetic record in a product store; the packaged check sees its notices. Open: Q4. |
 | D27 | Broker variables | The broker reads exactly three names and refuses any other `FABRIC_BROKER_*` name with exit 78. Test helpers and the host remove inherited `FABRIC_BROKER_*` names before setting their own. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: the broker reads six names, the three above and `FABRIC_BROKER_ISABELLE_HOME`, `FABRIC_BROKER_ISABELLE_USER_HOME` and `FABRIC_BROKER_RULES_DIR` (all three or none), and still refuses any other `FABRIC_BROKER_*` name (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 3.1) | A misspelt name is an error, not a silent default (DEF-2; L2). |
-| D28 | Locations and names | `<app_data_dir>/broker/broker.db`; Keychain service `ai.paracels.fabric.calendar.store`, account `database-key-v1`; `<data_dir>/prover` reserved for the prover's work directory (L7). Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). With `keychain-debug`, service `ai.paracels.fabric.calendar.store.debug`, the same account (`shell::store_key_names`; phase 2 design, ruling R6-7). Question Q2 on the names was answered with its default on 2026-11-17 (11.2) | Keeps the host's `instance.lock` apart. Open: Q2. |
+| D28 | Locations and names | `<app_data_dir>/broker/broker.db`; Keychain service `ai.paracels.fabric.calendar.store`, account `database-key-v1`; `<data_dir>/prover` reserved for the prover's work directory (L7). Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). With `keychain-debug`, service `ai.paracels.fabric.calendar.store.debug`, the same account (`shell::store_key_names`; phase 2 design, ruling R6-7). Question Q2 on the names was answered with its default on 2026-11-17 (11.2). Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On unix `<data_dir>/run` (0700) holds the agent socket `agent.sock` (0600), which a stop removes; in a debug build with the test key, `<data_dir>/bridge-keys` (0700) is the bridge's key directory, made when absent (`shell::agent_socket`, `shell::BRIDGE_KEY_DIR`; phase 2 design C.9.1 and C.12, ruling R6-56) | Keeps the host's `instance.lock` apart. Open: Q2. |
 | D29 | `locking_mode = EXCLUSIVE` | Not used | Untested in SPIKE; blocks the second test connection. |
 | D30 | Recovery | One transaction (`broker.started`) at every `Core::open`: at start and at every successful reopen | Atomic; a reopen is a restart. |
 | D31 | Rate window | Counted from `requests.received_at_ms` | Durable, no extra state. |
@@ -100,7 +100,7 @@ These were settled while the package was prepared. The labels stay because the c
 | # | Decision | Where it lands |
 |---|---|---|
 | L1 | Recovery runs at every open, including a reopen (D9, D30, 5.8); the clock never goes back (D34); a key left without a store is reused and a store left without tables is created again (3.2, 3.4); no error formats key material or content (D37); a fresh Permit with no authorizing grant authorizes nothing (D17, D36). The packaged script has no cursor check: store survival is proven by the process tests its step 1 runs against the bundled broker (p04). `time.rs` moved from the broker into `fabric-storage`, and `fabric-broker-core` re-exports `format_timestamp` (section 2). A repeated agent call writes nothing (D25) | D9, D17, D25, D26, D30, D34, D36, D37; 2, 3.2, 3.4, 5.8, 5.10, 10.6 |
-| L2 | Activity never raises the agent's revision; `get_proof` answers `not_found` for synthetic rows; open-card and open-request limits are checked only at creation, so a re-ask may exceed five open cards; the re-proof counter is per purpose and not reset by a retry; every agent call is activity, kept in memory, and the session ending is the durable event; `busy` is audited as one row per agent per one-minute window; D27 as written; D18 kept and stated in the desktop README; no owner-uid check, mode checks kept on Unix; `verify-desktop.sh` compiles the release broker; the crate is `crates/fabric-broker-core` (D1). Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Every agent call but `agent_cancel` is activity (D35; ruling R5-104) | D5, D7, D13, D16, D20, D24, D25, D27, D35; 3.1, 3.3, 3.4, 3.6, 5.4, 5.5, 5.7, 5.9, 6.1, 10.6; section 9 |
+| L2 | Activity never raises the agent's revision; `get_proof` answers `not_found` for synthetic rows; open-card and open-request limits are checked only at creation, so a re-ask may exceed five open cards; the re-proof counter is per purpose and not reset by a retry; every agent call is activity, kept in memory, and the session ending is the durable event; `busy` is audited as one row per agent per one-minute window; D27 as written; D18 kept and stated in the desktop README; no owner-uid check, mode checks kept on Unix; `verify-desktop.sh` compiles the release broker; the crate is `crates/fabric-broker-core` (D1). Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Every agent call but `agent_cancel` is activity (D35; ruling R5-104). Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). The data directory still has no owner-uid check. At the bind the agent socket checks that `run/` and the socket belong to this user, and it checks the peer's user id on every connection: macOS and Linux read it, and on other unix systems every peer is refused (phase 2 design C.9.1, C.9.3 and C.12, rulings R6-36 and R6-79). `verify-desktop.sh` also lints the release broker and checks and tests the release bridge (D11) | D5, D7, D13, D16, D20, D24, D25, D27, D35; 3.1, 3.3, 3.4, 3.6, 5.4, 5.5, 5.7, 5.9, 6.1, 10.6; section 9 |
 | L3 | The owner's Q1 to Q10 stay open; the code runs on the defaults of 11.2. Q3: one Keychain prompt per ad-hoc rebuild is accepted. Q4: the synthetic agent stays opt-in, only with the test key and an explicit scratch data directory. Q8: proceed without the missing owner commands. Q9: the Isabelle prover is wired in a follow-up branch after CD-W03 merges. Q10: accepted for this package | 11.2, 1.2, 1.3, 7.3 |
 | L4 | Section 4's envelope is a proposal, written up as ADR-115 (Proposed), and implemented as written | 4 |
 | L5 | No change to `contracts/desktop/v1` or `crates/fabric-desktop-contracts`; contract change requests stay a list | 6.2 |
@@ -134,7 +134,7 @@ These were settled while the package was prepared. The labels stay because the c
 |---|---|---|
 | CD-W03 (PR 22) | theory, `BrokerGate`, `Check.authorizing_grants` | `ports::Prover` (10.3). An `IsabelleProver` adapter (`apps/fabric-broker/src/prover.rs`: `TrustedFacts` -> `Context`, `Check` -> `ProofDone`, work directory `<data_dir>/prover`) comes in a follow-up branch after CD-W03 merges (L3, Q9) |
 | CD-W05 | OAuth, token refs, provider calls, observations, reconciliation (`outcome_unknown -> reconciling -> ...`, `applied -> reconciled`), held results, `connect_google`, provider token revocation | `ports::Provider` (extends it with reconcile), migration 2+ (3.6, R22), `TrustedFacts.event`, `Fence.event_revision`, `GrantFact.used` for reads. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Reads with their held results, the release of a held result and of a change's outcome, and `GrantFact.used` for reads are now built in the core (phase 2 design B.3.3, B.3.4, B.3.5, B.4.1 and B.5) |
-| CD-W06/W07 | socket, enrollment, key-possession handshake, runtime | `Input::Agent(AgentInput)`, `Output.agent`, `Output.close`; enrollment replaces `Broker::seed`. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Enrollment exists beside the debug-only `Broker::seed`, which makes seeded agents (an agents row and no enrollment) and skips an id that has an enrollment (phase 2 design C.2.1, ruling R6-20) |
+| CD-W06/W07 | socket, enrollment, key-possession handshake, runtime | `Input::Agent(AgentInput)`, `Output.agent`, `Output.close`; enrollment replaces `Broker::seed`. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Enrollment exists beside the debug-only `Broker::seed`, which makes seeded agents (an agents row and no enrollment) and skips an id that has an enrollment (phase 2 design C.2.1, ruling R6-20). Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). The socket is built in the broker's binary on unix (`apps/fabric-broker/src/listener.rs`): its connections reach the core as `Input::Agent`, and the listener's state as `Input::AgentChannel` (10.4; phase 2 design C.9, rulings R6-57 and R6-63) |
 | CD-W08 | screens, `selected` narrowing, pause/revoke UI | the owner channel |
 | CD-W09 | warnings, zone checks | `PrivateDetails.warnings` stays `[]`; preferences stored now |
 
@@ -300,6 +300,13 @@ Contents: `broker.db` (+ `-wal`, `-shm`), `broker.lock` (`File::try_lock` for th
 OS on death), `backups/`, and `prover/`, reserved for the prover's work directory, which the Isabelle wiring sets
 (L7(e)); W04 neither creates nor reads `prover/`. Exit codes: 64 usage and 74 stdin/stdout failure keep their
 meaning; 78 configuration; 75 halt after a failed write (5.2).
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+Unix the data directory also holds `run/` (mode 0700, made at the bind when it is absent) and in it `agent.sock`
+(mode 0600), which a stop removes. In a debug build with the test key it also holds `bridge-keys/` (mode 0700, made
+after the bind when it is absent). See D28, phase 2 design C.9.1, and rulings R6-56 and R6-66. The data directory
+still has no owner-uid check (L2), although the listener reads the effective user id through `nix` on unix (phase 2
+design C.9.3, ruling R6-93).
 
 ### 3.4 Start-up, in order (PLAN 11 para 8)
 
@@ -697,6 +704,10 @@ Operation types (fixed; tests target them by name): `store.created`, `schema.mig
 which only notifies and appends no row), `request.proof` (results and the watchdog), `request.authorize` (only an
 accepted fresh Permit that authorizes), `request.dispatch` (the handoff, or its void), `request.attempt`.
 Store schema version 2 and 3 add the types of the ADR-115 D2 amendment.
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). The
+write of the agent channel's state (`Input::AgentChannel`, 10.4) is a `request.advance` too: it only notifies and
+appends no row (phase 2 design, ruling R6-57).
 
 Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with the merge of its pull request).
 `OPERATION_TYPES` has 40 names. The six of store version 3 are `owner.connect_google`, `provider.connect`,
@@ -1354,6 +1365,16 @@ itself is unchanged. Once the shell has stopped the prover's worker, the executa
 one WAL checkpoint when a purge committed that no checkpoint followed, closes the store and releases its lock (10.4,
 10.6, ruling R5-160).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+unix the shell feeds the listener's refusal counts once more before the `broker.quit` commit. The reader of stdin
+raises an end flag before it queues the end of input, and the main loop looks at it before each turn: up to
+`QUEUED_EVENTS` (4) events still in the channel go through, and then the broker quits, so a flood of agent lines
+cannot keep the quit waiting. After the quit, and on the exits after a fault alike, `Shell::stop` first ends the
+agent channel within `QUIT_WRITE_BOUND_MS` (500 ms) from its start: the accept thread refuses new streams, every
+writer is sent its close, the writers are awaited, the ones left are shut down, and the socket file is removed if
+it is still this user's socket. Then the connections' entries are dropped, and only then does the Isabelle worker's
+stop begin; `Broker::close` follows (10.6; phase 2 design C.9.6, rulings R6-61, R6-64, R6-72 and R6-84).
+
 ### 5.9 Request limits (CR 8; ADR108 D9; `Limits::CD_G0`)
 
 Checked only in the `agent.call` transaction that would insert a request, before inserting (L2): open requests 100
@@ -1524,6 +1545,13 @@ approved and the seeded ones. `decide_request` answers `stale_request` for a req
 (ruling R6-13). `get_snapshot` lists every agent: pending, approved, removed and seeded. No binary produces the frames
 of a handshake, so no run proves a key and no agent can be approved in a run.
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). A
+binary now produces the frames of a handshake. On macOS and Linux, in a debug and a release build, a broker listens
+on `run/agent.sock` in its data directory from the first step with an open store. A program of an agent connects
+there, behind the check of the peer's user id and the caps on connections and handshakes, and the core runs the
+handshake on its frames, so a run proves a key and the owner can approve the agent (phase 2 design C.9, rulings
+R6-47 and R6-56). On Windows nothing listens.
+
 The budget of D38 is 720 KiB of canonical JSON over the recipient sets, the custom profiles and the live grants;
 one recipient set at the schema maximum (about 660 KB) fits. Accounts (CD-W05) and agents are not budgeted, and the
 open requests (at most 100) are assumed to fit in the rest of the frame (R24).
@@ -1677,7 +1705,17 @@ other-model-family reviewer (PLAN 15.1 CD-W00d).
   The key source `keychain-debug` is under `cfg(all(target_os = "macos", debug_assertions))` in the broker and under
   `cfg(debug_assertions)` in the host. The release library tests also show that a release build refuses it
   (`a_release_build_refuses_keychain_debug`; phase 2 design, ruling R6-10).
+  Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+  `scripts/verify-desktop.sh` also runs `cargo clippy --release --locked -p fabric-broker --all-targets -- -D
+  warnings`, `cargo check --release --locked -p fabric-mcp-bridge` and `cargo test --release --locked -p
+  fabric-mcp-bridge --lib`; the broker's release library tests also run the listener's unit tests (phase 2 design,
+  rulings R6-68 and R6-71).
 - `cfg(unix)`: modes 0700/0600 and the data-directory mode check; the unreadable-file tests. No owner-uid check.
+  Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+  Also the agent channel's listener (`apps/fabric-broker/src/listener.rs`) and its dependency `nix` 0.32.0. At the
+  bind it checks that `run/` and the socket belong to this user, and it checks the peer's user id on every
+  connection, read on macOS and Linux only (L2; phase 2 design C.9, rulings R6-35 and R6-79). The data directory
+  still has no owner-uid check.
 - Everything else (schema, migrations, ledger, replay, reducer, owner channel, crash harness, process tests) runs on
   all three runners. Process tests use `FABRIC_BROKER_KEY_SOURCE=test` everywhere (SQLCipher with the test key on
   macOS, plain SQLite elsewhere) and never start a macOS broker with `keychain`.
@@ -1705,6 +1743,14 @@ directory a test passes is a not-yet-existing child of its temporary directory, 
 0700. Every core acceptance test ends with `verify_chain()` and `verify_replay()`. The tests start at
 `T0 = 1_795_190_400_000` (2026-11-20T16:00:00.000Z). The ids (s, c, p) below are the ones the code's comments use; a
 test whose id is shared proves part of the row named.
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). This
+change adds two ignored tests that others than the owner run by name. `scripts/verify-desktop.sh` runs
+`the_real_debug_bridge_enrolls_and_reaches_the_broker` (`apps/fabric-broker/tests/agent_socket.rs`) in its sources mode
+and with `--packaged`, with the real debug bridge, the test key, `--key-dir` and a scratch home, so it opens
+no Keychain. A stress run of the listener's reader in `apps/fabric-broker/src/listener.rs`,
+`a_peer_that_shuts_down_both_directions_and_keeps_its_descriptor_is_closed_in_time`, is run by name by hand (phase 2
+design, rulings R6-67, R6-75 and R6-88).
 
 ### 9.1 Unit tests (in source files)
 
@@ -2306,6 +2352,11 @@ connection to the store, except the tests' second connection for fault injection
   and `Call` in debug builds only; a handshake that ends `approved` lists its connection in `Output.bound` (phase 2
   design C.5, ruling R6-14). No binary produces `Line`, `Oversized` or `Refused`.
 
+  Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+  unix the broker's listener (`apps/fabric-broker/src/listener.rs`) produces each connection's lines and oversized
+  lines, and the shell feeds them as `Line` and `Oversized`, the listener's refusal counts as `Refused`, and one
+  `Disconnect` for each connection the core was told of (phase 2 design C.9.5, rulings R6-63 and R6-64).
+
 `TrustedFacts` holds broker records only, read in one transaction plus the core's activity (THEORY section 1; L6);
 nothing from an agent or a model. Where each W03 `Context` field comes from (the Isabelle wiring maps field for
 field):
@@ -2424,6 +2475,15 @@ one yet. `next_due_ms` also includes the deadline of a list's system proof and t
 crate also exports `MAX_CALENDARS_PER_ACCOUNT` (250) and `ACCOUNT_RESERVE_BYTES` (98 304) (rulings R8-10 and R8-27).
 No `Job` or `Input` variant is added (ruling R8-3).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+`Input` also has `AgentChannel(Result<(), AgentChannelProblem>)`: the state of the agent channel's listener as the
+shell feeds it, `Ok` while it listens, or the problem that keeps it from listening. The core keeps it as unknown
+until the first value since it opened, and `Core::health()` shows unknown as `not_listening` with a null
+`agent_channel_problem`. A change commits one health notice and no ledger row; the same state again sends nothing.
+While the store is unavailable the broker drops the input, and a reopened core starts from unknown. On Windows no
+binary feeds it. The constants also include `MAX_HELD_PER_CONNECTION` (16), now public in `broker.rs` (phase 2
+design C.9.1, rulings R6-57 and R6-62).
+
 ### 10.5 Service and owner channel (crate-private)
 
 The service (`src/service/`) owns `Core` (store, settings, attachments, run id, clock, activity, in-flight jobs,
@@ -2472,6 +2532,16 @@ opener is from the Keychain key under the product's names, under the debug names
 `TestKey`. `shell::opener` takes the key from `shell::store_key_names` alone: names give the Keychain key under those
 names, built with `KeychainKey::with_names`, and no names give `TestKey` (phase 2 design, rulings R6-7 and R6-30).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
+unix `Plan::of` gives the shell a listener plan in a debug and a release build (`shell::listener_plan`: the data
+directory and, in a debug build with the test key, the bridge's key directory); on other systems it gives none. The
+shell binds the listener at the first route that sees the store ready and feeds the result as `Input::AgentChannel`
+at the next turn, and `bind_failed` once if the accept thread ends. It keeps one entry for each connection and maps
+the listener's events to inputs through `Shell::input`. Main settles the start's output with `Shell::settle`, looks
+at the end flag of the owner's input before each turn, and at the end calls `Shell::stop`, which ends the agent
+channel before the Isabelle worker stops (5.8; phase 2 design C.9.5 and C.9.6, rulings R6-56, R6-57, R6-61, R6-63
+and R6-80).
+
 Host (`apps/fabric-desktop/src-tauri/src/host.rs`): `BrokerStore::from_environment(app_data_dir, vars)` returns the
 root (the lock directory) and the store settings (`data_dir = root/broker`). Release builds: root = `app_data_dir`,
 Keychain, no synthetic agent, the three names ignored. Debug builds: root = `FABRIC_DESKTOP_DATA_DIR` if set (it must
@@ -2514,6 +2584,14 @@ launch's lock and no launch opens the real store. Step 2 waits up to 20 s for a 
 ` <- notice sequence=[0-9]+ change=request ` and checks that the trace's notice sequences rise by one each, from
 whatever the first one is. There is no cursor check (L1).
 
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+Sources mode on macOS builds the debug broker and the debug bridge and stages both for the host's build, runs
+`the_real_debug_bridge_enrolls_and_reaches_the_broker` by name with the debug bridge, lints the release broker,
+compiles the release bridge and runs the bridge's release library tests. `--packaged` also checks that
+`fabric-mcp-bridge` is in `Contents/MacOS` beside the broker, answers `--version` and names the copy's own path in
+its configuration text; its step 1 also runs that test against the bundle's broker and the bundle's bridge (phase 2
+design C.10, rulings R6-26, R6-68 and R6-71).
+
 `scripts/build-desktop.sh` unsets the OpenSSL variables before the broker build; it still builds the broker in
 debug, so the test key and the synthetic agent remain available in the packaged MVP (R5). `harness/serve.ts` makes
 one temporary directory per harness run and passes the three variables. The banner in `ui/index.html` says the
@@ -2521,6 +2599,13 @@ broker keeps its state in an encrypted store, that no rule prover runs, and that
 test run with a scratch directory and the test key. `apps/fabric-desktop/README.md` describes the store and where it
 lives, that restart keeps pending requests, the synthetic demo (the command of 1.4), D18, the Keychain identifiers,
 and the SQLCipher BSD-3 and rusqlite MIT notices to ship in CD-W11.
+
+Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request).
+`scripts/build-desktop.sh` also builds the bridge, by its package name and in debug, and stages it beside the broker;
+`apps/fabric-desktop/src-tauri/tauri.conf.json` names `binaries/fabric-mcp-bridge` as a second external binary, so
+the bundle holds `fabric-mcp-bridge` in `Contents/MacOS` beside the broker. The script checks that the three
+executables are arm64 only and that the bridge answers `--version`. CI's desktop job and the owner's packaged check
+show the bundle (phase 2 design C.10, rulings R6-26, R6-53 and R6-70).
 
 ---------------------------------------------------------------------------------------------------------------------
 

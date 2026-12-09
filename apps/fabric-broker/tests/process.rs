@@ -96,20 +96,23 @@ fn contract_dir() -> PathBuf {
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh directory under the system's temporary directory, removed on drop. The broker's
-/// data directory is its child `data`, which does not exist until the store creates it.
+/// A fresh directory under the system's temporary directory, removed on drop, with the socket
+/// it holds. The broker's data directory is its child `data`, which does not exist until the
+/// store creates it. Its name is short, because on unix the broker binds the agent channel's
+/// socket `data/run/agent.sock`, and a socket's path has a limit of about a hundred bytes; the
+/// length is asserted, so a long temporary directory fails here instead of testing a broker
+/// that cannot listen (R6-26, R6-67).
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(label: &str) -> TempDir {
+    fn new() -> TempDir {
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "fabric-broker-process-{label}-{}-{n}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("fbp-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("a fresh temporary directory");
-        TempDir(path)
+        let dir = TempDir(path);
+        assert_socket_fits(&dir.data());
+        dir
     }
 
     fn data(&self) -> PathBuf {
@@ -121,6 +124,24 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Asserts that the agent socket of a broker on `data_dir` fits the system's limit for a
+/// socket's path. Other systems have no socket.
+fn assert_socket_fits(data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        let socket = fabric_broker::shell::agent_socket(data_dir);
+        assert!(
+            fabric_broker::listener::path_fits(&socket),
+            "the socket path {} is {} bytes, over {}",
+            socket.display(),
+            socket.as_os_str().len(),
+            fabric_broker::listener::SUN_PATH_MAX
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
 }
 
 /// The broker with no inherited `FABRIC_BROKER_*` variable and none of its own.
@@ -228,7 +249,7 @@ struct Broker {
 impl Broker {
     /// A broker on a new data directory of its own, with the test key.
     fn start() -> Broker {
-        let dir = TempDir::new("broker");
+        let dir = TempDir::new();
         let mut broker = Broker::spawn_from(command(&dir.data(), false), false);
         broker._dir = Some(dir);
         broker
@@ -236,7 +257,7 @@ impl Broker {
 
     /// The same with the synthetic agent.
     fn synthetic() -> Broker {
-        let dir = TempDir::new("synthetic");
+        let dir = TempDir::new();
         let mut broker = Broker::spawn_from(command(&dir.data(), true), false);
         broker._dir = Some(dir);
         broker
@@ -663,18 +684,30 @@ fn hello_with_another_schema_version_is_refused() {
 fn the_first_run_snapshot() {
     let mut broker = Broker::start();
     let value = broker.snapshot();
-    assert_eq!(value["cursor"], 0);
+    // On unix the listener's state reached the core before the first owner line, as one health
+    // notice, and the agent channel listens; other systems have no listener (R6-57).
+    let (cursor, agent_channel) = if cfg!(unix) {
+        (1, "listening")
+    } else {
+        (0, "not_listening")
+    };
+    assert_eq!(value["cursor"], cursor);
     // PW p46: a run without a prover says why, as the contract's fixture does.
     assert_eq!(
         value["health"],
         json!({"prover": "unavailable", "prover_problem": "not_configured", "store": "ready",
-            "agent_channel": "not_listening", "agent_channel_problem": null})
+            "agent_channel": agent_channel, "agent_channel_problem": null})
     );
     let fixture = contract_dir()
         .join("fixtures/messages/accept-owner-notice-health-prover-not-configured.json");
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
-    // The fixture's agent channel is listening; this build has none (contract schema version 3).
-    for member in ["prover", "prover_problem", "store"] {
+    // The fixture's agent channel is listening, as it is on unix; other systems have none.
+    let members: &[&str] = if cfg!(unix) {
+        &["prover", "prover_problem", "store", "agent_channel"]
+    } else {
+        &["prover", "prover_problem", "store"]
+    };
+    for member in members {
         assert_eq!(
             value["health"][member], fixture["value"]["change"]["health"][member],
             "{member}"
@@ -736,12 +769,13 @@ fn an_approval_of_a_synthetic_request_creates_a_grant_and_ends_undecided() {
     assert_consecutive(&broker.notices);
     assert_eq!(broker.notices[0].sequence.get(), 1);
     let kinds: Vec<&str> = broker.notices.iter().map(|n| n.change.kind()).collect();
-    assert_eq!(
-        kinds,
-        [
-            "agent", "account", "grant", "agent", "request", "request", "request", "request"
-        ]
-    );
+    // On unix the listener's state reached the core at the first turn, before the synthetic
+    // agent's first step, as one health notice; other systems have no listener (R6-57).
+    let listener: &[&str] = if cfg!(unix) { &["health"] } else { &[] };
+    let synthetic = [
+        "agent", "account", "grant", "agent", "request", "request", "request", "request",
+    ];
+    assert_eq!(kinds, [listener, &synthetic[..]].concat());
     assert_eq!(
         states_of(&broker.notices, &request_id),
         [
@@ -1081,7 +1115,7 @@ fn schema_refusals_carry_the_id_and_method() {
 
 #[test]
 fn an_argument_is_a_usage_error() {
-    let dir = TempDir::new("usage");
+    let dir = TempDir::new();
     // stdin stays open and empty: the broker must exit without reading it.
     let mut child = spawn(
         command(&dir.data(), false)
@@ -1160,7 +1194,7 @@ fn end_of_input_before_anything_exits_zero() {
 /// When the host is gone, the broker's next write fails and it ends with a non-zero code.
 #[test]
 fn a_write_error_ends_the_broker() {
-    let dir = TempDir::new("write-error");
+    let dir = TempDir::new();
     let mut child = spawn(
         command(&dir.data(), false)
             .stdin(Stdio::piped())
@@ -1192,7 +1226,7 @@ type ConfigCase = (&'static str, Vec<(&'static str, OsString)>, &'static str);
 /// Keychain on macOS.
 #[test]
 fn configuration_errors_exit_78_before_any_frame() {
-    let dir = TempDir::new("config");
+    let dir = TempDir::new();
     let data = dir.data();
     let file = dir.0.join("a file");
     std::fs::write(&file, b"not a directory").unwrap();
@@ -1480,7 +1514,7 @@ fn configuration_errors_exit_78_before_any_frame() {
 /// still before any store opens. The exact line shows which refusal came first.
 #[test]
 fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
-    let dir = TempDir::new("keychain-debug");
+    let dir = TempDir::new();
     let data = dir.data();
     let mut command = bare_command();
     command
@@ -1524,7 +1558,7 @@ fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
 /// everything else `store_unavailable`.
 #[test]
 fn a_second_broker_on_the_same_directory_answers_store_unavailable() {
-    let dir = TempDir::new("second");
+    let dir = TempDir::new();
     let mut first = Broker::on(&dir.data(), false);
     assert!(matches!(first.ask(&hello(3)), OwnerResponse::Result { .. }));
     let mut second = Broker::on(&dir.data(), false);
@@ -1558,7 +1592,7 @@ fn a_second_broker_on_the_same_directory_answers_store_unavailable() {
 /// `closing_after_a_busy_checkpoint_leaves_no_purged_payload_and_releases_the_lock`.
 #[test]
 fn a_normal_quit_closes_the_store_and_leaves_no_wal() {
-    let dir = TempDir::new("close");
+    let dir = TempDir::new();
     let wal = dir
         .data()
         .join(format!("{}-wal", fabric_storage::DATABASE_FILE));
@@ -1595,7 +1629,7 @@ fn a_newer_schema_store_is_refused_but_hello_answers() {
         }))
         .collect::<Vec<_>>()
         .leak();
-    let dir = TempDir::new("newer");
+    let dir = TempDir::new();
     let store = Store::open_with_migrations(
         OpenOptions {
             data_dir: dir.data(),
@@ -1646,7 +1680,7 @@ fn a_newer_schema_store_is_refused_but_hello_answers() {
 /// (`a_reopen_after_in_use_runs_recovery`), with an Isabelle prover and a provider attached.
 #[test]
 fn state_survives_sigkill_and_restart() {
-    let dir = TempDir::new("survive");
+    let dir = TempDir::new();
 
     // Run 1: a session is refused on the first request, which is approved for one request; the
     // second request stays pending.
@@ -1752,7 +1786,7 @@ fn state_survives_sigkill_and_restart() {
 /// changes nothing, and its id with another command is still refused.
 #[test]
 fn a_duplicate_command_after_restart_gets_the_same_bytes() {
-    let dir = TempDir::new("dedup");
+    let dir = TempDir::new();
     let mut run = Broker::on(&dir.data(), true);
     run.result(&subscribe(0));
     let pending = run.pending(&[]);
@@ -1782,7 +1816,7 @@ fn a_duplicate_command_after_restart_gets_the_same_bytes() {
 /// provider attached.
 #[test]
 fn end_of_input_ends_sessions_and_exits_within_the_bound() {
-    let dir = TempDir::new("quit");
+    let dir = TempDir::new();
     let mut run = Broker::on(&dir.data(), true);
     run.result(&subscribe(0));
     run.notice(|n| matches!(&n.change, Change::Agent(a) if a.session.is_some()));
@@ -1936,7 +1970,7 @@ fn the_synthetic_agent_waits_for_subscribe_asks_and_an_approval_ends_undecided()
 /// neither event content nor the key.
 #[test]
 fn stdout_and_stderr_carry_no_event_content() {
-    let dir = TempDir::new("content");
+    let dir = TempDir::new();
     let mut broker = Broker::spawn_from(command(&dir.data(), true), true);
     broker.result(&subscribe(0));
     let pending = broker.pending(&[]);
@@ -2043,7 +2077,7 @@ impl Broker {
 #[cfg(unix)]
 #[test]
 fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_nothing() {
-    let dir = TempDir::new("no-isabelle");
+    let dir = TempDir::new();
     let fake = FakeIsabelle::new(&dir.0.join("fake"));
     let mut broker = Broker::spawn_from(fake.command(&dir.data()), true);
     let OwnerResult::Hello(hello) = broker.result(&hello(3)) else {
@@ -2089,7 +2123,7 @@ fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_noth
 #[cfg(unix)]
 #[test]
 fn a_second_broker_on_a_locked_directory_leaves_the_first_brokers_prover_alone() {
-    let dir = TempDir::new("locked-prover");
+    let dir = TempDir::new();
     let fake = FakeIsabelle::new(&dir.0.join("fake"));
     let mut first = Broker::spawn_from(fake.command(&dir.data()), false);
     first.prover_becomes("unavailable", PROMPT);
@@ -2123,7 +2157,7 @@ fn a_second_broker_on_a_locked_directory_leaves_the_first_brokers_prover_alone()
 /// once the store is open, also by a broker started without the three Isabelle variables.
 #[test]
 fn a_start_without_isabelle_removes_a_check_theory_a_killed_broker_left() {
-    let dir = TempDir::new("left-check");
+    let dir = TempDir::new();
     let (status, _, _) = Broker::on(&dir.data(), false).finish();
     assert_eq!(status.code(), Some(0));
     let work_dir = dir.data().join("prover");
@@ -2144,7 +2178,7 @@ fn a_start_without_isabelle_removes_a_check_theory_a_killed_broker_left() {
 /// once. The synthetic run keeps its classifier: it is not a practice run.
 #[test]
 fn an_installed_layout_without_isabelle_runs_without_a_rule_prover() {
-    let dir = TempDir::new("not-installed");
+    let dir = TempDir::new();
     let support = dir.0.join("support");
     std::fs::create_dir_all(&support).unwrap();
     let mut command = command(&dir.data(), true);
@@ -2188,7 +2222,7 @@ fn an_installed_layout_without_isabelle_runs_without_a_rule_prover() {
 /// names the rules folder the pin read, not a variable the installed layout does not set.
 #[test]
 fn an_installed_layout_without_its_rule_theory_is_wrong_rules() {
-    let dir = TempDir::new("no-rules");
+    let dir = TempDir::new();
     let resources = dir.0.join("resources");
     let support = dir.0.join("support");
     let home = support.join("Isabelle2025-2");

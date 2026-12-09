@@ -21,6 +21,7 @@ use fabric_desktop_contracts::owner::Request;
 use fabric_desktop_contracts::scalar::Id;
 use fabric_storage::{Actor, StoreFault};
 
+use crate::broker::MAX_HELD_PER_CONNECTION;
 use crate::ports::{AgentReply, ConnectionId};
 use crate::service::Activity;
 use crate::service::agent::agent_status;
@@ -28,9 +29,6 @@ use crate::service::core::{Connection, Core};
 use crate::service::invariant;
 use crate::service::pipeline::advance;
 use crate::service::reducer::{Event, next};
-
-/// The most answers held on one connection; past it a call is answered at once.
-pub(crate) const MAX_HELD_PER_CONNECTION: usize = 16;
 
 /// The answer to one call, held until its request settles or its deadline passes.
 #[derive(Clone, Debug, PartialEq, Eq)]

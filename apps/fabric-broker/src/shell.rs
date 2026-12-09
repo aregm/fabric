@@ -23,10 +23,19 @@
 //! executable ([`configuration_texts`]); a debug build adds the debug paths of its key source
 //! (`debug_paths`).
 //!
+//! On unix, when its plan names a listener ([`ListenerPlan`]), the shell binds the agent
+//! channel's socket at the first route that sees the store ready (C.9.1, R6-47) and keeps one
+//! entry for each of its connections from the opening to the closing (R6-63). The listener's
+//! threads send their events on the same channel as the workers. The shell queues the core's
+//! agent frames to each connection's writer, lifts the reader's deadline of a connection the
+//! core bound, closes the connections the core closes, and feeds each disconnect once.
+//!
 //! "PW" numbers, such as PW 2.2 or the test ids PW sh01 to PW sh11, refer to
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`; bare numbers, such as (D34),
 //! cite the CD-W04 design (`docs/plans/calendar-desktop-w04-design.md`).
 
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +48,8 @@ use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::ConfigurationTexts;
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::Prover;
+#[cfg(unix)]
+use fabric_broker_core::ports::{AgentInput, AgentReply, ConnectionId};
 use fabric_broker_core::ports::{
     AttemptDone, AttemptReport, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder,
     ProofDone, ProofJob, ProverStatus, Provider, ReadBack, ReadDone, ReadOrder, ReconcileDone,
@@ -47,6 +58,8 @@ use fabric_broker_core::ports::{
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::ToolName;
+#[cfg(unix)]
+use fabric_desktop_contracts::owner::AgentChannelProblem;
 use fabric_desktop_contracts::owner::{AgentClient, ProofPurpose, ProverHealth, ProverProblem};
 use fabric_desktop_contracts::scalar::{ConfigurationText, Id};
 use fabric_mcp_bridge::config_text::{Client, DebugPaths, PathRule, config_text};
@@ -57,6 +70,8 @@ use fabric_storage::{OpenOptions, Store};
 #[cfg(any(target_os = "macos", debug_assertions))]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
+#[cfg(unix)]
+use crate::listener::{AgentEvent, AgentListener, AgentWriter};
 use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
 
 /// How many events may wait for the main loop. The reader and the workers block beyond this, so
@@ -67,6 +82,14 @@ pub const QUEUED_EVENTS: usize = 4;
 /// worker that ended without a word (a panic sends no event) is noticed within that time and its
 /// jobs are answered then (PW 2.2).
 pub const LOSS_LOOK_MS: u64 = 250;
+
+/// How long a stop waits in all for the agent channel's writers to write what they hold
+/// (CD19).
+pub const QUIT_WRITE_BOUND_MS: u64 = 500;
+
+/// How often a stop looks whether the writers ended.
+#[cfg(unix)]
+const WRITER_LOOK_MS: u64 = 5;
 
 /// The raw wall clock in Unix milliseconds. The core keeps its own time from it, which never
 /// goes back (design 5.1, D34).
@@ -105,6 +128,18 @@ pub enum Event {
     Reconciled(Box<ReconcileDone>, Option<Box<EventView>>),
     /// The provider's answer to one list order.
     Listed(Box<ListDone>),
+    /// What the agent channel's listener tells about one of its connections.
+    #[cfg(unix)]
+    Agent(AgentEvent),
+}
+
+#[cfg(unix)]
+impl From<AgentEvent> for Event {
+    /// A plain wrap that cannot panic: the listener's reader converts its last events with it
+    /// while it unwinds.
+    fn from(event: AgentEvent) -> Event {
+        Event::Agent(event)
+    }
 }
 
 /// The prover the shell attaches (the table of `Plan::of`).
@@ -134,11 +169,52 @@ pub struct Plan {
     /// The synthetic agent of a synthetic run.
     #[cfg(debug_assertions)]
     pub agent: Option<crate::synthetic::SyntheticAgent>,
+    /// The agent channel's listener (R6-56). `None` binds nothing; `Plan::of` gives the plan of
+    /// [`listener_plan`], so the executable listens on unix, in a debug and a release build.
+    pub listener: Option<ListenerPlan>,
+}
+
+/// Where the agent channel's listener binds (C.9.1). Only a unix build has a listener; on
+/// other systems the shell binds nothing.
+pub struct ListenerPlan {
+    /// The data directory: the socket is `run/agent.sock` under it.
+    pub data_dir: PathBuf,
+    /// The bridge's key directory, made private at the bind when it is absent: a debug build
+    /// with the test key names it (C.9.1 step 5).
+    pub key_dir: Option<PathBuf>,
+}
+
+/// Where the executable's listener binds (R6-56, C.9.1): on unix, in every build, the data
+/// directory of `config`, with the bridge's key directory when the build is a debug build with
+/// the test key, the directory its configuration text names (`debug_paths`). `None` on other
+/// systems, which have no listener.
+#[must_use]
+pub fn listener_plan(config: &Config) -> Option<ListenerPlan> {
+    #[cfg(unix)]
+    {
+        #[cfg(debug_assertions)]
+        let key_dir = match config.key_source {
+            KeySource::Test => Some(config.data_dir.join(BRIDGE_KEY_DIR)),
+            #[cfg(target_os = "macos")]
+            KeySource::Keychain | KeySource::KeychainDebug => None,
+        };
+        #[cfg(not(debug_assertions))]
+        let key_dir = None;
+        Some(ListenerPlan {
+            data_dir: config.data_dir.clone(),
+            key_dir,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        None
+    }
 }
 
 impl Plan {
     /// The plan of a configuration (the table below); the practice calendar with
-    /// `Faults::default()`. Main's only way to make one.
+    /// `Faults::default()`; the listener of [`listener_plan`]. Main's only way to make one.
     ///
     /// | Configuration | Prover | Provider |
     /// |---|---|---|
@@ -179,6 +255,7 @@ impl Plan {
                 work_dir: config.data_dir.join("prover"),
                 practice,
                 agent,
+                listener: listener_plan(config),
             }
         }
         #[cfg(not(debug_assertions))]
@@ -187,6 +264,7 @@ impl Plan {
             Plan {
                 prover,
                 work_dir: config.data_dir.join("prover"),
+                listener: listener_plan(config),
             }
         }
     }
@@ -238,8 +316,8 @@ pub const BRIDGE_EXECUTABLE: &str = "fabric-mcp-bridge";
 #[cfg(debug_assertions)]
 pub const BRIDGE_KEY_DIR: &str = "bridge-keys";
 
-/// The agent socket under the data directory (C.9.1 step 1).
-#[cfg(debug_assertions)]
+/// The agent socket under the data directory (C.9.1 step 1), in every build: the listener binds
+/// it, and a debug build's configuration text names it.
 #[must_use]
 pub fn agent_socket(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("agent.sock")
@@ -438,8 +516,10 @@ pub fn next_event(events: &Receiver<Event>, due: Option<u64>) -> Option<Event> {
 }
 
 /// The input of a reader or worker event. Main matches `End` and `Failed` first (exit 0 after
-/// `quit`, exit 74 with the error on stderr); for those two this returns `None`. A free
-/// function, because `Shell<W>` would leave `W` uninferred at a call that names no shell.
+/// `quit`, exit 74 with the error on stderr); for those two this returns `None`. An event of the
+/// agent channel needs the shell's entry of its connection ([`Shell::input`]); here it gives
+/// `None`. A free function, because `Shell<W>` would leave `W` uninferred at a call that names
+/// no shell.
 #[must_use]
 pub fn input_of(event: Event) -> Option<Input> {
     match event {
@@ -454,6 +534,8 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Reconciled(done, view) => Some(Input::Reconciled(*done, view.map(|v| *v))),
         Event::Listed(done) => Some(Input::Listed(*done)),
         Event::End | Event::Failed(_) => None,
+        #[cfg(unix)]
+        Event::Agent(_) => None,
     }
 }
 
@@ -478,6 +560,34 @@ enum Handed {
     Agent(u64, Id, ProofPurpose),
     /// A system proof: its id.
     System(u64),
+}
+
+/// Where a connection of the agent channel is (R6-63).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// From the accept until the core binds it.
+    Handshake,
+    /// The core bound it: it carries a session.
+    Bound,
+}
+
+/// The shell's entry for one connection of the agent channel, from its opening to its closing
+/// (R6-63).
+#[cfg(unix)]
+#[derive(Debug)]
+struct AgentConnection {
+    /// Whether it is still in its handshake.
+    phase: Phase,
+    /// Its writer: the queue, the thread a stop waits for, and the flags its reader reads.
+    /// `None` when the writer could not be started; the closing then follows at once.
+    writer: Option<AgentWriter>,
+    /// Whether a line or an oversized line of it reached the core.
+    told: bool,
+    /// Whether the shell acted on its close: its later lines never reach the core.
+    closing: bool,
+    /// Whether its disconnect was fed.
+    disconnect_fed: bool,
 }
 
 /// Frames to stdout, jobs to the workers, results back as inputs.
@@ -514,6 +624,28 @@ pub struct Shell<W: Write> {
     /// The stderr line of each provider order dropped with no provider attached, in order.
     #[cfg(all(test, debug_assertions))]
     dropped: Vec<&'static str>,
+    /// Where the listener binds, until the first route that sees the store ready takes it.
+    #[cfg(unix)]
+    listener_plan: Option<ListenerPlan>,
+    /// The agent channel's listener, once bound.
+    #[cfg(unix)]
+    listener: Option<AgentListener>,
+    /// One entry for each connection of the listener, from its opening to its closing.
+    #[cfg(unix)]
+    connections: HashMap<ConnectionId, AgentConnection>,
+    /// The connections the shell closed whose disconnect is still to be fed, in order.
+    #[cfg(unix)]
+    closed: Vec<ConnectionId>,
+    /// The listener's state the shell must feed: the bind's result, or the end of the accept
+    /// thread; drained by `turn`.
+    #[cfg(unix)]
+    pending_channel: Option<Result<(), AgentChannelProblem>>,
+    /// Set once the end of the accept thread is known, so it is fed once.
+    #[cfg(unix)]
+    accept_ended: bool,
+    /// Each disconnect the shell gave for a connection of the listener, in order.
+    #[cfg(all(test, unix, debug_assertions))]
+    disconnects: Vec<ConnectionId>,
 }
 
 impl<W: Write> Shell<W> {
@@ -553,10 +685,26 @@ impl<W: Write> Shell<W> {
             last_turn_ms: 0,
             #[cfg(all(test, debug_assertions))]
             dropped: Vec::new(),
+            #[cfg(unix)]
+            listener_plan: plan.listener,
+            #[cfg(unix)]
+            listener: None,
+            #[cfg(unix)]
+            connections: HashMap::new(),
+            #[cfg(unix)]
+            closed: Vec::new(),
+            #[cfg(unix)]
+            pending_channel: None,
+            #[cfg(unix)]
+            accept_ended: false,
+            #[cfg(all(test, unix, debug_assertions))]
+            disconnects: Vec::new(),
         }
     }
 
     /// Writes stderr lines and frames, then routes the jobs. `Err` is the exit code (74 or 75).
+    /// On unix it also hands the agent channel's frames, bound connections and closes to their
+    /// writers; the disconnects of the connections it closed are fed by [`Shell::settle`].
     pub fn emit(&mut self, broker: &Broker, output: Output) -> Result<(), ExitCode> {
         for line in &output.stderr {
             eprintln!("fabric-broker: {line}");
@@ -575,15 +723,301 @@ impl<W: Write> Shell<W> {
             eprintln!("fabric-broker: a write to the store failed, so this run is over: {fault}");
             return Err(ExitCode::from(EXIT_HALT));
         }
+        #[cfg(unix)]
+        self.deliver(output.agent, output.bound, output.close);
         self.route(broker, output.jobs);
         Ok(())
+    }
+
+    /// [`Shell::emit`], then the disconnect of each connection the shell closed in it, each
+    /// fed to `broker` at `now_ms` with its output emitted the same way, until none is left
+    /// (C.9.6). `Err` is the exit code (74 or 75).
+    pub fn settle(
+        &mut self,
+        broker: &mut Broker,
+        output: Output,
+        now_ms: u64,
+    ) -> Result<(), ExitCode> {
+        self.emit(broker, output)?;
+        #[cfg(unix)]
+        while !self.closed.is_empty() {
+            let connection = self.closed.remove(0);
+            let Some(input) = self.closed_disconnect(broker, connection) else {
+                continue;
+            };
+            let mut output = broker.handle(input, now_ms);
+            self.agent_replies(&mut output, now_ms);
+            self.emit(broker, output)?;
+        }
+        #[cfg(not(unix))]
+        let _ = now_ms;
+        Ok(())
+    }
+
+    /// The input of a reader or worker event: on unix an event of the agent channel through
+    /// its connection's entry (`Shell::agent_input`), any other as [`input_of`] maps it.
+    pub fn input(&mut self, broker: &Broker, event: Event) -> Option<Input> {
+        #[cfg(unix)]
+        if let Event::Agent(event) = event {
+            return self.agent_input(broker, event);
+        }
+        #[cfg(not(unix))]
+        let _ = broker;
+        input_of(event)
+    }
+
+    /// The input of one event of the agent channel, through its connection's entry (R6-63).
+    /// The opening makes the entry and gives no input. A line or an oversized line gives its
+    /// input only while its connection has an entry, the shell has not acted on its close and
+    /// the store is ready; otherwise it is dropped. The closing removes the entry, lowers the
+    /// listener's counts once, and gives the disconnect when the core was told of the
+    /// connection and its disconnect was not fed before. The end of the accept thread gives no
+    /// input: it makes `bind_failed` pending once, and the turn that is then due at once feeds
+    /// it at its start (R6-80).
+    #[cfg(unix)]
+    pub fn agent_input(&mut self, broker: &Broker, event: AgentEvent) -> Option<Input> {
+        let ready = broker.store_ready();
+        match event {
+            AgentEvent::Opened { connection, writer } => {
+                let closing = writer.is_none();
+                self.connections.insert(
+                    connection,
+                    AgentConnection {
+                        phase: Phase::Handshake,
+                        writer,
+                        told: false,
+                        closing,
+                        disconnect_fed: false,
+                    },
+                );
+                None
+            }
+            AgentEvent::Line { connection, line } => {
+                self.tell(ready, connection)?;
+                Some(Input::Agent(AgentInput::Line { connection, line }))
+            }
+            AgentEvent::Oversized { connection } => {
+                self.tell(ready, connection)?;
+                Some(Input::Agent(AgentInput::Oversized { connection }))
+            }
+            AgentEvent::AcceptEnded => {
+                self.accept_end();
+                None
+            }
+            AgentEvent::Closed { connection } => {
+                let entry = self.connections.remove(&connection)?;
+                if let Some(listener) = &self.listener {
+                    listener.counters().closed(entry.phase == Phase::Handshake);
+                }
+                if !(ready && entry.told && !entry.disconnect_fed) {
+                    return None;
+                }
+                #[cfg(all(test, debug_assertions))]
+                self.disconnects.push(connection);
+                Some(Input::Agent(AgentInput::Disconnect { connection }))
+            }
+        }
+    }
+
+    /// Marks that the core is told of `connection` when its line may reach the core: it has an
+    /// entry, the shell has not acted on its close, and the store is ready.
+    #[cfg(unix)]
+    fn tell(&mut self, ready: bool, connection: ConnectionId) -> Option<()> {
+        let entry = self
+            .connections
+            .get_mut(&connection)
+            .filter(|entry| ready && !entry.closing)?;
+        entry.told = true;
+        Some(())
+    }
+
+    /// `input` as it may reach the core once the steps before it in its turn are done: a line
+    /// or an oversized line whose connection has no entry, or whose close the shell acted on in
+    /// those steps, becomes a tick, so nothing of a connection reaches the core after its
+    /// disconnect (R6-63).
+    #[cfg(unix)]
+    fn still_open(&self, input: Input) -> Input {
+        let connection = match &input {
+            Input::Agent(
+                AgentInput::Line { connection, .. } | AgentInput::Oversized { connection },
+            ) => *connection,
+            _ => return input,
+        };
+        if self
+            .connections
+            .get(&connection)
+            .is_some_and(|entry| !entry.closing)
+        {
+            input
+        } else {
+            Input::Tick
+        }
+    }
+
+    /// The disconnect of a connection the shell closed, once: only when the core was told of
+    /// it, its disconnect was not fed, and the store is ready.
+    #[cfg(unix)]
+    fn closed_disconnect(&mut self, broker: &Broker, connection: ConnectionId) -> Option<Input> {
+        let entry = self
+            .connections
+            .get_mut(&connection)
+            .filter(|entry| entry.told && !entry.disconnect_fed && broker.store_ready())?;
+        entry.disconnect_fed = true;
+        #[cfg(all(test, debug_assertions))]
+        self.disconnects.push(connection);
+        Some(Input::Agent(AgentInput::Disconnect { connection }))
+    }
+
+    /// The agent channel's part of one step's output, after the test for a halt (C.9.6), in
+    /// this order. Each frame goes to its connection's writer; a frame the writer does not
+    /// take shuts the connection down. Each bound connection leaves its handshake once, and its
+    /// reader's deadline is lifted. Each connection the core closes gets its writer's close,
+    /// after the frames queued before it. A connection the shell shuts down or closes waits
+    /// for its disconnect in `closed`. A frame or a close for a connection with no entry, or
+    /// whose close the shell already acted on, is dropped; the built-in agent's connection has
+    /// none.
+    #[cfg(unix)]
+    fn deliver(
+        &mut self,
+        replies: Vec<AgentReply>,
+        bound: Vec<ConnectionId>,
+        close: Vec<ConnectionId>,
+    ) {
+        for reply in replies {
+            let Some(entry) = self.connections.get_mut(&reply.connection) else {
+                continue;
+            };
+            if entry.closing {
+                continue;
+            }
+            let Some(writer) = &mut entry.writer else {
+                continue;
+            };
+            if writer.send(reply.frame.to_line()).is_err() {
+                writer.shutdown();
+                entry.closing = true;
+                self.closed.push(reply.connection);
+            }
+        }
+        for connection in bound {
+            let Some(entry) = self.connections.get_mut(&connection) else {
+                continue;
+            };
+            if entry.phase == Phase::Handshake {
+                entry.phase = Phase::Bound;
+                if let Some(listener) = &self.listener {
+                    listener.counters().left_handshake();
+                }
+                if let Some(writer) = &entry.writer {
+                    writer.prove();
+                }
+            }
+        }
+        for connection in close {
+            let Some(entry) = self.connections.get_mut(&connection) else {
+                continue;
+            };
+            if entry.closing {
+                continue;
+            }
+            entry.closing = true;
+            if let Some(writer) = &mut entry.writer {
+                writer.close();
+            }
+            self.closed.push(connection);
+        }
+    }
+
+    /// The listener's state, then its refusals, each fed to `broker` at `now_ms` with its
+    /// output settled. The state is fed when the bind's result is pending, or once when the
+    /// accept thread ended (`bind_failed`, R6-59). The refusals counted since the last feed
+    /// are fed as `Refused`, one input per cause (R6-64), and only while the store is ready.
+    #[cfg(unix)]
+    fn feed_channel(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
+        self.accept_end();
+        if let Some(state) = self.pending_channel.take() {
+            let mut output = broker.handle(Input::AgentChannel(state), now_ms);
+            self.agent_replies(&mut output, now_ms);
+            self.settle(broker, output, now_ms)?;
+        }
+        self.feed_refusals(broker, now_ms)
+    }
+
+    /// Makes `bind_failed` the listener's pending state, once, when its accept thread ended
+    /// (R6-59, R6-80). The pending state makes the next turn due at once, and that turn's start
+    /// feeds it.
+    #[cfg(unix)]
+    fn accept_end(&mut self) {
+        if self.accept_end_unfed() {
+            self.accept_ended = true;
+            self.pending_channel = Some(Err(AgentChannelProblem::BindFailed));
+        }
+    }
+
+    /// Whether a listener exists whose accept thread ended and whose end the shell has not
+    /// taken. While it holds, the next turn is due at once (R6-89), whether or not the
+    /// accept thread's event arrived.
+    #[cfg(unix)]
+    fn accept_end_unfed(&self) -> bool {
+        !self.accept_ended
+            && self
+                .listener
+                .as_ref()
+                .is_some_and(AgentListener::accept_ended)
+    }
+
+    /// The refusals the listener counted since the last feed, as one `Refused` for each cause
+    /// with a count, only while the store is ready (R6-64).
+    #[cfg(unix)]
+    fn feed_refusals(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
+        if !broker.store_ready() {
+            return Ok(());
+        }
+        let refusals = self
+            .listener
+            .as_ref()
+            .map(|listener| listener.counters().take_refusals())
+            .unwrap_or_default();
+        for (cause, count) in refusals {
+            let mut output =
+                broker.handle(Input::Agent(AgentInput::Refused { cause, count }), now_ms);
+            self.agent_replies(&mut output, now_ms);
+            self.settle(broker, output, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Binds the agent channel's listener when the plan names one, once: at the first call
+    /// that sees the store ready, never before (R6-47). Its result is fed at the next turn.
+    #[cfg(unix)]
+    fn bind(&mut self, broker: &Broker) {
+        if !broker.store_ready() {
+            return;
+        }
+        let Some(plan) = self.listener_plan.take() else {
+            return;
+        };
+        let bound = crate::listener::listen(
+            &plan.data_dir,
+            plan.key_dir.as_deref(),
+            self.events.clone(),
+            &crate::listener::standard_error(),
+        );
+        self.pending_channel = Some(match bound {
+            Ok(listener) => {
+                self.listener = Some(listener);
+                Ok(())
+            }
+            Err(problem) => Err(problem),
+        });
     }
 
     /// Once `broker.store_ready()`: removes what a killed broker left in the prover's work
     /// directory, then starts the Isabelle worker. Hands `Prove` and `ProveSystem` jobs to the
     /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
-    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`.
+    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. Then binds the agent
+    /// channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -600,6 +1034,8 @@ impl<W: Write> Shell<W> {
         {
             self.prover = ProverSlot::Isabelle(spawn_isabelle(*options, self.events.clone()));
         }
+        #[cfg(unix)]
+        self.bind(broker);
         for job in jobs {
             let order = match ProviderOrder::of(job) {
                 Ok(order) => order,
@@ -766,57 +1202,72 @@ impl<W: Write> Shell<W> {
         self.watch_prover(now_ms);
     }
 
-    /// One turn: `notice`; `pending_health` if any (to the broker
-    /// and the agent, emit); each pending result (emit); the input (health also to the agent),
-    /// the agent's replies, emit; the agent's tick, emit.
+    /// One turn: `notice`; on unix the listener's pending state and its refusals; then
+    /// `pending_health` if any (to the broker and the agent); each pending result; the input
+    /// (health also to the agent), the agent's replies; the agent's tick. On unix an agent
+    /// line whose connection those earlier steps closed is fed as a tick instead. Each step's
+    /// output is settled ([`Shell::settle`]).
     ///
     /// Once the worker is lost, a status still queued from it is dropped and fed as a tick, so it
     /// cannot replace `failed` (PW 2.2).
     pub fn turn(&mut self, broker: &mut Broker, input: Input, now_ms: u64) -> Result<(), ExitCode> {
         self.notice(&input, now_ms);
+        #[cfg(unix)]
+        self.feed_channel(broker, now_ms)?;
         if let Some(status) = self.pending_health.take() {
             self.agent_health(status.health());
             let mut output = broker.handle(Input::ProverHealth(status), now_ms);
             self.agent_replies(&mut output, now_ms);
-            self.emit(broker, output)?;
+            self.settle(broker, output, now_ms)?;
         }
         for done in std::mem::take(&mut self.pending_results) {
             let mut output = broker.handle(Input::ProofDone(done), now_ms);
             self.agent_replies(&mut output, now_ms);
-            self.emit(broker, output)?;
+            self.settle(broker, output, now_ms)?;
         }
         for done in std::mem::take(&mut self.pending_system_results) {
             let mut output = broker.handle(Input::SystemProofDone(done), now_ms);
             self.agent_replies(&mut output, now_ms);
-            self.emit(broker, output)?;
+            self.settle(broker, output, now_ms)?;
         }
         let input = match input {
             Input::ProverHealth(_) if self.prover_lost => Input::Tick,
             input => input,
         };
+        #[cfg(unix)]
+        let input = self.still_open(input);
         if let Input::ProverHealth(status) = &input {
             self.agent_health(status.health());
         }
         let mut output = broker.handle(input, now_ms);
         self.agent_replies(&mut output, now_ms);
-        self.emit(broker, output)?;
+        self.settle(broker, output, now_ms)?;
         let output = self.agent_tick(broker, now_ms);
-        self.emit(broker, output)
+        self.settle(broker, output, now_ms)
     }
 
-    /// `broker.quit`, the agent's last replies, emit.
+    /// On unix the listener's refusals once more (R6-64); then `broker.quit`, the agent's last
+    /// replies, settled: the held answers go to their writers before their connections' closes
+    /// (B.8.4).
     pub fn quit(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
+        #[cfg(unix)]
+        self.feed_refusals(broker, now_ms)?;
         let mut output = broker.quit(now_ms);
         self.agent_replies(&mut output, now_ms);
-        self.emit(broker, output)
+        self.settle(broker, output, now_ms)
     }
 
-    /// `Some(0)` while a status or a result is pending; else the earliest of the broker's, the
-    /// agent's and the prover's due times, and, while a job is out with an Isabelle worker not
-    /// known to be lost, the last turn's time plus [`LOSS_LOOK_MS`] (PW 2.2). All are raw wall
-    /// clock times, as [`next_event`] reads them.
+    /// `Some(0)` while a status, a result or the listener's state is pending, or while the
+    /// listener's accept thread has ended and the shell has not fed that end (R6-89); else the
+    /// earliest of the broker's, the agent's and the prover's due times, and, while a job is
+    /// out with an Isabelle worker not known to be lost, the last turn's time plus
+    /// [`LOSS_LOOK_MS`] (PW 2.2). All are raw wall clock times, as [`next_event`] reads them.
     #[must_use]
     pub fn next_due_ms(&self, broker: &Broker) -> Option<u64> {
+        #[cfg(unix)]
+        if self.pending_channel.is_some() || self.accept_end_unfed() {
+            return Some(0);
+        }
         if self.pending_health.is_some()
             || !self.pending_results.is_empty()
             || !self.pending_system_results.is_empty()
@@ -842,17 +1293,30 @@ impl<W: Write> Shell<W> {
         &mut self.stdout
     }
 
-    /// Stops the Isabelle worker within `QUIT_BOUND`, draining `events` meanwhile, so a
-    /// worker blocked on the full channel can read its stop. False when the worker did not
-    /// acknowledge in time; its work directory is then removed by this thread. True when no
-    /// Isabelle worker runs. The other workers end when their channels close, with the shell.
+    /// The stop, on a quit and after a fault alike (R6-61). On unix the agent channel ends
+    /// first, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
+    /// (`end_agent_channel`), while the events still queued wait; its connections' entries are
+    /// dropped then, so the broker's last descriptors of the agents' streams are closed before
+    /// the Isabelle worker's stop begins (R6-84). Then the Isabelle worker stops within
+    /// `QUIT_BOUND`, draining `events` meanwhile, so a worker blocked on the full channel can
+    /// read its stop. False when the worker did not acknowledge in time; its work directory is
+    /// then removed by this thread. True when no Isabelle worker runs. The other workers end
+    /// when their channels close, with the shell. `main` closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
+        #[cfg(unix)]
+        let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
         let Shell {
             prover,
             events: sender,
             provider,
+            #[cfg(unix)]
+            listener,
+            #[cfg(unix)]
+            connections,
             ..
         } = self;
+        #[cfg(unix)]
+        let _ = end_agent_channel(listener.as_ref(), connections, deadline);
         drop(provider);
         drop(sender);
         match prover {
@@ -901,6 +1365,103 @@ impl<W: Write> Shell<W> {
             return agent.next_due_ms();
         }
         None
+    }
+}
+
+/// `instant` plus `ms` milliseconds, or `instant` itself when that cannot be told.
+#[cfg(unix)]
+fn after_ms(instant: Instant, ms: u64) -> Instant {
+    instant
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or(instant)
+}
+
+/// Ends the agent channel at a stop (R6-61, R6-72), in these steps, no wait past `deadline`,
+/// which the stop takes once when it begins. Whether every writer ended before the deadline.
+///
+/// 1. the accept thread refuses every new stream, with no count;
+/// 2. every writer is sent its close, after the frames it holds, and its sender is dropped;
+///    from here every close is sent;
+/// 3. the writers are awaited, together, until `deadline`;
+/// 4. the writers still running are shut down;
+/// 5. the socket file is removed if it is still this user's socket.
+///
+/// The entries stay, with their writers, until the caller drops them; the stop drops them at
+/// once after these steps, before the rule checker's stop ([`end_agent_channel`]).
+#[cfg(unix)]
+fn stop_agent_channel(
+    listener: Option<&AgentListener>,
+    connections: &mut HashMap<ConnectionId, AgentConnection>,
+    deadline: Instant,
+) -> bool {
+    if let Some(listener) = listener {
+        listener.stop_accepting();
+    }
+    close_writers(connections);
+    let ended = await_writers(connections, deadline);
+    shut_down_writers(connections);
+    if let Some(listener) = listener {
+        let _ = listener.remove_socket();
+    }
+    ended
+}
+
+/// The agent channel's steps at a stop ([`stop_agent_channel`]), and then the drop of every
+/// connection's entry, with its writer's descriptor of the stream (R6-78 (c), R6-84): once
+/// the listener's reader and writer threads have let go too, a peer that waits in a read sees
+/// the end, without waiting for the rule checker's stop. Whether every writer ended before
+/// `deadline`.
+#[cfg(unix)]
+fn end_agent_channel(
+    listener: Option<&AgentListener>,
+    mut connections: HashMap<ConnectionId, AgentConnection>,
+    deadline: Instant,
+) -> bool {
+    let ended = stop_agent_channel(listener, &mut connections, deadline);
+    drop(connections);
+    ended
+}
+
+/// Sends every writer its close, which drops its sender. A writer already closed or shut down
+/// is left as it is.
+#[cfg(unix)]
+fn close_writers(connections: &mut HashMap<ConnectionId, AgentConnection>) {
+    for entry in connections.values_mut() {
+        entry.closing = true;
+        if let Some(writer) = &mut entry.writer {
+            writer.close();
+        }
+    }
+}
+
+/// Waits until every writer has ended or `deadline` passed. Whether every writer ended.
+#[cfg(unix)]
+fn await_writers(connections: &HashMap<ConnectionId, AgentConnection>, deadline: Instant) -> bool {
+    loop {
+        if connections
+            .values()
+            .all(|entry| entry.writer.as_ref().is_none_or(AgentWriter::is_finished))
+        {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        thread::sleep(left.min(Duration::from_millis(WRITER_LOOK_MS)));
+    }
+}
+
+/// Shuts down the connection of every writer that has not ended; what it still holds is not
+/// written.
+#[cfg(unix)]
+fn shut_down_writers(connections: &mut HashMap<ConnectionId, AgentConnection>) {
+    for entry in connections.values_mut() {
+        if let Some(writer) = &mut entry.writer
+            && !writer.is_finished()
+        {
+            writer.shutdown();
+        }
     }
 }
 
@@ -1207,6 +1768,46 @@ mod tests {
         assert!(!dir.data().exists(), "a plan made the data directory");
     }
 
+    /// R6-56, C.9.1: the executable's plan names the listener on unix, in a debug and in a
+    /// release build: the data directory, and the bridge's key directory only in a debug build
+    /// with the test key. Only plans are built here; nothing binds. A release build on Linux
+    /// has no key source, so no configuration can be made there: its plan is checked by
+    /// reading `listener_plan` and by CI's release lint, not by this test.
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[test]
+    fn the_plan_names_the_listener_on_unix_in_every_build() {
+        let dir = TempDir::new("listener-plan");
+        let plan = Plan::of(&config(&dir.data(), false, None), 0);
+        #[cfg(unix)]
+        {
+            let listener = plan.listener.expect("a listener on unix");
+            assert_eq!(listener.data_dir, dir.data());
+            let key_dir = cfg!(debug_assertions).then(|| dir.data().join("bridge-keys"));
+            assert_eq!(listener.key_dir, key_dir);
+        }
+        #[cfg(not(unix))]
+        assert!(plan.listener.is_none());
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            let mut keychain = config(&dir.data(), false, None);
+            keychain.key_source = KeySource::KeychainDebug;
+            let listener = Plan::of(&keychain, 0).listener.expect("a listener");
+            assert_eq!(listener.data_dir, dir.data());
+            assert_eq!(listener.key_dir, None);
+        }
+        assert!(!dir.data().exists(), "a plan made the data directory");
+    }
+
+    /// The plan of `config` with no listener: the tests that use it are not about the agent
+    /// channel, so they bind nothing on any system (R6-56).
+    #[cfg(debug_assertions)]
+    fn plan_of(config: &Config, now_ms: u64) -> Plan {
+        Plan {
+            listener: None,
+            ..Plan::of(config, now_ms)
+        }
+    }
+
     /// A broker on `config`'s store, started now.
     #[cfg(debug_assertions)]
     fn start(config: &Config, plan: &Plan) -> (Broker, Output) {
@@ -1228,7 +1829,7 @@ mod tests {
         let dir = TempDir::new("in-use");
         let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
         let held = (opener(&config))(0).expect("the test holds the store");
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         let (mut broker, started) = start(&config, &plan);
         assert!(!broker.store_ready());
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -1262,7 +1863,7 @@ mod tests {
         let left = plant();
 
         let held = (opener(&config))(0).expect("the test holds the store");
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         assert!(matches!(plan.prover, ProverChoice::None));
         let (broker, started) = start(&config, &plan);
         assert!(!broker.store_ready());
@@ -1277,7 +1878,7 @@ mod tests {
         drop(broker);
         drop(held);
 
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         let (broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -1411,6 +2012,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: Some(crate::synthetic::SyntheticAgent::new()),
+            listener: None,
         };
         let (mut broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
@@ -1496,6 +2098,7 @@ mod tests {
                 practice: None,
                 #[cfg(debug_assertions)]
                 agent: None,
+                listener: None,
             };
             let shell = Shell::new(Vec::new(), plan, sender);
             let began = Instant::now();
@@ -1563,10 +2166,10 @@ mod tests {
     /// PW sh04 (PW 2.2): an Isabelle worker lost inside a check, past that check's deadline. Its
     /// loss is noticed once, at the start of a turn: the status to feed becomes `failed`, the job
     /// whose result is that turn's input leaves the handed jobs first, and the other jobs handed to
-    /// it without a result are answered with `NOT_RUNNING`. One turn feeds them, answers the owner line it was
-    /// given, and leaves no due time in the past, because the overrun poll still runs; its status,
-    /// and a `ready` the worker queued before its loss, do not replace `failed`. Later jobs are
-    /// answered at once, and a second loss sets nothing.
+    /// it without a result are answered with `NOT_RUNNING`. One turn feeds them, answers the owner
+    /// line it was given, and leaves no due time in the past, because the overrun poll still runs;
+    /// its status, and a `ready` the worker queued before its loss, do not replace `failed`. Later
+    /// jobs are answered at once, and a second loss sets nothing.
     #[cfg(debug_assertions)]
     #[test]
     fn a_lost_worker_feeds_unavailable_once() {
@@ -1591,6 +2194,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let (mut broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
@@ -1720,6 +2324,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: Some(crate::synthetic::SyntheticAgent::new()),
+            listener: None,
         };
         let (mut broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
@@ -1809,6 +2414,7 @@ mod tests {
             work_dir: dir.data().join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let mut shell = Shell::new(Vec::new(), plan, sender);
         shell.prover = ProverSlot::Isabelle(prover);
@@ -1861,6 +2467,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let (broker, _) = start(&config, &plan);
         let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -1920,6 +2527,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let (mut broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
@@ -2017,6 +2625,7 @@ mod tests {
                 practice: None,
                 #[cfg(debug_assertions)]
                 agent: None,
+                listener: None,
             };
             let mut shell = Shell::new(Vec::new(), plan, sender);
             shell.prover = slot;
@@ -2062,6 +2671,7 @@ mod tests {
                 practice: None,
                 #[cfg(debug_assertions)]
                 agent: None,
+                listener: None,
             };
             let mut shell = Shell::new(Vec::new(), plan, sender);
             shell.prover = slot;
@@ -2110,6 +2720,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let (mut broker, _) = start(&config, &plan);
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -2192,6 +2803,7 @@ mod tests {
             work_dir: config.data_dir.join("prover"),
             practice: None,
             agent: None,
+            listener: None,
         };
         let (broker, _) = start(&config, &plan);
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -2235,6 +2847,7 @@ mod tests {
             work_dir: dir.data().join("prover"),
             practice: Some(PracticeCalendar::new(now_ms(), Faults::default())),
             agent: None,
+            listener: None,
         };
         let mut shell = Shell::new(Vec::new(), plan, sender);
         let (jobs, received) = mpsc::channel();
@@ -2834,7 +3447,7 @@ mod tests {
 
         let dir = TempDir::new("stamp");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -3345,7 +3958,7 @@ mod tests {
 
         let dir = TempDir::new("stamp-five");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -3443,7 +4056,7 @@ mod tests {
     fn with_no_provider_each_kind_is_dropped() {
         let dir = TempDir::new("no-provider");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -3705,6 +4318,1407 @@ mod tests {
                 "{text}"
             );
             assert_eq!(text_of(&elsewhere, AgentClient::ClaudeDesktop), None);
+        }
+    }
+
+    /// The agent channel through the shell (R6-47, R6-56 to R6-64, C.9.5, C.9.6, CD19). Each test
+    /// sets the listener in its plan on a short scratch directory and opens the store with the
+    /// test key; none touches the Keychain. A client speaks the handshake with the bridge's own
+    /// frames and the key of the contract's second handshake fixture, which the core's handshake
+    /// tests use too.
+    #[cfg(all(unix, debug_assertions))]
+    mod agent_channel {
+        use super::*;
+        use crate::listener::{READ_POLL_MS, SUN_PATH_MAX, path_fits};
+        use crate::synthetic::SyntheticAgent;
+        use fabric_broker_core::ports::HandshakeFailure;
+        use fabric_broker_core::{
+            AGENT_ANSWER_HOLD_MS, HANDSHAKE_AUDIT_WINDOW_MS, HANDSHAKE_MS, MAX_HANDSHAKES,
+            REOPEN_INTERVAL_MS,
+        };
+        use fabric_desktop_contracts::Entry;
+        use fabric_desktop_contracts::scalar::Nonce;
+        use fabric_mcp_bridge::broker::handshake::{
+            HelloAnswer, ProveAnswer, hello_line, prove_line, read_hello_answer, read_prove_answer,
+            signature,
+        };
+        use fabric_mcp_bridge::broker::key::AgentKey;
+        use serde_json::{Value, json};
+        use std::io::{ErrorKind, Read};
+        use std::net::Shutdown;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The bound of every wait in these tests.
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        /// The seed of the contract's second handshake fixture.
+        const SEED: &str = "ba4c2cafa66cd16ed5b68653cad1ba510f4cfd7a04ab89f653486aa3691c3992";
+
+        /// The fixture's key.
+        fn key() -> Box<AgentKey> {
+            let bytes: Vec<u8> = (0..32)
+                .map(|n| u8::from_str_radix(&SEED[2 * n..2 * n + 2], 16).expect("a hex seed"))
+                .collect();
+            AgentKey::from_seed(&bytes.try_into().expect("32 bytes"))
+        }
+
+        fn id(text: &str) -> Id {
+            Id::new(text).expect("an id")
+        }
+
+        /// A short scratch directory with mode 0700 under the system's temporary directory,
+        /// removed when dropped. The socket path of its data directory is asserted to fit.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new() -> Scratch {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "fbs-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::SeqCst)
+                ));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&root)
+                    .expect("a scratch directory");
+                let scratch = Scratch(root);
+                let socket = scratch.socket();
+                assert!(
+                    path_fits(&socket),
+                    "the scratch socket path {} is {} bytes, over {SUN_PATH_MAX}",
+                    socket.display(),
+                    socket.as_os_str().len()
+                );
+                scratch
+            }
+
+            fn data(&self) -> PathBuf {
+                self.0.join("d")
+            }
+
+            fn socket(&self) -> PathBuf {
+                agent_socket(&self.data())
+            }
+
+            fn listener(&self) -> Option<ListenerPlan> {
+                Some(ListenerPlan {
+                    data_dir: self.data(),
+                    key_dir: None,
+                })
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// A client of the agent socket that never waits: it reads what has arrived.
+        struct Client {
+            stream: UnixStream,
+            read: Vec<u8>,
+            ended: bool,
+        }
+
+        impl Client {
+            fn connect(socket: &Path) -> Client {
+                let stream = UnixStream::connect(socket).expect("a connection");
+                stream
+                    .set_nonblocking(true)
+                    .expect("a stream that does not wait");
+                Client {
+                    stream,
+                    read: Vec::new(),
+                    ended: false,
+                }
+            }
+
+            fn send(&mut self, line: &str) {
+                let began = Instant::now();
+                let mut rest = line.as_bytes();
+                while !rest.is_empty() {
+                    match (&self.stream).write(rest) {
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            assert!(began.elapsed() < WATCHDOG, "the line was not sent in time");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("the line could not be sent: {e}"),
+                    }
+                }
+            }
+
+            /// Reads what has arrived; the end, or a failed read, ends the client.
+            fn fill(&mut self) {
+                let mut buf = [0u8; 65_536];
+                loop {
+                    match (&self.stream).read(&mut buf) {
+                        Ok(0) => {
+                            self.ended = true;
+                            return;
+                        }
+                        Ok(n) => self.read.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            self.ended = true;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            /// The next whole line that has arrived, without its line feed.
+            fn line(&mut self) -> Option<Vec<u8>> {
+                self.fill();
+                let end = self.read.iter().position(|b| *b == b'\n')?;
+                let mut line: Vec<u8> = self.read.drain(..=end).collect();
+                line.pop();
+                Some(line)
+            }
+
+            /// Ends the client: shut down first, so a descriptor that leaked into a child
+            /// process of another test cannot keep the end from the listener.
+            fn hang_up(self) {
+                let _ = self.stream.shutdown(Shutdown::Both);
+            }
+        }
+
+        /// A line as JSON.
+        fn value(line: &[u8]) -> Value {
+            serde_json::from_slice(line).expect("a JSON line")
+        }
+
+        /// An agent frame's line, with its line feed.
+        fn agent_line(call_id: &str, method: &str, params: &Value) -> String {
+            let mut line = fabric_desktop_contracts::canonical(&json!({
+                "protocol": "fabric-desktop/1", "id": call_id, "method": method, "params": params
+            }));
+            line.push('\n');
+            line
+        }
+
+        /// A status call for a request no one made.
+        fn status_call(call_id: &str) -> String {
+            agent_line(
+                call_id,
+                "fabric_request_status",
+                &json!({"request_id": "request-1"}),
+            )
+        }
+
+        /// A `propose_create` on the synthetic calendar of a one-hour block `n` hours after a
+        /// week from now, so that no two proposals are the same.
+        fn proposal(call_id: &str, n: u64) -> String {
+            const HOUR_MS: u64 = 3_600_000;
+            let start_ms = (now_ms() / HOUR_MS + 7 * 24 + n) * HOUR_MS;
+            let at = |ms: u64| {
+                let text = fabric_broker_core::format_timestamp(ms);
+                json!({"date_time": format!("{}+00:00", &text.as_str()[..19]), "zone": "Etc/UTC"})
+            };
+            agent_line(
+                call_id,
+                "fabric_calendar_propose_create",
+                &json!({
+                    "account_id": crate::synthetic::ACCOUNT_ID,
+                    "calendar_id": crate::synthetic::CALENDAR_ID,
+                    "event": {
+                        "title": "Socket test block",
+                        "start": at(start_ms),
+                        "end": at(start_ms + HOUR_MS),
+                        "description": null,
+                        "location": null
+                    },
+                    "task": "Please hold an hour."
+                }),
+            )
+        }
+
+        /// A broker, its shell and their channel, driven by the test.
+        struct Run {
+            shell: Shell<Vec<u8>>,
+            broker: Broker,
+            events: Receiver<Event>,
+            /// Added to the wall clock at each turn, so a test can move the core's clock.
+            offset_ms: u64,
+            owner_lines: u32,
+            began: Instant,
+        }
+
+        impl Run {
+            /// A broker on the scratch store with `prover` attached and the plan's listener
+            /// when `listen` holds.
+            fn begin(scratch: &Scratch, prover: ProverChoice, listen: bool) -> Run {
+                let config = config(&scratch.data(), false, None);
+                let plan = Plan {
+                    prover,
+                    work_dir: scratch.data().join("prover"),
+                    practice: None,
+                    agent: None,
+                    listener: if listen { scratch.listener() } else { None },
+                };
+                let (broker, started) = start(&config, &plan);
+                Run::with(broker, started, plan)
+            }
+
+            fn with(mut broker: Broker, started: Output, plan: Plan) -> Run {
+                let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+                let mut shell = Shell::new(Vec::new(), plan, sender);
+                shell.settle(&mut broker, started, now_ms()).unwrap();
+                Run {
+                    shell,
+                    broker,
+                    events,
+                    offset_ms: 0,
+                    owner_lines: 0,
+                    began: Instant::now(),
+                }
+            }
+
+            fn now(&self) -> u64 {
+                now_ms() + self.offset_ms
+            }
+
+            /// One turn: on the next event, or a tick within 10 ms.
+            fn pump(&mut self) {
+                assert!(
+                    self.began.elapsed() < WATCHDOG,
+                    "the test did not finish within {WATCHDOG:?}"
+                );
+                let cap = now_ms() + 10;
+                let due = self
+                    .shell
+                    .next_due_ms(&self.broker)
+                    .map_or(cap, |due| due.min(cap));
+                let input = match next_event(&self.events, Some(due)) {
+                    None => Some(Input::Tick),
+                    Some(event) => self.shell.input(&self.broker, event),
+                };
+                if let Some(input) = input {
+                    let now = self.now();
+                    self.shell.turn(&mut self.broker, input, now).unwrap();
+                }
+            }
+
+            fn pump_until(&mut self, mut done: impl FnMut(&mut Run) -> bool) {
+                while !done(self) {
+                    self.pump();
+                }
+            }
+
+            /// One owner frame through `turn`; its response's result.
+            fn owner(&mut self, method: &str, params: Value) -> Value {
+                self.owner_lines += 1;
+                let frame_id = format!("owner-{}", self.owner_lines);
+                let line = fabric_desktop_contracts::canonical(&json!({
+                    "protocol": "fabric-desktop/1", "id": frame_id, "method": method,
+                    "params": params
+                }));
+                let now = self.now();
+                self.shell
+                    .turn(&mut self.broker, Input::OwnerLine(line.into_bytes()), now)
+                    .unwrap();
+                let response = self
+                    .shell
+                    .stdout_mut()
+                    .split(|b| *b == b'\n')
+                    .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+                    .find(|v| v["id"] == json!(frame_id))
+                    .unwrap_or_else(|| panic!("no response to {method}"));
+                assert!(response.get("error").is_none(), "{response}");
+                response["result"].clone()
+            }
+
+            fn health(&mut self) -> Value {
+                self.owner("get_snapshot", json!({}))["health"].clone()
+            }
+
+            /// The listener's counts of open connections and of connections in a handshake.
+            fn counts(&self) -> (usize, usize) {
+                let counters = self.shell.listener.as_ref().expect("a listener").counters();
+                (counters.open(), counters.in_handshake())
+            }
+
+            /// A client connected, once the shell made its connection's entry.
+            fn connect(&mut self, socket: &Path) -> (Client, ConnectionId) {
+                let before: Vec<ConnectionId> = self.shell.connections.keys().copied().collect();
+                let client = Client::connect(socket);
+                let mut made = None;
+                self.pump_until(|run| {
+                    made = run
+                        .shell
+                        .connections
+                        .keys()
+                        .find(|c| !before.contains(c))
+                        .copied();
+                    made.is_some()
+                });
+                (client, made.expect("an entry"))
+            }
+
+            /// The next line to `client`, the loop running meanwhile.
+            fn answer(&mut self, client: &mut Client) -> Vec<u8> {
+                loop {
+                    if let Some(line) = client.line() {
+                        return line;
+                    }
+                    assert!(!client.ended, "the connection ended with no answer");
+                    self.pump();
+                }
+            }
+
+            /// Runs the loop until `client` reads the end.
+            fn await_end(&mut self, client: &mut Client) {
+                loop {
+                    client.fill();
+                    if client.ended {
+                        return;
+                    }
+                    self.pump();
+                }
+            }
+
+            /// Runs the loop until the shell's entry of `connection` is gone.
+            fn await_closing(&mut self, connection: ConnectionId) {
+                self.pump_until(|run| !run.shell.connections.contains_key(&connection));
+            }
+
+            /// Ends a connection the test held in its handshake, once the shell's entry of it
+            /// is gone. The core never heard from it, so no disconnect is fed.
+            fn release(&mut self, (client, connection): (Client, ConnectionId)) {
+                client.hang_up();
+                self.await_closing(connection);
+            }
+
+            fn hello(&mut self, client: &mut Client, enrollment: &Id, key: &AgentKey) -> Nonce {
+                let frame = id("hello-1");
+                client.send(&hello_line(&frame, enrollment, key));
+                match read_hello_answer(&self.answer(client), &frame) {
+                    HelloAnswer::Nonce(nonce) => nonce,
+                    other => panic!("not a nonce: {other:?}"),
+                }
+            }
+
+            fn prove(
+                &mut self,
+                client: &mut Client,
+                enrollment: &Id,
+                key: &AgentKey,
+            ) -> ProveAnswer {
+                let nonce = self.hello(client, enrollment, key);
+                let frame = id("prove-1");
+                client.send(&prove_line(&frame, signature(key, enrollment, &nonce)));
+                read_prove_answer(&self.answer(client), &frame, true)
+            }
+
+            /// An agent the owner added, that proved the fixture's key on a first connection,
+            /// which the core closed with its disconnect fed once, and that the owner approved by
+            /// its pairing code; then a second connection on which it proved the key again and
+            /// was bound. The record of disconnects starts empty again.
+            fn approved(&mut self, socket: &Path) -> (Client, ConnectionId) {
+                let key = key();
+                let added = self.owner(
+                    "add_agent",
+                    json!({"registered_name": "Socket agent", "client": "claude_code"}),
+                );
+                let agent = id(added["agent"]["agent_id"].as_str().expect("an id"));
+                let (mut first, connection) = self.connect(socket);
+                assert_eq!(
+                    self.prove(&mut first, &agent, &key),
+                    ProveAnswer::Pending { practice: false }
+                );
+                self.await_end(&mut first);
+                self.await_closing(connection);
+                first.hang_up();
+                assert_eq!(self.shell.disconnects, vec![connection]);
+                self.shell.disconnects.clear();
+                let snapshot = self.owner("get_snapshot", json!({}));
+                let view = snapshot["agents"]
+                    .as_array()
+                    .expect("agents")
+                    .iter()
+                    .find(|a| a["agent_id"] == json!(agent.as_str()))
+                    .cloned()
+                    .expect("the agent in the snapshot");
+                self.owner(
+                    "approve_agent",
+                    json!({"agent_id": agent.as_str(), "expected_revision": view["revision"],
+                           "pairing_code": view["pairing_code"]}),
+                );
+                let (mut client, connection) = self.connect(socket);
+                assert_eq!(
+                    self.prove(&mut client, &agent, &key),
+                    ProveAnswer::Approved { practice: false }
+                );
+                (client, connection)
+            }
+
+            /// The synthetic account, seeded so an agent has a calendar to propose on.
+            fn seed_calendar(&mut self) {
+                let now = self.now();
+                let output = self.broker.seed(&SyntheticAgent::seed(), now);
+                self.shell.settle(&mut self.broker, output, now).unwrap();
+            }
+
+            /// Fifteen proposals on `client`, each held: the prover double keeps every job, so
+            /// no request settles. Returns the double's jobs.
+            fn fifteen_held(&mut self, client: &mut Client) -> Receiver<ProverJob> {
+                let (jobs, held) = mpsc::channel();
+                self.shell.prover = ProverSlot::Classifier(jobs);
+                self.seed_calendar();
+                for n in 1..=15 {
+                    client.send(&proposal(&format!("call-{n}"), n));
+                }
+                let mut kept = Vec::new();
+                self.pump_until(|_| {
+                    while let Ok(job) = held.try_recv() {
+                        kept.push(job);
+                    }
+                    kept.len() == 15
+                });
+                client.fill();
+                assert!(client.read.is_empty(), "a call was answered at once");
+                let (sender, receiver) = mpsc::channel();
+                for job in kept {
+                    sender.send(job).expect("kept");
+                }
+                drop(held);
+                receiver
+            }
+
+            fn stop(self) -> bool {
+                let Run { shell, events, .. } = self;
+                shell.stop(&events)
+            }
+        }
+
+        /// The ids of answers, in the order they came.
+        fn ids_of(lines: &[Vec<u8>]) -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| value(line)["id"].as_str().expect("an id").to_owned())
+                .collect()
+        }
+
+        fn calls() -> Vec<String> {
+            (1..=15).map(|n| format!("call-{n}")).collect()
+        }
+
+        /// R6-47, R6-57: while another holder keeps the store, nothing binds, and an agent event
+        /// gives no input. The entry made here, with no writer and not closing, is one the
+        /// shell never makes: no listener exists in that state. Once the store opens on a
+        /// later owner line, the bind happens in that step; that line's own answer shows the
+        /// listener's state as unknown, and the next turn, due at once, feeds `listening`.
+        #[test]
+        fn no_agent_input_reaches_the_broker_before_the_store_is_ready() {
+            let scratch = Scratch::new();
+            let config = config(&scratch.data(), false, None);
+            let held = (opener(&config))(0).expect("the test holds the store");
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            assert!(!run.broker.store_ready());
+            run.pump();
+            assert!(run.shell.listener.is_none());
+            assert!(run.shell.pending_channel.is_none());
+            assert!(!scratch.socket().exists());
+            assert!(!scratch.data().join("run").exists());
+
+            let connection = ConnectionId(crate::listener::FIRST_LISTENER_CONNECTION);
+            run.shell.connections.insert(
+                connection,
+                AgentConnection {
+                    phase: Phase::Handshake,
+                    writer: None,
+                    told: false,
+                    closing: false,
+                    disconnect_fed: false,
+                },
+            );
+            let broker = &run.broker;
+            let line = AgentEvent::Line {
+                connection,
+                line: status_call("call-1").into_bytes(),
+            };
+            assert!(run.shell.agent_input(broker, line).is_none());
+            assert!(
+                run.shell
+                    .agent_input(broker, AgentEvent::Oversized { connection })
+                    .is_none()
+            );
+            assert!(!run.shell.connections[&connection].told);
+            assert!(
+                run.shell
+                    .agent_input(broker, AgentEvent::Closed { connection })
+                    .is_none()
+            );
+            assert!(run.shell.connections.is_empty());
+            assert!(run.shell.disconnects.is_empty());
+
+            drop(held);
+            run.offset_ms = REOPEN_INTERVAL_MS + 1_000;
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(run.broker.store_ready());
+            assert_eq!(
+                (
+                    &snapshot["health"]["agent_channel"],
+                    &snapshot["health"]["agent_channel_problem"]
+                ),
+                (&json!("not_listening"), &Value::Null),
+                "{snapshot}"
+            );
+            assert!(run.shell.listener.is_some());
+            assert!(scratch.socket().exists());
+            assert_eq!(run.shell.pending_channel, Some(Ok(())));
+            assert_eq!(run.shell.next_due_ms(&run.broker), Some(0));
+            run.pump();
+            assert!(run.shell.pending_channel.is_none());
+            let health = run.health();
+            assert_eq!(health["agent_channel"], json!("listening"), "{health}");
+            assert_eq!(health["agent_channel_problem"], Value::Null, "{health}");
+            assert!(run.stop());
+            assert!(!scratch.socket().exists());
+        }
+
+        /// R6-56: with no listener in the plan nothing binds, nothing is pending, and health
+        /// stays not listening with no problem.
+        #[test]
+        fn the_bind_does_not_happen_when_the_plan_has_no_listener() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, false);
+            assert!(run.broker.store_ready());
+            run.pump();
+            assert!(run.shell.listener.is_none());
+            assert!(run.shell.pending_channel.is_none());
+            assert!(!scratch.data().join("run").exists());
+            let health = run.health();
+            assert_eq!(health["agent_channel"], json!("not_listening"), "{health}");
+            assert_eq!(health["agent_channel_problem"], Value::Null, "{health}");
+            assert!(run.stop());
+        }
+
+        /// C.9.1, R6-57: a regular file at the socket's path keeps the listener from binding;
+        /// the file stays, and the problem reaches the core's health.
+        #[test]
+        fn the_bind_s_problem_reaches_the_core_s_health() {
+            let scratch = Scratch::new();
+            let run_dir = scratch.data().join("run");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&run_dir)
+                .expect("run/");
+            std::fs::write(scratch.socket(), "not a socket").expect("a regular file");
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            assert!(run.shell.listener.is_none());
+            assert_eq!(
+                run.shell.pending_channel,
+                Some(Err(AgentChannelProblem::StaleNotSocket))
+            );
+            run.pump();
+            let health = run.health();
+            assert_eq!(health["agent_channel"], json!("not_listening"), "{health}");
+            assert_eq!(
+                health["agent_channel_problem"],
+                json!("stale_not_socket"),
+                "{health}"
+            );
+            assert!(run.stop());
+            assert_eq!(
+                std::fs::read_to_string(scratch.socket()).expect("the file"),
+                "not a socket"
+            );
+        }
+
+        /// bt09 in the shell, C.9.5, C.9.6: an agent the owner added and approved proves its
+        /// key over a real socket. The connection is bound, leaves its handshake once, and its
+        /// reader's deadline is lifted: past the handshake's time from an instant after its
+        /// accept, a call is still answered. When the peer closes, its disconnect is fed once and
+        /// the counts return to zero.
+        #[test]
+        fn a_full_handshake_over_a_real_socket_binds_the_connection_and_lifts_its_deadline() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            assert_eq!(run.health()["agent_channel"], json!("listening"));
+            let (mut client, connection) = run.approved(&scratch.socket());
+            let accepted = Instant::now();
+            let entry = &run.shell.connections[&connection];
+            assert_eq!(entry.phase, Phase::Bound);
+            assert!(entry.writer.as_ref().is_some_and(AgentWriter::is_proven));
+            assert!(!entry.closing);
+            assert_eq!(run.counts(), (1, 0));
+
+            let handshake = Duration::from_millis(u64::try_from(HANDSHAKE_MS).unwrap());
+            run.pump_until(|_| accepted.elapsed() > handshake + Duration::from_millis(500));
+            client.send(&status_call("call-1"));
+            let answer = value(&run.answer(&mut client));
+            assert_eq!(answer["id"], json!("call-1"), "{answer}");
+            assert_eq!(answer["error"]["code"], json!("not_found"), "{answer}");
+            assert!(!client.ended);
+            assert!(run.shell.connections.contains_key(&connection));
+            assert!(run.shell.disconnects.is_empty());
+
+            client.hang_up();
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
+            assert!(run.stop());
+        }
+
+        /// R6-63, CD13: once the shell acted on the core's close of a connection, its disconnect
+        /// is fed, and a line still queued for it is dropped and never reaches the core as a new
+        /// connection. The lines are given to the shell by the test: one in the instant before
+        /// the connection's closing comes, and one, with a second closing, after its entry is
+        /// gone; neither feeds anything or lowers a count again. A second connection stays in
+        /// its handshake across the checks, so a count lowered twice would show (R6-85).
+        #[test]
+        fn a_line_after_a_close_the_shell_acted_on_is_dropped() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let held = run.connect(&scratch.socket());
+            let (mut client, connection) = run.connect(&scratch.socket());
+            client.send("not a frame\n");
+            run.pump_until(|run| {
+                run.shell
+                    .connections
+                    .get(&connection)
+                    .is_some_and(|entry| entry.closing)
+            });
+            let entry = &run.shell.connections[&connection];
+            assert!(entry.told && entry.disconnect_fed);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            let line = AgentEvent::Line {
+                connection,
+                line: hello_line(&id("hello-1"), &id("agent-1"), &key()).into_bytes(),
+            };
+            assert!(run.shell.agent_input(&run.broker, line).is_none());
+            assert!(
+                run.shell
+                    .agent_input(&run.broker, AgentEvent::Oversized { connection })
+                    .is_none()
+            );
+            run.await_end(&mut client);
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            let line = AgentEvent::Line {
+                connection,
+                line: status_call("call-1").into_bytes(),
+            };
+            assert!(run.shell.agent_input(&run.broker, line).is_none());
+            assert!(
+                run.shell
+                    .agent_input(&run.broker, AgentEvent::Closed { connection })
+                    .is_none()
+            );
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            client.hang_up();
+            run.release(held);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
+            assert!(run.stop());
+        }
+
+        /// R6-63: a line mapped at the start of a turn never reaches the core when an earlier
+        /// step of that turn closes its connection. Here the line is a proof that comes after
+        /// its challenge's deadline, in a turn that feeds a pending status first, so the core
+        /// closes the late challenge in that step and the shell feeds its disconnect. The proof
+        /// is then dropped: it is not counted as a frame before a hello, which would open the
+        /// audit window of failed handshakes. The pending status is placed by the test; the
+        /// shell places the same one when its worker is lost.
+        #[test]
+        fn a_line_whose_connection_closes_earlier_in_its_turn_is_dropped() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            assert_eq!(run.broker.next_due_ms(), None);
+            let key = key();
+            let agent = id("agent-1");
+            let (mut client, connection) = run.connect(&scratch.socket());
+            let nonce = run.hello(&mut client, &agent, &key);
+            let line = AgentEvent::Line {
+                connection,
+                line: prove_line(&id("prove-1"), signature(&key, &agent, &nonce)).into_bytes(),
+            };
+            let input = run
+                .shell
+                .agent_input(&run.broker, line)
+                .expect("the line maps");
+            run.shell.pending_health = Some(ProverStatus::Unavailable(Some(ProverProblem::Failed)));
+            run.offset_ms = u64::try_from(HANDSHAKE_MS).unwrap();
+            let late = run.now();
+            run.shell.turn(&mut run.broker, input, late).unwrap();
+            let entry = &run.shell.connections[&connection];
+            assert!(entry.closing && entry.disconnect_fed);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(
+                run.broker.next_due_ms(),
+                None,
+                "the proof reached the core after its disconnect"
+            );
+
+            run.await_end(&mut client);
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
+            client.hang_up();
+            assert!(run.stop());
+        }
+
+        /// R6-63, CD18: a disconnect is fed exactly once on each way a connection ends, and the
+        /// counts return to what is still open after each: the peer closes; the core closes
+        /// it; its writer fills. The frames that fill the writer are the test's: the core never
+        /// sends so many in one step. In each way a second connection stays in its handshake
+        /// across the checks, so a count lowered twice would show (R6-85); it is then let go
+        /// and the counts return to zero.
+        #[test]
+        fn a_disconnect_is_fed_once_on_each_way_a_connection_ends() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+
+            // The peer closes, after the core was told of it.
+            let held = run.connect(&scratch.socket());
+            let (mut client, connection) = run.connect(&scratch.socket());
+            let _ = run.hello(&mut client, &id("agent-1"), &key());
+            client.hang_up();
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            run.release(held);
+            assert_eq!(run.counts(), (0, 0));
+
+            // The core closes it.
+            run.shell.disconnects.clear();
+            let held = run.connect(&scratch.socket());
+            let (mut client, connection) = run.connect(&scratch.socket());
+            client.send("not a frame\n");
+            run.await_end(&mut client);
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            client.hang_up();
+            run.release(held);
+            assert_eq!(run.counts(), (0, 0));
+
+            // Its writer fills: the peer reads nothing.
+            run.shell.disconnects.clear();
+            let (mut client, connection) = run.approved(&scratch.socket());
+            client.send(&status_call("call-1"));
+            let answer = run.answer(&mut client);
+            let Ok(frame) = fabric_desktop_contracts::decode(Entry::AgentResponse, &answer) else {
+                panic!("not an agent response");
+            };
+            // Connected after the answer, so its handshake's deadline is far from the checks.
+            let held = run.connect(&scratch.socket());
+            let replies = (0..4_096)
+                .map(|_| AgentReply {
+                    connection,
+                    frame: frame.clone(),
+                })
+                .collect();
+            let now = run.now();
+            run.shell
+                .settle(
+                    &mut run.broker,
+                    Output {
+                        agent: replies,
+                        ..Output::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            assert!(run.shell.connections[&connection].closing);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            run.await_closing(connection);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            client.hang_up();
+            run.release(held);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
+            assert!(run.stop());
+        }
+
+        /// A client the accept thread refused, once the refusal reached it. The accept thread
+        /// counts a refusal just after it shuts the stream, so the count can land a moment
+        /// after the client sees the end.
+        fn refused_client(socket: &Path) {
+            let mut refused = Client::connect(socket);
+            let began = Instant::now();
+            while !refused.ended {
+                assert!(began.elapsed() < WATCHDOG, "the refusal in time");
+                refused.fill();
+                thread::sleep(Duration::from_millis(5));
+            }
+            refused.hang_up();
+        }
+
+        /// R6-63, R6-64, CD17: a connection refused at the accept feeds no disconnect and makes
+        /// no entry, and neither does a connection the core never heard from. The refusal is
+        /// fed at the start of a turn, once, and opens the core's audit window of the
+        /// handshake, whose end becomes the broker's next due time. A refusal counted before
+        /// the quit is fed by the quit: of the three refused before it, the first two are
+        /// counted when the quit begins, so at most one is left after it, while a quit that fed
+        /// nothing would leave two or three.
+        #[test]
+        fn refusals_at_the_accept_feed_no_disconnect_and_are_drained_once() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            assert_eq!(run.broker.next_due_ms(), None);
+            let mut silent = Vec::new();
+            for _ in 0..MAX_HANDSHAKES {
+                silent.push(run.connect(&scratch.socket()));
+            }
+            assert_eq!(run.counts(), (MAX_HANDSHAKES, MAX_HANDSHAKES));
+
+            refused_client(&scratch.socket());
+            let (before, after, due) = loop {
+                let before = now_ms();
+                run.pump();
+                let after = now_ms();
+                if let Some(due) = run.broker.next_due_ms() {
+                    break (before, after, due);
+                }
+            };
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            assert_eq!(listener.counters().take_refusals(), Vec::new());
+            let window = u64::try_from(HANDSHAKE_AUDIT_WINDOW_MS).unwrap();
+            assert!(
+                (before + window..=after + window).contains(&due),
+                "{due} not within {before}..{after} plus the window"
+            );
+            assert_eq!(run.shell.connections.len(), MAX_HANDSHAKES);
+            assert!(run.shell.disconnects.is_empty());
+
+            for (client, connection) in silent {
+                client.hang_up();
+                run.await_closing(connection);
+            }
+            assert!(run.shell.disconnects.is_empty());
+            assert_eq!(run.counts(), (0, 0));
+
+            let mut silent = Vec::new();
+            for _ in 0..MAX_HANDSHAKES {
+                silent.push(run.connect(&scratch.socket()));
+            }
+            refused_client(&scratch.socket());
+            // The accept thread takes one stream at a time: a refusal seen by its client means
+            // the count of the one before it has landed.
+            refused_client(&scratch.socket());
+            refused_client(&scratch.socket());
+            let now = run.now();
+            run.shell.quit(&mut run.broker, now).unwrap();
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            let left = listener.counters().take_refusals();
+            assert!(
+                matches!(left.as_slice(), [] | [(HandshakeFailure::TooMany, 1)]),
+                "{left:?}: the quit fed the refusals counted before it"
+            );
+            for (client, _) in silent {
+                client.hang_up();
+            }
+            assert!(run.stop());
+        }
+
+        /// bt14 (C.9.6, CD18, B.8.5): fifteen held answers settle in one step, here when their
+        /// hold passes on the core's clock. All fifteen arrive, in the order they were held,
+        /// with no turn after that step, and the connection stays open.
+        #[test]
+        fn bt14_fifteen_held_answers_settle_in_one_step_and_all_arrive() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::Classifier, true);
+            run.pump();
+            let (mut client, connection) = run.approved(&scratch.socket());
+            let _jobs = run.fifteen_held(&mut client);
+
+            run.offset_ms = u64::try_from(AGENT_ANSWER_HOLD_MS).unwrap() + 1_000;
+            let now = run.now();
+            run.shell.turn(&mut run.broker, Input::Tick, now).unwrap();
+            let mut lines = Vec::new();
+            let began = Instant::now();
+            while lines.len() < 15 {
+                assert!(began.elapsed() < WATCHDOG, "fifteen answers in time");
+                assert!(!client.ended, "the connection ended");
+                match client.line() {
+                    Some(line) => lines.push(line),
+                    None => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            assert_eq!(ids_of(&lines), calls());
+            for line in &lines {
+                let answer = value(line);
+                assert!(
+                    answer["result"]["request"]["request_id"].is_string(),
+                    "{answer}"
+                );
+            }
+            let entry = &run.shell.connections[&connection];
+            assert!(!entry.closing);
+            assert!(entry.writer.as_ref().is_some_and(AgentWriter::is_open));
+
+            client.send(&status_call("status-1"));
+            let answer = value(&run.answer(&mut client));
+            assert_eq!(answer["id"], json!("status-1"), "{answer}");
+            assert!(!client.ended);
+            assert!(run.shell.disconnects.is_empty());
+            client.hang_up();
+            assert!(run.stop());
+        }
+
+        /// bt15, first half (CD19, B.8.4): a quit with held answers. The quit answers each held
+        /// call, and every answer is written before the stop's writers' phase ends: the writer
+        /// ended within its bound, and the peer reads all fifteen and then the end.
+        #[test]
+        fn bt15_a_quit_with_held_answers_writes_each_before_the_stop_returns() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::Classifier, true);
+            run.pump();
+            let (mut client, _) = run.approved(&scratch.socket());
+            let _jobs = run.fifteen_held(&mut client);
+
+            // The reader polls: on macOS a blocking read can miss the end that its peer's
+            // shutdown gives and wait for its whole timeout.
+            let reader = client.stream.try_clone().expect("a second handle");
+            reader.set_nonblocking(true).expect("a stream that polls");
+            let reading = thread::spawn(move || {
+                let deadline = Instant::now() + WATCHDOG;
+                let mut bytes = Vec::new();
+                let mut buf = [0_u8; 65_536];
+                let mut reader = reader;
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => return bytes,
+                        Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no end in time");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => panic!("the end in time: {e}"),
+                    }
+                }
+            });
+
+            let now = run.now();
+            run.shell.quit(&mut run.broker, now).unwrap();
+            let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
+            let began = Instant::now();
+            let ended = stop_agent_channel(
+                run.shell.listener.as_ref(),
+                &mut run.shell.connections,
+                deadline,
+            );
+            assert!(ended, "a writer did not end within its bound");
+            assert!(
+                began.elapsed()
+                    <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1)
+            );
+            assert!(!scratch.socket().exists());
+            assert!(run.stop());
+
+            let bytes = reading.join().expect("the reader");
+            let lines: Vec<Vec<u8>> = bytes
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            assert_eq!(ids_of(&lines), calls());
+            for line in &lines {
+                let answer = value(line);
+                assert!(
+                    answer["result"]["request"]["status"].is_object(),
+                    "{answer}"
+                );
+                assert_eq!(answer["result"]["result"], Value::Null, "{answer}");
+            }
+            client.hang_up();
+        }
+
+        /// R6-61, R6-72, CD19: the stop sends every writer its close, waits for the writers
+        /// together until its one deadline, shuts down the writer still writing, and removes the
+        /// socket. A peer that reads gets the end; the writer of a peer that never reads holds a
+        /// frame larger than the socket takes, which the test queues, and is shut down at the
+        /// deadline. Every writer has ended soon after.
+        #[test]
+        fn the_stop_removes_the_socket_and_joins_every_writer_within_its_bound() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (mut reading, _) = run.connect(&scratch.socket());
+            let (stuck, connection) = run.connect(&scratch.socket());
+            let big = format!("{}\n", "x".repeat(1 << 20));
+            run.shell.connections[&connection]
+                .writer
+                .as_ref()
+                .expect("a writer")
+                .send(big)
+                .expect("queued");
+            let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
+            let began = Instant::now();
+            let ended = stop_agent_channel(
+                run.shell.listener.as_ref(),
+                &mut run.shell.connections,
+                deadline,
+            );
+            let took = began.elapsed();
+            assert!(!ended, "the stuck writer ended");
+            assert!(
+                took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
+                "the stop took {took:?}"
+            );
+            assert!(!scratch.socket().exists());
+            let began = Instant::now();
+            while !run
+                .shell
+                .connections
+                .values()
+                .all(|entry| entry.writer.as_ref().is_some_and(AgentWriter::is_finished))
+            {
+                assert!(
+                    began.elapsed() < Duration::from_secs(1),
+                    "the writers ended"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let began = Instant::now();
+            while !reading.ended {
+                assert!(began.elapsed() < WATCHDOG, "the end in time");
+                reading.fill();
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(run.stop());
+            reading.hang_up();
+            stuck.hang_up();
+        }
+
+        /// R6-61, R6-72, CD19: `Shell::stop` itself ends the agent channel within its bound,
+        /// taken when the stop begins: with a writer whose peer never reads holding a frame
+        /// larger than the socket takes, which the test queues, the stop returns within
+        /// `QUIT_WRITE_BOUND_MS` and a margin, the socket is gone, and that writer's connection
+        /// is shut down, so its peer reads the end soon after.
+        #[test]
+        fn the_shell_s_stop_ends_a_stuck_writer_within_its_bound() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (mut stuck, connection) = run.connect(&scratch.socket());
+            let big = format!("{}\n", "x".repeat(1 << 20));
+            run.shell.connections[&connection]
+                .writer
+                .as_ref()
+                .expect("a writer")
+                .send(big)
+                .expect("queued");
+            let began = Instant::now();
+            assert!(run.stop());
+            let took = began.elapsed();
+            assert!(
+                took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
+                "the stop took {took:?}"
+            );
+            assert!(!scratch.socket().exists());
+            let began = Instant::now();
+            while !stuck.ended {
+                assert!(began.elapsed() < Duration::from_secs(1), "the end in time");
+                stuck.fill();
+                stuck.read.clear();
+                thread::sleep(Duration::from_millis(5));
+            }
+            stuck.hang_up();
+        }
+
+        /// R6-61: the stop removes the socket file only while it is this user's socket; a
+        /// regular file at its path, put there by the test after the bind, stays.
+        #[test]
+        fn the_stop_leaves_a_regular_file_at_the_socket_s_path() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            assert!(run.shell.listener.is_some());
+            std::fs::remove_file(scratch.socket()).expect("the socket removed");
+            std::fs::write(scratch.socket(), "a file").expect("a regular file");
+            assert!(run.stop());
+            assert_eq!(
+                std::fs::read_to_string(scratch.socket()).expect("the file"),
+                "a file"
+            );
+        }
+
+        /// The health notices in what the shell wrote, each the agent channel's state and its
+        /// problem.
+        fn channel_notices(run: &mut Run) -> Vec<(Value, Value)> {
+            run.shell
+                .stdout_mut()
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter(|frame| frame["change"]["kind"] == json!("health"))
+                .map(|frame| {
+                    let health = &frame["change"]["health"];
+                    (
+                        health["agent_channel"].clone(),
+                        health["agent_channel_problem"].clone(),
+                    )
+                })
+                .collect()
+        }
+
+        /// R6-80, R6-59: the accept thread's guard, dropped as the thread ends, reaches the
+        /// core's health as not listening with `bind_failed` with no owner line. Its event
+        /// gives no input and makes the next turn due at once; that turn, a tick as main makes
+        /// it, feeds the state at its start, once. The guard is dropped by the test; the accept
+        /// thread drops it only when it panics, and its socket still accepts here.
+        #[test]
+        fn the_end_of_the_accept_thread_reaches_the_health_with_no_owner_line() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert_eq!(snapshot["health"]["agent_channel"], json!("listening"));
+            run.owner("subscribe", json!({"cursor": snapshot["cursor"].clone()}));
+            run.shell.stdout_mut().clear();
+
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            drop(crate::listener::AcceptEnded::of(
+                listener,
+                &run.shell.events,
+            ));
+            let event = run
+                .events
+                .recv_timeout(WATCHDOG)
+                .expect("the guard's event");
+            assert!(matches!(event, Event::Agent(AgentEvent::AcceptEnded)));
+            assert!(run.shell.input(&run.broker, event).is_none());
+            assert_eq!(
+                run.shell.pending_channel,
+                Some(Err(AgentChannelProblem::BindFailed))
+            );
+            let due = run.shell.next_due_ms(&run.broker);
+            assert_eq!(due, Some(0));
+            assert!(next_event(&run.events, due).is_none(), "the turn is due");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, Input::Tick, now).unwrap();
+            assert!(run.shell.pending_channel.is_none());
+            let not_listening = (json!("not_listening"), json!("bind_failed"));
+            assert_eq!(
+                channel_notices(&mut run),
+                std::slice::from_ref(&not_listening)
+            );
+
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert!(run.shell.pending_channel.is_none());
+            assert_eq!(channel_notices(&mut run), [not_listening]);
+            assert!(run.stop());
+        }
+
+        /// R6-89: the accept thread's end makes a turn due by itself, also when its event is
+        /// lost. Two clients connect and hang up before any line; the test takes their four
+        /// events, two openings and two closings, and queues them again, so the main channel is
+        /// full when the guard is dropped and the guard's event is lost. Those events give no
+        /// input (the core was never told of either connection), so none of them makes a turn;
+        /// once they are taken, the next due time is zero, and the next turn, a tick as main
+        /// makes it, sends the health notice with `bind_failed`, once. The guard is dropped by
+        /// the test; the accept thread drops it only when it panics.
+        #[test]
+        fn the_end_of_the_accept_thread_makes_a_turn_due_when_its_event_is_lost() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert_eq!(snapshot["health"]["agent_channel"], json!("listening"));
+            run.owner("subscribe", json!({"cursor": snapshot["cursor"].clone()}));
+            run.shell.stdout_mut().clear();
+
+            for _ in 0..2 {
+                Client::connect(&scratch.socket()).hang_up();
+            }
+            let taken: Vec<Event> = (0..QUEUED_EVENTS)
+                .map(|_| run.events.recv_timeout(WATCHDOG).expect("a reader's event"))
+                .collect();
+            let openings = taken
+                .iter()
+                .filter(|e| matches!(e, Event::Agent(AgentEvent::Opened { .. })))
+                .count();
+            let closings = taken
+                .iter()
+                .filter(|e| matches!(e, Event::Agent(AgentEvent::Closed { .. })))
+                .count();
+            assert_eq!((openings, closings), (2, 2));
+            for event in taken {
+                assert!(
+                    run.shell.events.try_send(event).is_ok(),
+                    "a place in the channel"
+                );
+            }
+
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            drop(crate::listener::AcceptEnded::of(
+                listener,
+                &run.shell.events,
+            ));
+            assert!(listener.accept_ended());
+            for _ in 0..QUEUED_EVENTS {
+                let event = run.events.try_recv().expect("a queued event");
+                assert!(
+                    matches!(
+                        event,
+                        Event::Agent(AgentEvent::Opened { .. } | AgentEvent::Closed { .. })
+                    ),
+                    "only openings and closings were queued"
+                );
+                assert!(run.shell.input(&run.broker, event).is_none(), "no input");
+            }
+            assert!(
+                matches!(run.events.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "the guard's event was lost"
+            );
+            assert!(run.shell.pending_channel.is_none());
+            assert_eq!(run.counts(), (0, 0));
+
+            let due = run.shell.next_due_ms(&run.broker);
+            assert_eq!(due, Some(0));
+            assert!(next_event(&run.events, due).is_none(), "the turn is due");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, Input::Tick, now).unwrap();
+            let not_listening = (json!("not_listening"), json!("bind_failed"));
+            assert_eq!(
+                channel_notices(&mut run),
+                std::slice::from_ref(&not_listening)
+            );
+            assert_ne!(run.shell.next_due_ms(&run.broker), Some(0));
+
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert_eq!(channel_notices(&mut run), [not_listening]);
+            assert!(run.stop());
+        }
+
+        /// R6-84, R6-78 (c): once the agent channel's steps of the stop (`end_agent_channel`)
+        /// are done and the connections' entries are dropped, a peer that waits in a blocking
+        /// read with no timeout from before sees the end, within the reader's poll and a
+        /// margin. The test runs `end_agent_channel` by itself, before the rest of the stop;
+        /// that `Shell::stop` calls it before the rule checker's stop is met by reading
+        /// `Shell::stop`, not by this test.
+        #[test]
+        fn a_waiting_peer_sees_the_end_once_the_agent_steps_are_done_and_the_entries_dropped() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (client, _) = run.approved(&scratch.socket());
+            let waiting = client.stream.try_clone().expect("a second handle");
+            waiting.set_nonblocking(false).expect("a stream that waits");
+            waiting
+                .set_read_timeout(None)
+                .expect("a read with no timeout");
+            let (done, ended) = mpsc::channel();
+            thread::spawn(move || {
+                let mut waiting = waiting;
+                let mut bytes = Vec::new();
+                let _ = done.send(waiting.read_to_end(&mut bytes).map(|_| bytes));
+            });
+            thread::sleep(Duration::from_millis(5));
+
+            let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
+            let connections = std::mem::take(&mut run.shell.connections);
+            assert!(end_agent_channel(
+                run.shell.listener.as_ref(),
+                connections,
+                deadline
+            ));
+            let within = 2 * Duration::from_millis(READ_POLL_MS) + Duration::from_secs(1);
+            match ended.recv_timeout(within) {
+                Ok(read) => assert!(read.expect("the end, not an error").is_empty()),
+                Err(_) => panic!("the peer waited in its read for {within:?} and saw no end"),
+            }
+            assert!(run.stop());
+            client.hang_up();
+        }
+
+        /// R6-87 (b), a residual: a proof the reader handed over in the last moments of the
+        /// handshake's time, which the core handles after the reader's deadline passed. The
+        /// reader has ended the stream and announced the closing; the core still takes the
+        /// proof inside its own window and binds the connection; then the closing feeds the
+        /// disconnect, once, which ends the session. The end state is clean: the entry is gone,
+        /// the counts are back, and the agent has no session. The test holds the proof and the
+        /// closing and gives them to the shell in that order, as a flood can delay them.
+        #[test]
+        fn a_proof_handled_after_the_reader_s_deadline_ends_in_a_clean_state() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (client, first) = run.approved(&scratch.socket());
+            client.hang_up();
+            run.await_closing(first);
+            run.shell.disconnects.clear();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            let agent = id(snapshot["agents"][0]["agent_id"]
+                .as_str()
+                .expect("the agent"));
+            let key = key();
+
+            let (mut late, connection) = run.connect(&scratch.socket());
+            let hello_at = run.now();
+            let nonce = run.hello(&mut late, &agent, &key);
+            let line = prove_line(&id("prove-1"), signature(&key, &agent, &nonce));
+            let proof = AgentEvent::Line {
+                connection,
+                line: line.trim_end_matches('\n').as_bytes().to_vec(),
+            };
+            let closed = match run.events.recv_timeout(WATCHDOG) {
+                Ok(Event::Agent(AgentEvent::Closed { connection: c })) if c == connection => {
+                    Event::Agent(AgentEvent::Closed { connection: c })
+                }
+                Ok(_) => panic!("expected the reader's closing at its deadline"),
+                Err(e) => panic!("no closing at the reader's deadline: {e}"),
+            };
+
+            let input = run
+                .shell
+                .agent_input(&run.broker, proof)
+                .expect("the proof maps");
+            run.shell
+                .turn(&mut run.broker, input, hello_at + 1_000)
+                .unwrap();
+            assert_eq!(run.shell.connections[&connection].phase, Phase::Bound);
+            assert_eq!(run.counts(), (1, 0));
+            assert!(run.shell.disconnects.is_empty());
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(
+                !snapshot["agents"][0]["session"].is_null(),
+                "the proof opened a session: {}",
+                snapshot["agents"][0]
+            );
+
+            let input = run
+                .shell
+                .input(&run.broker, closed)
+                .expect("the disconnect");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, input, now).unwrap();
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert!(!run.shell.connections.contains_key(&connection));
+            assert_eq!(run.counts(), (0, 0));
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(
+                snapshot["agents"][0]["session"].is_null(),
+                "{}",
+                snapshot["agents"][0]
+            );
+            late.hang_up();
+            assert!(run.stop());
         }
     }
 }

@@ -1,6 +1,6 @@
-# npm packages, the built webview files, the broker staged for the bundle, what the Tauri build
-# step generates (schemas and the permission files of the three commands), and a target
-# directory made by running cargo here without scripts/run.sh.
+# npm packages, the built webview files, the two executables staged for the bundle (the broker
+# and the bridge), what the Tauri build step generates (schemas and the permission files of the
+# three commands), and a target directory made by running cargo here without scripts/run.sh.
 node_modules/
 dist/
 src-tauri/binaries/
