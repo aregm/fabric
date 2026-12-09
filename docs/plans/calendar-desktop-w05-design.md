@@ -382,7 +382,7 @@ so `AccountMismatch` never writes a token and never touches the token of another
 | `partial_grant` | `PartialGrant` | none |
 | `cancelled` | `Cancelled(_)`; also every `awaiting_consent` account at the next start of the broker (CO3) | none |
 | `account_mismatch` | `AccountMismatch` | none |
-| `reauthentication_required` | Google refused the refresh token, or the token store holds none for a connected account (3.8) | none |
+| `reauthentication_required` | Google refused the refresh token, or the token store holds none for a connected account (3.8); or a Calendar call was answered 403 `insufficientPermissions` (6.10; this cause added 2026-12-09) | none after a refused refresh, unless the store refused the delete (RK26). After the 403: the one it had, until a reconnect, a disconnect or the next start (6.10) |
 | `disconnected` | `disconnect_google` | none |
 
 Only `connected` counts as connected for a proof (THEORY `Account_connected`). Every other state blocks every agent
@@ -469,8 +469,13 @@ pub enum TokenStoreError { Refused, Locked, Failed { status: i32 } }           /
   the service `ai.paracels.fabric.calendar.google.test` and is a round trip the owner may run by hand. It is not
   LV9: LV9 is the live run's check on the debug service (15.3).
 - `AccessCache`: account id to `(access token, end time)`, memory only, shared the same way.
-- `forget(account)` removes the account from the token store and from `AccessCache` in one step. `AuthLost`, a
-  failed reconnect and `disconnect_google` all go through it, so no access token outlives its refresh token. A
+- `forget(account)` removes the account from the token store and from `AccessCache` in one step. A failed
+  reconnect and `disconnect_google` go through it. So does a refresh that ends `AuthLost`, in a form that first
+  checks that no sign-in and no forget came while it was under way. On these paths no access token outlives its
+  refresh token. One `AuthLost` goes through no forget: a Calendar call answered 403 `insufficientPermissions`
+  keeps both tokens (6.10). And a store that refuses a delete keeps the refresh token, while the cached token is
+  dropped all the same (RK26). (Corrected 2026-12-09, after the lead's check of the second pull request of step
+  P7b: this said that every `AuthLost` goes through it.) A
   refresh that was under way when the account was forgotten stores nothing when it returns. Since phase 2 the
   delete in the token store runs under the cache's lock, in the step that drops the cached token: with the
   provider and the unlink on two threads, a refresh could otherwise start between the two and leave an access
@@ -1633,6 +1638,16 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   is not of the contract's zone shape; its id is not an id of 5.3, for example an address with letters outside
   ASCII; its role is none of the five. LV19 checks the first two on real accounts. Not known from any page: what
   Google answers when the primary is removed from the list through the API.
+- RK29 A late `AuthLost` on the 403 row of 6.10 (added 2026-12-09). The signal carries no generation, and the
+  adapter gives it for a call whatever happened to the account since the call took its access token. A call
+  that is under way across a whole reconnect and is then answered 403 `insufficientPermissions` signals after
+  the new sign-in. The core then makes the freshly connected account `reauthentication_required`, with its new
+  token kept. The owner signs in again; no authority widens. The lead accepted this on 2026-12-09, and ruled that
+  the core hands out no job after an `AuthLost`: a forget there would delete the token the new sign-in stored.
+  The refresh has a guard of this kind: a refresh overtaken by a sign-in that stored its token ends Transient,
+  with no signal (overtaken by a forget, or by a sign-in whose write failed, it signals). The same guard for a
+  refused call would carry the account's generation from the read of the access token to the answer. It is not
+  built: the row is not expected with the five scopes (LV12), and the window is one request long.
 - RK26 A token whose delete the Keychain refuses or fails stays stored (18.8). Nothing of this run uses it,
   and the core's unlink at the next start deletes again; until then the Keychain holds a sign-in of an account
   the owner disconnected. The port's `unlink` and `forget` cannot say so.
