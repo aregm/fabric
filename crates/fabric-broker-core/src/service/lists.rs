@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef};
 use fabric_desktop_contracts::owner::{Account, AccountState, Calendar, Change};
-use fabric_desktop_contracts::scalar::{Id, List};
+use fabric_desktop_contracts::scalar::{Id, List, PositiveCount};
 use fabric_storage::{
     Actor, Counter, ListProblem, Mutation, ProverKind, ProviderAccountRow, ProviderCalendarRow,
     ReadTx, StoreFault, SystemAction, WriteTx,
@@ -28,7 +28,7 @@ use crate::ports::{
 use crate::service::core::{Core, SystemInFlight};
 use crate::service::grants::end_grants_naming_calendar;
 use crate::service::pipeline::{order_overdue, order_watchdog_ms};
-use crate::service::sessions::stale_pending_of_calendars;
+use crate::service::sessions::{WIDEST_REVISION, stale_pending_of_calendars};
 use crate::service::system::{Verdict, judge_system, record_system_proof};
 use crate::service::{Cx, epochs, facts, invariant};
 
@@ -38,14 +38,15 @@ pub const MAX_CALENDARS_PER_ACCOUNT: usize = 250;
 
 /// The most bytes one account may take in canonical form: its record and its provider account
 /// entry together (D.11, R8-10). A list never leaves an account past it, less
-/// `ACCOUNT_GROWTH_MARGIN_BYTES`.
+/// `ACCOUNT_GROWTH_MARGIN_BYTES`: the list measures the rebuilt record at its widest form
+/// (every calendar flag false, the largest revision) and the entry as the list leaves it.
 pub const ACCOUNT_RESERVE_BYTES: usize = 98_304;
 
-/// The room a list leaves under `ACCOUNT_RESERVE_BYTES` (R8-27): the most an account can grow
-/// without a list. Each calendar flag that goes from true to false is one byte longer, the state
-/// can take its longest text, the revision more digits, a reconnect another address, and the
-/// provider account entry its problems and times. A list whose rebuilt record and entry would
-/// take more than the reserve less this fails `too_large`.
+/// The room a list leaves under `ACCOUNT_RESERVE_BYTES` (R8-27): what else an account can grow
+/// by without a list. The calendar flags and the revision's digits are not in it, since the
+/// list measures the record at its widest form. It covers the state's longest text, a
+/// reconnect's address, and the provider account entry's problems and times. A list whose
+/// widest record and entry would take more than the reserve less this fails `too_large`.
 const ACCOUNT_GROWTH_MARGIN_BYTES: usize = 2_048;
 
 /// The longest Google id of a calendar a list may name, in bytes (R8-27).
@@ -239,9 +240,34 @@ fn listed_row(stored: &ProviderAccountRow, now_ms: i64) -> ProviderAccountRow {
     }
 }
 
+/// The account record `record` at the widest form it can take without a list, the form a list
+/// is measured at (R8-27): every calendar has `selected` and `agent_drafts` false, which is
+/// longer than true, and the revision is the largest a contract record carries. So a later
+/// change of the selection or of the revision cannot push an unchanged list past the bound.
+/// Only the measure uses it; the record written is `record`.
+fn widest_record(record: &Account) -> Result<Account, StoreFault> {
+    let calendars = record
+        .calendars
+        .iter()
+        .map(|calendar| Calendar {
+            selected: false,
+            agent_drafts: false,
+            ..calendar.clone()
+        })
+        .collect();
+    Ok(Account {
+        revision: PositiveCount::new(WIDEST_REVISION)
+            .map_err(|_| invariant("the widest revision is a safe integer"))?,
+        calendars: List::new(calendars)
+            .map_err(|_| invariant("the account's calendars, at their widest"))?,
+        ..record.clone()
+    })
+}
+
 /// The checks of a `Listed` answer and what it changes (R8-27 to R8-31), before any write: the
 /// problem it fails with, or the rebuilt record and the rows to put. `rows` are every provider
-/// calendar of the account, listed or not.
+/// calendar of the account, listed or not. The size check measures the rebuilt record at its
+/// widest form (`widest_record`) and the provider account entry as the list leaves it.
 fn rebuild(
     account: &Account,
     provider: &ProviderAccountRow,
@@ -383,7 +409,7 @@ fn rebuild(
         ..account.clone()
     };
     let entry = provider_account_view(&listed_row(provider, now_ms))?;
-    if encoded_len(&record)? + encoded_len(&entry)?
+    if encoded_len(&widest_record(&record)?)? + encoded_len(&entry)?
         > ACCOUNT_RESERVE_BYTES - ACCOUNT_GROWTH_MARGIN_BYTES
     {
         return Ok(Err(ListProblem::TooLarge));
@@ -1119,9 +1145,11 @@ mod tests {
         assert!(core.lists.reproofs.is_empty());
     }
 
-    /// R8-27: the bound is exact. A list whose rebuilt record and provider account entry take
-    /// exactly `ACCOUNT_RESERVE_BYTES - ACCOUNT_GROWTH_MARGIN_BYTES` bytes in canonical form is
-    /// applied; one byte more fails `too_large`.
+    /// R8-27: the bound is exact. What is measured is the rebuilt record at its widest form
+    /// (`widest_record`: every calendar flag false, the largest revision) and the provider
+    /// account entry as the list leaves it, in canonical form. A list whose measure is exactly
+    /// `ACCOUNT_RESERVE_BYTES - ACCOUNT_GROWTH_MARGIN_BYTES` bytes is applied; one byte more
+    /// fails `too_large`.
     #[test]
     fn the_account_reserve_less_the_margin_is_an_exact_bound() {
         let bound = ACCOUNT_RESERVE_BYTES - ACCOUNT_GROWTH_MARGIN_BYTES;
@@ -1156,7 +1184,8 @@ mod tests {
             match rebuild(&account, &provider, &[], entries, now).unwrap() {
                 Ok(rebuilt) => {
                     let entry = provider_account_view(&listed_row(&provider, now)).unwrap();
-                    Some(encoded_len(&rebuilt.record).unwrap() + encoded_len(&entry).unwrap())
+                    let widest = widest_record(&rebuilt.record).unwrap();
+                    Some(encoded_len(&widest).unwrap() + encoded_len(&entry).unwrap())
                 }
                 Err(ListProblem::TooLarge) => None,
                 Err(other) => panic!("{other:?}"),
@@ -1190,6 +1219,188 @@ mod tests {
             None,
             "one byte more is too large"
         );
+    }
+
+    /// A list of `full` calendars with long names and four probes whose names take `probes`
+    /// bytes; the first probe is the primary.
+    fn bound_entries(full: usize, probes: &[usize; 4]) -> Vec<ListedCalendarEntry> {
+        let long = "語".repeat(200);
+        let mut entries: Vec<ListedCalendarEntry> = probes
+            .iter()
+            .enumerate()
+            .map(|(n, len)| ListedCalendarEntry {
+                provider_calendar_id: format!("probe-{n}@group.calendar.google.com"),
+                name: Label::new("a".repeat(*len)).unwrap(),
+                access_role: "owner".to_owned(),
+                is_primary: n == 0,
+                time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+            })
+            .collect();
+        for n in 0..full {
+            entries.push(ListedCalendarEntry {
+                provider_calendar_id: format!("full-{n:03}@group.calendar.google.com"),
+                name: Label::new(long.as_str()).unwrap(),
+                access_role: "reader".to_owned(),
+                is_primary: false,
+                time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+            });
+        }
+        entries
+    }
+
+    /// The record of `GOOGLE` at `revision` whose calendars are `entries`, each `selected`, and
+    /// the provider calendar rows of `entries`, listed at `at`.
+    fn seeded_account(
+        entries: &[ListedCalendarEntry],
+        selected: bool,
+        revision: u64,
+        at: i64,
+    ) -> (Account, Vec<ProviderCalendarRow>) {
+        let calendars: Vec<Calendar> = entries
+            .iter()
+            .enumerate()
+            .map(|(n, e)| Calendar {
+                calendar_id: Id::new(format!("cal-{n:03}")).unwrap(),
+                name: e.name.clone(),
+                access: access_of(&e.access_role).unwrap(),
+                selected,
+                agent_drafts: false,
+            })
+            .collect();
+        let rows = entries
+            .iter()
+            .enumerate()
+            .map(|(n, e)| ProviderCalendarRow {
+                account_id: Id::new(GOOGLE).unwrap(),
+                calendar_id: Id::new(format!("cal-{n:03}")).unwrap(),
+                provider_calendar_id: e.provider_calendar_id.clone(),
+                revision: 1,
+                access_role: e.access_role.clone(),
+                is_primary: e.is_primary,
+                time_zone: e.time_zone.clone(),
+                listed: true,
+                first_seen_ms: at,
+                last_seen_ms: at,
+            })
+            .collect();
+        let account = Account {
+            revision: PositiveCount::new(revision).unwrap(),
+            calendars: List::new(calendars).unwrap(),
+            ..account_record(json!([]))
+        };
+        (account, rows)
+    }
+
+    /// Answers the list order of `GOOGLE` the core hands out next with `entries`, at core time
+    /// `at`.
+    fn answer_list(core: &mut Core, entries: &[ListedCalendarEntry], at: u64) {
+        core.now_ms(at);
+        let order = order_in_flight(core);
+        core.listed(ListDone {
+            order_id: order.order_id,
+            account_id: order.account_id.clone(),
+            answer: ListAnswer::Listed(entries.to_vec()),
+            finished_at_ms: at,
+            account_signal: None,
+        })
+        .unwrap();
+    }
+
+    /// R8-27: a list that sits exactly at the bound, found with every calendar selected and the
+    /// record at revision 1, is applied again unchanged after the owner deselects every
+    /// calendar and the revision gains a digit: the measure is the record's widest form, which
+    /// neither change moves. The second list sets no problem and moves
+    /// `calendars_listed_at_ms`. The Google account, its rows and the deselected record at
+    /// revisions 2 to 10 are written by hand; the broker never makes those writes (the owner's
+    /// `select_calendars` raises the revision by one per command).
+    #[test]
+    fn an_unchanged_list_at_the_bound_is_applied_after_the_owner_deselects() {
+        let at = i64::try_from(T0).unwrap();
+        let provider = provider_row();
+        let fits = |entries: &[ListedCalendarEntry]| -> bool {
+            let (account, rows) = seeded_account(entries, true, 1, at);
+            match rebuild(&account, &provider, &rows, entries, at).unwrap() {
+                Ok(rebuilt) => {
+                    assert!(!rebuilt.changed, "the list is the record");
+                    true
+                }
+                Err(ListProblem::TooLarge) => false,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        // `spread(t)`: the four probes with `t` bytes more than one each, at most 200 each.
+        let spread = |mut t: usize| -> [usize; 4] {
+            let mut probes = [1_usize; 4];
+            for probe in &mut probes {
+                let grow = t.min(199);
+                *probe += grow;
+                t -= grow;
+            }
+            assert_eq!(t, 0, "the probes have room");
+            probes
+        };
+        let mut full = 0;
+        while fits(&bound_entries(full + 1, &[1; 4])) {
+            full += 1;
+        }
+        // The largest `t` that fits, by halving: `fits` is false at one full calendar more.
+        let (mut lo, mut hi) = (0_usize, 4 * 199);
+        assert!(!fits(&bound_entries(full, &spread(hi))));
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if fits(&bound_entries(full, &spread(mid))) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let entries = bound_entries(full, &spread(lo));
+        assert!(fits(&entries), "the list is at the bound");
+        assert!(
+            !fits(&bound_entries(full, &spread(lo + 1))),
+            "one byte more is too large"
+        );
+
+        let dir = TempDir::new();
+        let mut core = testing::open(&dir, google_isabelle(), T0);
+        let (account, rows) = seeded_account(&entries, true, 1, at);
+        let meta = core.meta("broker.seed", Actor::broker(), None, None);
+        core.commit(meta, |tx, _| {
+            tx.apply(Mutation::AccountPut { account })?;
+            tx.apply(Mutation::ProviderAccountPut {
+                row: provider.clone(),
+            })?;
+            for row in rows {
+                tx.apply(Mutation::ProviderCalendarPut { row })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        answer_list(&mut core, &entries, T0);
+        let (_, first, _) = stored(&core);
+        let first = first.unwrap();
+        assert_eq!(first.last_list_problem, None);
+        assert_eq!(first.calendars_listed_at_ms, Some(at));
+
+        // The owner deselects every calendar, and the revision rises to 10.
+        for revision in 2..=10 {
+            let account = seeded_account(&entries, false, revision, at).0;
+            let meta = core.meta("broker.seed", Actor::broker(), None, None);
+            core.commit(meta, |tx, _| tx.apply(Mutation::AccountPut { account }))
+                .unwrap();
+        }
+
+        let deselected = seeded_account(&entries, false, 10, at).0;
+        let later = T0 + 60_000;
+        answer_list(&mut core, &entries, later);
+        let (record, second, _) = stored(&core);
+        let second = second.unwrap();
+        assert_eq!(second.last_list_problem, None, "no too_large");
+        assert_eq!(
+            second.calendars_listed_at_ms,
+            Some(i64::try_from(later).unwrap())
+        );
+        assert_eq!(record, Some(deselected), "the record is unchanged");
     }
 
     /// D.9.2, D.11, R8-10: the design's figures. One list has at most 250 entries; one account

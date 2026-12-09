@@ -417,7 +417,9 @@ fn a_start_proves_the_list_of_each_connected_google_account() {
 
 /// R8-7, R8-16: a practice run never lists, not even a Google account; a Google run never lists
 /// the practice account, which has no provider account, nor a Google account that is not
-/// `connected`. The Google accounts are written by hand; the broker never makes that write.
+/// `connected`. In that same store a connected Google account then gets exactly one list proof,
+/// and the others none. The Google accounts are written by hand; the broker never makes that
+/// write.
 #[test]
 fn only_a_connected_google_account_in_a_google_run_is_listed() {
     let mut h = Harness::new("gl-practice", isabelle());
@@ -444,6 +446,18 @@ fn only_a_connected_google_account_in_a_google_run_is_listed() {
     assert!(
         list_proofs(&output).is_empty(),
         "no connected Google account"
+    );
+    let _ = h.quit();
+    hand_google(&mut h, "acct-g3", "connected", &[]);
+    h.advance(1_000);
+    let output = h.start();
+    let listed: Vec<SystemAction> = list_proofs(&output).into_iter().map(|j| j.action).collect();
+    assert_eq!(
+        listed,
+        vec![SystemAction::ListCalendars {
+            account_id: id("acct-g3")
+        }],
+        "only the connected Google account is listed"
     );
     h.verify();
 }
@@ -653,8 +667,9 @@ fn a_list_order_past_its_watchdog_sets_unreachable() {
 }
 
 /// R8-19, R8-21, R8-23: a `disconnect_google` while a list order is in flight, then the order's
-/// watchdog: the watchdog writes no commit. The Google account is written by hand; the broker
-/// never makes that write.
+/// watchdog: the watchdog fires (the next due time moves past it) and writes no commit, and a
+/// late answer to the order with a changed list writes nothing either. The Google account is
+/// written by hand; the broker never makes that write.
 #[test]
 fn a_list_order_of_a_disconnected_account_writes_nothing_at_its_watchdog() {
     let mut h = stopped_with("gl-disconnect-watchdog", &three());
@@ -662,10 +677,27 @@ fn a_list_order_of_a_disconnected_account_writes_nothing_at_its_watchdog() {
     let order = permit(&mut h, &output);
     disconnect(&mut h);
     let head = h.ledger_head();
-    h.now = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    let watchdog = order.deadline_ms + ORDER_WATCHDOG_MARGIN_MS;
+    h.now = watchdog;
     let fired = h.tick();
     assert!(fired.halt.is_none());
     assert_eq!(h.ledger_head(), head, "the watchdog writes no commit");
+    assert!(
+        h.broker().next_due_ms().is_none_or(|due| due > watchdog),
+        "the watchdog fired"
+    );
+    let changed = vec![
+        entry(PRIMARY_GID, "Renamed", "owner", true, "Europe/Berlin"),
+        entry(
+            "new@group.calendar.google.com",
+            "New",
+            "owner",
+            false,
+            "Europe/Berlin",
+        ),
+    ];
+    let _ = answer(&mut h, &order, ListAnswer::Listed(changed));
+    assert_eq!(h.ledger_head(), head, "a late answer writes nothing");
     let _ = h.quit();
     assert_eq!(problem(&mut h), None);
     h.verify();
@@ -1189,10 +1221,11 @@ fn a_list_answered_too_many_sets_too_many_calendars_once() {
     h.verify();
 }
 
-/// The design's test (D.9.2 item 5, R8-27): a list whose rebuilt record and provider account
-/// entry pass `ACCOUNT_RESERVE_BYTES` less the margin fails as a whole, `too_large`: 200
-/// calendars whose names are 200 characters of three bytes each. Nothing of the record or the
-/// rows changes. The Google account is written by hand; the broker never makes that write.
+/// The design's test (D.9.2 item 5, R8-27): a list whose rebuilt record, at its widest form,
+/// and provider account entry pass `ACCOUNT_RESERVE_BYTES` less the margin fails as a whole,
+/// `too_large`: 200 calendars whose names are 200 characters of three bytes each. The names
+/// alone pass the reserve, so the case holds whatever form is measured. Nothing of the record or
+/// the rows changes. The Google account is written by hand; the broker never makes that write.
 #[test]
 fn a_list_past_the_account_reserve_sets_too_large() {
     let mut h = stopped_with("gl-too-large", &three());
@@ -1294,13 +1327,51 @@ fn a_list_that_clears_a_problem_and_changes_the_record_sends_the_account_notice_
 }
 
 /// The design's test (D.9.2, R8-33): no failed list, of any kind, ends a grant, stales an
-/// approval, raises an epoch or changes the record, the rows or the list time. The Google
-/// account is written by hand; the broker never makes that write.
+/// approval, raises an epoch or changes the record, the rows or the list time. The kinds
+/// include a list past the account reserve (`too_large`, decided after the reductions are
+/// computed) and a list of 251 entries, both of which would otherwise drop the primary
+/// calendar and lower the team calendar's access. The Google account is written by hand; the
+/// broker never makes that write.
 #[test]
 fn no_failed_list_ends_a_grant_or_raises_an_epoch() {
-    let (mut h, [(primary_grant, primary_pending), _]) = reduction_fixture("gl-no-failure");
+    let (mut h, [(primary_grant, primary_pending), (team_grant, team_pending)]) =
+        reduction_fixture("gl-no-failure");
     let epoch = revocation_epoch(&h);
     let (account, _, rows) = stored(&mut h);
+    // The primary calendar leaves and the team one falls to reader, as in the reduction test.
+    let reducing = vec![
+        entry(TEAM_GID, "Team", "reader", false, "Europe/Berlin"),
+        entry(SHARED_GID, "Shared", "reader", false, "America/New_York"),
+        entry(
+            "extra@group.calendar.google.com",
+            "Extra",
+            "owner",
+            true,
+            "Europe/Berlin",
+        ),
+    ];
+    let long = "語".repeat(200);
+    let mut too_large = reducing.clone();
+    for n in 0..200 {
+        too_large.push(entry(
+            &format!("long-{n}@group.calendar.google.com"),
+            &long,
+            "reader",
+            false,
+            "Europe/Berlin",
+        ));
+    }
+    let mut too_many = reducing;
+    for n in 0..MAX_CALENDARS_PER_ACCOUNT + 1 - too_many.len() {
+        too_many.push(entry(
+            &format!("more-{n}@group.calendar.google.com"),
+            "More",
+            "reader",
+            false,
+            "Europe/Berlin",
+        ));
+    }
+    assert_eq!(too_many.len(), MAX_CALENDARS_PER_ACCOUNT + 1);
     let failures = [
         ListAnswer::TooMany,
         ListAnswer::Failed(ReadFailure::Rejected {
@@ -1309,23 +1380,32 @@ fn no_failed_list_ends_a_grant_or_raises_an_epoch() {
         ListAnswer::Failed(ReadFailure::Transient {
             retry_after_ms: Some(1_000),
         }),
+        ListAnswer::Listed(too_large),
+        ListAnswer::Listed(too_many),
         ListAnswer::Listed(Vec::new()),
     ];
     let problems = [
         ListProblem::TooManyCalendars,
         ListProblem::Rejected,
         ListProblem::Unreachable,
+        ListProblem::TooLarge,
+        ListProblem::TooManyCalendars,
         ListProblem::Rejected,
     ];
     for (failure, expected) in failures.into_iter().zip(problems) {
         let _ = list_cycle(&mut h, failure);
         assert_eq!(problem(&mut h), Some(expected));
         assert_eq!(revocation_epoch(&h), epoch);
-        assert_eq!(end_reason(&mut h, &primary_grant), None);
-        assert_eq!(
-            request_state(&mut h, &primary_pending),
-            RequestState::PendingApproval
-        );
+        for (grant, pending) in [
+            (&primary_grant, &primary_pending),
+            (&team_grant, &team_pending),
+        ] {
+            assert_eq!(end_reason(&mut h, grant), None);
+            assert_eq!(
+                request_state(&mut h, pending),
+                RequestState::PendingApproval
+            );
+        }
         let (now_account, provider, now_rows) = stored(&mut h);
         assert_eq!(now_account, account);
         assert_eq!(now_rows, rows);
@@ -1478,11 +1558,13 @@ fn the_owner_sees_the_list_and_its_problem() {
 
 // Quit.
 
-/// R8-14, R8-23: quit forgets the lists; after a restart the connected Google account is listed
-/// again (a new list proof), and the answer to the old run's order is ignored. The Google
+/// R8-14: with a list order in flight at quit, a restart lists the connected Google account
+/// again (a new list proof and no order), and the answer to the old run's order is ignored. A
+/// start builds a new broker here, so this does not pin that quit itself forgets the lists; the
+/// unit test `quit_leaves_the_lists_idle` in `service/lists.rs` pins that (R8-23). The Google
 /// account is written by hand; the broker never makes that write.
 #[test]
-fn quit_forgets_the_lists_and_a_restart_lists_again() {
+fn a_restart_lists_again_and_ignores_the_old_runs_answer() {
     let mut h = stopped_with("gl-quit", &three());
     let output = h.start();
     let order = permit(&mut h, &output);

@@ -3,7 +3,8 @@
 //!
 //! The broker never writes a provider account. Every Google account here is written to the
 //! store by hand, in one write that holds its record, its provider account and its provider
-//! calendars, so that the store's checks I22 and I23 hold.
+//! calendars, so that the store's checks I22 and I23 hold. After every list answer the record's
+//! calendars are checked to be exactly the provider calendars that are `listed` (R8-34).
 
 #![cfg(debug_assertions)]
 
@@ -268,7 +269,7 @@ fn answer(h: &mut Harness, order: &ListOrder, answer: ListAnswer) -> Output {
     answer_with(h, order, answer, None)
 }
 
-/// The answer `answer` to `order`, carrying `signal`.
+/// The answer `answer` to `order`, carrying `signal`. Then checks R8-34.
 fn answer_with(
     h: &mut Harness,
     order: &ListOrder,
@@ -286,7 +287,32 @@ fn answer_with(
         }),
     }));
     assert!(output.halt.is_none());
+    assert_record_is_the_listed_rows(h);
     output
+}
+
+/// R8-34: `GOOGLE`'s record's calendars are exactly its provider calendars that are `listed`,
+/// read with a second connection while the broker runs. Every fixture here has calendars, so an
+/// empty side means the read is wrong.
+fn assert_record_is_the_listed_rows(h: &Harness) {
+    let connection = h.raw();
+    let ids = |sql: &str| -> Vec<String> {
+        let mut statement = connection.prepare(sql).expect("prepare the read");
+        let mut ids: Vec<String> = statement
+            .query_map([GOOGLE], |row| row.get(0))
+            .expect("query the calendars")
+            .collect::<Result<_, _>>()
+            .expect("read the calendar ids");
+        ids.sort();
+        ids
+    };
+    let record = ids("SELECT json_extract(c.value, '$.calendar_id') \
+         FROM accounts, json_each(accounts.record, '$.calendars') AS c \
+         WHERE accounts.account_id = ?1");
+    let listed = ids("SELECT calendar_id FROM provider_calendars \
+         WHERE account_id = ?1 AND json_extract(record, '$.listed') = 1");
+    assert!(!listed.is_empty(), "the fixture lists calendars");
+    assert_eq!(record, listed, "the record is the listed rows (R8-34)");
 }
 
 /// `refresh_calendars` on `account_id` with the command id `command_id`; returns the response

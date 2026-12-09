@@ -718,7 +718,8 @@ impl Core {
 
     /// Due work (5.7): idle sessions end, the challenges past their deadline are closed, ended
     /// `busy` and `handshake_failed` windows are written, the held results past their time are
-    /// purged, then every due request takes one step, one commit each.
+    /// purged, the list proofs and list orders past their watchdogs end and the wanted lists
+    /// start, then every due request takes one step, one commit each.
     pub(crate) fn pump(&mut self) -> Result<(), StoreFault> {
         self.end_idle_sessions()?;
         self.close_late_challenges();
