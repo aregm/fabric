@@ -4,16 +4,17 @@
 #   sh scripts/build-desktop.sh --configuration debug
 #
 # What it does, in order:
-#   1. builds the broker (apps/fabric-broker) and puts it where the Tauri bundler looks for it;
+#   1. builds the broker (apps/fabric-broker) and the MCP bridge (apps/fabric-mcp-bridge) and puts
+#      them where the Tauri bundler looks for them;
 #   2. installs the pinned npm development packages of apps/fabric-desktop (the Tauri CLI, the
 #      TypeScript compiler and the Node types) from the lockfile;
 #   3. runs the Tauri CLI, which builds the webview files and the Tauri host and bundles
-#      "Fabric Calendar.app" with the broker in Contents/MacOS;
-#   4. checks the bundle: both executables are arm64 only, the name, the identifier and the
-#      minimum macOS version are the decided ones, the signature is ad hoc and valid, and the
-#      rule theory's two files (isabelle/Fabric_Broker/ROOT and Fabric_Broker.thy) are in
-#      Contents/Resources/isabelle/Fabric_Broker, equal to the repository's, with nothing beside
-#      them (no ROOTS).
+#      "Fabric Calendar.app" with the broker and the bridge in Contents/MacOS;
+#   4. checks the bundle: the three executables are arm64 only, the bridge answers --version, the
+#      name, the identifier and the minimum macOS version are the decided ones, the signature is
+#      ad hoc and valid, and the rule theory's two files (isabelle/Fabric_Broker/ROOT and
+#      Fabric_Broker.thy) are in Contents/Resources/isabelle/Fabric_Broker, equal to the
+#      repository's, with nothing beside them (no ROOTS).
 #
 # Everything is done from the command line. There is no Xcode project and no step in a GUI.
 #
@@ -78,11 +79,14 @@ for tool in codesign lipo /usr/libexec/PlistBuddy; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool was not found; install Xcode's command line tools."
 done
 
-echo "[1/4] The broker"
+echo "[1/4] The broker and the bridge"
 unset OPENSSL_DIR OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR
-sh "$RUN" cargo build --locked -p fabric-broker
+# The bridge is built by its package name: the broker's dependency on it builds only its library.
+sh "$RUN" cargo build --locked -p fabric-broker -p fabric-mcp-bridge
 mkdir -p "$DESKTOP/src-tauri/binaries"
-cp "$ROOT/target/debug/fabric-broker" "$DESKTOP/src-tauri/binaries/fabric-broker-$TARGET_TRIPLE"
+for executable in fabric-broker fabric-mcp-bridge; do
+    cp "$ROOT/target/debug/$executable" "$DESKTOP/src-tauri/binaries/$executable-$TARGET_TRIPLE"
+done
 
 echo "[2/4] The npm development packages"
 (cd "$DESKTOP" && npm ci --no-audit --no-fund)
@@ -98,12 +102,19 @@ sh "$RUN" env \
 
 echo "[4/4] The bundle"
 [ -d "$APP" ] || die "the bundle was not made: $APP"
-for executable in fabric-desktop fabric-broker; do
+for executable in fabric-desktop fabric-broker fabric-mcp-bridge; do
     path="$APP/Contents/MacOS/$executable"
     [ -x "$path" ] || die "the bundle has no executable $executable."
     architectures=$(lipo -archs "$path")
     [ "$architectures" = "arm64" ] || die "$executable is built for '$architectures', not for arm64 only."
 done
+# The broker names the bridge beside it in the configuration text, so the bundled one must run.
+bridge_version=$("$APP/Contents/MacOS/fabric-mcp-bridge" --version) \
+    || die "the bundled fabric-mcp-bridge did not answer --version."
+case "$bridge_version" in
+    "fabric-mcp-bridge "[0-9]*.[0-9]*.[0-9]*) ;;
+    *) die "the bundled fabric-mcp-bridge answered --version with: $bridge_version" ;;
+esac
 plist() {
     /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"
 }

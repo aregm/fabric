@@ -17,17 +17,23 @@
 # Without a flag it checks that scripts/install-isabelle.sh and scripts/setup-demo.sh pin the same
 # Isabelle archive (version, URL, size and SHA-256), installs the pinned npm development packages,
 # typechecks the TypeScript, runs
-# its tests, builds the webview files, and on macOS builds the debug broker, compiles the release
-# broker (it is not run), runs its library tests and the authority core's library tests in
-# release, and formats, lints and tests the Tauri host. The host's tests start the
-# debug broker with the test key in temporary directories.
+# its tests, builds the webview files, and on macOS builds the debug broker and the debug MCP bridge
+# (apps/fabric-mcp-bridge) and stages both for the host's build, runs the broker's ignored test
+# with the real debug bridge (the_real_debug_bridge_enrolls_and_reaches_the_broker: the test key,
+# --key-dir and a scratch home, so no Keychain), compiles and lints the release broker (it is not
+# run), compiles the release bridge, runs the broker's, the authority core's and the bridge's
+# library tests in release (never the ignored ones), and formats, lints and tests the Tauri host.
+# The host's tests start the debug broker with the test key in temporary directories.
 #
 # With --packaged it copies the bundle to a directory whose path contains spaces, checks that the
 # copy's Contents/Resources/isabelle holds the repository's two rule files and nothing else (no
-# ROOTS), and, from there:
+# ROOTS), that the bridge fabric-mcp-bridge is in Contents/MacOS beside the broker, answers
+# --version, and names the copy's own path in its configuration text, and, from there:
 #   1. runs the broker's process tests and the relay round trip against the broker inside the
 #      bundle; each test starts it with the test key in a temporary directory, and one of them
-#      kills it and checks that its store survives;
+#      kills it and checks that its store survives; then runs the broker's ignored test with the
+#      real debug bridge against the bundle's broker and the bundle's bridge (the test key,
+#      --key-dir and a scratch home, so no Keychain);
 #   2. starts the application with a scratch data directory, the test key and the synthetic agent,
 #      and reads the host's trace: the webview's hello, snapshot and subscribe are answered, a
 #      request notice arrives, and the notice sequences rise by one (echo and progress);
@@ -127,6 +133,43 @@ archive_pin() {
     grep -E '^(ISABELLE_VERSION|ARCHIVE_BYTES|ARCHIVE_SHA256|ARCHIVE_URL)=' "$1" || true
 }
 
+# The broker's ignored test that runs a real debug bridge against the broker. The first argument
+# is the bridge; the second, when given, is the broker under test, and otherwise the test starts
+# the broker Cargo builds, whatever the caller's environment names. Output to a file and no pipe:
+# `set -e` does not see a failure inside a pipe. In the packaged mode the file is in WORK, which
+# the mode's trap removes; the sources mode has no other trap, so it sets one for this file and
+# clears it after. The count must be exactly one, so a name that matches no test cannot pass.
+REAL_BRIDGE_TEST=the_real_debug_bridge_enrolls_and_reaches_the_broker
+
+real_bridge_test() {
+    if [ "$mode" = packaged ]; then
+        log="$WORK/real-bridge.log"
+    else
+        log=$(mktemp)
+        trap 'rm -f "$log"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    fi
+    status=0
+    (
+        if [ "$#" -ge 2 ]; then
+            FABRIC_BROKER_UNDER_TEST=$2
+            export FABRIC_BROKER_UNDER_TEST
+        else
+            unset FABRIC_BROKER_UNDER_TEST
+        fi
+        FABRIC_BRIDGE_UNDER_TEST=$1 sh "$RUN" cargo test --locked -p fabric-broker --test agent_socket -- \
+            --ignored --exact "$REAL_BRIDGE_TEST"
+    ) >"$log" 2>&1 || status=$?
+    cat "$log"
+    passed=0
+    grep -q 'test result: ok. 1 passed' "$log" || passed=$?
+    rm -f "$log"
+    [ "$mode" = packaged ] || trap - EXIT INT TERM
+    [ "$status" -eq 0 ] || die "the test $REAL_BRIDGE_TEST failed with the bridge $1."
+    [ "$passed" -eq 0 ] || die "the test $REAL_BRIDGE_TEST did not run exactly once."
+}
+
 sources() {
     command -v npm >/dev/null 2>&1 || die "npm was not found; it comes with Node."
 
@@ -158,10 +201,18 @@ sources() {
         echo "skipped: the Tauri host builds only on macOS."
         return
     fi
-    # The host's build step looks for the broker it will bundle, so the broker is built first.
-    sh "$RUN" cargo build --locked -p fabric-broker
+    # The host's build step looks for every executable it will bundle, so the broker and the
+    # bridge are built first. The bridge is built by its package name: the broker's dependency on
+    # it builds only its library.
+    sh "$RUN" cargo build --locked -p fabric-broker -p fabric-mcp-bridge
     mkdir -p "$DESKTOP/src-tauri/binaries"
-    cp "$ROOT/target/debug/fabric-broker" "$DESKTOP/src-tauri/binaries/fabric-broker-$TARGET_TRIPLE"
+    for executable in fabric-broker fabric-mcp-bridge; do
+        cp "$ROOT/target/debug/$executable" "$DESKTOP/src-tauri/binaries/$executable-$TARGET_TRIPLE"
+    done
+    # The real debug bridge against the debug broker, through the agent channel's socket. The
+    # test starts the broker with the test key and the bridge with --socket, --key-dir and a
+    # scratch home, so nothing reaches the Keychain.
+    real_bridge_test "$ROOT/target/debug/fabric-mcp-bridge"
     # The release broker, which drops the test key and the synthetic agent, must compile too, and
     # its configuration must refuse them. The library tests parse variables, build plans and run
     # the prover worker's unit tests against test doubles: they open no store, start no Isabelle
@@ -170,8 +221,14 @@ sources() {
     # only in a debug build); they open stores in temporary directories with the public test key
     # and never reach the Keychain.
     sh "$RUN" cargo check --release --locked -p fabric-broker
+    sh "$RUN" cargo clippy --release --locked -p fabric-broker --all-targets -- -D warnings
     sh "$RUN" cargo test --release --locked -p fabric-broker --lib
     sh "$RUN" cargo test --release --locked -p fabric-broker-core --lib
+    # The release bridge must compile, and its library tests run in release (the release half of
+    # its test a01 runs only there). They open no Keychain: the only test that does, k06, is
+    # ignored, and the ignored tests are never run here.
+    sh "$RUN" cargo check --release --locked -p fabric-mcp-bridge
+    sh "$RUN" cargo test --release --locked -p fabric-mcp-bridge --lib
     sh "$RUN" cargo fmt --manifest-path "$HOST_MANIFEST" -- --check
     sh "$RUN" cargo clippy --manifest-path "$HOST_MANIFEST" --all-targets --locked -- -D warnings
     sh "$RUN" cargo test --manifest-path "$HOST_MANIFEST" --all-targets --locked
@@ -244,12 +301,32 @@ packaged() {
     COPY="$SPACED/Fabric Calendar.app"
     HOST="$COPY/Contents/MacOS/fabric-desktop"
     BROKER="$COPY/Contents/MacOS/fabric-broker"
+    BRIDGE="$COPY/Contents/MacOS/fabric-mcp-bridge"
     codesign --verify --deep --strict "$COPY" || die "the copied bundle's signature does not verify."
     echo "The bundle under test: $COPY"
     rule_files "$COPY"
 
-    echo "[1/5] The packaged broker: its process tests and the relay round trip"
+    # The bridge beside the broker: the broker names this file in the configuration text. Neither
+    # --version nor config reads a key. The bundle is debug, so config with no flag gives the
+    # debug text, which names the bridge's own path with links resolved; WORK is a physical path,
+    # so that path is the copy's.
+    [ -f "$BRIDGE" ] && [ -x "$BRIDGE" ] || die "the bundle has no executable fabric-mcp-bridge beside fabric-broker."
+    bridge_version=$("$BRIDGE" --version) || die "the bundle's fabric-mcp-bridge did not answer --version."
+    case "$bridge_version" in
+        "fabric-mcp-bridge "[0-9]*.[0-9]*.[0-9]*) ;;
+        *) die "the bundle's fabric-mcp-bridge answered --version with: $bridge_version" ;;
+    esac
+    bridge_config=$("$BRIDGE" config --client claude-desktop --enrollment agent-1) \
+        || die "the bundle's fabric-mcp-bridge did not print its configuration text."
+    case "$bridge_config" in
+        *"\"command\": \"$BRIDGE\""*) ;;
+        *) die "the bundle's fabric-mcp-bridge does not name its own path $BRIDGE in its configuration text: $bridge_config" ;;
+    esac
+    echo "ok: $bridge_version is beside the broker and names its own path in the bundle"
+
+    echo "[1/5] The packaged broker: its process tests, the relay round trip and the real bridge"
     FABRIC_BROKER_UNDER_TEST="$BROKER" sh "$RUN" cargo test --locked -p fabric-broker --tests
+    real_bridge_test "$BRIDGE" "$BROKER"
 
     # Every launch below uses this scratch directory, the test key and the synthetic agent, so
     # none opens the real store; the same directory each time, so the second launch meets the
