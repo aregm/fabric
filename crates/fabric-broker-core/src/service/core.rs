@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fabric_desktop_contracts::RequestState;
 use fabric_desktop_contracts::owner::{
-    AgentChannelHealth, Change, Health, OwnerNotice, ProofPurpose, ProverProblem, StoreHealth,
+    AgentChannelHealth, AgentChannelProblem, Change, Health, OwnerNotice, ProofPurpose,
+    ProverProblem, StoreHealth,
 };
 use fabric_desktop_contracts::scalar::{Digest, Id};
 use fabric_storage::{
@@ -182,6 +183,10 @@ pub(crate) struct Core {
     /// The step's `now` (D34), set by [`Core::now_ms`].
     pub(in crate::service) now: i64,
     pub(in crate::service) prover_health: ProverStatus,
+    /// The state of the agent channel's listener as the shell last fed it: `None` until the
+    /// first value of this core, `Ok` while it listens, or the problem that keeps it from
+    /// listening.
+    pub(in crate::service) agent_channel: Option<Result<(), AgentChannelProblem>>,
     pub(in crate::service) in_flight: HashMap<u64, InFlight>,
     /// The system proof jobs handed out and not answered, by job id (B.11.3).
     pub(in crate::service) system_in_flight: HashMap<u64, SystemInFlight>,
@@ -254,6 +259,7 @@ impl Core {
             activity: Activity::default(),
             now,
             prover_health,
+            agent_channel: None,
             in_flight: HashMap::new(),
             system_in_flight: HashMap::new(),
             system_reproofs: HashMap::new(),
@@ -349,16 +355,22 @@ impl Core {
         self.store.write_audit(self.now, entries)
     }
 
-    /// The broker's health for the owner, from the prover's status: the only place a `Health`
-    /// is built, so `prover_problem` is null unless the prover is unavailable.
+    /// The broker's health for the owner, from the prover's status and the listener's state:
+    /// the only place a `Health` is built, so `prover_problem` is null unless the prover is
+    /// unavailable. A listener state not fed since the core opened shows as not listening with
+    /// no problem.
     pub(crate) fn health(&self) -> Health {
+        let (agent_channel, agent_channel_problem) = match self.agent_channel {
+            Some(Ok(())) => (AgentChannelHealth::Listening, None),
+            Some(Err(problem)) => (AgentChannelHealth::NotListening, Some(problem)),
+            None => (AgentChannelHealth::NotListening, None),
+        };
         Health {
             prover: self.prover_health.health(),
             prover_problem: self.prover_health.problem(),
             store: StoreHealth::Ready,
-            // This build has no agent channel listener.
-            agent_channel: AgentChannelHealth::NotListening,
-            agent_channel_problem: None,
+            agent_channel,
+            agent_channel_problem,
         }
     }
 
@@ -816,6 +828,23 @@ impl Core {
             }
             tx.notify(change).map(|_| ())
         })
+    }
+
+    /// The listener's state changed: a health notice, in a commit that applies no mutation and
+    /// writes no ledger row. The same state again sends nothing.
+    pub(crate) fn set_agent_channel(
+        &mut self,
+        state: Result<(), AgentChannelProblem>,
+    ) -> Result<(), StoreFault> {
+        if self.agent_channel == Some(state) {
+            return Ok(());
+        }
+        self.agent_channel = Some(state);
+        let change = Change::Health(self.health());
+        // The store takes only an operation type of its list, and a commit with no mutation
+        // records none: the name is the prover's health change's.
+        let meta = self.meta("request.advance", Actor::broker(), None, None);
+        self.commit(meta, |tx, _| tx.notify(change).map(|_| ()))
     }
 }
 
