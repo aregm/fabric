@@ -452,14 +452,18 @@ fn only_a_connected_google_account_in_a_google_run_is_listed() {
 
 /// R8-18, R8-20: a permitted list proof is recorded, serving no request, and sends one list
 /// order on the account with the proof's id and the action's digest, numbered as orders are and
-/// due `PROVIDER_CALL_MS` after its commit. The Google account is written by hand; the broker
-/// never makes that write.
+/// due `PROVIDER_CALL_MS` after the commit of the permit, not after the proof's start: the clock
+/// moves between the two. The Google account is written by hand; the broker never makes that
+/// write.
 #[test]
 fn a_permitted_list_proof_is_recorded_and_sends_one_list_order() {
     let mut h = stopped_with("gl-permit", &three());
     let output = h.start();
     let jobs = list_proofs(&output);
     assert_eq!(jobs.len(), 1);
+    let started_at = h.now;
+    // Less than `PROOF_WATCHDOG_MS`: the proof is still in flight.
+    h.advance(5_000);
     let done = system_done(&jobs[0], Outcome::Permit);
     let answered = h.prove_system(done.clone());
     assert!(answered.halt.is_none());
@@ -476,6 +480,7 @@ fn a_permitted_list_proof_is_recorded_and_sends_one_list_order() {
         }
     );
     assert_eq!(order.deadline_ms, h.now + PROVIDER_CALL_MS);
+    assert_ne!(order.deadline_ms, started_at + PROVIDER_CALL_MS);
     assert_eq!(recorded_list_proofs(&h), 1);
     h.verify();
 }
@@ -756,9 +761,10 @@ fn an_answer_that_matches_no_list_in_flight_changes_nothing() {
 // The commit.
 
 /// R8-29, R8-30, R8-32: the first list of an account with no calendar makes a row at revision 1
-/// with a `cal-` id for each entry, listed, seen now; the record gets the calendars in the
-/// answer's order, none selected; the account's revision rises by one, the revocation epoch
-/// once, and the account's notice is the last. The provider account is listed now. The Google
+/// with a `cal-` id for each entry, listed, with the entry's role, primary flag and zone, first
+/// and last seen at the commit's time, which is the provider account's `calendars_listed_at_ms`;
+/// the record gets the calendars in the answer's order, none selected; the account's revision
+/// rises by one, the revocation epoch once, and the account's notice is the last. The Google
 /// account is written by hand; the broker never makes that write.
 #[test]
 fn the_first_list_makes_the_rows_and_the_record() {
@@ -777,6 +783,7 @@ fn the_first_list_makes_the_rows_and_the_record() {
     assert_eq!(rows.len(), 3);
     let names: Vec<&str> = account.calendars.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["Primary", "Team", "Shared"]);
+    let listed_at = provider.calendars_listed_at_ms.expect("listed now");
     for (calendar, c) in account.calendars.iter().zip(three()) {
         let row = row_of(&rows, c.google_id);
         assert_eq!(row.calendar_id, calendar.calendar_id);
@@ -786,7 +793,9 @@ fn the_first_list_makes_the_rows_and_the_record() {
         assert!(row.listed);
         assert_eq!(row.access_role, c.access);
         assert_eq!(row.is_primary, c.primary);
-        assert_eq!(row.first_seen_ms, row.last_seen_ms);
+        assert_eq!(row.time_zone.as_str(), c.zone);
+        assert_eq!(row.first_seen_ms, listed_at, "first seen at the commit");
+        assert_eq!(row.last_seen_ms, listed_at, "last seen at the commit");
         assert_eq!(
             serde_json::to_value(calendar.access).unwrap(),
             json!(c.access)
@@ -906,6 +915,31 @@ fn a_calendar_that_leaves_and_returns_keeps_its_id_and_comes_back_unselected() {
     h.verify();
 }
 
+/// R8-29: a listed row that no entry names, in an account that was never listed, gets
+/// `listed: false` with its own `last_seen_ms`, not the commit's time. The case is reached only
+/// by a hand-written fixture: a Google account with listed rows and no `calendars_listed_at_ms`;
+/// the broker never makes that write.
+#[test]
+fn a_calendar_that_leaves_an_account_never_listed_keeps_its_own_last_seen() {
+    let mut h = stopped_with("gl-never-listed", &three());
+    let (_, provider, rows) = stored(&mut h);
+    assert_eq!(provider.calendars_listed_at_ms, None, "never listed");
+    let own = row_of(&rows, TEAM_GID).last_seen_ms;
+    let without: Vec<ListedCalendarEntry> = same()
+        .into_iter()
+        .filter(|e| e.provider_calendar_id != TEAM_GID)
+        .collect();
+    let _ = list_cycle(&mut h, ListAnswer::Listed(without));
+    let (_, provider, rows) = stored(&mut h);
+    let listed_at = provider.calendars_listed_at_ms.expect("listed now");
+    let team = row_of(&rows, TEAM_GID);
+    assert!(!team.listed);
+    assert_eq!(team.revision, 2);
+    assert_eq!(team.last_seen_ms, own, "the row's own last seen");
+    assert_ne!(team.last_seen_ms, listed_at, "not the commit's time");
+    h.verify();
+}
+
 /// R8-30, R8-34: where the record and a row's flag differ (a hand-written fixture; the core
 /// never leaves such a store), the record decides: a calendar of the record whose row is
 /// `listed: false` and that the answer names stays, keeps its selection, and its row is listed
@@ -1007,16 +1041,19 @@ fn request_state(h: &mut Harness, request_id: &str) -> RequestState {
         .state()
 }
 
-/// R8-31, R8-32: a selected calendar that leaves the record (the primary one) and one whose
-/// access falls (the team one, writer to reader) end their live grants `authority_reduced` and
-/// make their pending approvals stale; the team calendar's Agent Drafts flag is cleared and it
-/// stays selected; the grants' ends raise the revocation epoch and no further raise follows.
-/// The Google account is written by hand; the broker never makes that write.
+/// R8-29, R8-31, R8-32: a selected calendar that leaves the record (the primary one) and one
+/// whose access falls (the team one, writer to reader) end their live grants
+/// `authority_reduced` and make their pending approvals stale; the team calendar's Agent Drafts
+/// flag is cleared, it stays selected and takes the access `reader`, and its row is put again
+/// with the role `reader` at its revision plus one; the grants' ends raise the revocation epoch
+/// and no further raise follows. The Google account is written by hand; the broker never makes
+/// that write.
 #[test]
 fn a_selected_calendar_that_leaves_or_falls_ends_its_grants_and_stales_its_approvals() {
     let (mut h, [(primary_grant, primary_pending), (team_grant, team_pending)]) =
         reduction_fixture("gl-reduce");
     let epoch = revocation_epoch(&h);
+    let team_revision = row_of(&stored(&mut h).2, TEAM_GID).revision;
     let answer = vec![
         entry(TEAM_GID, "Team", "reader", false, "Europe/Berlin"),
         entry(SHARED_GID, "Shared", "reader", false, "America/New_York"),
@@ -1044,13 +1081,21 @@ fn a_selected_calendar_that_leaves_or_falls_ends_its_grants_and_stales_its_appro
         epoch + 2,
         "one raise for each ended grant"
     );
-    let (account, _, _) = stored(&mut h);
+    let (account, _, rows) = stored(&mut h);
     let team = account
         .calendars
         .iter()
         .find(|c| c.calendar_id.as_str() == TEAM)
         .expect("the team calendar");
     assert!(team.selected && !team.agent_drafts);
+    assert_eq!(
+        serde_json::to_value(team.access).unwrap(),
+        json!("reader"),
+        "the record takes the answer's access"
+    );
+    let team_row = row_of(&rows, TEAM_GID);
+    assert_eq!(team_row.access_role, "reader");
+    assert_eq!(team_row.revision, team_revision + 1);
     assert!(
         account
             .calendars
@@ -1060,36 +1105,53 @@ fn a_selected_calendar_that_leaves_or_falls_ends_its_grants_and_stales_its_appro
     h.verify();
 }
 
-/// R8-31: a calendar that is not selected and leaves ends no grant and stales nothing; the record
-/// changed, so the revocation epoch rises once. An access that falls on a calendar that is not
-/// selected is no reduction either. The Google account is written by hand; the broker never
-/// makes that write.
+/// R8-31, R5-86: a calendar that is not selected and leaves ends no grant and stales nothing;
+/// the record changed, so the revocation epoch rises once and the account's notice is sent. An
+/// access that falls (owner to reader) on a calendar that is not selected is no reduction
+/// either: no grant ends, no approval goes stale, the calendar stays in the record with the new
+/// access, the epoch rises once and the account's notice is sent. The Google account is written
+/// by hand; the broker never makes that write.
 #[test]
-fn an_unselected_calendar_that_leaves_ends_no_grant() {
-    let (mut h, [(primary_grant, primary_pending), (team_grant, team_pending)]) =
-        reduction_fixture("gl-unselected");
-    let epoch = revocation_epoch(&h);
-    let output = list_cycle(&mut h, ListAnswer::Listed(same()));
-    assert_eq!(kinds(&output), vec!["account".to_owned()]);
-    for grant in [&primary_grant, &team_grant] {
-        assert_eq!(end_reason(&mut h, grant), None);
-    }
-    for pending in [&primary_pending, &team_pending] {
-        assert_eq!(
-            request_state(&mut h, pending),
-            RequestState::PendingApproval
-        );
-    }
-    assert_eq!(revocation_epoch(&h), epoch + 1);
-    let (account, _, _) = stored(&mut h);
-    assert!(
-        account
+fn an_unselected_calendar_that_leaves_or_falls_ends_no_grant() {
+    const EXTRA: &str = "cal-g-extra";
+    const EXTRA_GID: &str = "extra@group.calendar.google.com";
+    let falls = {
+        let mut entries = same();
+        entries.push(entry(EXTRA_GID, "Extra", "reader", false, "Europe/Berlin"));
+        entries
+    };
+    for (case, answer) in [("leaves", same()), ("falls", falls)] {
+        let (mut h, [(primary_grant, primary_pending), (team_grant, team_pending)]) =
+            reduction_fixture("gl-unselected");
+        let epoch = revocation_epoch(&h);
+        let output = list_cycle(&mut h, ListAnswer::Listed(answer));
+        assert_eq!(kinds(&output), vec!["account".to_owned()], "{case}");
+        for grant in [&primary_grant, &team_grant] {
+            assert_eq!(end_reason(&mut h, grant), None, "{case}");
+        }
+        for pending in [&primary_pending, &team_pending] {
+            assert_eq!(
+                request_state(&mut h, pending),
+                RequestState::PendingApproval,
+                "{case}"
+            );
+        }
+        assert_eq!(revocation_epoch(&h), epoch + 1, "{case}: raised once");
+        let (account, _, _) = stored(&mut h);
+        let extra = account
             .calendars
             .iter()
-            .all(|c| c.calendar_id.as_str() != "cal-g-extra")
-    );
-    assert!(account.calendars.iter().any(|c| c.agent_drafts));
-    h.verify();
+            .find(|c| c.calendar_id.as_str() == EXTRA);
+        if case == "leaves" {
+            assert!(extra.is_none(), "{case}");
+        } else {
+            let extra = extra.expect("the extra calendar stays");
+            assert!(!extra.selected);
+            assert_eq!(serde_json::to_value(extra.access).unwrap(), json!("reader"));
+        }
+        assert!(account.calendars.iter().any(|c| c.agent_drafts), "{case}");
+        h.verify();
+    }
 }
 
 // Failures.
@@ -1361,14 +1423,16 @@ fn calendars_that_come_and_go_never_lock_the_account() {
 
 // The owner.
 
-/// D.8.7, R8-13: after a list the snapshot's account has the listed calendars; a failed list
-/// shows `last_list_problem` in `provider_accounts` and sends one `provider_account` notice;
-/// the same failure again sends none. The Google account is written by hand; the broker never
-/// makes that write.
+/// D.8.7, R8-13, R8-33: after a list the snapshot's account has the listed calendars; a failed
+/// list shows `last_list_problem` in `provider_accounts` and sends one `provider_account`
+/// notice; the same failure again sends none. Neither failure changes the list time the list
+/// before them set. The Google account is written by hand; the broker never makes that write.
 #[test]
 fn the_owner_sees_the_list_and_its_problem() {
     let mut h = stopped_with("gl-owner", &[]);
     let _ = list_cycle(&mut h, ListAnswer::Listed(same()));
+    let listed_at = stored(&mut h).1.calendars_listed_at_ms;
+    assert!(listed_at.is_some(), "the list set the list time");
     h.advance(1_000);
     let started = h.start();
     let _ = h.subscribe();
@@ -1395,6 +1459,12 @@ fn the_owner_sees_the_list_and_its_problem() {
     assert_eq!(entries[0]["last_list_problem"], json!("rejected"));
     let _ = h.quit();
     assert_record_is_the_listed_rows(&mut h);
+    let (_, provider, _) = stored(&mut h);
+    assert_eq!(provider.last_list_problem, Some(ListProblem::Rejected));
+    assert_eq!(
+        provider.calendars_listed_at_ms, listed_at,
+        "a failed list leaves the list time"
+    );
     let again = list_cycle(
         &mut h,
         ListAnswer::Failed(ReadFailure::Rejected {
@@ -1402,6 +1472,7 @@ fn the_owner_sees_the_list_and_its_problem() {
         }),
     );
     assert!(notices_of(&again, "provider_account").is_empty());
+    assert_eq!(stored(&mut h).1.calendars_listed_at_ms, listed_at);
     h.verify();
 }
 

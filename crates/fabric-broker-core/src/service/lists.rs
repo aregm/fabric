@@ -46,7 +46,7 @@ pub const ACCOUNT_RESERVE_BYTES: usize = 98_304;
 /// can take its longest text, the revision more digits, a reconnect another address, and the
 /// provider account entry its problems and times. A list whose rebuilt record and entry would
 /// take more than the reserve less this fails `too_large`.
-pub const ACCOUNT_GROWTH_MARGIN_BYTES: usize = 2_048;
+const ACCOUNT_GROWTH_MARGIN_BYTES: usize = 2_048;
 
 /// The longest Google id of a calendar a list may name, in bytes (R8-27).
 const MAX_GOOGLE_ID_BYTES: usize = 1_024;
@@ -787,7 +787,8 @@ mod tests {
     /// R8-19, R8-38: a list proof past its deadline leaves `system_in_flight` and the lists'
     /// state, and the list starts again with a new proof while the re-proof count allows,
     /// `MAX_REPROOFS` times; then the list is dropped and nothing of it is left in memory. A late
-    /// result of an ended proof matches nothing.
+    /// result of an ended proof matches nothing. The Google account is written by hand; the
+    /// broker never makes that write.
     #[test]
     fn a_list_proof_past_its_deadline_leaves_every_state_of_the_core() {
         let dir = TempDir::new();
@@ -960,8 +961,9 @@ mod tests {
     }
 
     /// R8-18: an accepted permit whose account is no longer at the generation its proof started
-    /// with is recorded (one commit) and sends no list order; the list is dropped. The provider
-    /// account at generation 2 is written by hand; the broker never makes that write.
+    /// with is recorded (one commit) and sends no list order; the list is dropped. The Google
+    /// account, and its provider account at generation 2, are written by hand; the broker never
+    /// makes those writes.
     #[test]
     fn an_accepted_list_proof_of_an_account_at_another_generation_sends_no_order() {
         let dir = TempDir::new();
@@ -987,8 +989,8 @@ mod tests {
     }
 
     /// R8-21: a list answer for an account whose generation changed since the order writes
-    /// nothing, and the order leaves. The provider account at generation 2 is written by hand;
-    /// the broker never makes that write.
+    /// nothing, and the order leaves. The Google account, and its provider account at generation
+    /// 2, are written by hand; the broker never makes those writes.
     #[test]
     fn a_list_answer_for_another_generation_writes_nothing() {
         let dir = TempDir::new();
@@ -1082,7 +1084,8 @@ mod tests {
     }
 
     /// R8-18: `sent` clears the account's re-proof count when its order is handed out, and a
-    /// wanted list dropped at its start forgets its count.
+    /// wanted list dropped at its start forgets its count. The Google account of the second
+    /// half is written by hand; the broker never makes that write.
     #[test]
     fn the_reproof_count_ends_with_the_order_and_with_a_dropped_list() {
         let account_id = Id::new(GOOGLE).unwrap();
@@ -1187,5 +1190,46 @@ mod tests {
             None,
             "one byte more is too large"
         );
+    }
+
+    /// D.9.2, D.11, R8-10: the design's figures. One list has at most 250 entries; one account
+    /// takes at most 96 KiB (98,304 bytes) in canonical form, its record and its provider
+    /// account entry together; a list leaves 2,048 bytes of that reserve for the account to grow
+    /// without a list.
+    #[test]
+    fn the_bounds_of_an_account_are_the_design_figures() {
+        assert_eq!(MAX_CALENDARS_PER_ACCOUNT, 250);
+        assert_eq!(ACCOUNT_RESERVE_BYTES, 98_304);
+        assert_eq!(ACCOUNT_RESERVE_BYTES, 96 * 1_024);
+        assert_eq!(ACCOUNT_GROWTH_MARGIN_BYTES, 2_048);
+    }
+
+    /// R8-16: the wanted set joins no timer. With the Isabelle prover starting, a wanted list
+    /// stays wanted through the pump, and neither the lists' next due time nor the core's names
+    /// a time for it: the core's next due time is the one it had before the list was wanted.
+    /// The Google account is written by hand; the broker never makes that write.
+    #[test]
+    fn a_wanted_list_names_no_due_time() {
+        let dir = TempDir::new();
+        let mut core = google_core_with(
+            &dir,
+            Attachments {
+                prover: Some(ProverIdentity {
+                    kind: ProverKind::Isabelle,
+                    health: ProverStatus::Starting,
+                }),
+                provider: Some(ProviderKind::Google),
+            },
+        );
+        let _ = core.take_outbox();
+        core.pump().unwrap();
+        let before = core.next_due_raw_ms();
+        let account_id = Id::new(GOOGLE).unwrap();
+        core.lists.want(account_id.clone());
+        core.pump().unwrap();
+        assert!(list_proofs(&mut core).is_empty(), "the prover is starting");
+        assert!(core.lists.wanted.contains(&account_id), "the list waits");
+        assert_eq!(core.lists.next_due_ms(&core.system_in_flight), None);
+        assert_eq!(core.next_due_raw_ms(), before);
     }
 }

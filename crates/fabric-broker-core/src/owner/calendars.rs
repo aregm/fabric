@@ -122,7 +122,8 @@ pub(crate) fn select_calendars(
 /// stores the answer and changes nothing else: no row, no revision, no epoch, no notice. Its
 /// `commit_sequence` is the store's notice sequence in this transaction, the last notice the
 /// commit follows. After the commit the account's list is wanted; a list of the account in
-/// flight serves it, and while the prover is not ready it waits.
+/// flight serves it, and while the prover is not ready it waits. In a run whose prover is not
+/// Isabelle the command is still answered and stored, and the list is dropped (R8-16).
 pub(crate) fn refresh_calendars(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

@@ -2418,8 +2418,8 @@ run with a Google provider attached, the core now makes a `List` job for a Googl
 account that is `connected`), under an accepted system proof, and handles `Input::Listed` (phase 2 design D.9.1 and
 D.9.2, rulings R8-15 to R8-21). No binary attaches Google before the third pull request of step P7b, so no run makes
 one yet. `next_due_ms` also includes the deadline of a list's system proof and the watchdog time of a list order. The
-crate also exports `MAX_CALENDARS_PER_ACCOUNT` (250), `ACCOUNT_RESERVE_BYTES` (98 304) and
-`ACCOUNT_GROWTH_MARGIN_BYTES` (2 048) (rulings R8-10 and R8-27). No `Job` or `Input` variant is added (ruling R8-3).
+crate also exports `MAX_CALENDARS_PER_ACCOUNT` (250) and `ACCOUNT_RESERVE_BYTES` (98 304) (rulings R8-10 and R8-27).
+No `Job` or `Input` variant is added (ruling R8-3).
 
 ### 10.5 Service and owner channel (crate-private)
 

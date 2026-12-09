@@ -803,8 +803,10 @@ fn a_list_that_changes_the_record_changes_the_fence_of_a_proof_in_flight() {
 }
 
 /// R8-35, the other half: a list that changes nothing raises no counter, so the fence of A's
-/// fresh proof in flight holds, and its Permit is accepted and dispatched. The Google account is
-/// written by hand; the broker never makes that write.
+/// fresh proof in flight holds, and its Permit is accepted and dispatched. R8-20: the list order
+/// leaves first and the dispatch order next, and the dispatch order's id is the list order's
+/// plus one, since both are numbered from one counter. The Google account is written by hand;
+/// the broker never makes that write.
 #[test]
 fn a_list_that_changes_nothing_leaves_the_fence_of_a_proof_in_flight() {
     let (mut h, request_id, grant, fresh, order) = approved_with_a_list_in_flight("gr-keeps");
@@ -819,8 +821,13 @@ fn a_list_that_changes_nothing_leaves_the_fence_of_a_proof_in_flight() {
     assert_ne!(now_at, at, "the list time moved");
     assert!(now_at.is_some());
 
-    let order = h.dispatch(&fresh, &[&grant]);
-    assert_eq!(order.request_id.as_str(), request_id);
+    let dispatched = h.dispatch(&fresh, &[&grant]);
+    assert_eq!(
+        dispatched.order_id,
+        order.order_id + 1,
+        "one counter numbers both orders"
+    );
+    assert_eq!(dispatched.request_id.as_str(), request_id);
     assert_eq!(h.state(&request_id), "dispatching");
     h.verify();
 }
@@ -828,9 +835,11 @@ fn a_list_that_changes_nothing_leaves_the_fence_of_a_proof_in_flight() {
 // Hostile answers.
 
 /// R8-22: a list's answer that carries the account signal `AuthLost` or `AccessChanged` is
-/// applied as if it carried none: the account stays `connected`, its provider account records
-/// no lost authorization, and no further list is asked for, then or later. The Google account is
-/// written by hand; the broker never makes that write.
+/// applied as if it carried none: the list is applied (the provider account, never listed in
+/// the fixture, is listed at the commit's time and its revision rises by one), the account
+/// stays `connected`, its provider account records no lost authorization, and no further list
+/// is asked for, then or later. The Google account is written by hand; the broker never makes
+/// that write.
 #[test]
 fn a_list_answer_with_an_account_signal_changes_no_account_state_and_asks_for_no_list() {
     let signals = [
@@ -844,7 +853,14 @@ fn a_list_answer_with_an_account_signal_changes_no_account_state_and_asks_for_no
         let started = h.start();
         let _ = h.subscribe();
         let order = permit(&mut h, &started);
+        assert_eq!(listed_at(&h), (1, None), "never listed");
+        let answered_at = i64::try_from(h.now).expect("a time fits i64");
         let output = answer_with(&mut h, &order, ListAnswer::Listed(same()), Some(signal));
+        assert_eq!(
+            listed_at(&h),
+            (2, Some(answered_at)),
+            "the answer was applied as a list"
+        );
         assert!(notices(&output).is_empty());
         assert!(list_proofs(&output).is_empty());
         no_list_later(&mut h, 1_000);
