@@ -1,5 +1,5 @@
 //! The account signals of provider answers (phase 2 design DD15, D.8.2; ruling R8-57) and the
-//! calendar lists' rules of the core's owner (rulings R8-22, R8-49): `AuthLost` on each of the
+//! rules of the calendar lists (rulings R8-22, R8-49, R8-61): `AuthLost` on each of the
 //! five answers, `AccessChanged` and the least interval of a list, one list proof at a time, and
 //! no cause that is not a verdict dropping a list for the run.
 //!
@@ -558,15 +558,17 @@ fn assert_auth_lost_row(h: &Harness, seq: i64) {
 
 // AuthLost.
 
-/// R8-57, DD15, D.8.2, and the core owner's conditions (i) and (iii): `AuthLost` on each of the
+/// R8-57, R8-62, DD15, D.8.2: `AuthLost` on each of the
 /// five answers of a connected Google account, whose order is in flight, beside a list order of
 /// the account in flight. The answer's own commit is made, then the `provider.auth_lost` commit,
 /// in that order (two ledger rows). The account is `reauthentication_required` and the snapshot
 /// taken right after says so; `auth_lost` holds the cause; the token's name, its end and the
 /// scopes are gone; the auth_lost commit raises the epoch once. The notices come in order: the
-/// answer's, then the provider account's, then the account's, last. No job leaves in that step.
-/// The list order in flight was dropped: its answer writes nothing. A second `AuthLost` then
-/// changes nothing.
+/// answer's, then the provider account's, then the account's, last. In this fixture no job
+/// leaves in that step; R8-62 says what can leave, and the tests further down pin it. The
+/// answer of the list that was in flight writes nothing afterwards; that the list is ended is
+/// pinned by `auth_lost_ends_the_accounts_list_so_a_reconnect_is_listed`. A second `AuthLost`
+/// then changes nothing.
 #[test]
 fn auth_lost_on_each_answer_makes_the_account_reauthentication_required() {
     for kind in KINDS {
@@ -662,7 +664,7 @@ fn auth_lost_on_any_other_account_writes_nothing() {
     h.verify();
 }
 
-/// R8-57, condition (ii): a stop between the answer's commit and the signal's heals. The state
+/// R8-57: a stop between the answer's commit and the signal's heals. The state
 /// with the answer's result stored and its signal not is reached by feeding the same answer
 /// without its signal. The next answer of the account that carries `AuthLost`, here the read
 /// back of that change, is applied.
@@ -691,7 +693,7 @@ fn a_lost_auth_lost_heals_at_the_next_answer() {
     h.verify();
 }
 
-/// R8-57, condition (ii): the healing at the next start. The answer's result is stored and its
+/// R8-57: the healing at the next start. The answer's result is stored and its
 /// signal not, reached by feeding the same answer without its signal; the broker is then killed
 /// and started again. The start lists the connected account, and the `AuthLost` that the list's
 /// answer carries is applied.
