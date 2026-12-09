@@ -96,6 +96,20 @@ pub(crate) const NOT_NARROWING: &[OwnerMethod] = &[
     OwnerMethod::RefreshCalendars,
 ];
 
+/// The commits of the broker, by operation type, that narrow authority or change a fact a proof
+/// or a card reads, each of which raises an epoch of the fence (D.9.4, R8-35).
+#[cfg(all(test, debug_assertions))]
+pub(crate) const NARROWING_COMMITS: &[&str] = &[
+    // An applied outcome of a sign-in or a sign-in's watchdog: the account's state changes.
+    "provider.connect",
+    // When the list changes the account's record: its calendars or their access.
+    "provider.calendars",
+    // A connected account loses its authorization: its state changes.
+    "provider.auth_lost",
+    // When recovery settles an account `awaiting_consent` (D.8.4, R8-58).
+    "broker.started",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

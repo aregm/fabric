@@ -409,8 +409,9 @@ impl Core {
 
     /// What the store's due requests and held results to purge, the live sessions' idle
     /// deadlines, the open `busy` and `handshake_failed` windows, the challenges' deadlines, the
-    /// held answers' deadlines, the list proofs' deadlines, the list orders' watchdogs and the
-    /// sign-in watchdogs next need, on the raw wall clock; `None` when nothing waits.
+    /// held answers' deadlines, the list proofs' deadlines, the list orders' watchdogs, the
+    /// times of the wanted lists that are still ahead and the sign-in watchdogs next need, on
+    /// the raw wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let (stored, purge) = self
             .store
@@ -424,7 +425,7 @@ impl Core {
             self.handshake_windows.next_end_ms(),
             self.handshakes.values().map(|c| c.deadline_ms).min(),
             self.held.next_deadline_ms(),
-            self.lists.next_due_ms(&self.system_in_flight),
+            self.lists.next_due_ms(&self.system_in_flight, self.now),
             self.link.next_due_ms(),
         ]
         .into_iter()
@@ -527,7 +528,7 @@ impl Core {
             self.drop_lists_of(account_id);
         }
         for account_id in lists {
-            self.lists.want(account_id);
+            self.lists.want(account_id, self.now);
         }
         for change in sessions {
             self.activity.apply(change);

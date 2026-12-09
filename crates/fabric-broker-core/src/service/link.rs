@@ -1,7 +1,8 @@
 //! The account link of Google accounts (D.8.1 to D.8.3, D.8.6; R8-41 to R8-46, R8-52, R8-54,
-//! R8-55, R8-59): the link of this run in memory, the link jobs a commit hands out, the
-//! `provider.connect` commit that applies a sign-in's outcome or a sign-in's watchdog, and the
-//! `provider.revoke` commit that records an unlink's revocation.
+//! R8-55, R8-57, R8-59): the link of this run in memory, the link jobs a commit hands out, the
+//! `provider.connect` commit that applies a sign-in's outcome or a sign-in's watchdog, the
+//! `provider.revoke` commit that records an unlink's revocation, and the account signals that
+//! provider answers carry, with the `provider.auth_lost` commit.
 //!
 //! A commit hands out a link job through `AfterCommit::job`. `after_commit` gives it to this
 //! file, the one place of the guard of R8-46: with any attachment but Google the job is
@@ -12,16 +13,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use fabric_desktop_contracts::owner::{Account, AccountState, Change};
 use fabric_desktop_contracts::scalar::Id;
 use fabric_storage::{
-    Actor, ConnectProblem, Counter, Mutation, ProviderAccountRow, RevocationState, StoreFault,
-    WriteTx,
+    Actor, AuthLostCause, ConnectProblem, Counter, Mutation, ProviderAccountRow, RevocationState,
+    StoreFault, WriteTx,
 };
 
 use crate::broker::Job;
 use crate::owner::commands::next_revision;
 use crate::ports::{
-    ConnectOrder, ConnectOutcome, ConnectResult, FlowName, RevokeOutcome, UnlinkOrder,
+    AccountSignal, AccountSignalKind, ConnectOrder, ConnectOutcome, ConnectResult, FlowName,
+    RevokeOutcome, UnlinkOrder,
 };
-use crate::service::core::Core;
+use crate::service::core::{Core, OrderKind};
 use crate::service::lists::put_provider_account;
 use crate::service::reconcile::reads_due_of_account;
 use crate::service::{Cx, epochs, invariant};
@@ -710,6 +712,159 @@ fn watchdog_commit(
         supersede: Some(generation),
     }));
     Ok(true)
+}
+
+/// The kind of a provider order whose answer carries an account signal (R8-57).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// A dispatch's attempt (`AttemptDone`).
+    Dispatch,
+    /// An observe (`ObserveDone`).
+    Observe,
+    /// A read (`ReadDone`).
+    Read,
+    /// A reconcile's read back (`ReconcileDone`).
+    Reconcile,
+    /// A calendar list (`ListDone`).
+    List,
+}
+
+/// An account signal as the broker noted it before the answer that carried it was handled
+/// (R8-57).
+#[derive(Debug)]
+pub(crate) struct NotedSignal {
+    /// The signal's account.
+    account_id: Id,
+    /// What it learned.
+    kind: AccountSignalKind,
+    /// True when the answer's order was in flight, by its id, its kind and the signal's account,
+    /// and the answer is not a list's: only then does `AccessChanged` ask for a list (R8-22,
+    /// R8-61).
+    asks: bool,
+}
+
+impl Core {
+    /// Notes the account signal `signal` of an answer of a provider order of kind `answered`
+    /// with id `order_id`, before the answer is handled (R8-57, R8-61): for a dispatch, an
+    /// observe, a read and a reconcile, whether the core's orders hold that id with that kind and
+    /// with the signal's account. A signal that names another account than its order's asks for
+    /// nothing. A list's own answer never asks for a list, so whether its order is in the lists'
+    /// map is not read. What the handler then decides about the answer is not read either.
+    /// Without Google attached nothing is read and nothing is noted.
+    pub(crate) fn note_signal(
+        &self,
+        signal: Option<&AccountSignal>,
+        order_id: u64,
+        answered: Answered,
+    ) -> Option<NotedSignal> {
+        if !self.google_attached() {
+            return None;
+        }
+        let signal = signal?;
+        let kind = match answered {
+            Answered::Dispatch => Some(OrderKind::Dispatch),
+            Answered::Observe => Some(OrderKind::Observe),
+            Answered::Read => Some(OrderKind::Read),
+            Answered::Reconcile => Some(OrderKind::Reconcile),
+            Answered::List => None,
+        };
+        let asks = kind.is_some_and(|kind| {
+            self.orders
+                .get(&order_id)
+                .is_some_and(|order| order.kind == kind && order.account_id == signal.account_id)
+        });
+        Some(NotedSignal {
+            account_id: signal.account_id.clone(),
+            kind: signal.kind.clone(),
+            asks,
+        })
+    }
+
+    /// Applies an account signal the broker noted (DD15, D.8.2, R8-57), once the answer that
+    /// carried it was handled and before the step's due work: one way for all five kinds of
+    /// answer, applied or ignored. Without Google attached it returns at once, unread. A signal
+    /// changes an account only when it has a provider account. `AuthLost` is one
+    /// `provider.auth_lost` commit by the broker, whether or not the answer's order was in flight;
+    /// it changes only a `connected` account, and on any other account or state writes nothing.
+    /// `AuthLost` is applied to the signal's account, whatever account the answer's order was
+    /// for. `AccessChanged` writes nothing: it asks for the account's list, not before
+    /// `LIST_MIN_INTERVAL_MS` after its last list's start (R8-22), only when the answer's order
+    /// was in flight for the signal's account and the answer is not a list's (R8-61).
+    pub(crate) fn account_signal(&mut self, noted: Option<NotedSignal>) -> Result<(), StoreFault> {
+        // The account link acts only with Google attached (R8-46): nothing is read or written.
+        if !self.google_attached() {
+            return Ok(());
+        }
+        let Some(noted) = noted else {
+            return Ok(());
+        };
+        match noted.kind {
+            AccountSignalKind::AuthLost(cause) => {
+                let meta = self.meta("provider.auth_lost", Actor::broker(), None, None);
+                self.commit(meta, |tx, cx| {
+                    auth_lost_commit(tx, cx, &noted.account_id, cause)
+                })
+            }
+            AccountSignalKind::AccessChanged => {
+                if !noted.asks {
+                    return Ok(());
+                }
+                let google = self.read(|r| r.provider_account(&noted.account_id))?;
+                if google.is_some() {
+                    let now = self.now;
+                    self.lists.want_after_change(noted.account_id, now);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The `provider.auth_lost` commit of `AuthLost(cause)` on `account_id` (DD15, D.8.2, R8-57).
+/// Only an account that exists, has a provider account and is `connected` changes; otherwise
+/// nothing is written. It writes, in this order: the one raise of the revocation epoch, the
+/// provider account with `auth_lost` the cause, the token's name, the token's end and the
+/// scopes cleared, revision plus one, and its notice when the owner's entry changed, then the
+/// account `reauthentication_required`, revision plus one, with its notice last. The account's
+/// list ends with the commit. No job: the adapter has deleted the token already.
+fn auth_lost_commit(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    account_id: &Id,
+    cause: AuthLostCause,
+) -> Result<(), StoreFault> {
+    let (account, stored) = {
+        let r = tx.read();
+        match (r.account(account_id)?, r.provider_account(account_id)?) {
+            (Some(account), Some(stored)) if account.state == AccountState::Connected => {
+                (account, stored)
+            }
+            _ => return Ok(()),
+        }
+    };
+    // The account's state changes and no grant ends, so the revocation epoch rises once.
+    epochs::raise(tx, Counter::RevocationEpoch)?;
+    let row = ProviderAccountRow {
+        revision: stored.revision + 1,
+        auth_lost: Some(cause),
+        token_ref: None,
+        // The token's end goes with the token's name (R8-54).
+        refresh_token_ends_at_ms: None,
+        granted_scopes: Vec::new(),
+        ..stored.clone()
+    };
+    put_provider_account(tx, Some(&stored), row)?;
+    let record = Account {
+        revision: next_revision(account.revision.get())?,
+        state: AccountState::ReauthenticationRequired,
+        ..account
+    };
+    tx.apply(Mutation::AccountPut {
+        account: record.clone(),
+    })?;
+    tx.notify(Change::Account(record))?;
+    cx.after.drop_list(account_id.clone());
+    Ok(())
 }
 
 #[cfg(test)]

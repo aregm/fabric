@@ -381,14 +381,54 @@ fn step_ready(
         Input::OwnerOversized => out.owner.push(owner.oversized()),
         Input::Agent(input) => core.agent(input)?,
         Input::ProofDone(done) => core.proof_done(done)?,
-        Input::Attempt(done, view) => core.attempt_done(done, view)?,
+        Input::Attempt(done, view) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Dispatch,
+            );
+            core.attempt_done(done, view)?;
+            core.account_signal(signal)?;
+        }
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::AgentChannel(state) => core.set_agent_channel(state)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
-        Input::Observed(done) => core.observed(done)?,
-        Input::Reconciled(done, view) => core.reconciled(done, view)?,
-        Input::ReadDone(done) => core.read_done(done)?,
-        Input::Listed(done) => core.listed(done)?,
+        Input::Observed(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Observe,
+            );
+            core.observed(done)?;
+            core.account_signal(signal)?;
+        }
+        Input::Reconciled(done, view) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Reconcile,
+            );
+            core.reconciled(done, view)?;
+            core.account_signal(signal)?;
+        }
+        Input::ReadDone(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Read,
+            );
+            core.read_done(done)?;
+            core.account_signal(signal)?;
+        }
+        Input::Listed(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::List,
+            );
+            core.listed(done)?;
+            core.account_signal(signal)?;
+        }
         // A tick brings no input: the pumps before and after it do the due work.
         Input::Tick => {}
         Input::Connected(outcome) => core.connected(outcome)?,

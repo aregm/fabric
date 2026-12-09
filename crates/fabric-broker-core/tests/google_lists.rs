@@ -378,25 +378,34 @@ fn problem(h: &mut Harness) -> Option<ListProblem> {
 
 // The ask and the start.
 
-/// R8-15, R8-16, R8-17: at a start with the prover ready, each connected Google account gets
-/// one list proof: a system job on `ListCalendars` of the account that serves no request. With
-/// the prover starting, none is handed out until the prover is `Ready`. The Google accounts are
-/// written by hand; the broker never makes that write.
+/// The account a list proof lists; it serves no request.
+fn listed_account(job: &SystemProofJob) -> String {
+    assert!(job.serves.is_none() && job.expects.is_none());
+    match &job.action {
+        SystemAction::ListCalendars { account_id } => account_id.as_str().to_owned(),
+        _ => unreachable!(),
+    }
+}
+
+/// R8-15, R8-16, R8-17, R8-49: at a start with the prover ready, each connected Google account
+/// gets one list proof: a system job on `ListCalendars` of the account that serves no request.
+/// One list proof is in flight at a time (R8-49): the start hands out one, and the second
+/// account's leaves once the first has ended with its permit. With the prover starting, none is
+/// handed out until the prover is `Ready`, and then one, and the second again once the first
+/// has ended with its permit. The Google accounts are written by
+/// hand; the broker never makes that write.
 #[test]
 fn a_start_proves_the_list_of_each_connected_google_account() {
     let mut h = stopped_with("gl-start", &three());
     hand_google(&mut h, "acct-g2", "connected", &[]);
     let output = h.start();
-    let mut listed: Vec<String> = list_proofs(&output)
-        .iter()
-        .map(|j| {
-            assert!(j.serves.is_none() && j.expects.is_none());
-            match &j.action {
-                SystemAction::ListCalendars { account_id } => account_id.as_str().to_owned(),
-                _ => unreachable!(),
-            }
-        })
-        .collect();
+    let first = list_proofs(&output);
+    assert_eq!(first.len(), 1, "one list proof at a time");
+    let permitted = h.prove_system(system_done(&first[0], Outcome::Permit));
+    assert_eq!(list_orders(&permitted).len(), 1, "the first list's order");
+    let second = list_proofs(&permitted);
+    assert_eq!(second.len(), 1, "the second list proof follows");
+    let mut listed = vec![listed_account(&first[0]), listed_account(&second[0])];
     listed.sort();
     assert_eq!(listed, vec![GOOGLE.to_owned(), "acct-g2".to_owned()]);
     let _ = h.quit();
@@ -411,7 +420,15 @@ fn a_start_proves_the_list_of_each_connected_google_account() {
     let output = h.tick();
     assert!(list_proofs(&output).is_empty(), "the list stays wanted");
     let output = h.handle(Input::ProverHealth(ProverStatus::Ready));
-    assert_eq!(list_proofs(&output).len(), 2, "the lists start once Ready");
+    let first = list_proofs(&output);
+    assert_eq!(first.len(), 1, "the lists start once Ready, one at a time");
+    let permitted = h.prove_system(system_done(&first[0], Outcome::Permit));
+    assert_eq!(list_orders(&permitted).len(), 1, "the first list's order");
+    let second = list_proofs(&permitted);
+    assert_eq!(second.len(), 1, "the second list proof follows");
+    let mut listed = vec![listed_account(&first[0]), listed_account(&second[0])];
+    listed.sort();
+    assert_eq!(listed, vec![GOOGLE.to_owned(), "acct-g2".to_owned()]);
     h.verify();
 }
 
@@ -499,11 +516,13 @@ fn a_permitted_list_proof_is_recorded_and_sends_one_list_order() {
     h.verify();
 }
 
-/// R8-18: a list proof that does not permit is recorded and sends no order, sets no problem,
-/// and no new proof follows on later ticks. A result with no report and a report bound to
-/// another digest are not recorded and start the list again (a new proof), at most
-/// `MAX_REPROOFS` times, then the list is dropped; no order, no problem. The Google account is
-/// written by hand; the broker never makes that write.
+/// R8-18, R8-49: a list proof that does not permit is recorded and sends no order, sets no
+/// problem, and no new proof follows on later ticks. A result with no report and a report bound
+/// to another digest are not recorded and start the list again (a new proof) at once, at most
+/// `MAX_REPROOFS` times; then no proof follows at once, the next due time is
+/// `LIST_MIN_INTERVAL_MS` later, and at it the list starts again (R8-49: such a cause never drops
+/// a list for the run); no order, no problem. The Google account is written by hand; the broker
+/// never makes that write.
 #[test]
 fn a_list_proof_that_does_not_permit_sends_no_order_and_sets_no_problem() {
     for outcome in [Outcome::Block, Outcome::NeedApproval, Outcome::Undecided] {
@@ -542,10 +561,11 @@ fn a_list_proof_that_does_not_permit_sends_no_order_and_sets_no_problem() {
                 assert_eq!(again.len(), 1, "round {round}: a new proof");
                 job = again.into_iter().next().expect("a proof");
             } else {
-                assert!(again.is_empty(), "the list is dropped");
+                assert!(again.is_empty(), "no new proof at once");
             }
         }
         assert!(list_proofs(&h.tick()).is_empty());
+        assert_waits_the_interval(&mut h);
         assert_eq!(recorded_list_proofs(&h), 0);
         let _ = h.quit();
         assert_eq!(problem(&mut h), None);
@@ -553,9 +573,11 @@ fn a_list_proof_that_does_not_permit_sends_no_order_and_sets_no_problem() {
     }
 }
 
-/// R8-18: a permit whose fence changed between the proof's start and its result starts a new
-/// list proof, at most `MAX_REPROOFS` times; then the list is dropped with no order and no
-/// problem. The Google account is written by hand; the broker never makes that write.
+/// R8-18, R8-49: a permit whose fence changed between the proof's start and its result starts a
+/// new list proof at once, at most `MAX_REPROOFS` times; then no proof follows at once, and the
+/// list starts again `LIST_MIN_INTERVAL_MS` later (R8-49: such a cause never drops a list for the
+/// run); no order and no problem. The Google account is written by hand; the broker never makes
+/// that write.
 #[test]
 fn a_changed_fence_proves_the_list_again_at_most_max_reproofs_times() {
     let mut h = stopped_with("gl-fence", &three());
@@ -570,10 +592,11 @@ fn a_changed_fence_proves_the_list_again_at_most_max_reproofs_times() {
             assert_eq!(again.len(), 1, "round {round}");
             job = again.into_iter().next().expect("a proof");
         } else {
-            assert!(again.is_empty(), "the list is dropped");
+            assert!(again.is_empty(), "no new proof at once");
         }
     }
     assert!(list_proofs(&h.tick()).is_empty());
+    assert_waits_the_interval(&mut h);
     let recorded = i64::from(MAX_REPROOFS) + 1;
     assert_eq!(
         recorded_list_proofs(&h),
@@ -605,13 +628,36 @@ fn a_list_start_writes_no_ledger_row() {
     h.verify();
 }
 
+/// The least interval of a list after its new starts are used up (R8-49), in ms.
+const LIST_MIN_INTERVAL_MS: u64 = 60_000;
+
+/// R8-49: the list of `GOOGLE`, whose new starts were just used up with no proof in flight and
+/// nothing else waiting, names `LIST_MIN_INTERVAL_MS` from now as the next due time; one ms
+/// before it nothing starts, and at it one list proof of `GOOGLE` leaves.
+fn assert_waits_the_interval(h: &mut Harness) {
+    let at = h.now + LIST_MIN_INTERVAL_MS;
+    assert_eq!(
+        h.broker().next_due_ms(),
+        Some(at),
+        "the list waits the interval"
+    );
+    h.now = at - 1;
+    assert!(list_proofs(&h.tick()).is_empty(), "not before the interval");
+    h.now = at;
+    let started = list_proofs(&h.tick());
+    assert_eq!(started.len(), 1, "the list starts again");
+    assert_eq!(listed_account(&started[0]), GOOGLE);
+}
+
 // The watchdogs.
 
-/// R8-19: a list proof past its deadline leaves, its late result is ignored, and the list
-/// starts again with a new proof while the count allows; then the list is dropped. The Google
-/// account is written by hand; the broker never makes that write.
+/// R8-19, R8-49: a list proof past its deadline leaves, its late result is ignored, and the
+/// list starts again with a new proof at once while the count allows; then no proof follows at
+/// once, and the list starts again `LIST_MIN_INTERVAL_MS` later (R8-49: such a cause never drops
+/// a list for the run). The Google account is written by hand; the broker never makes that
+/// write.
 #[test]
-fn a_list_proof_past_its_deadline_starts_the_list_again_then_drops_it() {
+fn a_list_proof_past_its_deadline_starts_the_list_again_then_waits_the_interval() {
     let mut h = stopped_with("gl-proof-watchdog", &three());
     let output = h.start();
     let mut job = list_proofs(&output).remove(0);
@@ -629,9 +675,10 @@ fn a_list_proof_past_its_deadline_starts_the_list_again_then_drops_it() {
             assert_eq!(again.len(), 1, "round {round}");
             job = again.into_iter().next().expect("a proof");
         } else {
-            assert!(again.is_empty(), "the list is dropped");
+            assert!(again.is_empty(), "no new proof at once");
         }
     }
+    assert_waits_the_interval(&mut h);
     assert_eq!(recorded_list_proofs(&h), 0);
     let _ = h.quit();
     assert_eq!(problem(&mut h), None);

@@ -231,6 +231,19 @@ fn list_proofs(output: &Output) -> Vec<SystemProofJob> {
         .collect()
 }
 
+/// The number of list proofs in `output` that list `account_id`.
+fn proofs_of(output: &Output, account_id: &str) -> usize {
+    list_proofs(output)
+        .iter()
+        .filter(|j| {
+            j.action
+                == SystemAction::ListCalendars {
+                    account_id: id(account_id),
+                }
+        })
+        .count()
+}
+
 /// The entry of a snapshot member `member` whose `account_id` is `account_id`.
 fn snapshot_entry(h: &mut Harness, member: &str, account_id: &str) -> Value {
     h.snapshot()[member]
@@ -1073,28 +1086,35 @@ fn failed_cases() -> Vec<Case> {
 }
 
 /// A Google run with the connected account of `subject-other`, and the order of a sign-in under
-/// way: a new account's, or a reconnect's of the connected account of `subject-a`.
-fn awaiting(label: &str, reconnect: bool) -> (Harness, ConnectOrder) {
+/// way: a new account's, or a reconnect's of the connected account of `subject-a`. Also returns
+/// the list proof of `subject-other`'s account, which is still in flight: one list proof is in
+/// flight at a time (R8-49), so no other list proof leaves until it ends.
+fn awaiting(label: &str, reconnect: bool) -> (Harness, ConnectOrder, SystemProofJob) {
     let mut h = google_run(label);
-    let _ = connected_account(&mut h, "subject-other");
+    let (_, other) = connected_google(&mut h, None);
+    let connected = outcome(&mut h, &other, passing(&other, "subject-other"));
+    let mut proofs = list_proofs(&connected);
+    assert_eq!(proofs.len(), 1, "the other account's list proof");
     let order = if reconnect {
         let a = connected_account(&mut h, "subject-a");
         connected_google(&mut h, Some(&a)).1
     } else {
         connected_google(&mut h, None).1
     };
-    (h, order)
+    (h, order, proofs.remove(0))
 }
 
 /// R8-54, R8-55: a passing `Connected`, for a new account and for a reconnect. The account is
 /// `connected` with the address; the provider account holds the subject, the five scopes, the
 /// token's name, the commit's time and the token's end, and no problem, lost authorization,
 /// missing scope or state before. The epoch rises once, the account's notice is the last, the
-/// list is asked for and no `Forget` follows. The snapshot shows the entry.
+/// list is asked for and no `Forget` follows. The snapshot shows the entry. Under R8-49 one list
+/// proof is in flight at a time: the account's list proof leaves once the other account's list
+/// proof, in flight since the fixture, ends with its permit.
 #[test]
 fn a_passing_connected_outcome_connects_the_account() {
     for reconnect in [false, true] {
-        let (mut h, order) = awaiting(&format!("gl-passing-{reconnect}"), reconnect);
+        let (mut h, order, other) = awaiting(&format!("gl-passing-{reconnect}"), reconnect);
         let account_id = order.account_id.as_str().to_owned();
         let revision = account(&h, &account_id)["revision"]
             .as_u64()
@@ -1134,8 +1154,17 @@ fn a_passing_connected_outcome_connects_the_account() {
                 ..before
             }
         );
-        assert_eq!(list_proofs(&output).len(), 1, "the list is asked for");
         assert!(link_jobs(&output).is_empty(), "no Forget");
+        assert!(
+            list_proofs(&output).is_empty(),
+            "another list proof is in flight (R8-49)"
+        );
+        let permitted = h.prove_system(system_done(&other, Outcome::Permit));
+        assert_eq!(
+            proofs_of(&permitted, &account_id),
+            1,
+            "the list is asked for"
+        );
         let entry = snapshot_entry(&mut h, "provider_accounts", &account_id);
         assert_eq!(entry["last_connect_problem"], Value::Null);
         assert!(entry["refresh_token_ends_at"].is_string());
@@ -1150,12 +1179,13 @@ fn a_passing_connected_outcome_connects_the_account() {
 /// rises once, in one `provider.connect` commit; the account's notice is the last. On a
 /// reconnect the stored token's end is cleared, so the provider account's notice is sent before
 /// it. `Forget` follows exactly when the account had a token (a reconnect) or the outcome was
-/// `Connected`. No list is asked for.
+/// `Connected`. No list is asked for: none leaves when the other account's list proof, in flight
+/// since the fixture, ends with its permit (one list proof at a time, R8-49).
 #[test]
 fn each_failed_outcome_stores_its_row_and_forgets_as_ruled() {
     for case in failed_cases() {
         let name = case.name;
-        let (mut h, order) = awaiting(
+        let (mut h, order, other) = awaiting(
             &format!("gl-{}", name.replace([' ', ':', ','], "-")),
             case.reconnect,
         );
@@ -1205,6 +1235,8 @@ fn each_failed_outcome_stores_its_row_and_forgets_as_ruled() {
             assert!(link_jobs(&output).is_empty(), "{name}");
         }
         assert!(list_proofs(&output).is_empty(), "{name}");
+        let permitted = h.prove_system(system_done(&other, Outcome::Permit));
+        assert_eq!(proofs_of(&permitted, &account_id), 0, "{name}: no list");
         let entry = snapshot_entry(&mut h, "provider_accounts", &account_id);
         assert_eq!(entry["last_connect_problem"], json!(case.problem), "{name}");
         assert_eq!(entry["missing_scope"], json!(case.missing_scope), "{name}");

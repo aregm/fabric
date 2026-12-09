@@ -2,12 +2,14 @@
 //! lists of this run in memory, what asks for a list, the system proof that permits it, its order
 //! in flight, the two watchdogs and the `provider.calendars` commit that applies its answer.
 //!
-//! A commit asks for a list through `AfterCommit::list`, which only marks the account as wanted.
-//! The pump starts a wanted list when Google is attached, the account is a connected Google
-//! account, and the Isabelle prover is ready. At most one list of an account is in flight, proof
+//! A commit asks for a list through `AfterCommit::list`, which only marks the account as wanted
+//! from now on; the account signal `AccessChanged` asks for one not before an interval after the
+//! account's last list (R8-22). The pump starts a wanted list when its time has come, Google is
+//! attached, the account is a connected Google account, the Isabelle prover is ready, and no list
+//! proof of any account is in flight (R8-49). At most one list of an account is in flight, proof
 //! or order. After a restart nothing is in flight.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef};
 use fabric_desktop_contracts::owner::{Account, AccountState, Calendar, Change};
@@ -52,6 +54,11 @@ const ACCOUNT_GROWTH_MARGIN_BYTES: usize = 2_048;
 /// The longest Google id of a calendar a list may name, in bytes (R8-27).
 const MAX_GOOGLE_ID_BYTES: usize = 1_024;
 
+/// The least time between the start of an account's last list and a list that the account
+/// signal `AccessChanged` asks for, and the wait of a list whose new starts are used up (R8-22,
+/// R8-49), on the core clock.
+pub(crate) const LIST_MIN_INTERVAL_MS: i64 = 60_000;
+
 /// A list order handed out and not answered (memory only, R8-20).
 #[derive(Clone, Debug)]
 pub(in crate::service) struct ListInFlight {
@@ -65,34 +72,85 @@ pub(in crate::service) struct ListInFlight {
     deadline_ms: u64,
 }
 
+/// A wanted list (R8-22, R8-49).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wanted {
+    /// The time on the core clock before which the list does not start.
+    at: i64,
+    /// The number of the ask that made the account wanted.
+    ask: u64,
+}
+
 /// The calendar lists of one run, in memory (R8-14). After a restart nothing is in flight.
 #[derive(Default)]
 pub(in crate::service) struct Lists {
-    /// The accounts whose list is wanted and not started.
-    wanted: BTreeSet<Id>,
+    /// The accounts whose list is wanted and not started, each with the time on the core clock
+    /// before which its list does not start (R8-22) and the number of its ask, by which asks of
+    /// the same time are served first come, first served. An account may be wanted while a list
+    /// of it is in flight: an `AccessChanged` asked for another one.
+    wanted: BTreeMap<Id, Wanted>,
+    /// The number of the last ask of this run that made an account wanted.
+    asks: u64,
     /// The accounts whose list proof is in flight, with their `connect_generation` when it
-    /// started.
+    /// started. At most one at a time (R8-49).
     proving: HashMap<Id, u64>,
     /// The list orders in flight, by order id.
     orders: BTreeMap<u64, ListInFlight>,
-    /// How often the list proof of an account's wanted list was started again (R8-18); cleared
-    /// when the list's order is handed out and when the list is dropped.
+    /// How often the list proof of an account's wanted list was started again (R8-18, R8-49);
+    /// cleared when the list's order is handed out, when the list is dropped, and when the count
+    /// is used up.
     reproofs: HashMap<Id, u32>,
+    /// When the last list proof of each account started in this run, on the core clock (R8-22).
+    started: HashMap<Id, i64>,
 }
 
 impl Lists {
-    /// Marks the account's list as wanted; nothing while a list proof or a list order of the
-    /// account is in flight, which serves the ask (R8-20).
-    pub(in crate::service) fn want(&mut self, account_id: Id) {
+    /// Marks the account's list as wanted from `now`; nothing while a list proof or a list order
+    /// of the account is in flight, which serves the ask (R8-20).
+    pub(in crate::service) fn want(&mut self, account_id: Id, now: i64) {
         if !self.in_flight(&account_id) {
-            self.wanted.insert(account_id);
+            self.want_at(account_id, now);
         }
+    }
+
+    /// Marks the account's list as wanted for the account signal `AccessChanged` (R8-22): not
+    /// before `LIST_MIN_INTERVAL_MS` after the start of the account's last list, or from `now`
+    /// when it was not listed in this run. The ask is kept while a list of the account is in
+    /// flight, since that list may have read Google before the change.
+    pub(in crate::service) fn want_after_change(&mut self, account_id: Id, now: i64) {
+        let at = self
+            .started
+            .get(&account_id)
+            .map_or(now, |started| started.saturating_add(LIST_MIN_INTERVAL_MS));
+        self.want_at(account_id, at);
+    }
+
+    /// Marks the account's list as wanted from `at`; when it is wanted already, the earlier time
+    /// wins and the ask keeps its number.
+    fn want_at(&mut self, account_id: Id, at: i64) {
+        if let Some(wanted) = self.wanted.get_mut(&account_id) {
+            wanted.at = wanted.at.min(at);
+            return;
+        }
+        self.asks += 1;
+        let ask = self.asks;
+        self.wanted.insert(account_id, Wanted { at, ask });
     }
 
     /// True while a list proof or a list order of the account is in flight.
     pub(in crate::service) fn in_flight(&self, account_id: &Id) -> bool {
         self.proving.contains_key(account_id)
             || self.orders.values().any(|o| &o.account_id == account_id)
+    }
+
+    /// The wanted account whose time has come at `now` and of which no list is in flight, with
+    /// the earliest time, then the earliest ask.
+    fn ready(&self, now: i64) -> Option<Id> {
+        self.wanted
+            .iter()
+            .filter(|(account_id, wanted)| wanted.at <= now && !self.in_flight(account_id))
+            .min_by_key(|(_, wanted)| (wanted.at, wanted.ask))
+            .map(|(account_id, _)| account_id.clone())
     }
 
     /// The list order `order`, numbered, is handed out: the account's list proof becomes this
@@ -113,12 +171,15 @@ impl Lists {
     }
 
     /// When the lists next need the pump, on the core clock: the earliest of the deadlines,
-    /// plus one, of the list proofs in flight and of the watchdog times of the list orders in
-    /// flight. A list proof is in flight when its system job is in `system_in_flight` and its
-    /// account's proof is one the lists wait for. `None` when no list is in flight.
+    /// plus one, of the list proofs in flight, of the watchdog times of the list orders in
+    /// flight, and of the times of the wanted lists that are still after `now` (R8-22). A list
+    /// proof is in flight when its system job is in `system_in_flight` and its account's proof is
+    /// one the lists wait for. A wanted time that has passed names no time: the pump has looked
+    /// at it already, and the next input runs the pump again. `None` when nothing waits.
     pub(in crate::service) fn next_due_ms(
         &self,
         system_in_flight: &HashMap<u64, SystemInFlight>,
+        now: i64,
     ) -> Option<i64> {
         let proofs = system_in_flight
             .values()
@@ -128,7 +189,8 @@ impl Lists {
             .orders
             .values()
             .filter_map(|o| order_watchdog_ms(o.deadline_ms).ok());
-        proofs.chain(orders).min()
+        let wanted = self.wanted.values().map(|w| w.at).filter(|at| *at > now);
+        proofs.chain(orders).chain(wanted).min()
     }
 
     /// True when no list is wanted and none is in flight.
@@ -136,17 +198,20 @@ impl Lists {
         self.wanted.is_empty() && self.proving.is_empty() && self.orders.is_empty()
     }
 
-    /// The account's list proof ended with no order, and its list starts again (R8-18): the
-    /// account is wanted again while its re-proof count is below `MAX_REPROOFS`, and the count
-    /// rises; otherwise the list is dropped.
-    fn again(&mut self, account_id: &Id) {
+    /// The account's list proof ended with no order for a cause that is not a verdict, and its
+    /// list starts again (R8-18, R8-49): from `now` while its re-proof count is below
+    /// `MAX_REPROOFS`, and the count rises; otherwise not before `now` plus
+    /// `LIST_MIN_INTERVAL_MS`, and the count starts again from zero. Such a cause never drops a
+    /// list for the run.
+    fn again(&mut self, account_id: &Id, now: i64) {
         self.proving.remove(account_id);
         let count = self.reproofs.get(account_id).copied().unwrap_or(0);
         if count < MAX_REPROOFS {
             self.reproofs.insert(account_id.clone(), count + 1);
-            self.want(account_id.clone());
+            self.want_at(account_id.clone(), now);
         } else {
             self.reproofs.remove(account_id);
+            self.want_at(account_id.clone(), now.saturating_add(LIST_MIN_INTERVAL_MS));
         }
     }
 
@@ -159,11 +224,12 @@ impl Lists {
     }
 
     /// Ends every list of the account (R8-50): it leaves the wanted set, and its list proof, its
-    /// list orders in flight and its re-proof count are forgotten. A late result or answer of
-    /// them then matches nothing and is ignored.
+    /// list orders in flight, its re-proof count and the start of its last list are forgotten.
+    /// A late result or answer of them then matches nothing and is ignored.
     fn drop_account(&mut self, account_id: &Id) {
         self.drop_list(account_id);
         self.orders.retain(|_, o| &o.account_id != account_id);
+        self.started.remove(account_id);
     }
 }
 
@@ -551,14 +617,17 @@ impl Core {
             .retain(|_, job| listed_account(job) != Some(account_id));
     }
 
-    /// The lists' due work, from the pump (R8-16, R8-17, R8-19): first the list proofs past
-    /// their deadline, each handled as a result with no report; then the list orders past their
-    /// watchdog, each handled as its answer `Failed(Transient)`; then the wanted lists start.
-    /// In a run without Google or without an Isabelle prover the wanted lists are dropped; while
-    /// the Isabelle prover is not ready they stay wanted. Each start is one `system.proof`
-    /// write that applies no mutation, so it leaves no ledger row: it reads the account and its
-    /// provider account and hands out the list's system proof. An account that is no longer a
-    /// connected Google account leaves the wanted set and nothing starts.
+    /// The lists' due work, from the pump (R8-16, R8-17, R8-19, R8-49): first the list proofs
+    /// past their deadline, each handled as a result with no report; then the list orders past
+    /// their watchdog, each handled as its answer `Failed(Transient)`; then, while no list proof
+    /// of any account is in flight, one wanted list whose time has come starts. A wanted account
+    /// of which a list is in flight is skipped and stays wanted. In a run without Google or
+    /// without an Isabelle prover the wanted lists are dropped; while the Isabelle prover is not
+    /// ready they stay wanted. Each start is one `system.proof` write that applies no mutation,
+    /// so it leaves no ledger row: it reads the account and its provider account and hands out
+    /// the list's system proof, and the lists remember when it started. An account that is no
+    /// longer a connected Google account leaves the wanted set, nothing starts for it, and the
+    /// next wanted account is tried.
     pub(in crate::service) fn lists_due(&mut self) -> Result<(), StoreFault> {
         if self.lists.idle() {
             return Ok(());
@@ -574,7 +643,7 @@ impl Core {
             // The watchdog: a late result is then ignored by its job id.
             self.system_in_flight.remove(&job_id);
             if self.lists.proving.contains_key(&account_id) {
-                self.lists.again(&account_id);
+                self.lists.again(&account_id, now);
             }
         }
         let now_ms = u64::try_from(now).unwrap_or(0);
@@ -609,10 +678,12 @@ impl Core {
         if self.prover_health != ProverStatus::Ready {
             return Ok(());
         }
-        for account_id in std::mem::take(&mut self.lists.wanted) {
-            if self.lists.in_flight(&account_id) {
-                continue;
-            }
+        // One list proof at a time over all accounts (R8-49).
+        while self.lists.proving.is_empty() {
+            let Some(account_id) = self.lists.ready(now) else {
+                break;
+            };
+            self.lists.wanted.remove(&account_id);
             let meta = self.meta("system.proof", Actor::broker(), None, None);
             let started = self.commit(meta, |tx, cx| {
                 let r = tx.read();
@@ -637,7 +708,8 @@ impl Core {
             })?;
             match started {
                 Some(generation) => {
-                    self.lists.proving.insert(account_id, generation);
+                    self.lists.proving.insert(account_id.clone(), generation);
+                    self.lists.started.insert(account_id, now);
                 }
                 None => self.lists.drop_list(&account_id),
             }
@@ -649,9 +721,12 @@ impl Core {
     /// proof of its account is in flight. Judged as every system proof. A report bound to the job
     /// is recorded in a `system.proof` commit with no correlation. An accepted permit hands out
     /// the list order in that commit, when the account is still a connected Google account at
-    /// the generation the proof started with; otherwise the list is dropped. A permit whose
-    /// fence changed, a result with no report and an unbound report start the list again, at
-    /// most `MAX_REPROOFS` times; every other verdict drops it. A dropped list sets no problem.
+    /// the generation the proof started with; otherwise no order follows. Either way the proof
+    /// ends, and an ask an `AccessChanged` made meanwhile stays wanted. A permit whose fence
+    /// changed, a result with no report and an unbound report start the list again at once, at
+    /// most `MAX_REPROOFS` times, and then after `LIST_MIN_INTERVAL_MS` with the count from zero:
+    /// no such cause drops the list for the run (R8-49). Every other verdict drops it, wanted or
+    /// proving. A dropped list sets no problem.
     pub(in crate::service) fn list_proved(
         &mut self,
         job: &SystemInFlight,
@@ -692,9 +767,13 @@ impl Core {
         }
         match verdict {
             // The order, when the commit handed one out, took the proof's place already.
-            Verdict::Accepted => self.lists.drop_list(&account_id),
+            Verdict::Accepted => {
+                self.lists.proving.remove(&account_id);
+                self.lists.reproofs.remove(&account_id);
+            }
             Verdict::FenceChanged | Verdict::NoReport | Verdict::Unbound => {
-                self.lists.again(&account_id);
+                let now = self.now;
+                self.lists.again(&account_id, now);
             }
             Verdict::Refused | Verdict::Undecided | Verdict::Spent => {
                 self.lists.drop_list(&account_id);
@@ -705,7 +784,8 @@ impl Core {
 
     /// A list's answer (R8-21): matched by its order id, which leaves the lists in flight in
     /// every case, and by its account. A matched answer is applied in one `provider.calendars`
-    /// commit. The answer's account signal is not read.
+    /// commit. This does not read the answer's account signal: the broker hands it to
+    /// `account_signal` right after (R8-57).
     pub(crate) fn listed(&mut self, done: ListDone) -> Result<(), StoreFault> {
         let Some(entry) = self.lists.orders.remove(&done.order_id) else {
             return Ok(());
@@ -831,18 +911,20 @@ mod tests {
             .collect()
     }
 
-    /// R8-19, R8-38: a list proof past its deadline leaves `system_in_flight` and the lists'
-    /// state, and the list starts again with a new proof while the re-proof count allows,
-    /// `MAX_REPROOFS` times; then the list is dropped and nothing of it is left in memory. A late
-    /// result of an ended proof matches nothing. The Google account is written by hand; the
-    /// broker never makes that write.
+    /// R8-19, R8-38, R8-49: a list proof past its deadline leaves `system_in_flight` and the
+    /// lists' state, and the list starts again with a new proof while the re-proof count allows,
+    /// `MAX_REPROOFS` times; then no proof is in flight and none starts, the count is gone, and
+    /// the account stays wanted `LIST_MIN_INTERVAL_MS` later, which is the lists' next due time
+    /// (R8-49: no cause that is not a verdict drops a list for the run). A late result of an
+    /// ended proof matches nothing. At the wanted time the list starts again. The Google account
+    /// is written by hand; the broker never makes that write.
     #[test]
     fn a_list_proof_past_its_deadline_leaves_every_state_of_the_core() {
         let dir = TempDir::new();
         let mut core = google_core(&dir);
         let _ = core.take_outbox();
         let account_id = Id::new(GOOGLE).unwrap();
-        core.lists.want(account_id.clone());
+        core.lists.want(account_id.clone(), core.now);
         core.pump().unwrap();
         let mut raw = T0;
         let mut ended = Vec::new();
@@ -861,11 +943,20 @@ mod tests {
             );
             ended.push(job_id);
         }
-        assert!(list_proofs(&mut core).is_empty(), "the list is dropped");
+        assert!(list_proofs(&mut core).is_empty(), "no proof starts now");
         assert!(core.system_in_flight.is_empty());
-        assert!(core.lists.idle());
-        assert!(core.lists.reproofs.is_empty());
-        assert_eq!(core.lists.next_due_ms(&core.system_in_flight), None);
+        assert!(core.lists.proving.is_empty() && core.lists.orders.is_empty());
+        assert!(core.lists.reproofs.is_empty(), "the count starts again");
+        let later = core.now + LIST_MIN_INTERVAL_MS;
+        assert_eq!(
+            core.lists.wanted.get(&account_id).map(|w| w.at),
+            Some(later),
+            "wanted again after the interval"
+        );
+        assert_eq!(
+            core.lists.next_due_ms(&core.system_in_flight, core.now),
+            Some(later)
+        );
         for job_id in ended {
             core.system_proof_done(SystemProofDone {
                 job_id,
@@ -883,7 +974,15 @@ mod tests {
             core.take_outbox().jobs.is_empty(),
             "a late result is ignored"
         );
-        assert!(core.lists.idle());
+        assert_eq!(
+            core.lists.wanted.get(&account_id).map(|w| w.at),
+            Some(later)
+        );
+        assert!(core.lists.proving.is_empty());
+        core.now_ms(u64::try_from(later).unwrap());
+        core.pump().unwrap();
+        assert_eq!(list_proofs(&mut core).len(), 1, "the list starts again");
+        assert!(core.lists.proving.contains_key(&account_id));
     }
 
     /// The list proof jobs the core handed out since the last call.
@@ -919,7 +1018,7 @@ mod tests {
     /// Asks for `GOOGLE`'s list and returns its one list proof.
     fn proof_in_flight(core: &mut Core) -> SystemProofJob {
         let _ = core.take_outbox();
-        core.lists.want(Id::new(GOOGLE).unwrap());
+        core.lists.want(Id::new(GOOGLE).unwrap(), core.now);
         core.pump().unwrap();
         let mut jobs = list_proof_jobs(core);
         assert_eq!(jobs.len(), 1);
@@ -1003,7 +1102,10 @@ mod tests {
             }
             core.quit().unwrap();
             assert!(core.lists.idle(), "with an order: {with_order}");
-            assert_eq!(core.lists.next_due_ms(&core.system_in_flight), None);
+            assert_eq!(
+                core.lists.next_due_ms(&core.system_in_flight, core.now),
+                None
+            );
         }
     }
 
@@ -1120,7 +1222,10 @@ mod tests {
         let mut core = google_core(&dir);
         let job = proof_in_flight(&mut core);
         let due = i64::try_from(job.deadline_ms).unwrap() + 1;
-        assert_eq!(core.lists.next_due_ms(&core.system_in_flight), Some(due));
+        assert_eq!(
+            core.lists.next_due_ms(&core.system_in_flight, core.now),
+            Some(due)
+        );
         assert_eq!(core.next_due_raw_ms(), Some(job.deadline_ms + 1));
         core.now_ms(job.deadline_ms + 1);
         core.pump().unwrap();
@@ -1128,6 +1233,49 @@ mod tests {
         assert_eq!(next.len(), 1);
         assert_eq!(core.next_due_raw_ms(), Some(next[0].deadline_ms + 1));
         assert!(next[0].deadline_ms > job.deadline_ms);
+    }
+
+    /// R8-22, R8-49: an ask of `AccessChanged` is for now when the account was not listed in
+    /// this run, and otherwise for the start of its last list plus `LIST_MIN_INTERVAL_MS`; it is
+    /// kept while a list of the account is in flight, where an ask for now is served by that
+    /// list; when an account is wanted twice the earlier time wins and the first ask keeps its
+    /// place; a dropped account forgets its last start.
+    #[test]
+    fn an_ask_of_access_changed_waits_the_interval_from_the_last_start() {
+        let a = Id::new("acct-a").unwrap();
+        let b = Id::new("acct-b").unwrap();
+        let mut lists = Lists::default();
+        lists.want_after_change(a.clone(), 1_000);
+        assert_eq!(lists.wanted[&a].at, 1_000, "never listed: now");
+
+        lists.wanted.clear();
+        lists.started.insert(a.clone(), 5_000);
+        lists.proving.insert(a.clone(), 1);
+        lists.want(a.clone(), 6_000);
+        assert!(lists.wanted.is_empty(), "served by the list in flight");
+        lists.want_after_change(a.clone(), 6_000);
+        assert_eq!(
+            lists.wanted[&a].at,
+            5_000 + LIST_MIN_INTERVAL_MS,
+            "kept while in flight"
+        );
+        assert_eq!(lists.ready(70_000), None, "in flight");
+        lists.proving.clear();
+        assert_eq!(lists.ready(64_999), None, "not before its time");
+        lists.want(b.clone(), 7_000);
+        assert_eq!(
+            lists.ready(70_000),
+            Some(b.clone()),
+            "the earlier time first"
+        );
+        lists.want_at(a.clone(), 7_000);
+        assert_eq!(lists.wanted[&a].at, 7_000, "the earlier time wins");
+        assert_eq!(lists.ready(70_000), Some(a.clone()), "the first ask first");
+
+        lists.drop_account(&a);
+        assert!(!lists.started.contains_key(&a) && !lists.wanted.contains_key(&a));
+        lists.want_after_change(a.clone(), 80_000);
+        assert_eq!(lists.wanted[&a].at, 80_000);
     }
 
     /// R8-18: `sent` clears the account's re-proof count when its order is handed out, and a
@@ -1138,9 +1286,9 @@ mod tests {
         let account_id = Id::new(GOOGLE).unwrap();
         let mut lists = Lists::default();
         lists.proving.insert(account_id.clone(), 1);
-        lists.again(&account_id);
+        lists.again(&account_id, 0);
         assert_eq!(lists.reproofs.get(&account_id), Some(&1));
-        assert!(lists.wanted.remove(&account_id));
+        assert!(lists.wanted.remove(&account_id).is_some());
         lists.proving.insert(account_id.clone(), 1);
         lists.sent(&ListOrder {
             order_id: 1,
@@ -1160,7 +1308,7 @@ mod tests {
         let mut core = google_core(&dir);
         let gone = Id::new("acct-gone").unwrap();
         core.lists.reproofs.insert(gone.clone(), 2);
-        core.lists.want(gone.clone());
+        core.lists.want(gone.clone(), core.now);
         core.pump().unwrap();
         assert!(core.lists.idle());
         assert!(core.lists.reproofs.is_empty());
@@ -1457,11 +1605,17 @@ mod tests {
         core.pump().unwrap();
         let before = core.next_due_raw_ms();
         let account_id = Id::new(GOOGLE).unwrap();
-        core.lists.want(account_id.clone());
+        core.lists.want(account_id.clone(), core.now);
         core.pump().unwrap();
         assert!(list_proofs(&mut core).is_empty(), "the prover is starting");
-        assert!(core.lists.wanted.contains(&account_id), "the list waits");
-        assert_eq!(core.lists.next_due_ms(&core.system_in_flight), None);
+        assert!(
+            core.lists.wanted.contains_key(&account_id),
+            "the list waits"
+        );
+        assert_eq!(
+            core.lists.next_due_ms(&core.system_in_flight, core.now),
+            None
+        );
         assert_eq!(core.next_due_raw_ms(), before);
     }
 }

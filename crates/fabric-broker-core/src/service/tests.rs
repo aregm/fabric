@@ -2832,8 +2832,8 @@ fn queued_beside_a_proof(run: &mut Run) -> (Id, Id, Id) {
 }
 
 /// The params of a narrowing owner command that changes something in the fixture's store, or
-/// `None` for a command this build answers `unknown_method`. `enrolled` is the approved agent
-/// a removal removes.
+/// `None` for a command that runs from the Google fixture instead. `enrolled` is the approved
+/// agent a removal removes.
 fn narrowing_params(
     run: &mut Run,
     method: OwnerMethod,
@@ -2879,7 +2879,7 @@ fn narrowing_params(
                 .expect("the agent");
             json!({"agent_id": agent, "expected_revision": revision})
         }
-        // Answers `unknown_method`: this build does not run `connect_google`.
+        // Answered for real only with Google attached: it runs from the Google fixture.
         OwnerMethod::ConnectGoogle => return None,
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
@@ -2896,16 +2896,283 @@ fn narrowing_params(
     })
 }
 
-/// D.9.4 and P10: every owner method is in exactly one of the two lists, and every narrowing
-/// command this build runs changes the fence of a proof in flight and voids a queued
-/// authorization `fence_changed` at its handoff. Each command goes through the owner's own path
-/// with no pump around it. `remove_agent` removes another agent, approved by `add_agent`, the
-/// handshake's key proof and `approve_agent` before the fixture is made: the end of its list
-/// grant raises the epoch. This build makes none of the narrowing commits that are not owner
-/// commands (the design's `NARROWING_COMMITS`).
+/// The attachments of a Google run: Google and a ready Isabelle prover.
+fn google_attachments() -> crate::broker::Attachments {
+    crate::broker::Attachments {
+        provider: Some(crate::broker::ProviderKind::Google),
+        ..testing::isabelle()
+    }
+}
+
+/// One owner command `method` with `params` and the command id `command_id`, through the
+/// owner's own path; with `step`, inside one step as the broker runs it, otherwise with no pump
+/// around it. Returns the answer and the outbox.
+fn owner_command(
+    run: &mut Run,
+    command_id: &str,
+    method: &str,
+    params: Value,
+    step: bool,
+) -> (Value, Outbox) {
+    let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1", "id": command_id,
+        "method": method, "params": params}))
+    .unwrap();
+    let Ok(Frame::OwnerRequest(request)) =
+        fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+    else {
+        panic!("not an owner request");
+    };
+    let mut answer = None;
+    let out = if step {
+        run.step(|core| {
+            let (_, a) = crate::owner::dedup::command(core, &request).unwrap();
+            answer = Some(a.to_value());
+        })
+    } else {
+        let (_, a) = crate::owner::dedup::command(run.core(), &request).unwrap();
+        answer = Some(a.to_value());
+        Outbox::default()
+    };
+    let answer = answer.expect("an answer");
+    assert!(answer.get("result").is_some(), "{method}: {answer}");
+    (answer, out)
+}
+
+/// The one `Connect` an outbox hands out.
+fn connect_order(out: &Outbox) -> crate::ports::ConnectOrder {
+    let orders: Vec<_> = out
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::Connect(order) => Some(order.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(orders.len(), 1, "one Connect");
+    orders.into_iter().next().unwrap()
+}
+
+/// A passing `Connected` outcome of `order` as `subject`.
+fn passing_outcome(
+    order: &crate::ports::ConnectOrder,
+    subject: &str,
+) -> crate::ports::ConnectOutcome {
+    use crate::ports::{ConnectOutcome, ConnectResult};
+    ConnectOutcome {
+        account_id: order.account_id.clone(),
+        generation: order.generation,
+        result: ConnectResult::Connected {
+            subject: subject.to_owned(),
+            email: fabric_desktop_contracts::scalar::Email::new(format!("{subject}@example.com"))
+                .unwrap(),
+            scopes: [
+                "openid",
+                "email",
+                "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                "https://www.googleapis.com/auth/calendar.freebusy",
+                "https://www.googleapis.com/auth/calendar.events",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+            refresh_token_ends_at_ms: Some(1_800_000_000_000),
+            token_ref: format!("refresh-token-v1.{}", order.account_id.as_str()),
+        },
+    }
+}
+
+/// A list entry of a calendar with Google's id `google_id`, owned, primary or not.
+fn list_entry(google_id: &str, primary: bool) -> crate::ports::ListedCalendarEntry {
+    crate::ports::ListedCalendarEntry {
+        provider_calendar_id: google_id.to_owned(),
+        name: Label::new("Calendar").unwrap(),
+        access_role: "owner".to_owned(),
+        is_primary: primary,
+        time_zone: IanaZone::new("Europe/Berlin").unwrap(),
+    }
+}
+
+/// The one list order an outbox hands out after the list proof `out` held was permitted.
+fn permitted_list(run: &mut Run, out: &Outbox) -> crate::ports::ListOrder {
+    let proofs: Vec<SystemProofJob> = system_jobs(out)
+        .into_iter()
+        .filter(|j| matches!(j.action, fabric_storage::SystemAction::ListCalendars { .. }))
+        .collect();
+    assert_eq!(proofs.len(), 1, "one list proof");
+    let permitted = run.prove_system(system_permit(&proofs[0]));
+    let orders: Vec<_> = permitted
+        .jobs
+        .iter()
+        .filter_map(|j| match j {
+            Job::List(order) => Some(order.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(orders.len(), 1, "one list order");
+    orders.into_iter().next().unwrap()
+}
+
+/// The list order `order` answered with `entries`, in one step.
+fn answer_list(
+    run: &mut Run,
+    order: &crate::ports::ListOrder,
+    entries: Vec<crate::ports::ListedCalendarEntry>,
+) -> Outbox {
+    let done = crate::ports::ListDone {
+        order_id: order.order_id,
+        account_id: order.account_id.clone(),
+        answer: crate::ports::ListAnswer::Listed(entries),
+        finished_at_ms: run.now,
+        account_signal: None,
+    };
+    run.step(|core| core.listed(done).unwrap())
+}
+
+/// D.9.4's store in a Google run, made by the broker: the agent, a Google account connected by
+/// `connect_google` and a passing outcome, listed by its list proof's permit and a list answer
+/// naming one calendar, and that calendar selected by `select_calendars`; then `prepare` runs,
+/// and then, on that calendar, request A queued under an authorization issued in this run and
+/// request B's classification proof in flight, as `queued_beside_a_proof` makes them. Returns
+/// the run, the account, A, B and what `prepare` returned.
+fn google_queued_beside_a_proof<T>(
+    prepare: impl FnOnce(&mut Run, &Id) -> T,
+) -> (Run, Id, Id, Id, T) {
+    let dir = TempDir::new();
+    let core = testing::open(&dir, google_attachments(), T0);
+    let mut run = Run {
+        dir,
+        core: Some(core),
+        now: T0,
+        calls: 0,
+        said: Vec::new(),
+    };
+    run.seed(&[AGENT], Vec::new());
+    let _ = run.connect(1, AGENT);
+    let (_, out) = owner_command(
+        &mut run,
+        "google-connect",
+        "connect_google",
+        json!({"account_id": null}),
+        true,
+    );
+    let order = connect_order(&out);
+    let account = order.account_id.clone();
+    let outcome = passing_outcome(&order, "subject-g");
+    let out = run.step(|core| core.connected(outcome).unwrap());
+    let list = permitted_list(&mut run, &out);
+    let _ = answer_list(
+        &mut run,
+        &list,
+        vec![list_entry("primary-g@example.com", true)],
+    );
+    let record = run
+        .core()
+        .read(|r| r.account(&account))
+        .unwrap()
+        .expect("the Google account");
+    assert_eq!(
+        record.state,
+        fabric_desktop_contracts::owner::AccountState::Connected
+    );
+    let calendar = record.calendars[0].calendar_id.clone();
+    let _ = owner_command(
+        &mut run,
+        "google-select",
+        "select_calendars",
+        json!({"account_id": account, "expected_revision": record.revision,
+               "selected": [calendar], "agent_drafts": null}),
+        true,
+    );
+    let prepared = prepare(&mut run, &account);
+
+    let (a, out) = run.propose_on(account.as_str(), calendar.as_str());
+    let classification = job(&out, &a, ProofPurpose::Classification);
+    let _ = run.prove(done(&classification, "need_approval", &[]));
+    assert_eq!(run.state(&a), RequestState::PendingApproval);
+    let (grant, fresh) = run.approve(&a, DurationKind::UntilRevoked);
+    let (b, out) = run.propose_on(account.as_str(), calendar.as_str());
+    let _ = job(&out, &b, ProofPurpose::Classification);
+    assert_eq!(run.state(&a), RequestState::ProvingFreshPermit);
+    let now = run.now;
+    let core = run.core();
+    let _ = core.now_ms(now);
+    core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+    let _ = core.take_outbox();
+    assert_eq!(run.state(&a), RequestState::Queued);
+    assert_eq!(run.state(&b), RequestState::ProvingClassification);
+    (run, account, a, b, prepared)
+}
+
+/// What the test asserts after each narrowing command or commit: the counters differ from
+/// `before`, B's fence no longer holds, A's authorization is voided `fence_changed` at its
+/// handoff, and the next step hands A off to nobody. Then the store is verified.
+fn assert_narrowed(run: &mut Run, a: &Id, b: &Id, before: fabric_storage::Counters, what: &str) {
+    use super::epochs::{fence_holds, fence_now};
+    let core = run.core();
+    let counters = core.read(|r| r.counters()).unwrap();
+    assert_ne!(counters, before, "{what} raised no epoch");
+    let proved = core
+        .in_flight
+        .values()
+        .find(|f| &f.request_id == b)
+        .expect("B's proof is in flight")
+        .fence
+        .clone();
+    let observed = core
+        .read(|r| super::epochs::observed_revision(r, b))
+        .unwrap();
+    assert!(
+        !fence_holds(&proved, &fence_now(counters, observed)),
+        "{what} left B's fence holding"
+    );
+    let now = run.now;
+    assert_eq!(
+        handoff_at(run, a, now),
+        Some(VoidReason::FenceChanged),
+        "{what}"
+    );
+    let out = run.tick();
+    assert!(orders(&out).is_empty(), "{what} handed A off");
+    let authorization = run
+        .core()
+        .read(|r| r.latest_authorization_of(a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(authorization.state, AuthorizationState::Voided, "{what}");
+    assert_eq!(
+        stored_void_reason(run, &authorization.authorization.authorization_id),
+        VoidReason::FenceChanged,
+        "{what}"
+    );
+    run.verify();
+}
+
+/// D.9.4, P10, R8-35: every owner method is in exactly one of the two lists, and every
+/// narrowing command and every narrowing commit of the broker changes the fence of a proof in
+/// flight and voids a queued authorization `fence_changed` at its handoff. Each command goes
+/// through the owner's own path with no pump around it. `remove_agent` removes another agent,
+/// approved by `add_agent`, the handshake's key proof and `approve_agent` before the fixture is
+/// made: the end of its list grant raises the epoch. The commands run on the practice account
+/// under the practice provider, except `connect_google`, which is answered for real only with
+/// Google attached: it runs from a second fixture, a Google run whose account the broker made,
+/// as a reconnect of that account; `disconnect_google` runs from that fixture too, on the Google
+/// account the requests are on. Each entry of `NARROWING_COMMITS` runs from its own Google
+/// fixture, with no pump around the commit: `provider.connect` as the passing outcome, and as
+/// the failed outcome `ConsentDenied`, of a new account's sign-in whose `Connect` left before
+/// the requests were made (the sign-in watchdog's `provider.connect` waits 455 s, past this
+/// fixture's other deadlines: `a_sign_in_with_no_outcome_is_cancelled_by_its_watchdog` in
+/// `tests/google_unlink.rs` pins that it raises the revocation epoch); `provider.calendars`
+/// as the answer, naming a second calendar, of a list order that left before the requests were
+/// made; `provider.auth_lost` as an answer that carries `AuthLost`, handled as the broker's
+/// step handles it. A restart forgets what is in memory, so for `broker.started` the test
+/// asserts what a restart can show: the revocation epoch is higher after a start whose recovery
+/// changed an account (a new account left `awaiting_consent`) and not after a start that changed
+/// none, and the queued authorization is voided by the restart.
 #[test]
 fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
-    use super::epochs::{NARROWING_COMMANDS, NOT_NARROWING, fence_holds, fence_now};
+    use super::epochs::{
+        NARROWING_COMMANDS, NARROWING_COMMITS, NOT_NARROWING, fence_holds, fence_now,
+    };
 
     assert_eq!(NARROWING_COMMANDS.len(), 9);
     assert_eq!(NOT_NARROWING.len(), 12);
@@ -2994,6 +3261,182 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
             OwnerMethod::RemoveAgent,
         ]
     );
+
+    // `connect_google` from the Google fixture: a reconnect of the account.
+    let (mut run, account, a, b, ()) = google_queued_beside_a_proof(|_, _| ());
+    let before = run.core().read(|r| r.counters()).unwrap();
+    let _ = owner_command(
+        &mut run,
+        "command-connect",
+        "connect_google",
+        json!({"account_id": account}),
+        false,
+    );
+    assert_narrowed(&mut run, &a, &b, before, "connect_google");
+
+    // `disconnect_google` from the Google fixture too, on the account the requests are on: it
+    // also puts the provider account and hands out its `Unlink`.
+    let (mut run, account, a, b, ()) = google_queued_beside_a_proof(|_, _| ());
+    let revision = run
+        .core()
+        .read(|r| r.account(&account))
+        .unwrap()
+        .expect("the Google account")
+        .revision;
+    let before = run.core().read(|r| r.counters()).unwrap();
+    let _ = owner_command(
+        &mut run,
+        "command-disconnect",
+        "disconnect_google",
+        json!({"account_id": account, "expected_revision": revision,
+               "revoke_provider_token": false}),
+        false,
+    );
+    assert_narrowed(
+        &mut run,
+        &a,
+        &b,
+        before,
+        "disconnect_google on a Google account",
+    );
+
+    // Every narrowing commit, each from its own Google fixture.
+    assert_eq!(NARROWING_COMMITS.len(), 4);
+    let mut committed = Vec::new();
+    for &operation in NARROWING_COMMITS {
+        match operation {
+            "provider.connect" => {
+                // A passing outcome, and a failed one.
+                for denied in [false, true] {
+                    let (mut run, _, a, b, order) = google_queued_beside_a_proof(|run, _| {
+                        let (_, out) = owner_command(
+                            run,
+                            "new-connect",
+                            "connect_google",
+                            json!({"account_id": null}),
+                            true,
+                        );
+                        connect_order(&out)
+                    });
+                    let before = run.core().read(|r| r.counters()).unwrap();
+                    let head = run.ledger_head();
+                    let outcome = if denied {
+                        crate::ports::ConnectOutcome {
+                            result: crate::ports::ConnectResult::ConsentDenied,
+                            ..passing_outcome(&order, "subject-new")
+                        }
+                    } else {
+                        passing_outcome(&order, "subject-new")
+                    };
+                    run.core().connected(outcome).unwrap();
+                    assert_eq!(run.ledger_head(), head + 1);
+                    assert_eq!(ledger_row(&run, head + 1).0, operation);
+                    let what = if denied {
+                        "consent_denied"
+                    } else {
+                        "connected"
+                    };
+                    assert_narrowed(&mut run, &a, &b, before, what);
+                }
+            }
+            "provider.calendars" => {
+                let (mut run, _, a, b, list) = google_queued_beside_a_proof(|run, account| {
+                    let (_, out) = owner_command(
+                        run,
+                        "refresh",
+                        "refresh_calendars",
+                        json!({"account_id": account}),
+                        true,
+                    );
+                    permitted_list(run, &out)
+                });
+                let before = run.core().read(|r| r.counters()).unwrap();
+                let head = run.ledger_head();
+                let done = crate::ports::ListDone {
+                    order_id: list.order_id,
+                    account_id: list.account_id.clone(),
+                    answer: crate::ports::ListAnswer::Listed(vec![
+                        list_entry("primary-g@example.com", true),
+                        list_entry("second-g@group.calendar.google.com", false),
+                    ]),
+                    finished_at_ms: run.now,
+                    account_signal: None,
+                };
+                run.core().listed(done).unwrap();
+                assert_eq!(run.ledger_head(), head + 1);
+                assert_eq!(ledger_row(&run, head + 1).0, operation);
+                assert_narrowed(&mut run, &a, &b, before, operation);
+            }
+            "provider.auth_lost" => {
+                use crate::ports::{AccountSignal, AccountSignalKind};
+                use crate::service::link::Answered;
+                let (mut run, account, a, b, ()) = google_queued_beside_a_proof(|_, _| ());
+                let before = run.core().read(|r| r.counters()).unwrap();
+                let head = run.ledger_head();
+                let signal = AccountSignal {
+                    account_id: account.clone(),
+                    kind: AccountSignalKind::AuthLost(fabric_storage::AuthLostCause::GrantEnded),
+                };
+                // An answer whose order is not in flight, handled as the broker's step does.
+                let done = crate::ports::ListDone {
+                    order_id: 999_999,
+                    account_id: account.clone(),
+                    answer: crate::ports::ListAnswer::Listed(Vec::new()),
+                    finished_at_ms: run.now,
+                    account_signal: Some(signal),
+                };
+                let core = run.core();
+                let noted = core.note_signal(done.account_signal.as_ref(), 999_999, Answered::List);
+                core.listed(done).unwrap();
+                core.account_signal(noted).unwrap();
+                assert_eq!(run.ledger_head(), head + 1);
+                assert_eq!(ledger_row(&run, head + 1).0, operation);
+                assert_narrowed(&mut run, &a, &b, before, operation);
+            }
+            "broker.started" => {
+                let (mut run, _, a, _, _) = google_queued_beside_a_proof(|run, _| {
+                    let (_, out) = owner_command(
+                        run,
+                        "new-connect",
+                        "connect_google",
+                        json!({"account_id": null}),
+                        true,
+                    );
+                    connect_order(&out)
+                });
+                let epoch = |run: &mut Run| run.core().read(|r| r.counters()).unwrap();
+                let before = epoch(&mut run);
+                let restart = |run: &mut Run| {
+                    run.core = None;
+                    run.now += 1_000;
+                    run.core = Some(testing::open(&run.dir, google_attachments(), run.now));
+                };
+                restart(&mut run);
+                let changed = epoch(&mut run);
+                assert!(
+                    changed.revocation_epoch > before.revocation_epoch,
+                    "a start that changed an account"
+                );
+                assert_eq!(changed.pause_epoch, before.pause_epoch);
+                restart(&mut run);
+                assert_eq!(epoch(&mut run), changed, "a start that changed none");
+                let authorization = run
+                    .core()
+                    .read(|r| r.latest_authorization_of(&a))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(authorization.state, AuthorizationState::Voided);
+                assert_eq!(
+                    stored_void_reason(&run, &authorization.authorization.authorization_id),
+                    VoidReason::BrokerRestart
+                );
+                run.verify();
+            }
+            other => panic!("{other} has no case"),
+        }
+        committed.push(operation);
+    }
+    assert_eq!(committed, NARROWING_COMMITS);
 }
 
 /// B.8.1: a held entry whose connection is still open is valid only while that connection is
