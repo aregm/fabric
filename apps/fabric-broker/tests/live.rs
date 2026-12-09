@@ -32,7 +32,7 @@
 //! `QUIT_BOUND` (1.5 s); the worker gives Isabelle at most 1.2 s to stop and then kills its
 //! server, and a failing assertion names the time it took.
 //!
-//! The test ids PW L1 to PW L22 are those of section 7.3 of the prover wiring's design,
+//! The test ids PW L1 to PW L26 are those of section 7.3 of the prover wiring's design,
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`, not the CD-W04 design's package decisions
 //! L1 to L7; a bare DEF-n, D40 or p10 cites the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`).
@@ -3671,9 +3671,9 @@ fn practice_block(days: u64, hour: u64) -> Value {
     })
 }
 
-/// E.1.12 e17 (rulings R6-107, R6-113): a real agent in a practice run, end to end. The built
-/// broker in row 4 of E.1.2 (the test key and the real Isabelle, no synthetic agent), started
-/// as the host starts it, on a short scratch directory; the real debug bridge named by
+/// PW L26, E.1.12 e17 (rulings R6-107, R6-113): a real agent in a practice run, end to end.
+/// The built broker in row 4 of E.1.2 (the test key and the real Isabelle, no synthetic agent),
+/// started as the host starts it, on a short scratch directory; the real debug bridge named by
 /// `FABRIC_BRIDGE_UNDER_TEST`, started from the broker's own configuration text (the command
 /// and arguments of its `.mcp.json`, which must name that bridge), with a scratch home, so it
 /// keeps its key in the key directory and never opens the Keychain. The test plays the owner on
@@ -3698,7 +3698,10 @@ fn practice_block(days: u64, hour: u64) -> Value {
 /// their input, and no Isabelle server or prover directory is left.
 ///
 /// Wiring evidence only (ED11): nothing here reaches Google. It prints how long each step took
-/// and asserts no time.
+/// and asserts no step time. At the quit it holds the relay's drain (`DRAIN`, 2 s) for the
+/// broker's exit, as PW L13 does, and gives its Isabelle server the same drain (L13 gives it
+/// 500 ms): the broker must exit within it ("the broker exits within the drain"), and no Isabelle
+/// server may be left within it ("the Isabelle server is left").
 #[test]
 #[ignore = "live: needs Isabelle and the bridge in FABRIC_BRIDGE_UNDER_TEST; run sh scripts/verify-desktop.sh --live-proofs"]
 fn a_real_agent_acts_on_the_practice_calendar_through_the_real_bridge() {

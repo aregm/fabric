@@ -33,12 +33,13 @@
 # --version, and names the copy's own path in its configuration text, and, from there:
 #   1. runs the broker's process tests and the relay round trip against the broker inside the
 #      bundle; each test starts it with the test key in a temporary directory, and one of them
-#      kills it and checks that its store survives, and one starts a practice run with a stand-in
-#      Isabelle; then runs the broker's two ignored tests with the real debug bridge against the
-#      bundle's broker and the bundle's bridge (the_real_debug_bridge_enrolls_and_reaches_the_broker
-#      with no rule prover, and the_real_debug_bridge_is_told_practice_in_a_practice_run in a
-#      practice run with a stand-in Isabelle; the test key, --key-dir and a scratch home, so no
-#      Keychain);
+#      kills it and checks that its store survives, and three start practice runs with a stand-in
+#      Isabelle, one of them (a_practice_run_without_the_synthetic_agent_says_so_everywhere)
+#      without the synthetic agent; then runs the broker's two ignored tests with the real debug
+#      bridge against the bundle's broker and the bundle's bridge
+#      (the_real_debug_bridge_enrolls_and_reaches_the_broker with no rule prover, and
+#      the_real_debug_bridge_is_told_practice_in_a_practice_run in a practice run with a stand-in
+#      Isabelle; the test key, --key-dir and a scratch home, so no Keychain);
 #   2. starts the application with a scratch data directory, the test key and the synthetic agent,
 #      and reads the host's trace: the webview's hello, snapshot and subscribe are answered, a
 #      request notice arrives, and the notice sequences rise by one (echo and progress);

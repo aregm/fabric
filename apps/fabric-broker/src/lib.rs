@@ -25,7 +25,9 @@
 //! the practice calendar, so a request the prover proves allowed, from the synthetic agent or from
 //! an agent program the owner approved, is carried out on practice data held in memory. A
 //! practice run says so in its build label, in one stderr line, in `hello`'s capabilities, in
-//! the calendar's name and in the agent's proof answer. Nothing else an agent asks is carried out.
+//! the calendar's name on a new scratch directory (a scratch directory reused from a run with the
+//! synthetic agent and no Isabelle keeps the name "Synthetic calendar (test build)") and in the
+//! agent's proof answer. Nothing else an agent asks is carried out.
 //!
 //! - [`config`]: the eight variables the broker reads, and its exit codes.
 //! - `listener` (unix): the agent channel's socket, its checks, and the threads that accept,
