@@ -1,16 +1,18 @@
 //! The synthetic agent and its classifier (design 5.10). Debug builds only.
 //!
-//! They let a person see requests before an agent can connect (CD-W06), with or without the
-//! rule prover: the agent is an in-process caller of the same agent entry an MCP bridge will
-//! use, so its requests are stored, numbered and survive a restart like any other. The
-//! broker starts it only with `FABRIC_BROKER_SYNTHETIC_AGENT=1` and the test key, so a synthetic
-//! record never reaches a store opened with the Keychain.
+//! They let a person see requests with no agent program connected, with or without the rule
+//! prover. The agent is an in-process caller of the debug agent inputs: a session for its
+//! seeded agent with no handshake, then decoded calls. Its calls take the same path as a
+//! bridge's calls after a handshake, so its requests are stored, numbered and survive a
+//! restart like any other. It sends neither a handshake nor a cancel. The broker starts it
+//! only with `FABRIC_BROKER_SYNTHETIC_AGENT=1` and the test key, so a synthetic record never
+//! reaches a store opened with the Keychain.
 //!
 //! - [`SyntheticClassifier`] is the attached prover of a synthetic run without Isabelle. It can
 //!   answer only `need_approval` (for a classification) or `undecided` (for a fresh permit), so
 //!   nothing it says can authorize, and the core refuses a permit from any prover that is not
 //!   Isabelle anyway.
-//! - [`SyntheticAgent`] does nothing until the owner's page has subscribed once. Then it enrolls
+//! - [`SyntheticAgent`] does nothing until the owner's page has subscribed once. Then it seeds
 //!   its agent and account, connects, proposes an event one second later, polls the request's
 //!   status once a second while it is open, and proposes again one second after it ended: two
 //!   proposals per run at most.
@@ -37,7 +39,7 @@ use crate::practice::{FOREIGN_EVENT_ID, PracticeCalendar, PracticeEvent};
 
 /// The synthetic agent's id.
 pub const AGENT_ID: &str = "synthetic-agent";
-/// Its enrolled name, as the owner sees it.
+/// Its registered name, as the owner sees it.
 pub const AGENT_NAME: &str = "Synthetic agent (test build)";
 /// The synthetic account.
 pub const ACCOUNT_ID: &str = "synthetic-account";
@@ -567,9 +569,9 @@ impl SyntheticAgent {
         let (call_id, status) = match response {
             AgentResponse::Result { id, result, .. } => (Some(id), Some(&result.request)),
             AgentResponse::Error { id, .. } => (id.as_ref(), None),
-            // the handshake is not implemented in this build (contract schema version 3); the
-            // synthetic agent sends neither a handshake nor a cancel, so an answer to one is
-            // taken as a refusal
+            // the synthetic agent sends neither a handshake nor a cancel, so it never gets their
+            // answers; one that came would be taken as a refusal. A debug call that carries a
+            // handshake frame is refused with an error (not_permitted), which the arm above reads.
             AgentResponse::Hello { id, .. }
             | AgentResponse::Prove { id, .. }
             | AgentResponse::Cancel { id, .. } => (Some(id), None),
@@ -640,6 +642,7 @@ fn merge(out: &mut Output, next: Output) {
     out.owner.extend(next.owner);
     out.agent.extend(next.agent);
     out.close.extend(next.close);
+    out.bound.extend(next.bound);
     out.jobs.extend(next.jobs);
     out.stderr.extend(next.stderr);
     if out.halt.is_none() {

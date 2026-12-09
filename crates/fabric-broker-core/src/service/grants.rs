@@ -101,10 +101,7 @@ fn policy_and_epoch(tx: &WriteTx<'_>) -> Result<(PolicyVersion, Count), StoreFau
 /// the tool `fabric_calendar_list`, the scope that names no calendar and the purpose `""`,
 /// whose origin is the agent's enrollment. Returns it with its notice's sequence. It raises no
 /// epoch. The store keeps one such grant per agent ever, so a caller gives it only to an agent
-/// that never had one.
-///
-/// The debug seed is its only caller, so a release build does not use it.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+/// that never had one: `approve_agent` at the approval, and the debug seed for a seeded agent.
 pub(crate) fn create_enrollment_grant(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

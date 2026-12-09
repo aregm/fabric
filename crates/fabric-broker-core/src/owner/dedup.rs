@@ -26,7 +26,7 @@ use fabric_storage::{
 use serde_json::json;
 
 use super::frames::{refusal_frame, refuse, result_frame};
-use super::{calendars, commands, groups, preferences, profiles};
+use super::{agents, calendars, commands, groups, preferences, profiles};
 use crate::service::core::Core;
 use crate::service::{Cx, OwnerRefusal, invariant};
 
@@ -45,18 +45,18 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
         OwnerMethod::SelectCalendars => "owner.select_calendars",
         OwnerMethod::ResolveOutcome => "owner.resolve_outcome",
+        OwnerMethod::AddAgent => "owner.add_agent",
+        OwnerMethod::ApproveAgent => "owner.approve_agent",
+        OwnerMethod::RemoveAgent => "owner.remove_agent",
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
         | OwnerMethod::ConnectGoogle
         | OwnerMethod::GetRequestDetails
         | OwnerMethod::GetProof
         | OwnerMethod::Subscribe
+        | OwnerMethod::GetAgentConfiguration
         // not implemented in this build (contract schema version 3)
         | OwnerMethod::RefreshCalendars
-        | OwnerMethod::AddAgent
-        | OwnerMethod::ApproveAgent
-        | OwnerMethod::RemoveAgent
-        | OwnerMethod::GetAgentConfiguration
         | OwnerMethod::ListEndedRequests => return None,
     })
 }
@@ -109,18 +109,20 @@ fn execute(
         OwnerCall::ResolveOutcome(p) => {
             OwnerResult::ResolveOutcome(commands::resolve_outcome(tx, cx, p)?)
         }
+        OwnerCall::AddAgent(p) => OwnerResult::AddAgent(agents::add_agent(tx, cx, p)?),
+        OwnerCall::ApproveAgent(p) => {
+            OwnerResult::ApproveAgent(agents::approve_agent(tx, cx, p)?)
+        }
+        OwnerCall::RemoveAgent(p) => OwnerResult::RemoveAgent(agents::remove_agent(tx, cx, p)?),
         OwnerCall::Hello(_)
         | OwnerCall::GetSnapshot(_)
         | OwnerCall::ConnectGoogle(_)
         | OwnerCall::GetRequestDetails(_)
         | OwnerCall::GetProof(_)
         | OwnerCall::Subscribe(_)
+        | OwnerCall::GetAgentConfiguration(_)
         // not implemented in this build (contract schema version 3): answered before dedup
         | OwnerCall::RefreshCalendars(_)
-        | OwnerCall::AddAgent(_)
-        | OwnerCall::ApproveAgent(_)
-        | OwnerCall::RemoveAgent(_)
-        | OwnerCall::GetAgentConfiguration(_)
         | OwnerCall::ListEndedRequests(_) => {
             return Err(TxError::Fault(invariant("only a command is executed")));
         }

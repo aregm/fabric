@@ -31,7 +31,7 @@ use crate::service::core::{Core, OrderKind};
 use crate::service::epochs::{fence_holds, fence_now};
 use crate::service::observe::{created_by, evidence_digest, offset_millis};
 use crate::service::pipeline::{
-    advance, grant_valid_now, order_overdue, order_watchdog_ms, retry_due,
+    advance, grant_valid_now, no_retry_when_removed, order_overdue, order_watchdog_ms, retry_due,
 };
 use crate::service::provider::resolve_target;
 use crate::service::reducer::Event;
@@ -288,7 +288,8 @@ pub(crate) fn finish_read(
 
 /// BD8 after a read attempt that held nothing: `dispatching -> retry_wait` at `retry_due`
 /// counted over the request's read attempts, or `terminal_failure`
-/// (`retry_budget_exhausted`) once the budget is spent.
+/// (`retry_budget_exhausted`) once the budget is spent. A read of an agent that is not
+/// approved moves on from `retry_wait` to `cancelled` in the same commit (X22).
 fn retry_or_fail(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -298,7 +299,10 @@ fn retry_or_fail(
     policy: &RetryPolicy,
 ) -> Result<(), StoreFault> {
     match retry_due(policy, attempts, first_ms, hint, cx.now_ms) {
-        Some(due) => advance(tx, cx, request_id, Event::ReadRetry, None, Some(due)),
+        Some(due) => {
+            advance(tx, cx, request_id, Event::ReadRetry, None, Some(due))?;
+            no_retry_when_removed(tx, cx, request_id)
+        }
         None => advance(tx, cx, request_id, Event::Fail, Some(budget_spent()?), None),
     }
 }

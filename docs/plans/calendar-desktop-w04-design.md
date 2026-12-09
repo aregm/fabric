@@ -59,10 +59,10 @@ Abbreviations (paths relative to the repository root):
 | D5 | Notice durability | Sequence counter durable in `meta`; bodies in a 256-entry in-memory ring whose base is `meta.notice_sequence` at run start; no `notices` table | Gap-free durable sequences; `snapshot_required` for history not kept; a cursor equal to the run's base is accepted. |
 | D6 | Subscriber bound | Synchronous stdout writes; one step producing more than 256 notices sends one `snapshot_required` change and ends the subscription | No memory growth (PLAN 9.1), no writer thread. |
 | D7 | Write failure mid-run | Answer the frame in hand (`store_unavailable` owner, `internal` agent), one stderr line, exit 75. The jobs of the halted step are dropped, also those an earlier commit of the same step queued; a committed `dispatching` becomes `outcome_unknown` at the next start. After a halt every call answers the halt again. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). A committed `dispatching` change becomes `outcome_unknown` at the next start; a committed `dispatching` read has its attempt finished `no_answer_in_time`, and BD8 decides between `retry_wait` and `terminal_failure` (`retry_budget_exhausted`) (section 5.8; phase 2 design, ruling R5-155). After a halt main stops the shell and then closes the store; a fault of the close writes one more stderr line (section 10.6; ruling R5-160) | No in-memory state the store lacks; deterministic. |
-| D8 | Store unavailable at start | Stay up; `hello` answers; every other owner method `store_unavailable` with a message naming cause and recovery; an agent connect is closed and an agent call answered `internal` | The page ignores `health` and shows error text (`model.ts` 323-341). |
+| D8 | Store unavailable at start | Stay up; `hello` answers; every other owner method `store_unavailable` with a message naming cause and recovery; an agent connect is closed and an agent call answered `internal`. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). An agent's line or oversized line also closes its connection with no answer, and a count of refusals is dropped. The agent connect and the agent call exist in debug builds only (3.4; phase 2 design C.5, ruling R6-14) | The page ignores `health` and shows error text (`model.ts` 323-341). |
 | D9 | Retrying the open | Only `InUse`, `KeychainLocked` (which includes `KeyError::Failed`), `KeyGeneration` (the system random source failed, `KeyError::Random`) and `Io` (a passing I/O condition: SQLite `CANTOPEN`, `IOERR`, `FULL` or `NOMEM`, or an unreadable store file), at most once per 5 s, when an owner frame needing the store arrives. A successful reopen goes through `Core::open`, the only constructor, which runs the 5.8 recovery and the first pump before the broker leaves the unavailable mode | A retry after `KeychainRefused` re-prompts. A reopen without recovery would let a dead run's authority live on. A passing I/O failure is not an integrity failure, whose recovery is to move the store aside. |
 | D10 | Key sources | `FABRIC_BROKER_KEY_SOURCE` required: `keychain` (macOS) or `test` (debug builds only; public constant key; SQLCipher on macOS, plaintext elsewhere). No key file. `key_kind` in `meta`; a mismatch refuses. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). `FABRIC_BROKER_KEY_SOURCE` may also be `keychain-debug` (macOS, debug builds only): the Keychain under the debug service, sent by the debug host for a scratch directory; a release build refuses it. `key_kind` stays `keychain`. Off macOS it is refused as `keychain` is (phase 2 design, ED14, ruling R6-7) | Explicit (DEF-2), no silent plaintext (PLAN 11), a test-key store never becomes a Keychain store. |
-| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR`. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). Also the key source `keychain-debug` and its Keychain services, on macOS only. The broker has one such service, `ai.paracels.fabric.calendar.store.debug`, for the store's key (ruling R6-7); the phase 2 design gives Google's token items theirs in step P7b (LK9, LK12) | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
+| D11 | Developer seams | `cfg(debug_assertions)`, no Cargo features: key source `test`, the synthetic agent, `Broker::seed`, `FABRIC_DESKTOP_DATA_DIR`. Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). Also the key source `keychain-debug` and its Keychain services, on macOS only. The broker has one such service, `ai.paracels.fabric.calendar.store.debug`, for the store's key (ruling R6-7); the phase 2 design gives Google's token items theirs in step P7b (LK9, LK12). Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Also `AgentInput::Connect` and `AgentInput::Call`, and the configuration text's debug paths: the agent socket `<data_dir>/run/agent.sock` and, with the key source `test`, the bridge's key directory `<data_dir>/bridge-keys` (phase 2 design C.5, C.10 and C.12, ruling R6-14) | `--all-features` CI needs nothing; release builds drop them; `verify-desktop.sh` compiles the release broker and runs its configuration tests in release. |
 | D12 | Fault injection | No product hooks: SQL triggers and a held `BEGIN IMMEDIATE` from a second test connection; a crash child that re-executes its test binary; in-process drop of `Broker` for "killed after commit" | Nothing test-only ships. |
 | D13 | Prover kind | Fixed at start from `Attachments.prover.kind`, never taken from a result. Only an `Isabelle` permit can lead to an authorization. No prover or provider double in product code; tests read `Output.jobs` and feed `Input::ProofDone` / `Input::Attempt`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: one debug-only exception, the practice calendar (`apps/fabric-broker/src/practice.rs`), an in-memory provider on the synthetic account, compiled only in debug builds and attached only with the synthetic agent (so the test key) and a configured Isabelle; it carries out only dispatch orders the core makes after a consumed authorization resting on an Isabelle permit, and never counts as evidence for a Google gate (`docs/plans/calendar-desktop-prover-wiring-design.md`, sections 4.1 and 9.3 O1). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The practice calendar also carries out read orders, each after a consumed authorization resting on an Isabelle permit (phase 2 design, ruling R5-151), and observe and reconcile orders, each after a system proof that Isabelle permits. Only a dispatch order changes it. | A port result could claim any kind; a synthetic proof never authorizes (PLAN 1 C05, PLAN 14). |
 | D14 | No prover attached | Request goes `undecided` with no proof report. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). With no prover attached, or while its status is not Ready (the synthetic classifier of a debug build counts as ready), a call that would create a request is refused `prover_unavailable` and nothing is recorded (phase 2, P8). A request already open when a proof is due and no prover is attached ends `undecided` at once with no report, as before. With no prover attached such a request is one left open by an earlier run. The check comes after the check of a repeated call id and before the limits; a repeat, a status call and `agent_cancel` are answered as before (phase 2 design B.10, rulings R5-109 and R5-110) | Inventing a report would be a fake proof. |
@@ -72,11 +72,11 @@ Abbreviations (paths relative to the repository root):
 | D18 | One-request grant | Offered only to its origin request; ends `consumed` in the commit that makes the origin request terminal; stays live until then, also while `applied` or `outcome_unknown`; the desktop README says so (L2). Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). The phase 2 design's B.7.1 gives the text that replaces this decision: A one-request grant is offered to its origin request. When the origin is a read (availability or event details), it is also offered to a `fabric_request_result` request of the same agent that names that read, and to no other. A one-request grant ends `consumed` in the commit that makes its origin terminal, except a read's grant when the read ends `reconciled` with a held result: that grant stays live until the release of the result (`consumed`), the purge of the result (with the purge's reason), or any owner action that ends grants. It is live meanwhile, also while its origin is `applied` or `outcome_unknown`. As built: `grants::origin_terms` reads from a grant's origin whether the grant is still open and whether it is `used`; a read keeps its one-request grant open until a release row names the read, and the grant is then `used` (B.7.2). `move_request` keeps a read's grant live at the move to `reconciled` only when an unpurged held result of that read exists in the same transaction; otherwise it ends the grant `consumed` (ruling R5-158). The grant is offered to the release only while the read's result is held for the agent now (ruling R5-186). A purge ends it `consumed` at a release, `account_disconnected` at a disconnect, and `result_expired` after 24 hours and at a start (ruling R5-159). A read's card keeps the ceiling `one_request`, so every read asks the owner (D40, ruling R5-157) | Retries of the same effect need it; a second request cannot reuse it. |
 | D19 | Recipient-set edits | Narrowing applies at once; adding a member or domain, or a delete, ends live grants naming the set (`authority_reduced`) | PLAN 7: expansion needs owner acceptance at grant level. Open: Q6. |
 | D20 | Profile changes | Activation ends no grant and stales no card; expansion baseline: previous version, Careful for a new profile. Every `save_profile` commit applies exactly one `ProfileStateSet` with revision + 1; `ProfileVersionAdded` never touches the revision. A card keeps the duration it proposed (D40) across a profile change and a restart. After a narrowing its `until_revoked` ceiling is stale: an approval within it is accepted and its lasting grant made; the fresh proof under the new profile then either asks again (the row now asks; the new card proposes `one_request`) or blocks (the row now blocks, the agent was paused, or another block rule fails). A card stored in a run that can carry out a change and decided in a later run that cannot is accepted within its stored ceiling as well; its fresh Permit ends `undecided` (`no_provider`, or `no_prover` without the Isabelle kind). The lasting grant stays in all three ends (Q7's default, no grant ends; c38). It serves nothing under the narrower profile and serves again if the profile is widened back. The commands CD-W05 adds that change what D40 reads (selecting calendars, naming the Agent Drafts calendar, a sync that changes a calendar's access) must raise `revocation_epoch` (5.6), so no proof across them is accepted and no card is opened from older facts | One rule for the profiles revision. Open: Q5, Q7. |
-| D21 | Methods implemented | All except `connect_google` (`unknown_method`, CCR-1); `save_preferences`, `disconnect_google` store halves implemented | `connect_google` needs OAuth (CD-W05). |
+| D21 | Methods implemented | All except `connect_google` (`unknown_method`, CCR-1); `save_preferences`, `disconnect_google` store halves implemented. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). `add_agent`, `approve_agent`, `remove_agent` and `get_agent_configuration` are implemented (6.1; phase 2 design C.3). Of the methods of contract schema version 3, `refresh_calendars` and `list_ended_requests` answer `unknown_method` | `connect_google` needs OAuth (CD-W05). |
 | D22 | Edge answers | `selected` non-null `invalid_params` (acceptable only with CCR-7 and before CD-W08); `revoke_grant` on an ended grant `conflict`; `pause_agent all_agents` with no agents `not_found`; `decide_request` with a duration longer than the card's `proposed_duration` `invalid_params` at `/params/duration/kind` ("The duration is not one the broker offers.", the contract's fixture), checked after `selected` and before the session check (D40); `session` duration without a live session `invalid_params` at `/params/duration`, reachable only on an `until_revoked` card; `decide_request` revision mismatch `stale_request` | No false success; the page relies on `stale_request`. |
 | D23 | Command dedup | Success row in the command's transaction; a refusal in its own transaction (`owner.refused`); `store_unavailable`/`internal` never stored; never pruned | Commit-before-answer and durable dedup. |
-| D24 | Access audit | `audit` table: full-detail reads (`request_details_full`), `command_reused`, unknown agents (`unknown_agent`), `not_permitted`; `busy` refusals aggregated to one `agent_busy` row per agent per one-minute window with a count. Audit-only writes go through `Store::write_audit` and append no ledger row | ADR107 D1 keeps audit apart from the ledger; a flooding agent cannot turn the limit into a write amplifier (L2). |
-| D25 | Agent entry | `AgentInput::{Connect, Call(AgentRequest), Disconnect}`; `UNIQUE(agent_id, call_id)`: a repeated call returns its request and writes nothing (another action under the same call id: `invalid_params` at `/params`). Only the transaction that inserts a request carries `agent_call` idempotency. `fabric_request_status` is implemented and writes nothing | PLAN 7 "a retry returns the existing lifecycle"; a repeat must not hit the ledger's UNIQUE key and halt. |
+| D24 | Access audit | `audit` table: full-detail reads (`request_details_full`), `command_reused`, unknown agents (`unknown_agent`), `not_permitted`; `busy` refusals aggregated to one `agent_busy` row per agent per one-minute window with a count. Audit-only writes go through `Store::write_audit` and append no ledger row. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Failed handshakes are aggregated too: one `handshake_failed` row per cause and known agent id per 60 s window, with a count (phase 2 design C.6.5). `unknown_agent` is written only by a debug build's connect, for an id that is not a seeded agent's (ruling R6-14). `not_permitted` is written only for a debug build's call (`AgentInput::Call`) on a connection with no live session. On a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an `agent_prove` after a challenge is refused `not_permitted` with the handshake's one message; a line that does not decode gets its own refusal. Either way the connection is closed, the line is counted `frame_before_hello` in a `handshake_failed` window, and no `not_permitted` row is written (phase 2 design C.6.2, ruling R6-51) | ADR107 D1 keeps audit apart from the ledger; a flooding agent cannot turn the limit into a write amplifier (L2). |
+| D25 | Agent entry | `AgentInput::{Connect, Call(AgentRequest), Disconnect}`; `UNIQUE(agent_id, call_id)`: a repeated call returns its request and writes nothing (another action under the same call id: `invalid_params` at `/params`). Only the transaction that inserts a request carries `agent_call` idempotency. `fabric_request_status` is implemented and writes nothing. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). `AgentInput::{Line, Oversized, Refused, Disconnect}`; `Connect` and `Call` in debug builds only, for the synthetic agent and the tests. `UNIQUE(agent_id, call_id)` as before: a repeated call returns its request and writes nothing, across sessions (phase 2 design C.5 and C.12, ruling R6-14) | PLAN 7 "a retry returns the existing lifecycle"; a repeat must not hit the ledger's UNIQUE key and halt. |
 | D26 | Synthetic agent | `apps/fabric-broker/src/synthetic.rs`, debug builds, opt-in `FABRIC_BROKER_SYNTHETIC_AGENT=1`, refused unless `FABRIC_BROKER_KEY_SOURCE=test`; the host passes it only with the test key and an explicit `FABRIC_DESKTOP_DATA_DIR`. It starts after the run's first successful `subscribe`; its classifier answers only `need_approval` or `undecided`. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: with Isabelle configured as well, the classifier is not attached; the agent runs a practice script against the practice calendar, the debug-only exception to D13 (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 5) | No synthetic record in a product store; the packaged check sees its notices. Open: Q4. |
 | D27 | Broker variables | The broker reads exactly three names and refuses any other `FABRIC_BROKER_*` name with exit 78. Test helpers and the host remove inherited `FABRIC_BROKER_*` names before setting their own. Amendment, proposed with the pull request of the prover wiring and the owner's to accept: the broker reads six names, the three above and `FABRIC_BROKER_ISABELLE_HOME`, `FABRIC_BROKER_ISABELLE_USER_HOME` and `FABRIC_BROKER_RULES_DIR` (all three or none), and still refuses any other `FABRIC_BROKER_*` name (`docs/plans/calendar-desktop-prover-wiring-design.md`, section 3.1) | A misspelt name is an error, not a silent default (DEF-2; L2). |
 | D28 | Locations and names | `<app_data_dir>/broker/broker.db`; Keychain service `ai.paracels.fabric.calendar.store`, account `database-key-v1`; `<data_dir>/prover` reserved for the prover's work directory (L7). Amendment (2026-12-08, step P6, first pull request; approved by the owner with the merge of its pull request). With `keychain-debug`, service `ai.paracels.fabric.calendar.store.debug`, the same account (`shell::store_key_names`; phase 2 design, ruling R6-7). Question Q2 on the names was answered with its default on 2026-11-17 (11.2) | Keeps the host's `instance.lock` apart. Open: Q2. |
@@ -89,7 +89,7 @@ Abbreviations (paths relative to the repository root):
 | D35 | Agent activity | Every agent call, a status poll included, is activity. Activity is kept in memory only: a session's `last_active` (set to the session's start at connect, so never null) and the agent's `last_tool_call_at` (null until its first call in the run); it raises no revision, writes no row and sends no notice. The durable event is the session ending. Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). `agent_cancel` is not activity: it is answered after the session check, at once, and records nothing (phase 2 design B.8.2, ruling R5-104). A call refused `prover_unavailable` still counts as the call's own activity | No fsync'd row per call; pause cannot be starved (L2). The two fields are live, outside the cursor (CCR-17, R23). |
 | D36 | Relied grants | The store keeps each request's relied grant list: set in the commit that makes it `allowed` (the classification's `authorizing_grants`) or `approved` (the approval's grant), replaced by each accepted fresh proof's `authorizing_grants`. Every result not accepted, for any reason, leaves it unchanged (L7's "previous check" read as the previous accepted check; 11.3 W1). A fresh proof's `TrustedFacts.relied` is that list; the authorization names its first id and keeps the whole list | L7; the theory blocks a request when any relied grant is no longer live. |
 | D37 | Error texts | `StoreFault`, `KeyError`, `OpenError` carry only fixed labels, codes, numbers and the data-directory path; no rusqlite or serde error is ever formatted; key statements live in `Zeroizing<String>` | rusqlite's `SqlInputError` prints the SQL, which holds the key; serde quotes values. |
-| D38 | Frame bound | No owner frame is written over 1,048,576 bytes (CR section 1). The owner's own records (recipient sets, profiles, live grants) are kept within a budget of 720 KiB of canonical JSON: a command that would grow them past it is refused `invalid_params` and stores nothing; a command that shrinks them is never refused. An answer that still does not fit becomes `internal` with its id and method; a notice that does not fit becomes one `snapshot_required` change and ends the subscription. The broker runs on | The contract bounds frames; a snapshot must fit in one. The contract has no owner limit code (CCR-18). |
+| D38 | Frame bound | No owner frame is written over 1,048,576 bytes (CR section 1). The owner's own records (recipient sets, profiles, live grants) are kept within a budget of 720 KiB of canonical JSON: a command that would grow them past it is refused `invalid_params` and stores nothing; a command that shrinks them is never refused. An answer that still does not fit becomes `internal` with its id and method; a notice that does not fit becomes one `snapshot_required` change and ends the subscription. The broker runs on. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The budget also counts every agent at its widest form, and the refusal's message names agents (6.1; rulings R6-19 and R6-37) | The contract bounds frames; a snapshot must fit in one. The contract has no owner limit code (CCR-18). |
 | D39 | Proof binding | A result's report must name its job's request, purpose and action digest (PLAN 8 step 5). One that does not proves nothing: the request goes `undecided`, nothing is recorded, the relied list is unchanged. This check runs before the grant check of D17 | A report filed under the request it names, not the job's, could fault the store or authorize another request. |
 | D40 | Proposed duration | A card's `proposed_duration` is the longest duration the owner may choose, computed by `service::durations::proposed_duration` when `open_card` opens the card, never by a prover: `until_revoked` only when (1) the action is a `fabric_calendar_propose_create` whose row in the profile in force is `allow` (`create_in_agent_drafts` when any entry of the calendar has `agent_drafts`, as the theory's `drafts`, else `create_in_existing_calendar`); (2) the calendar is a selected calendar of a connected account and writable; (3) the run can carry out a change: the prover's kind is `Isabelle` and a provider is attached, the two facts `accepted()` checks before it authorizes; (4) no lasting grant of the agent has the request as its origin, so a request asked again after a lasting approval never adds another one. Every other case, every fact it cannot read included, proposes `one_request`; `session` is never proposed and is offered below `until_revoked`. Reads, availability, updates, invitations and responses propose `one_request` on purpose (PW K14 names what lifts each); a delete always does. `decide_request` compares the chosen duration with the stored card, never computing it again (D22); a card keeps its proposal (D20). Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). A calendar list now has a cell of its own: `until_revoked` exactly when the row `list_and_availability` of the profile in force is `allow` and the prover's kind is `Isabelle`, and `one_request` in every other case. No provider is asked for, since a list reads only the broker's own records (phase 2 design C.4.2, ruling R5-113) | A lasting approval the next fresh proof would not accept leaves a grant that serves nothing and asks the owner again; the theory still decides every request, the ceiling only keeps the card from offering what the fresh proof cannot honour. With the synthetic classifier or no provider nothing is carried out, so no card opened in such a run offers a lasting grant; a card carried over from an earlier run keeps its ceiling (D20). |
 
@@ -134,7 +134,7 @@ These were settled while the package was prepared. The labels stay because the c
 |---|---|---|
 | CD-W03 (PR 22) | theory, `BrokerGate`, `Check.authorizing_grants` | `ports::Prover` (10.3). An `IsabelleProver` adapter (`apps/fabric-broker/src/prover.rs`: `TrustedFacts` -> `Context`, `Check` -> `ProofDone`, work directory `<data_dir>/prover`) comes in a follow-up branch after CD-W03 merges (L3, Q9) |
 | CD-W05 | OAuth, token refs, provider calls, observations, reconciliation (`outcome_unknown -> reconciling -> ...`, `applied -> reconciled`), held results, `connect_google`, provider token revocation | `ports::Provider` (extends it with reconcile), migration 2+ (3.6, R22), `TrustedFacts.event`, `Fence.event_revision`, `GrantFact.used` for reads. Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Reads with their held results, the release of a held result and of a change's outcome, and `GrantFact.used` for reads are now built in the core (phase 2 design B.3.3, B.3.4, B.3.5, B.4.1 and B.5) |
-| CD-W06/W07 | socket, enrollment, key-possession handshake, runtime | `Input::Agent(AgentInput)`, `Output.agent`, `Output.close`; enrollment replaces `Broker::seed` |
+| CD-W06/W07 | socket, enrollment, key-possession handshake, runtime | `Input::Agent(AgentInput)`, `Output.agent`, `Output.close`; enrollment replaces `Broker::seed`. Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Enrollment exists beside the debug-only `Broker::seed`, which makes seeded agents (an agents row and no enrollment) and skips an id that has an enrollment (phase 2 design C.2.1, ruling R6-20) |
 | CD-W08 | screens, `selected` narrowing, pause/revoke UI | the owner channel |
 | CD-W09 | warnings, zone checks | `PrivateDetails.warnings` stays `[]`; preferences stored now |
 
@@ -359,6 +359,11 @@ In the unavailable mode `hello` answers normally (with `Limits::CD_G0`), every o
 included, answers `store_unavailable` with a message built from the reason alone (example: "The store was written by
 a newer Fabric Calendar (schema 2); this build reads schema 1. Nothing was changed."), an agent connect is closed
 and an agent call answered `internal`. The `Io` message never tells the owner to move the store aside.
+
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). In
+the unavailable mode an agent's line or oversized line also closes its connection with no answer, and a count of
+refusals is dropped, as a disconnect is. The agent connect and the agent call exist in debug builds only (phase 2
+design C.5, ruling R6-14).
 
 ### 3.5 Schema version 1 (`crates/fabric-storage/migrations/0001_initial.sql`)
 
@@ -708,6 +713,18 @@ limits}` is written; a crash loses at most the open window's count (R16). Audit-
 and append no ledger row. One logical request = one `requests` row + many ledger rows with `correlation_id` = request
 id (PLAN 11 para 3, PLAN 5 R09).
 
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+Failed handshakes have their own kind, `handshake_failed` (actor broker): the first failure of a cause opens a window
+of 60 s in memory that counts that cause's failures for one agent id, or for none; when the window ends (a pump step)
+or at quit one row `{cause, enrollment_id, window_start_ms, window_end_ms, count}` is written, in the same audit write
+as the ended `agent_busy` windows (phase 2 design C.6.5). A failure is counted under an agent id only when the store
+holds that id. `unknown_agent` is written only by a debug build's connect, for an id that is not a seeded agent's
+(ruling R6-14). `not_permitted` is written only for a debug build's call (`AgentInput::Call`) on a connection with no
+live session. On a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an
+`agent_prove` after a challenge is refused `not_permitted` with the handshake's one message; a line that does not
+decode gets its own refusal. Either way the connection is closed, the line is counted `frame_before_hello` in a
+`handshake_failed` window, and no `not_permitted` row is written (phase 2 design C.6.2, ruling R6-51).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 5. Application service
@@ -788,6 +805,11 @@ attempt finished `no_answer_in_time`, and BD8 decides between `retry_wait` and `
   notice. So an active agent cannot starve `pause_agent{expected_revision}`; a `conflict` carries
   `current_revision`, which the page may use at once. The two activity fields are live, outside the cursor: two
   snapshots at one cursor may differ in them (CCR-17, R23).
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). An
+  agent's revision is the sum of its enrollment's and its agents row's revisions (6.1). `add_agent` makes it 1. It
+  also rises by 1 in the commit that stores a key the agent proved (`agent.prove_key`), by 2 in `approve_agent` (the
+  new agents row at revision 1 and the enrollment's revision + 1), and in `remove_agent` by 1, or by 2 when the removal
+  ends a live session. A commit that changes the agents row alone still raises it by at most 1 (phase 2 design C.2.1).
 - Profiles revision (D20): every `save_profile` commit applies exactly one `ProfileStateSet` with the active profile
   id and version after the command and `revision + 1`; `ProfileVersionAdded` never touches it.
 - `WriteTx::notify(change)` assigns `meta.notice_sequence + 1` inside the transaction; sequences never repeat across
@@ -856,7 +878,26 @@ disconnect (ruling R5-159). A one-request grant of any other origin is valid as 
   the session when it is the agent's live one. Then it closes the connection and writes the `unknown_agent` audit row. A
   held list on that connection is cancelled in that step and never released (phase 2 design B.8.4, ruling R5-135).
 
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+  debug connect (`AgentInput::Connect`, debug builds only) starts a session only for a seeded agent: an agents row
+  with no enrollment. For any other id, an agent the owner added included, it closes the connection and writes the
+  `unknown_agent` row. It is not counted among the handshake's session starts (rulings R6-14 and R6-38). An enrolled
+  agent gets a session only through a proved handshake: an `agent_prove` of an approved agent with its stored key
+  (phase 2 design C.6.4 row f), one `agent.connect` commit through the same session start, at most 6 per agent in
+  60 s; one more is answered `busy` and its connection closed. A session also ends `agent_removed`: `remove_agent`
+  ends the agent's live session and every live grant of the agent `agent_removed` (phase 2 design C.3.3 and C.12).
+
 - A call on a connection with no live session of its agent is answered `not_permitted` and audited (`not_permitted`).
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). On
+  a connection with no binding, a line that is neither an `agent_hello` with no challenge open nor an `agent_prove`
+  after a challenge is refused `not_permitted` with the handshake's one message, "The broker refused this
+  connection." The connection is closed, and the line is counted `frame_before_hello` in a `handshake_failed` window
+  (phase 2 design C.6.2). A line that does not decode gets its own refusal, and is closed and counted the same way.
+  Neither writes a `not_permitted` audit row. A bound connection whose session ends is closed in the step that ends
+  it, and a line on a closing connection is dropped. The audit row `not_permitted` is written only for a debug
+  build's call (`AgentInput::Call`) on a connection with no live session (ruling R6-51).
+
 - Activity (D35): every other `AgentInput::Call`, `fabric_request_status` included, sets the session's
   `last_active_ms` and the agent's `last_tool_call_ms` in memory. Nothing is written and no revision changes. A status
   poll therefore keeps a session alive (R20); a poll of a request of another agent is `not_found`. A session's
@@ -903,6 +944,10 @@ disconnect (ruling R5-159). A one-request grant of any other origin is valid as 
   flag of a calendar and ends no grant (a grant's end raises it itself), and once in a `save_preferences` commit that
   changes the set of warning calendars; a reordered list is no change (phase 2 design D.9.3, D.9.4 and DD10, rulings
   R5-70, R5-71 and R5-86). The raises for a sign-in outcome and a calendar list come with step P7b.
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+  revocation epoch also rises once in a `remove_agent` commit that ends no grant; a grant's end raises it itself
+  (phase 2 design C.3.3, ruling R6-18).
 
 - `Fence { pause_epoch, revocation_epoch, event_revision }` is read with the facts of each proof (one read
   transaction) and stored with the proof and the authorization. A proof result is accepted only when the current
@@ -1237,6 +1282,15 @@ reconciled`, and `ReadRetry` moves it `dispatching -> retry_wait`; a read reuses
 B.3.7, ruling R5-150). They drive no transition that no other event drives, so the reducer still drives 40 of the
 contract's 43 transitions, and the same three are left (ruling R5-147).
 
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+reducer now has 34 events: `AgentRemoved` moves a request in `received`, `validating`, `proving_classification`,
+`allowed`, `approved`, `proving_fresh_permit`, `queued`, `retry_wait` or `pending_approval` to `cancelled`. With it the
+reducer drives all 43 of the contract's transitions (phase 2 design 0.4.5, ruling R6-17). `remove_agent` cancels its
+agent's open requests through it. A request whose agent is not approved and that would move
+`dispatching -> retry_wait` moves on to `cancelled` through it in the same commit (X22). X22 also cancels such a
+request at a start through the same event. A release whose agent is not approved is cancelled through it before
+anything is released (phase 2 design C.3.3, rulings R5-184 and R6-17).
+
 Audit before effect: no `Job::Dispatch` leaves unless the commit holding `AuthorizationConsumed` + `DispatchIntent`
 returned; no command answer before its commit; no full-detail read answer before its audit row (PLAN 11 para 5;
 PLAN 14 "block release if local audit can fail open").
@@ -1426,9 +1480,42 @@ grant and holds the digest of the outcome; nothing is purged and no grant ends, 
 a later request. A release record shows the first 50 of its grant ids (ruling R5-171). A read's details keep `attempts`
 empty (ruling R5-174). A release or a purge sends no notice of its own (ruling R5-175).
 
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+four agent methods are answered (phase 2 design C.3 and C.12). `add_agent`, `approve_agent` and `remove_agent` are
+commands handled as in 5.3, with the operation types `owner.add_agent`, `owner.approve_agent` and
+`owner.remove_agent`; `get_agent_configuration` is a query that writes nothing. An agent's revision is the sum of its
+enrollment's and its agents row's revisions. `add_agent` makes a pending agent at revision 1 with no key.
+`approve_agent` checks in this order: no such agent, `not_found`; the revision differs, `conflict`; an agent that is
+approved, removed or seeded, `conflict` with "This agent is not waiting for approval."; no key proved, or a pairing
+code that is not its key's, `invalid_params` at `/params/pairing_code` (ruling R6-42). It then writes the agents row,
+the approved enrollment and the agent notice, then the calendar list until revoked and its notice, which is the
+`commit_sequence`. `remove_agent` checks: no such agent, `not_found`; a seeded agent, `invalid_params` at
+`/params/agent_id` with "This agent is built into this test build and cannot be removed."; the revision differs,
+`conflict`; removed already, `conflict` with "This agent was removed already.". In one commit it ends the agent's
+session and every live grant `agent_removed`, voids its issued authorizations, cancels its open requests by
+`AgentRemoved`, purges its held results `agent_removed`, raises the revocation epoch once when no grant ended, marks
+the enrollment removed and sends the agent notice last; `ended_grant_ids` lists every live grant read before the first
+step, and the agent's connection closes after the commit (rulings R6-18 and R6-43). `get_agent_configuration` answers
+the text for a pending or approved agent, and `not_found` with one message for an unknown, a removed and a seeded agent
+(ruling R6-42). The text is null when no bridge sits beside the broker, when the bridge's own function refuses its
+path, when a path is not text, or when the text would pass 8,192 characters (rulings R6-21 and R6-44). `pause_agent`
+answers `conflict` with "This agent is not approved." for one agent that is pending or removed, and all agents are the
+approved and the seeded ones. `decide_request` answers `stale_request` for a request whose agent is not approved
+(ruling R6-13). `get_snapshot` lists every agent: pending, approved, removed and seeded. No binary produces the frames
+of a handshake, so no run proves a key and no agent can be approved in a run.
+
 The budget of D38 is 720 KiB of canonical JSON over the recipient sets, the custom profiles and the live grants;
 one recipient set at the schema maximum (about 660 KB) fits. Accounts (CD-W05) and agents are not budgeted, and the
 open requests (at most 100) are assumed to fit in the rest of the frame (R24).
+
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+budget also counts every agent, pending, approved, removed or seeded, at its widest form built from the store's rows:
+an agent's record grows without an owner command (a key proof adds the pairing code, a session adds its members), so
+it counts at what it can grow to (ruling R6-19). Accounts are still not budgeted. The refusal's message names agents:
+"The recipient sets, profiles, grants and agents would no longer fit in one snapshot frame of 1,048,576 bytes, so
+remove or shorten some recipient sets, profiles or grants first." (ruling R6-37). `add_agent` past the budget is
+refused `invalid_params` at `/params/registered_name` with "Fabric Calendar holds too many agents to show them in one
+snapshot; this build cannot add another."
 
 `refusal_answer`, `error_frame`, `result_frame`, `handle_oversized` and the `hello` checks moved from BR `spike.rs`
 to `owner/frames.rs` with their tests.
@@ -1531,6 +1618,10 @@ Amendment (2026-12-08, step P5b, second pull request; approved by the owner with
 `crates/fabric-broker-core/tests/q10.rs` (Q1 to Q3, Q5 to Q17, Q19 and Q20) and, for Q4, CORE `service/tests.rs`
 (rulings R5-176 and R5-187). A completed read discloses nothing after a revocation, a pause, a disconnect or 24 hours.
 Q18, the case of a removed agent, is built with `remove_agent` in step P6 (ruling R5-147).
+
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). Q18
+is built in `crates/fabric-broker-core/tests/q10.rs`: `remove_agent` purges the agent's held result, cancels its
+waiting result request and closes its connection with no reply, and nothing is released (ruling R6-23).
 
 Results as they stand (macOS, Apple silicon, 2026-11-16, debug profile):
 - `sh scripts/run.sh cargo test -p fabric-storage -p fabric-broker-core -p fabric-broker --locked`: 329 passed,
@@ -1708,6 +1799,10 @@ in the amendment under the table of 9.2.
 - `service/reducer.rs` (5.7): `the_reducer_never_yields_a_move_the_lifecycle_refuses` (all 23 x 23 pairs),
   `the_reducer_drives_exactly_the_transitions_of_the_w04_table` (25 of 39), `no_event_moves_a_terminal_request`,
   `the_transitions_left_to_later_packages_are_not_driven`.
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+  `the_transitions_left_to_later_packages_are_not_driven` is now `the_reducer_drives_every_transition_of_the_contract`
+  (all 43), and `agent_removed_cancels_exactly_its_nine_states` is added (ruling R6-17).
 - `service/tests.rs` (in-process service): `facts_hold_every_connected_account_and_its_selected_calendars` (11.3 W2),
   `a_classification_has_no_relied_list_and_a_fresh_proof_the_stored_one`,
   `an_ended_relied_grant_is_offered_to_the_fresh_proof_marked_ended`,
@@ -2186,6 +2281,11 @@ connection to the store, except the tests' second connection for fault injection
 
 - Agent adapter: `AgentInput::{Connect, Call, Disconnect}` on a `ConnectionId`; answers come back as `AgentReply`.
 
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+  agent adapter's inputs are `AgentInput::{Line, Oversized, Refused, Disconnect}` on a `ConnectionId`, with `Connect`
+  and `Call` in debug builds only; a handshake that ends `approved` lists its connection in `Output.bound` (phase 2
+  design C.5, ruling R6-14). No binary produces `Line`, `Oversized` or `Refused`.
+
 `TrustedFacts` holds broker records only, read in one transaction plus the core's activity (THEORY section 1; L6);
 nothing from an agent or a model. Where each W03 `Context` field comes from (the Isabelle wiring maps field for
 field):
@@ -2285,6 +2385,16 @@ is unavailable closes nothing (ruling R5-160). `next_due_ms` also includes the e
 (ruling R5-162). The core now makes `Job::Read` and handles `Input::ReadDone` (phase 2 design B.3.3 and B.3.4); it still
 makes no `List` job and ignores `Listed`. The constants also include `MAX_READ_RESULT_BYTES` (786 432),
 `HELD_RESULT_LIFETIME_MS` (86 400 000) and `ZONE_SLACK_MS` (50 400 000, 14 hours).
+
+Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+`Broker::start(opener, settings, attachments, texts, now_ms)` also takes `texts: ConfigurationTexts`, the function
+`Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>` that gives an agent's configuration text. The
+process shell makes it once at start, and the owner's `get_agent_configuration` calls it (phase 2 design C.10).
+`next_due_ms` also includes the earliest deadline of a challenge and the end of the earliest `handshake_failed`
+window, on the core clock (phase 2 design C.6.5, ruling R6-15). An `Output` also holds `bound`: the connections
+whose handshake ended `approved` in that call, each now with a session. The constants also include `HANDSHAKE_MS`
+(5 000), `MAX_HANDSHAKES` (8), `NONCE_BYTES` (32), `HANDSHAKE_AUDIT_WINDOW_MS` (60 000), `KEY_CHANGE_INTERVAL_MS`
+(60 000), `MAX_KEY_CHANGES` (20), `SESSIONS_PER_AGENT_WINDOW` (6) and `SESSION_START_WINDOW_MS` (60 000).
 
 ### 10.5 Service and owner channel (crate-private)
 
@@ -2457,6 +2567,10 @@ and the SQLCipher BSD-3 and rusqlite MIT notices to ship in CD-W11.
 - R24 The owner-state budget (D38) covers recipient sets, profiles and live grants only. Accounts (CD-W05) and
   agents are not budgeted, and the open requests are assumed to fit; at extreme sizes `get_snapshot` answers
   `internal`: the broker runs on, but the page cannot load.
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request). The
+  budget counts every agent at its widest form (D38 as amended, ruling R6-19). Accounts are not budgeted, and the
+  open requests are assumed to fit.
 - R25 The Keychain framework's own copy of the key is freed but not wiped (no `unsafe`).
 - R26 A Keychain store opened with the test key reports `WrongKey`, not `KeyKindMismatch` (3.2).
 - R27 A real `SQLITE_IOERR`, `FULL` or `NOMEM` from this SQLCipher build was not produced in a test; the `Io` mapping
@@ -2492,6 +2606,9 @@ They stay open for the owner; the code runs on the default after each (L3).
   Question 10 is now answered by tests: `crates/fabric-broker-core/tests/q10.rs` and Q4 in CORE `service/tests.rs` show
   that a completed read discloses nothing after a revocation, a pause, a disconnect or 24 hours (phase 2 design B.16.1,
   rulings R5-176 and R5-187). The case of a removed agent is built with `remove_agent` in step P6 (ruling R5-147).
+
+  Amendment (2026-12-08, step P6, second pull request; approved by the owner with the merge of its pull request).
+  The case of a removed agent is built: Q18 in `crates/fabric-broker-core/tests/q10.rs` (ruling R6-23).
 
 Q1 was answered on 2026-11-16: the owner accepted ADR-115 by merging pull request 23. On 2026-11-17 he kept the
 defaults of Q2 to Q7 and Q10 (PLAN 15.2 NOV17-STORE). Q10's default still asks for his answer before G2a is put to

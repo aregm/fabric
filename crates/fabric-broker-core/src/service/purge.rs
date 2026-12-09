@@ -4,8 +4,10 @@
 //! that purges asks `Core::write` for a WAL checkpoint once it returned (AD13).
 //!
 //! Every purge path calls [`purge_held`]: the 24 hour timer and the start (`expired`), the
-//! release of the result (`released`), and the disconnect of the result's account
-//! (`account_disconnected`).
+//! release of the result (`released`), the disconnect of the result's account
+//! (`account_disconnected`), and the removal of the result's agent (`agent_removed`). The purge
+//! at a removal ends no grant itself: the removal ended every live grant of the agent in an
+//! earlier step of the same commit.
 
 use fabric_desktop_contracts::owner::{GrantEndReason, GrantTerm};
 use fabric_desktop_contracts::scalar::{Id, PositiveCount};

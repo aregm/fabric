@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 
 /// The start time of every run: 2026-11-20T16:00:00.000Z, as in the core's tests.
 pub const T0: u64 = 1_795_190_400_000;
-/// The enrolled agent.
+/// The seeded agent.
 pub const AGENT: &str = "agent-a";
 /// The connected account.
 pub const ACCOUNT: &str = "acct-1";
@@ -238,6 +238,7 @@ impl Core {
             opener,
             Settings::cd_w04("0.1.0 CD-W04 test".to_owned()),
             attachments,
+            Box::new(|_, _| None),
             T0,
         )
         .unwrap_or_else(|e| panic!("the core does not start: {e}"));

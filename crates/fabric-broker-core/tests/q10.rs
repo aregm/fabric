@@ -1398,7 +1398,50 @@ fn q17_a_list_after_its_grant_is_revoked_discloses_nothing_more() {
     h.verify();
 }
 
-// Q18 (an agent removed) is not here: no command removes an agent.
+/// Q18, the agent removed: an agent the owner added and approved holds its session on
+/// connection 1, its read of the plant is held, and its result request waits for its fresh
+/// proof with its call held. The owner's `remove_agent` purges the held result `agent_removed`
+/// in its commit, after it ended the read's grant `agent_removed`; it cancels the result
+/// request and closes connection 1 in the same output with no reply to the held call. The
+/// Permit that comes later changes nothing, and no `releases` row names the read. The marker
+/// is nowhere.
+#[test]
+fn q18_a_removed_agent_purges_the_result_and_closes_with_no_reply() {
+    let mut h = Harness::new("q18", isabelle());
+    let _ = h.seed(&[], vec![account_with_drafts(ACCOUNT, &[CALENDAR], DRAFTS)]);
+    let key = AgentKey::numbered(1);
+    let agent = h.enroll("Assistant", &key, 90);
+    let output = h.prove_on(1, &agent, &key);
+    assert_eq!(output.bound.len(), 1);
+    let _ = h.subscribe();
+    let (marker, answer) = plant();
+    let (read, grant) = held_read(&mut h, &marker, answer);
+    let (release, fresh) = classified_release(&mut h, &read);
+
+    let (response, output) = h.remove_agent(&agent);
+    assert!(output.halt.is_none(), "{:?}", output.halt);
+    let ended = result(&response)["ended_grant_ids"].clone();
+    assert!(
+        ended.as_array().expect("ids").contains(&json!(grant)),
+        "{ended}"
+    );
+    assert!(output.agent.is_empty(), "a reply to the held call");
+    assert_eq!(output.close.len(), 1);
+    assert_eq!(output.close[0].0, 1);
+    assert_eq!(purge_cause(&h, &read).as_deref(), Some("agent_removed"));
+    assert_eq!(h.held_payload(&read), None);
+    assert_eq!(end_reason(&h, &grant).as_deref(), Some("agent_removed"));
+    assert_eq!(h.state(&release), "cancelled");
+
+    let output = prove(&mut h, &fresh);
+    assert!(output.agent.is_empty(), "the late Permit was answered");
+    assert_eq!(h.state(&release), "cancelled");
+    assert!(releases_of(&h, &read).is_empty());
+
+    let found = assert_marker_only_where_allowed(&mut h, &[&marker], &[], None);
+    assert!(found.is_empty(), "{found:?}");
+    h.verify();
+}
 
 /// Q19, a backup: with the read's result held, the broker quits and closes its store; the data
 /// directory is then opened with one more schema version, as the broker's own test of a newer

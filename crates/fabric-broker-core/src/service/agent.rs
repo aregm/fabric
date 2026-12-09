@@ -1,13 +1,15 @@
-//! The agent inputs: connects, calls (proposals, `fabric_request_status` and `agent_cancel`)
-//! and disconnects.
+//! The agent inputs: lines, oversized lines, counts of refusals, disconnects, and in a debug
+//! build connects and decoded calls (proposals, `fabric_request_status` and `agent_cancel`).
 //!
-//! The adapter authenticates an agent and hands its frames over as [`AgentInput`]s (CD-W06).
-//! A connect of an enrolled agent opens a session (5.5); a tool call on a connection whose
-//! session is the agent's live one is activity (D35); a proposal inserts a request in the only
-//! transaction with `agent_call` idempotency, after the limits (5.9), and its answer is held
-//! until the request settles or the hold passes (B.8); a repeated call returns its request at
-//! once and writes nothing (D25). A cancel drops the held answer of one call of its connection,
-//! which is then never answered, and is not activity (B.8.4).
+//! The adapter hands the core raw lines as [`AgentInput`]s; `handshake` reads each by the
+//! phase of its connection (C.6.2) and passes a bound connection's tool frame to `call`. A
+//! proved handshake opens a session, and in a debug build so does the connect of a seeded agent
+//! (5.5); a tool call on a connection whose session is the agent's live one is activity (D35);
+//! a proposal inserts a request in the only transaction with `agent_call` idempotency, after
+//! the limits (5.9), and its answer is held until the request settles or the hold passes
+//! (B.8); a repeated call returns its request at once and writes nothing (D25). A cancel drops
+//! the held answer of one call of its connection, which is then never answered, and is not
+//! activity (B.8.4).
 
 use fabric_desktop_contracts::Frame;
 use fabric_desktop_contracts::RequestState;
@@ -26,10 +28,13 @@ use fabric_storage::{
 use crate::broker::AGENT_ANSWER_HOLD_MS;
 use crate::ports::{AgentInput, AgentReply, ConnectionId};
 use crate::service::core::{Connection, Core};
+use crate::service::handshake::HANDSHAKE_REFUSED_MESSAGE;
 use crate::service::held::{HeldAnswer, answer_reply};
 use crate::service::limits::{Load, busy};
 use crate::service::requests::{record_of, request_digest_of, scope_of};
-use crate::service::sessions::{end_session, start_session};
+use crate::service::sessions::end_session;
+#[cfg(debug_assertions)]
+use crate::service::sessions::{seeded, start_session};
 use crate::service::{invariant, plain, timestamp};
 
 /// The agent's view of a request's status: the card's expiry, the bounded denial, the failure
@@ -75,11 +80,23 @@ pub(crate) fn error_reply(
     fault: AgentFault,
     message: &str,
 ) -> AgentReply {
+    refusal_reply(connection, Some(call_id), Some(method), fault, message)
+}
+
+/// A refusal of a frame, with its id and method when they could be read.
+#[must_use]
+pub(crate) fn refusal_reply(
+    connection: ConnectionId,
+    id: Option<Id>,
+    method: Option<&str>,
+    fault: AgentFault,
+    message: &str,
+) -> AgentReply {
     AgentReply {
         connection,
         frame: Frame::AgentResponse(AgentResponse::Error {
-            id: Some(call_id),
-            method: MethodText::new(method).ok(),
+            id,
+            method: method.and_then(|m| MethodText::new(m).ok()),
             error: AgentError {
                 fault,
                 message: Text::new(message)
@@ -91,29 +108,59 @@ pub(crate) fn error_reply(
 }
 
 impl Core {
-    /// One input of the agent adapter.
+    /// One input of the agent adapter. A line and an oversized line are read by the phase of
+    /// their connection (C.6.2); a count of refusals goes to its audit window; a disconnect
+    /// ends the connection's phase, then its binding and its session.
     pub(crate) fn agent(&mut self, input: AgentInput) -> Result<(), StoreFault> {
         match input {
+            AgentInput::Line { connection, line } => self.line(connection, &line),
+            AgentInput::Oversized { connection } => {
+                self.oversized_line(connection);
+                Ok(())
+            }
+            AgentInput::Refused { cause, count } => {
+                self.handshake_windows
+                    .count(cause, None, u64::from(count), self.now);
+                Ok(())
+            }
+            AgentInput::Disconnect { connection } => self.disconnected(connection),
+            #[cfg(debug_assertions)]
             AgentInput::Connect {
                 connection,
                 agent_id,
             } => self.connect(connection, agent_id),
+            #[cfg(debug_assertions)]
             AgentInput::Call {
                 connection,
                 request,
             } => self.call(connection, request),
-            AgentInput::Disconnect { connection } => self.disconnect(connection),
         }
     }
 
-    /// A connect: a session for an enrolled agent (one commit, `agent.connect`). For an unknown
-    /// one the connection is first treated as a disconnect (its held answers are forgotten, its
-    /// binding removed and its session ended when it is the live one; nothing for a connection
-    /// that is not bound, R5-135), then it is closed and one audit row written (5.5).
+    /// The connection closed: it is no longer closing or in a handshake, its held answers are
+    /// dropped, its binding is removed, and its session ends when it is the live one.
+    fn disconnected(&mut self, connection: ConnectionId) -> Result<(), StoreFault> {
+        self.closing.remove(&connection);
+        self.handshakes.remove(&connection);
+        self.disconnect(connection)
+    }
+
+    /// A debug connect: a session for a seeded agent, which has an agents row and no enrollment
+    /// (one commit, `agent.connect`). An agent the owner added never gets a session here. The
+    /// connection's id first ends what it held as a disconnect does: its phase, its held
+    /// answers, its binding, and its session when that is the live one (`agent.disconnect`;
+    /// nothing for an id that is not bound, R5-135). For an id that is not a seeded agent's the
+    /// connection is then closed and one audit row written (5.5). The connect is not a
+    /// handshake: it is not counted among the handshake's session starts and its connection is
+    /// not in `Output.bound`.
+    #[cfg(debug_assertions)]
     fn connect(&mut self, connection: ConnectionId, agent_id: Id) -> Result<(), StoreFault> {
-        if self.store.read(|r| r.agent(&agent_id))?.is_none() {
-            self.disconnect(connection)?;
-            self.outbox.close.push(connection);
+        self.disconnected(connection)?;
+        let is_seeded = self
+            .store
+            .read(|r| Ok(r.agent_view(&agent_id)?.as_ref().is_some_and(seeded)))?;
+        if !is_seeded {
+            self.close_connection(connection);
             return self.write_audit(vec![AuditEntry {
                 kind: "unknown_agent",
                 actor: Actor::broker(),
@@ -165,19 +212,25 @@ impl Core {
         })
     }
 
-    /// One call. A connection with no live session of its agent is `not_permitted` (audited).
-    /// On a bound connection a cancel is answered at once and is not activity; every other
-    /// call is activity, then a status read or a proposal.
-    fn call(&mut self, connection: ConnectionId, request: AgentRequest) -> Result<(), StoreFault> {
+    /// One decoded call. A handshake frame is refused `not_permitted` with the handshake's
+    /// one message and nothing else changes: the handshake is read from lines only (C.6.2),
+    /// and a bound connection's line that holds one never reaches here. A connection with no
+    /// live session of its agent is `not_permitted` (audited). On a bound connection a cancel
+    /// is answered at once and is not activity; every other call is activity, then a status
+    /// read or a proposal.
+    pub(in crate::service) fn call(
+        &mut self,
+        connection: ConnectionId,
+        request: AgentRequest,
+    ) -> Result<(), StoreFault> {
         let method = request.call.method();
         if matches!(request.call, AgentCall::Hello(_) | AgentCall::Prove(_)) {
-            // the handshake is not implemented in this build (contract schema version 3)
             self.outbox.agent.push(error_reply(
                 connection,
                 request.id,
                 method,
                 AgentFault::NotPermitted,
-                "This broker does not take the agent handshake.",
+                HANDSHAKE_REFUSED_MESSAGE,
             ));
             return Ok(());
         }
@@ -385,7 +438,8 @@ impl Core {
     }
 
     /// Creates the seed's agents and accounts that do not exist yet, in one `broker.seed`
-    /// commit; a seed with nothing new writes nothing (debug builds; 5.10).
+    /// commit; a seed with nothing new writes nothing (debug builds; 5.10). A seed agent whose id
+    /// has an agents row or an enrollment is skipped.
     ///
     /// A seeded agent counts as approved and holds the calendar list until revoked (V13): each
     /// seed agent with no enrollment that never had the list grant gets it in the same commit,
@@ -402,7 +456,9 @@ impl Core {
         self.commit(meta, |tx, cx| {
             for agent in &seed.agents {
                 let id = &agent.agent_id;
-                if tx.read().agent(id)?.is_none() {
+                // An id the owner added is never seeded: its agents row comes only from its
+                // approval.
+                if tx.read().agent_view(id)?.is_none() {
                     put_seed_agent(tx, cx, agent)?;
                 }
             }

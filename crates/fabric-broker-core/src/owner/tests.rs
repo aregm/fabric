@@ -219,6 +219,7 @@ impl Run {
             testing::opener(&self.dir),
             Settings::cd_w04(BUILD.to_owned()),
             self.attachments.clone(),
+            testing::no_texts(),
             self.now,
         )
         .unwrap_or_else(|e| panic!("the broker does not start: {e}"));

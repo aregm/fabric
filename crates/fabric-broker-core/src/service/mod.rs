@@ -19,6 +19,7 @@ pub(crate) mod durations;
 pub(crate) mod epochs;
 pub(crate) mod facts;
 pub(crate) mod grants;
+pub(crate) mod handshake;
 pub(crate) mod held;
 pub(crate) mod limits;
 pub(crate) mod observe;
@@ -29,6 +30,8 @@ pub(crate) mod reads;
 pub(crate) mod reconcile;
 pub(crate) mod recovery;
 pub(crate) mod reducer;
+#[cfg(all(test, not(debug_assertions)))]
+mod release_tests;
 pub(crate) mod relied;
 pub(crate) mod requests;
 pub(crate) mod results;

@@ -25,8 +25,9 @@ use super::relied::set_relied;
 use super::requests::{decided, move_request, move_request_with, record_of};
 use super::{OwnerRefusal, timestamp};
 use crate::broker::{
-    AGENT_ANSWER_HOLD_MS, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS, PROOF_WATCHDOG_MS,
-    PROVIDER_CALL_MS, RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed, SeedAgent,
+    AGENT_ANSWER_HOLD_MS, HANDSHAKE_AUDIT_WINDOW_MS, Job, MAX_REPROOFS, ORDER_WATCHDOG_MARGIN_MS,
+    PROOF_WATCHDOG_MS, PROVIDER_CALL_MS, RECONCILE_FIRST_READ_DELAY_MS, RetryPolicy, Seed,
+    SeedAgent,
 };
 use crate::ports::{
     AgentInput, AgentReply, AttemptDone, AttemptReport, CalendarTarget, ConnectionId,
@@ -2819,8 +2820,14 @@ fn queued_beside_a_proof(run: &mut Run) -> (Id, Id, Id) {
 }
 
 /// The params of a narrowing owner command that changes something in the fixture's store, or
-/// `None` for a command this build answers `unknown_method`.
-fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Value> {
+/// `None` for a command this build answers `unknown_method`. `enrolled` is the approved agent
+/// a removal removes.
+fn narrowing_params(
+    run: &mut Run,
+    method: OwnerMethod,
+    grant: &Id,
+    enrolled: Option<&str>,
+) -> Option<Value> {
     Some(match method {
         OwnerMethod::PauseAgent => {
             let revision = run
@@ -2849,9 +2856,19 @@ fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Va
         // Names Agent Drafts and ends no grant: the command's own raise.
         OwnerMethod::SelectCalendars => json!({"account_id": ACCOUNT, "expected_revision": 1,
                                                "selected": [CALENDAR], "agent_drafts": CALENDAR}),
-        // Both answer `unknown_method`: this build runs neither `remove_agent` nor
-        // `connect_google`.
-        OwnerMethod::RemoveAgent | OwnerMethod::ConnectGoogle => return None,
+        // Another agent, approved: its list grant ends.
+        OwnerMethod::RemoveAgent => {
+            let agent = enrolled.expect("an approved agent to remove");
+            let revision = run
+                .core()
+                .read(|r| r.agent_view(&id(agent)))
+                .unwrap()
+                .map(|view| super::sessions::revision_of(&view))
+                .expect("the agent");
+            json!({"agent_id": agent, "expected_revision": revision})
+        }
+        // Answers `unknown_method`: this build does not run `connect_google`.
+        OwnerMethod::ConnectGoogle => return None,
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
         | OwnerMethod::DecideRequest
@@ -2870,7 +2887,9 @@ fn narrowing_params(run: &mut Run, method: OwnerMethod, grant: &Id) -> Option<Va
 /// D.9.4 and P10: every owner method is in exactly one of the two lists, and every narrowing
 /// command this build runs changes the fence of a proof in flight and voids a queued
 /// authorization `fence_changed` at its handoff. Each command goes through the owner's own path
-/// with no pump around it. This build makes none of the narrowing commits that are not owner
+/// with no pump around it. `remove_agent` removes another agent, approved by `add_agent`, the
+/// handshake's key proof and `approve_agent` before the fixture is made: the end of its list
+/// grant raises the epoch. This build makes none of the narrowing commits that are not owner
 /// commands (the design's `NARROWING_COMMITS`).
 #[test]
 fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
@@ -2888,8 +2907,10 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
     let mut ran = Vec::new();
     for (n, method) in NARROWING_COMMANDS.iter().copied().enumerate() {
         let mut run = Run::new();
+        let enrolled =
+            (method == OwnerMethod::RemoveAgent).then(|| enrolled::approved(&mut run, "Other", 7));
         let (a, b, grant) = queued_beside_a_proof(&mut run);
-        let Some(params) = narrowing_params(&mut run, method, &grant) else {
+        let Some(params) = narrowing_params(&mut run, method, &grant, enrolled.as_deref()) else {
             continue;
         };
         let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1",
@@ -2958,6 +2979,7 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
             OwnerMethod::SavePreferences,
             OwnerMethod::DisconnectGoogle,
             OwnerMethod::SelectCalendars,
+            OwnerMethod::RemoveAgent,
         ]
     );
 }
@@ -4315,5 +4337,1527 @@ fn q04_a_read_under_a_session_grant_releases_nothing_once_the_session_ended() {
         SessionEnd::QuitAndRestart,
     ] {
         q04_session_ended(end);
+    }
+}
+
+/// Agents the owner added (C.2, C.3.5; rulings R6-13 to R6-20). The owner's `add_agent` and
+/// `approve_agent` and the handshake's key proof make these agents through their own paths, and
+/// a session starts by the handshake, and `remove_agent` removes them. A test that needs a
+/// removal `remove_agent` cannot make writes it by hand and says why in its doc comment.
+mod enrolled {
+    use ed25519_dalek::{Signer, SigningKey};
+    use fabric_desktop_contracts::owner::Change;
+    use fabric_desktop_contracts::pairing_code;
+    use fabric_desktop_contracts::scalar::{Nonce, PublicKey};
+    use fabric_storage::{
+        Counter, EnrollmentRow, EnrollmentState, PurgeCause, SessionEndReason, WriteTx,
+    };
+
+    use super::*;
+    use crate::service::epochs;
+    use crate::service::sessions::{agent_view, end_session, revision_of, widest_agent};
+    use crate::service::{Cx, invariant};
+
+    /// The key of the seed whose 32 bytes are all `n`.
+    fn signing_key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// The public key of [`signing_key`] `n`, as the contract writes it.
+    fn test_key(n: u8) -> PublicKey {
+        PublicKey::new(format!(
+            "ed25519:{}",
+            fabric_desktop_contracts::digest::hex(&signing_key(n).verifying_key().to_bytes())
+        ))
+        .unwrap()
+    }
+
+    /// One commit of `operation_type` by `actor` at the run's time, with no pump around it.
+    fn commit_by(
+        run: &mut Run,
+        operation_type: &'static str,
+        actor: Actor,
+        f: impl FnOnce(&mut WriteTx<'_>, &mut Cx<'_>) -> Result<(), StoreFault>,
+    ) {
+        let now = run.now;
+        let core = run.core();
+        let _ = core.now_ms(now);
+        let meta = core.meta(operation_type, actor, None, None);
+        core.commit(meta, f).unwrap();
+    }
+
+    /// The agent notice of `agent_id` as its two rows show it now.
+    fn notify_agent(
+        tx: &mut WriteTx<'_>,
+        cx: &mut Cx<'_>,
+        agent_id: &Id,
+    ) -> Result<(), StoreFault> {
+        let view =
+            agent_view(&tx.read(), cx.activity, agent_id)?.ok_or(invariant("the agent exists"))?;
+        tx.notify(Change::Agent(view)).map(|_| ())
+    }
+
+    fn enrollment(tx: &WriteTx<'_>, agent_id: &Id) -> Result<EnrollmentRow, StoreFault> {
+        tx.read()
+            .enrollment(agent_id)?
+            .ok_or(invariant("the enrollment exists"))
+    }
+
+    /// `add_agent` of `name` for the client `claude_code`; returns the new agent's id.
+    fn add(run: &mut Run, name: &str) -> String {
+        let answer = owner_command(
+            run,
+            OwnerMethod::AddAgent,
+            json!({"registered_name": name, "client": "claude_code"}),
+        );
+        answer["result"]["agent"]["agent_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .to_owned()
+    }
+
+    /// One raw line of `connection`, in its own step.
+    fn line(run: &mut Run, connection: u64, frame_id: &str, method: &str, params: Value) -> Outbox {
+        let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1", "id": frame_id,
+                                               "method": method, "params": params}))
+        .unwrap();
+        let input = AgentInput::Line {
+            connection: ConnectionId(connection),
+            line,
+        };
+        run.step(|core| core.agent(input).unwrap())
+    }
+
+    /// The handshake of `agent` with the key of seed `n` on `connection`: the hello, then the
+    /// proof of its challenge; returns the answer to the proof.
+    fn handshake(run: &mut Run, agent: &str, n: u8, connection: u64) -> Value {
+        let out = line(
+            run,
+            connection,
+            "hello-1",
+            "agent_hello",
+            json!({"schema_version": fabric_desktop_contracts::SCHEMA_VERSION,
+                   "enrollment_id": agent, "public_key": test_key(n)}),
+        );
+        let nonce = out.agent[0].frame.to_value()["result"]["broker_nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let text = fabric_desktop_contracts::handshake::handshake_text(
+            fabric_desktop_contracts::SCHEMA_VERSION,
+            &id(agent),
+            &test_key(n),
+            &Nonce::new(nonce).unwrap(),
+        );
+        let signature =
+            fabric_desktop_contracts::digest::hex(&signing_key(n).sign(text.as_bytes()).to_bytes());
+        let out = line(
+            run,
+            connection,
+            "prove-1",
+            "agent_prove",
+            json!({"signature": signature}),
+        );
+        assert_eq!(out.agent.len(), 1, "{:?}", out.agent.len());
+        out.agent[0].frame.to_value()
+    }
+
+    /// The key proof of the waiting `agent` with the key of seed `n`, on a connection of its own
+    /// that then disconnects.
+    fn prove(run: &mut Run, agent: &str, n: u8) {
+        run.calls += 1;
+        let connection = 10_000 + run.calls;
+        let answer = handshake(run, agent, n, connection);
+        assert_eq!(answer["result"]["enrollment"], json!("pending"), "{answer}");
+        let _ = run.step(|core| {
+            core.agent(AgentInput::Disconnect {
+                connection: ConnectionId(connection),
+            })
+            .unwrap();
+        });
+    }
+
+    /// `approve_agent` of `agent` at its revision with the pairing code it shows.
+    fn approve(run: &mut Run, agent: &str) {
+        let shown = agent_of(run, agent);
+        let answer = owner_command(
+            run,
+            OwnerMethod::ApproveAgent,
+            json!({"agent_id": agent, "expected_revision": shown["revision"],
+                   "pairing_code": shown["pairing_code"]}),
+        );
+        assert!(answer.get("result").is_some(), "{answer}");
+    }
+
+    /// An agent added as `name`, its key of seed `n` proved, and approved; returns its id.
+    pub(super) fn approved(run: &mut Run, name: &str, n: u8) -> String {
+        let agent = add(run, name);
+        prove(run, &agent, n);
+        approve(run, &agent);
+        agent
+    }
+
+    /// The session of the approved `agent`, whose key is of seed `n`, by its handshake on
+    /// `connection`, which the proof binds.
+    fn session(run: &mut Run, agent: &str, n: u8, connection: u64) {
+        let answer = handshake(run, agent, n, connection);
+        assert_eq!(
+            answer["result"]["enrollment"],
+            json!("approved"),
+            "{answer}"
+        );
+        assert!(
+            run.core()
+                .connections
+                .contains_key(&ConnectionId(connection))
+        );
+    }
+
+    /// `owner.remove_agent` as `remove_agent` writes it but for its third and fourth steps: the
+    /// session ends, then every live grant of the agent, `agent_removed`; one raise of
+    /// `revocation_epoch` when no grant ended; the removal and the last notice. The agent's
+    /// open requests are left as they are. No command makes this state: `remove_agent` cancels
+    /// every request the provider has not been handed in the same commit.
+    fn remove_by_hand(run: &mut Run, agent: &str) {
+        let agent_id = id(agent);
+        commit_by(run, "owner.remove_agent", Actor::owner(), |tx, cx| {
+            if let Some(live) = tx.read().live_session(&agent_id)? {
+                let _ = end_session(tx, cx, &live.session_id, SessionEndReason::AgentRemoved)?;
+            }
+            let live: Vec<Id> = tx
+                .read()
+                .grants_of_agent(&agent_id)?
+                .into_iter()
+                .filter(|g| g.ended.is_none())
+                .map(|g| g.grant_id)
+                .collect();
+            let mut ended = false;
+            for grant_id in live {
+                ended |= end_grant(tx, cx, &grant_id, GrantEndReason::AgentRemoved)?.is_some();
+            }
+            if !ended {
+                let _ = epochs::raise(tx, Counter::RevocationEpoch)?;
+            }
+            let mut e = enrollment(tx, &agent_id)?;
+            e.revision += 1;
+            e.state = EnrollmentState::Removed;
+            e.removed_at_ms = Some(cx.now_ms);
+            tx.apply(Mutation::EnrollmentPut { enrollment: e })?;
+            notify_agent(tx, cx, &agent_id)
+        });
+    }
+
+    /// Sets the enrollment of `agent` removed in the database itself, with its session and its
+    /// grants left as they are: a state no commit can make, since the store refuses a removal
+    /// that leaves a live grant or a live session, and `remove_agent` ends both in its commit.
+    /// The ledger does not hold this change, so a test that makes it does not replay the store.
+    fn removed_by_sql(run: &Run, agent: &str) {
+        let changed = raw_connection(run)
+            .execute(
+                "UPDATE enrollments SET state = 'removed', \
+                 record = json_set(record, '$.state', 'removed', '$.removed_at_ms', ?2) \
+                 WHERE enrollment_id = ?1",
+                rusqlite::params![agent, i64::try_from(run.now).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// The snapshot as the owner reads it.
+    fn snapshot(run: &mut Run) -> Value {
+        let frame = crate::owner::views::snapshot(run.core(), id("snapshot")).unwrap();
+        frame.to_value()["result"].clone()
+    }
+
+    /// The agent `agent` of the snapshot.
+    fn agent_of(run: &mut Run, agent: &str) -> Value {
+        snapshot(run)["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent_id"] == json!(agent))
+            .unwrap_or_else(|| panic!("{agent} is not in the snapshot"))
+            .clone()
+    }
+
+    /// The ids of the snapshot's agents, in its order.
+    fn snapshot_ids(run: &mut Run) -> Vec<String> {
+        snapshot(run)["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["agent_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// One owner request of `method` with `params` and a fresh id.
+    fn owner_request(
+        run: &mut Run,
+        method: OwnerMethod,
+        params: Value,
+    ) -> fabric_desktop_contracts::owner::OwnerRequest {
+        run.calls += 1;
+        let line = serde_json::to_vec(&json!({"protocol": "fabric-desktop/1",
+            "id": format!("command-{}", run.calls), "method": method.as_str(), "params": params}))
+        .unwrap();
+        let Ok(Frame::OwnerRequest(request)) =
+            fabric_desktop_contracts::decode(Entry::OwnerRequest, &line)
+        else {
+            panic!("not an owner request");
+        };
+        request
+    }
+
+    /// `remove_agent` of `agent` at the revision the snapshot shows, through the owner's own
+    /// path, as its answer.
+    pub(super) fn remove(run: &mut Run, agent: &str) -> Value {
+        let revision = agent_of(run, agent)["revision"].clone();
+        owner_command(
+            run,
+            OwnerMethod::RemoveAgent,
+            json!({"agent_id": agent, "expected_revision": revision}),
+        )
+    }
+
+    /// `remove_agent` of `agent` as the broker answers an owner line: the command, then due
+    /// work and the held answers, with no due work before it, so a request left in `queued`
+    /// is still there; returns the answer and the step's outbox, the command's notices first.
+    fn remove_out(run: &mut Run, agent: &str) -> (Value, Outbox) {
+        let revision = agent_of(run, agent)["revision"].clone();
+        let request = owner_request(
+            run,
+            OwnerMethod::RemoveAgent,
+            json!({"agent_id": agent, "expected_revision": revision}),
+        );
+        let now = run.now;
+        let core = run.core();
+        let _ = core.now_ms(now);
+        let (notices, answer) = crate::owner::dedup::command(core, &request).unwrap();
+        core.pump().unwrap();
+        core.wake_held().unwrap();
+        let mut out = core.take_outbox();
+        out.notices.splice(0..0, notices);
+        run.hear(&out);
+        (answer.to_value(), out)
+    }
+
+    /// One owner command through the owner's own path, as its answer.
+    fn owner_command(run: &mut Run, method: OwnerMethod, params: Value) -> Value {
+        let request = owner_request(run, method, params);
+        let now = run.now;
+        let core = run.core();
+        let _ = core.now_ms(now);
+        let (_, answer) = crate::owner::dedup::command(core, &request).unwrap();
+        let _ = core.take_outbox();
+        answer.to_value()
+    }
+
+    /// The contract revision of `agent` from its two rows.
+    fn rows_revision(run: &mut Run, agent: &str) -> u64 {
+        let view = run
+            .core()
+            .read(|r| r.agent_view(&id(agent)))
+            .unwrap()
+            .expect("the agent");
+        revision_of(&view)
+    }
+
+    fn time_of(ms: Option<i64>) -> Value {
+        ms.map_or(Value::Null, |ms| json!(timestamp(ms)))
+    }
+
+    /// C.2.1 for the four kinds of agent (ct01, ct33 for a seeded agent): a pending agent
+    /// before and after its key proof, an approved agent with and without a session, a removed
+    /// agent removed after its approval and one removed while pending, and a seeded agent. The
+    /// revision is the sum of the two rows' revisions, the client is null only for the seeded
+    /// agent, the pairing code is the code of the stored key, and the times are the rows'. The
+    /// view of one agent equals its entry in the snapshot, and no record encodes longer than
+    /// the widest form the owner's budget counts for it. `add_agent`, the handshake's key proof
+    /// and `approve_agent` make the agents, the handshake the session and `remove_agent` each
+    /// removal.
+    #[test]
+    fn the_agent_record_follows_its_two_rows() {
+        let mut run = Run::new();
+        run.seed(&[AGENT], Vec::new());
+        run.now += 1_000;
+        let pending_id = add(&mut run, "Pending");
+        run.now += 1_000;
+        let keyed_id = add(&mut run, "Keyed");
+        run.now += 1_000;
+        prove(&mut run, &keyed_id, 1);
+        run.now += 1_000;
+        let approved_id = approved(&mut run, "Approved", 2);
+        run.now += 1_000;
+        let removed_id = approved(&mut run, "Removed", 3);
+        run.now += 1_000;
+        remove(&mut run, &removed_id);
+        let withdrawn_id = add(&mut run, "Withdrawn");
+        run.now += 1_000;
+        remove(&mut run, &withdrawn_id);
+
+        let rows = |run: &mut Run, agent: &str| {
+            run.core()
+                .read(|r| r.agent_view(&id(agent)))
+                .unwrap()
+                .expect("the agent")
+        };
+        for agent in [
+            AGENT,
+            pending_id.as_str(),
+            keyed_id.as_str(),
+            approved_id.as_str(),
+            removed_id.as_str(),
+            withdrawn_id.as_str(),
+        ] {
+            let view = agent_of(&mut run, agent);
+            let core = run.core();
+            let one = core
+                .read(|r| agent_view(r, core.activity(), &id(agent)))
+                .unwrap()
+                .expect("the agent");
+            assert_eq!(serde_json::to_value(one).unwrap(), view, "{agent}");
+            assert_within_widest(&mut run, agent, &view);
+            assert_eq!(view["revision"], json!(rows_revision(&mut run, agent)));
+            assert_eq!(view["session"], Value::Null, "{agent}");
+            assert_eq!(view["paused"], json!(false), "{agent}");
+        }
+
+        let seeded = agent_of(&mut run, AGENT);
+        let row = rows(&mut run, AGENT).agent.unwrap();
+        assert_eq!(seeded["revision"], json!(1));
+        assert_eq!(seeded["client"], Value::Null);
+        assert_eq!(seeded["enrollment"], json!("approved"));
+        assert_eq!(seeded["pairing_code"], Value::Null);
+        assert_eq!(seeded["added_at"], time_of(Some(row.enrolled_at_ms)));
+        assert_eq!(seeded["approved_at"], time_of(Some(row.enrolled_at_ms)));
+        assert_eq!(seeded["key_proven_at"], Value::Null);
+        assert_eq!(seeded["removed_at"], Value::Null);
+
+        let pending = agent_of(&mut run, &pending_id);
+        let e = rows(&mut run, &pending_id).enrollment.unwrap();
+        assert_eq!(pending["revision"], json!(1));
+        assert_eq!(pending["client"], json!("claude_code"));
+        assert_eq!(
+            pending["destination"],
+            json!({"kind": "cloud", "processor": "Anthropic"})
+        );
+        assert_eq!(pending["enrollment"], json!("pending"));
+        assert_eq!(pending["pairing_code"], Value::Null);
+        assert_eq!(pending["added_at"], time_of(Some(e.added_at_ms)));
+        assert_eq!(pending["key_proven_at"], Value::Null);
+        assert_eq!(pending["approved_at"], Value::Null);
+        assert_eq!(pending["removed_at"], Value::Null);
+
+        let keyed = agent_of(&mut run, &keyed_id);
+        let e = rows(&mut run, &keyed_id).enrollment.unwrap();
+        assert_eq!(keyed["revision"], json!(2));
+        assert_eq!(keyed["enrollment"], json!("pending"));
+        assert_eq!(keyed["pairing_code"], json!(pairing_code(&test_key(1))));
+        assert_eq!(keyed["key_proven_at"], time_of(e.key_proven_at_ms));
+        assert_ne!(keyed["key_proven_at"], keyed["added_at"]);
+
+        let approved = agent_of(&mut run, &approved_id);
+        let e = rows(&mut run, &approved_id).enrollment.unwrap();
+        assert_eq!(approved["revision"], json!(3 + 1));
+        assert_eq!(approved["client"], json!("claude_code"));
+        assert_eq!(approved["enrollment"], json!("approved"));
+        assert_eq!(approved["pairing_code"], json!(pairing_code(&test_key(2))));
+        assert_eq!(approved["added_at"], time_of(Some(e.added_at_ms)));
+        assert_eq!(approved["key_proven_at"], time_of(e.key_proven_at_ms));
+        assert_eq!(approved["approved_at"], time_of(e.approved_at_ms));
+        assert_eq!(approved["removed_at"], Value::Null);
+
+        let removed = agent_of(&mut run, &removed_id);
+        let e = rows(&mut run, &removed_id).enrollment.unwrap();
+        assert_eq!(removed["revision"], json!(4 + 1));
+        assert_eq!(removed["enrollment"], json!("removed"));
+        assert_eq!(removed["client"], json!("claude_code"));
+        assert_eq!(removed["pairing_code"], json!(pairing_code(&test_key(3))));
+        assert_eq!(removed["approved_at"], time_of(e.approved_at_ms));
+        assert_eq!(removed["removed_at"], time_of(e.removed_at_ms));
+        assert_ne!(removed["removed_at"], Value::Null);
+
+        let withdrawn = agent_of(&mut run, &withdrawn_id);
+        let e = rows(&mut run, &withdrawn_id).enrollment.unwrap();
+        assert_eq!(withdrawn["revision"], json!(2));
+        assert_eq!(withdrawn["enrollment"], json!("removed"));
+        assert_eq!(withdrawn["pairing_code"], Value::Null);
+        assert_eq!(withdrawn["approved_at"], Value::Null);
+        assert_eq!(withdrawn["removed_at"], time_of(e.removed_at_ms));
+
+        // A session shows on the approved agent and raises its revision by one.
+        session(&mut run, &approved_id, 2, 1);
+        let live = agent_of(&mut run, &approved_id);
+        assert_eq!(live["revision"], json!(5));
+        assert_ne!(live["session"], Value::Null);
+        assert_within_widest(&mut run, &approved_id, &live);
+        run.verify();
+    }
+
+    /// Asserts that the record `view` of `agent` encodes no longer than the widest form of its
+    /// rows, which the owner's budget counts.
+    fn assert_within_widest(run: &mut Run, agent: &str, view: &Value) {
+        let rows = run
+            .core()
+            .read(|r| r.agent_view(&id(agent)))
+            .unwrap()
+            .expect("the agent");
+        let widest = serde_json::to_value(widest_agent(&rows).unwrap()).unwrap();
+        assert!(
+            fabric_desktop_contracts::canonical(view).len()
+                <= fabric_desktop_contracts::canonical(&widest).len(),
+            "{agent}"
+        );
+    }
+
+    /// R6-19: the owner's budget counts every agent at its widest form. With three agents waiting
+    /// (one of them past its key proof) and one approved agent in a session, the bytes the
+    /// budget counts are the canonical lengths of the recipient sets, the profiles and the live
+    /// grants, plus the canonical length of each agent's widest form; that total is more than
+    /// the same sum over the agents' present forms, so a budget that counted the present form
+    /// fails here. Each agent's widest form is pinned by a figure worked out here from the
+    /// contract's members, not by the function under test.
+    #[test]
+    fn the_owner_budget_counts_every_agent_at_its_widest_form() {
+        // The canonical length of an agent record with every member present at its largest
+        // value, less the values of `agent_id`, `registered_name` and `destination`. Each term
+        // is one member: the name in quotes, a colon, then the value. A timestamp is 24
+        // characters, 26 with its quotes. Canonical JSON has no spaces.
+        const WIDEST_FIXED: usize = 2 + 13 // the braces and the commas between 14 members
+            + (10 + 1 + 26) // "added_at":"<timestamp>"
+            + (10 + 1) // "agent_id": (the value is the stored id)
+            + (13 + 1 + 26) // "approved_at":"<timestamp>"
+            + (8 + 1 + 16) // "client":"claude_desktop", the longest client
+            + (13 + 1) // "destination": (the value is the stored destination)
+            + (12 + 1 + 10) // "enrollment":"approved", the longest state
+            + (15 + 1 + 26) // "key_proven_at":"<timestamp>"
+            + (19 + 1 + 26) // "last_tool_call_at":"<timestamp>"
+            + (14 + 1 + 16) // "pairing_code":"XXXX-XXXX-XXXX"
+            + (8 + 1 + 5) // "paused":false
+            + (17 + 1) // "registered_name": (the value is the stored name)
+            + (12 + 1 + 26) // "removed_at":"<timestamp>"
+            + (10 + 1 + 16) // "revision":9007199254740991, 2^53 - 1
+            + (9 + 1) // "session":
+            + 2 + 2 // the session's braces and the commas between its 3 members
+            + (16 + 1 + 26) // "last_active_at":"<timestamp>"
+            + (12 + 1 + 42) // "session_id":"session-<32 hex>"
+            + (12 + 1 + 26); // "started_at":"<timestamp>"
+        assert_eq!(WIDEST_FIXED, 533);
+
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let waiting = [add(&mut run, "C"), add(&mut run, "D"), add(&mut run, "E")];
+        prove(&mut run, &waiting[0], 3);
+        assert_eq!(agent_of(&mut run, &b)["enrollment"], json!("approved"));
+        assert_ne!(agent_of(&mut run, &b)["session"], Value::Null);
+
+        let core: &Core = run.core();
+        let (counted, records, widest, present, agents, of_b) = core
+            .read(|r| {
+                let len = |value: Value| fabric_desktop_contracts::canonical(&value).len();
+                let records = len(serde_json::to_value(r.recipient_sets()?).unwrap())
+                    + len(serde_json::to_value(r.profiles()?).unwrap())
+                    + len(serde_json::to_value(r.live_grants()?).unwrap());
+                let (mut widest, mut present, mut agents, mut of_b) = (0, 0, 0, None);
+                for view in r.agent_views()? {
+                    let is_b = view
+                        .enrollment
+                        .as_ref()
+                        .is_some_and(|e| e.enrollment_id.as_str() == b.as_str());
+                    let wide = len(serde_json::to_value(widest_agent(&view)?).unwrap());
+                    let (stored_id, name, destination) = match (&view.enrollment, &view.agent) {
+                        (Some(e), _) => (&e.enrollment_id, &e.registered_name, &e.destination),
+                        (None, Some(a)) => (&a.agent_id, &a.registered_name, &a.destination),
+                        (None, None) => panic!("an agent has a row"),
+                    };
+                    let expected = WIDEST_FIXED
+                        + len(serde_json::to_value(stored_id).unwrap())
+                        + len(serde_json::to_value(name).unwrap())
+                        + len(serde_json::to_value(destination).unwrap());
+                    assert_eq!(wide, expected, "{stored_id:?}");
+                    let shown = crate::service::sessions::agent_of(r, core.activity(), view)?;
+                    let shown = len(serde_json::to_value(shown).unwrap());
+                    if is_b {
+                        of_b = Some((shown, wide));
+                    }
+                    widest += wide;
+                    present += shown;
+                    agents += 1;
+                }
+                let counted = crate::owner::views::owner_state_bytes(r)?;
+                Ok((counted, records, widest, present, agents, of_b))
+            })
+            .unwrap();
+        assert_eq!(agents, 4);
+        let (shown_b, wide_b) = of_b.expect("the approved agent in a session");
+        assert!(shown_b < wide_b, "{shown_b} {wide_b}");
+        assert_eq!(counted, records + widest);
+        assert!(counted > records + present, "{counted} {records} {present}");
+    }
+
+    /// C.2.1, CD23: the snapshot lists every agent, pending, approved, removed and seeded, in
+    /// the store's order: by the time it was added (a seeded agent's enrollment time), then by
+    /// id. `add_agent`, the handshake's key proof and `approve_agent` make the agents, and
+    /// `remove_agent` the removal.
+    #[test]
+    fn the_snapshot_lists_every_agent_in_the_store_s_order() {
+        let mut run = Run::new();
+        run.seed(&[AGENT], Vec::new());
+        run.now += 1_000;
+        let first = add(&mut run, "Z");
+        let second = add(&mut run, "C");
+        let (low, high) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        run.now += 1_000;
+        let approved_id = approved(&mut run, "B", 1);
+        run.now += 1_000;
+        let removed_id = approved(&mut run, "0", 2);
+        remove(&mut run, &removed_id);
+        run.now += 1_000;
+        run.seed(&[AGENT, "agent-late"], Vec::new());
+        let ids = snapshot_ids(&mut run);
+        assert_eq!(
+            ids,
+            [
+                AGENT,
+                low.as_str(),
+                high.as_str(),
+                approved_id.as_str(),
+                removed_id.as_str(),
+                "agent-late"
+            ]
+        );
+        let store: Vec<String> = run
+            .core()
+            .read(|r| r.agent_views())
+            .unwrap()
+            .into_iter()
+            .map(|v| {
+                v.enrollment.map_or_else(
+                    || v.agent.unwrap().agent_id.as_str().to_owned(),
+                    |e| e.enrollment_id.as_str().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(ids, store);
+        run.verify();
+    }
+
+    /// ct20: the contract revision never falls across the agent's addition, its key proof, its
+    /// approval, a pause, a session's start by the handshake and its end, and its removal, and
+    /// it is always the sum of the two rows' revisions. Each step goes through the owner's or
+    /// the agent's own path.
+    #[test]
+    fn the_agent_revision_never_falls() {
+        let mut run = Run::new();
+        run.seed(
+            &[],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let mut seen = Vec::new();
+        let b = add(&mut run, "B");
+        let mut look = |run: &mut Run| {
+            let revision = agent_of(run, &b)["revision"].as_u64().unwrap();
+            assert_eq!(revision, rows_revision(run, &b));
+            seen.push(revision);
+        };
+        look(&mut run);
+        prove(&mut run, &b, 1);
+        look(&mut run);
+        approve(&mut run, &b);
+        look(&mut run);
+        let revision = rows_revision(&mut run, &b);
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::PauseAgent,
+            json!({"target": {"kind": "agent", "agent_id": b,
+                              "expected_revision": revision}, "paused": true}),
+        );
+        assert_eq!(
+            answer["result"]["agents"][0]["revision"],
+            json!(revision + 1)
+        );
+        assert_eq!(answer["result"]["agents"][0]["paused"], json!(true));
+        look(&mut run);
+        session(&mut run, &b, 1, 1);
+        look(&mut run);
+        let _ = run.step(|core| {
+            core.agent(AgentInput::Disconnect {
+                connection: ConnectionId(1),
+            })
+            .unwrap();
+        });
+        look(&mut run);
+        remove(&mut run, &b);
+        look(&mut run);
+        assert_eq!(seen, [1, 2, 4, 5, 6, 7, 8]);
+        run.verify();
+    }
+
+    /// ct21 and R6-20: pausing all agents with a seeded, a pending, an approved and a removed
+    /// agent pauses only the seeded and the approved one, in the snapshot's order, and leaves
+    /// the pending and the removed one untouched; the broker does not halt. Pausing one agent
+    /// that is pending or removed is `conflict` with its current revision and its own message,
+    /// and a stale revision is `conflict` as for any record. With only a pending and a removed
+    /// agent, pausing all is `not_found`. `remove_agent` makes the removals.
+    #[test]
+    fn pausing_all_agents_skips_pending_and_removed_agents() {
+        let mut run = Run::new();
+        run.seed(&[AGENT], Vec::new());
+        run.now += 1_000;
+        let pending_id = add(&mut run, "Pending");
+        let approved_id = approved(&mut run, "Approved", 1);
+        let removed_id = approved(&mut run, "Removed", 2);
+        remove(&mut run, &removed_id);
+        let before = snapshot(&mut run)["agents"].clone();
+
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::PauseAgent,
+            json!({"target": {"kind": "all_agents"}, "paused": true}),
+        );
+        let paused: Vec<&str> = answer["result"]["agents"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .map(|a| a["agent_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(paused, [AGENT, approved_id.as_str()]);
+        let after = snapshot(&mut run)["agents"].clone();
+        for (old, new) in before
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(after.as_array().unwrap())
+        {
+            let agent = old["agent_id"].as_str().unwrap();
+            if [AGENT, approved_id.as_str()].contains(&agent) {
+                assert_eq!(
+                    new["revision"],
+                    json!(old["revision"].as_u64().unwrap() + 1)
+                );
+                assert_eq!(new["paused"], json!(true));
+            } else {
+                assert_eq!(new, old, "{agent} changed");
+            }
+        }
+
+        for agent in [pending_id.as_str(), removed_id.as_str()] {
+            let revision = rows_revision(&mut run, agent);
+            let answer = owner_command(
+                &mut run,
+                OwnerMethod::PauseAgent,
+                json!({"target": {"kind": "agent", "agent_id": agent,
+                                  "expected_revision": revision}, "paused": true}),
+            );
+            assert_eq!(answer["error"]["code"], json!("conflict"), "{answer}");
+            assert_eq!(
+                answer["error"]["detail"]["current_revision"],
+                json!(revision)
+            );
+            assert_eq!(
+                answer["error"]["message"],
+                json!("This agent is not approved.")
+            );
+        }
+        let revision = rows_revision(&mut run, &approved_id);
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::PauseAgent,
+            json!({"target": {"kind": "agent", "agent_id": approved_id,
+                              "expected_revision": revision - 1}, "paused": false}),
+        );
+        assert_eq!(answer["error"]["code"], json!("conflict"), "{answer}");
+        assert_eq!(
+            answer["error"]["detail"]["current_revision"],
+            json!(revision)
+        );
+        assert_ne!(
+            answer["error"]["message"],
+            json!("This agent is not approved.")
+        );
+        run.verify();
+
+        let mut run = Run::new();
+        let _ = add(&mut run, "Pending");
+        let withdrawn_id = add(&mut run, "Withdrawn");
+        remove(&mut run, &withdrawn_id);
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::PauseAgent,
+            json!({"target": {"kind": "all_agents"}, "paused": true}),
+        );
+        assert_eq!(answer["error"]["code"], json!("not_found"), "{answer}");
+        run.verify();
+    }
+
+    /// The number of audit rows of `kind`.
+    fn audit_rows(run: &Run, kind: &str) -> i64 {
+        raw_connection(run)
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE kind = ?1",
+                [kind],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// ct31 for a seeded agent and for an id with an enrollment (R6-14, C.2.1): a debug connect
+    /// starts a session only for a seeded agent. For a pending, an approved or a removed agent,
+    /// as for an unknown id, it writes no commit and no session, closes the connection and
+    /// writes one `unknown_agent` audit row. On a connection bound to the seeded agent it ends
+    /// that binding first, as a disconnect does. `add_agent`, the handshake's key proof and
+    /// `approve_agent` make the agents, and `remove_agent` the removal.
+    #[test]
+    fn a_debug_connect_serves_only_a_seeded_agent() {
+        let mut run = Run::new();
+        run.seed(
+            &[AGENT],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let pending_id = add(&mut run, "Pending");
+        prove(&mut run, &pending_id, 1);
+        let approved_id = approved(&mut run, "Approved", 2);
+        let removed_id = approved(&mut run, "Removed", 3);
+        remove(&mut run, &removed_id);
+
+        let _ = run.connect(1, AGENT);
+        assert!(
+            run.core()
+                .read(|r| r.live_session(&id(AGENT)))
+                .unwrap()
+                .is_some()
+        );
+        for (n, agent) in [
+            pending_id.as_str(),
+            approved_id.as_str(),
+            removed_id.as_str(),
+            "agent-unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let connection = 2 + u64::try_from(n).unwrap();
+            let head = run.ledger_head();
+            let audits = audit_rows(&run, "unknown_agent");
+            let out = run.connect(connection, agent);
+            assert_eq!(out.close, [ConnectionId(connection)], "{agent}");
+            assert_eq!(run.ledger_head(), head, "{agent}");
+            assert_eq!(audit_rows(&run, "unknown_agent"), audits + 1, "{agent}");
+            assert!(
+                run.core()
+                    .read(|r| r.live_session(&id(agent)))
+                    .unwrap()
+                    .is_none(),
+                "{agent}"
+            );
+            assert!(
+                !run.core()
+                    .connections
+                    .contains_key(&ConnectionId(connection))
+            );
+        }
+
+        // An enrolled id on the seeded agent's connection: that binding ends first.
+        let out = run.connect(1, &approved_id);
+        assert_eq!(out.close, [ConnectionId(1)]);
+        assert!(
+            run.core()
+                .read(|r| r.live_session(&id(AGENT)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            run.core()
+                .read(|r| r.live_session(&id(&approved_id)))
+                .unwrap()
+                .is_none()
+        );
+        run.verify();
+    }
+
+    /// R6-20: the debug seed skips an id that has an enrollment. A pending agent with a key is
+    /// the case that would halt the broker: the store takes its agents row but refuses the
+    /// commit, since the row has no approval beside it. An approved agent keeps its own rows
+    /// and its one list grant. The seed writes nothing for either. `add_agent`, the handshake's
+    /// key proof and `approve_agent` make the agents, and the seed names their ids.
+    #[test]
+    fn the_seed_skips_an_id_that_has_an_enrollment() {
+        let mut run = Run::new();
+        let keyed_id = add(&mut run, "Keyed");
+        prove(&mut run, &keyed_id, 1);
+        let approved_id = approved(&mut run, "Approved", 2);
+        let head = run.ledger_head();
+        run.seed(&[&keyed_id, &approved_id], Vec::new());
+        assert_eq!(run.ledger_head(), head);
+        let core = run.core();
+        assert!(core.read(|r| r.agent(&id(&keyed_id))).unwrap().is_none());
+        assert!(
+            core.read(|r| r.grants_of_agent(&id(&keyed_id)))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            core.read(|r| r.grants_of_agent(&id(&approved_id)))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(rows_revision(&mut run, &keyed_id), 2);
+        assert_eq!(rows_revision(&mut run, &approved_id), 4);
+        run.verify();
+    }
+
+    /// C.3.5: `decide_request` answers `stale_request` for a request whose agent is not
+    /// approved, so no grant reaches the store's guard. `remove_agent` cancels the agent's
+    /// pending requests in its commit, so no command leaves such a card open; the removal here
+    /// leaves the request pending to show the refusal. That removal is written by hand, as
+    /// `remove_agent` writes it but for the cancel.
+    #[test]
+    fn a_decision_on_a_request_of_an_agent_not_approved_is_stale() {
+        let mut run = Run::new();
+        run.seed(
+            &[],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let b = approved(&mut run, "B", 1);
+        session(&mut run, &b, 1, 1);
+        let request_id = run.pending();
+        remove_by_hand(&mut run, &b);
+        let record = run
+            .core()
+            .read(|r| r.request(&request_id))
+            .unwrap()
+            .unwrap();
+        let grants = run
+            .core()
+            .read(|r| r.grants_of_agent(&id(&b)))
+            .unwrap()
+            .len();
+        let head = run.ledger_head();
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::DecideRequest,
+            json!({"request_id": request_id,
+                   "request_digest": record.row.request.request_digest,
+                   "expected_revision": record.row.request.revision,
+                   "decision": "approve", "selected": null,
+                   "duration": {"kind": "one_request"}}),
+        );
+        assert_eq!(answer["error"]["code"], json!("stale_request"), "{answer}");
+        assert_eq!(run.state(&request_id), RequestState::PendingApproval);
+        assert_eq!(
+            run.core()
+                .read(|r| r.grants_of_agent(&id(&b)))
+                .unwrap()
+                .len(),
+            grants
+        );
+        // Only the refusal's own row.
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(ledger_row(&run, head + 1).0, "owner.refused");
+        run.verify();
+    }
+
+    /// The number of rows of `releases`.
+    fn releases(run: &Run) -> i64 {
+        raw_connection(run)
+            .query_row("SELECT COUNT(*) FROM releases", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Asserts that the release `request_id` was cancelled in one `request.proof` commit after
+    /// `head` that writes the proof, the relied grants and the move, with no release, and that
+    /// the agent's waiting call gets exactly one answer in `out`: on connection 1, under the
+    /// call's tool, with the request `cancelled` and no result.
+    fn assert_cancelled_with_no_release(
+        run: &mut Run,
+        head: u64,
+        request_id: &Id,
+        tool: &str,
+        out: &Outbox,
+    ) {
+        assert_eq!(run.state(request_id), RequestState::Cancelled);
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(
+            ledger_row(run, head + 1),
+            (
+                "request.proof".to_owned(),
+                vec![
+                    "proof_recorded".to_owned(),
+                    "relied_grant_set".to_owned(),
+                    "request_moved".to_owned(),
+                ]
+            )
+        );
+        assert_eq!(releases(run), 0);
+        assert_eq!(out.agent.len(), 1, "{:?}", out.agent.len());
+        assert_eq!(out.agent[0].connection, ConnectionId(1));
+        let reply = out.agent[0].frame.to_value();
+        assert_eq!(reply["method"], json!(tool), "{reply}");
+        assert_eq!(reply["result"]["request"]["request_id"], json!(request_id));
+        assert_eq!(
+            reply["result"]["request"]["status"],
+            json!({"state": "cancelled"}),
+            "{reply}"
+        );
+        assert_eq!(reply["result"]["result"], Value::Null, "{reply}");
+    }
+
+    /// ct40 (R6-17, R5-184) for a list: a release in `proving_fresh_permit` whose agent's
+    /// enrollment is removed ends `cancelled` by `AgentRemoved` when its fresh Permit arrives,
+    /// with no `ResultReleased`, so the store's guard on a release to an agent that is not
+    /// approved never refuses and the broker runs on. No command makes this state:
+    /// `remove_agent` cancels the agent's requests in `proving_fresh_permit` and ends its
+    /// session and its grants in its commit, so the enrollment is set removed in the database
+    /// with the list grant and the session left live, and the store is not replayed.
+    #[test]
+    fn a_list_of_an_agent_not_approved_is_cancelled_before_its_release() {
+        let mut run = Run::new();
+        run.seed(
+            &[],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let b = approved(&mut run, "B", 1);
+        session(&mut run, &b, 1, 1);
+        let list_grant = run
+            .core()
+            .read(|r| r.grants_of_agent(&id(&b)))
+            .unwrap()
+            .remove(0)
+            .grant_id;
+        let out = run.call(1, "call-list", "fabric_calendar_list", json!({}));
+        let list_id = request_of(&out, "call-list");
+        let classification = job(&out, &list_id, ProofPurpose::Classification);
+        let out = run.prove(done(&classification, "permit", &[&list_grant]));
+        let fresh = job(&out, &list_id, ProofPurpose::FreshPermit);
+        removed_by_sql(&run, &b);
+        let head = run.ledger_head();
+        let out = run.prove(done(&fresh, "permit", &[&list_grant]));
+        assert_cancelled_with_no_release(&mut run, head, &list_id, "fabric_calendar_list", &out);
+        assert!(run.core().in_flight.is_empty());
+    }
+
+    /// ct40 (R6-17, R5-184) for a read: a release of a read's held result in
+    /// `proving_fresh_permit` whose agent's enrollment is removed ends `cancelled` with no
+    /// `ResultReleased`, and the held result is not purged. As for the list, no command makes
+    /// this state, so the enrollment is set removed in the database and the store is not
+    /// replayed.
+    #[test]
+    fn a_release_of_a_read_of_an_agent_not_approved_is_cancelled_before_it() {
+        let mut run = Run::new();
+        run.seed(
+            &[],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let b = approved(&mut run, "B", 1);
+        session(&mut run, &b, 1, 1);
+        let (read_id, read_grant, order) = dispatched_read(&mut run);
+        let events = record(
+            &json!({"kind": "events", "observed_at": "2026-11-27T00:00:00.000Z", "events": []}),
+        );
+        let _ = read_answer(
+            &mut run,
+            &order,
+            crate::ports::ReadAnswer::Done {
+                result: events,
+                spans: Vec::new(),
+            },
+        );
+        assert_eq!(run.state(&read_id), RequestState::Reconciled);
+        let (release, fresh) = permitted_release(&mut run, &read_id, &read_grant);
+        removed_by_sql(&run, &b);
+        let head = run.ledger_head();
+        let out = run.prove(done(&fresh, "permit", &[&read_grant]));
+        assert_cancelled_with_no_release(&mut run, head, &release, "fabric_request_result", &out);
+        let held = run
+            .core()
+            .read(|r| r.held_result_of(&read_id))
+            .unwrap()
+            .unwrap();
+        assert!(held.purged.is_none());
+    }
+
+    /// ct40 (R6-17, R5-184) for a change: a release of a reconciled change's outcome in
+    /// `proving_fresh_permit` whose agent's enrollment is removed ends `cancelled` with no
+    /// `ResultReleased`, and the change stays `reconciled`. As for the list, no command makes
+    /// this state, so the enrollment is set removed in the database and the store is not
+    /// replayed.
+    #[test]
+    fn a_release_of_a_change_outcome_of_an_agent_not_approved_is_cancelled_before_it() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let change = run.pending();
+        let (grant, fresh) = run.approve(&change, DurationKind::OneRequest);
+        let out = run.prove(done(&fresh, "permit", &[&grant]));
+        let order = orders(&out).remove(0);
+        let _ = run.attempt(&order, applied(&order));
+        assert_eq!(run.state(&change), RequestState::Reconciled);
+
+        run.calls += 1;
+        let call_id = format!("call-{}", run.calls);
+        let out = run.call(
+            1,
+            &call_id,
+            "fabric_request_result",
+            json!({"request_id": change}),
+        );
+        let release = request_of(&out, &call_id);
+        assert!(out.agent.is_empty(), "the call waits");
+        let classification = job(&out, &release, ProofPurpose::Classification);
+        let out = run.prove(done(&classification, "permit", &[]));
+        assert!(out.agent.is_empty(), "the call waits");
+        let fresh = job(&out, &release, ProofPurpose::FreshPermit);
+        assert_eq!(run.state(&release), RequestState::ProvingFreshPermit);
+
+        removed_by_sql(&run, &b);
+        let head = run.ledger_head();
+        let out = run.prove(done(&fresh, "permit", &[]));
+        assert_cancelled_with_no_release(&mut run, head, &release, "fabric_request_result", &out);
+        assert_eq!(run.state(&change), RequestState::Reconciled);
+    }
+
+    /// The ids of the live grants of `agent`, in the store's order: the grants table, then the
+    /// list grant.
+    fn live_grants_of(run: &mut Run, agent: &str) -> Vec<Id> {
+        run.core()
+            .read(|r| r.grants_of_agent(&id(agent)))
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.ended.is_none())
+            .map(|g| g.grant_id)
+            .collect()
+    }
+
+    /// The end reason of the grant `grant_id`, `None` while it is live.
+    fn grant_end(run: &mut Run, grant_id: &Id) -> Option<GrantEndReason> {
+        run.core()
+            .read(|r| r.grant(grant_id))
+            .unwrap()
+            .expect("the grant")
+            .ended
+            .map(|e| e.reason)
+    }
+
+    /// A read's answer that holds no event: it fits the read of the day on `CALENDAR`.
+    fn no_events() -> crate::ports::ReadAnswer {
+        crate::ports::ReadAnswer::Done {
+            result: record(
+                &json!({"kind": "events", "observed_at": "2026-11-27T00:00:00.000Z",
+                        "events": []}),
+            ),
+            spans: Vec::new(),
+        }
+    }
+
+    /// The approved agent `B` of seed 1 with its session on connection 1, beside the account;
+    /// returns its id.
+    fn agent_in_session(run: &mut Run) -> String {
+        run.seed(
+            &[],
+            vec![account(ACCOUNT, "connected", &[(CALENDAR, true)])],
+        );
+        let b = approved(run, "B", 1);
+        session(run, &b, 1, 1);
+        b
+    }
+
+    /// The request `request_id` approved for one request and authorized, left in `queued`
+    /// without the pump that hands it off in the same step; returns its grant. No public input
+    /// stops there: the next step's pump would hand it off.
+    fn queued_of(run: &mut Run, request_id: &Id) -> Id {
+        let (grant, fresh) = run.approve(request_id, DurationKind::OneRequest);
+        let now = run.now;
+        let core = run.core();
+        let _ = core.now_ms(now);
+        core.pump().unwrap();
+        core.proof_done(done(&fresh, "permit", &[&grant])).unwrap();
+        let _ = core.take_outbox();
+        assert_eq!(run.state(request_id), RequestState::Queued);
+        grant
+    }
+
+    /// ct17 (C.3.3, A.4.8; rulings R5-147, R6-18). An approved agent holds a session on
+    /// connection 1, its session grant, an until-revoked grant, two one-request read grants
+    /// and its list grant; a read holds its result, a change and a read are dispatching with
+    /// their orders in flight, and requests rest in `pending_approval`,
+    /// `proving_fresh_permit`, `proving_classification` (its call held) and `queued` (its
+    /// authorization issued; `queued_of` leaves it there with no pump). `remove_agent` is one
+    /// `owner.remove_agent` commit in the order the store forces: the session and its grant,
+    /// the agent's row raised, every other live grant, the issued authorization voided, the four
+    /// requests the provider has not been handed cancelled, the held result purged, the enrollment removed.
+    /// Every grant ends `agent_removed`, the epoch rises, the result lists every grant live
+    /// before the commit, connection 1 closes in the same output with no reply to the held call,
+    /// and the read order in flight loses its flag. The dispatching requests run on: the change
+    /// answered `Transient` and the read answered `Done` end `cancelled` in the commit that
+    /// finishes their attempt (X22) and open no card; the agent is `removed` in the snapshot,
+    /// its later proof is refused, and a decision on its card is `stale_request`. When the
+    /// handshake window closes, the one `handshake_failed` row names the cause `removed`.
+    #[test]
+    fn remove_agent_ends_everything_of_the_agent_in_one_commit() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let (read_id, read_grant, order) = dispatched_read(&mut run);
+        let _ = read_answer(&mut run, &order, no_events());
+        assert_eq!(run.state(&read_id), RequestState::Reconciled);
+        let change = run.pending();
+        let (lasting, fresh) = run.approve(&change, DurationKind::UntilRevoked);
+        let out = run.prove(done(&fresh, "permit", &[&lasting]));
+        let change_order = orders(&out).remove(0);
+        assert_eq!(run.state(&change), RequestState::Dispatching);
+        let (reading, reading_grant, reading_order) = dispatched_read(&mut run);
+        let pending = run.pending();
+        let sessioned = run.pending();
+        let (session_grant, _) = run.approve(&sessioned, DurationKind::Session);
+        assert_eq!(run.state(&sessioned), RequestState::ProvingFreshPermit);
+        let (classified, out) = run.propose();
+        assert!(out.agent.is_empty(), "the call waits");
+        assert_eq!(run.state(&classified), RequestState::ProvingClassification);
+        let queued_id = run.pending();
+        let queued_grant = queued_of(&mut run, &queued_id);
+        let authorization = run
+            .core()
+            .read(|r| r.latest_authorization_of(&queued_id))
+            .unwrap()
+            .unwrap()
+            .authorization
+            .authorization_id;
+
+        let live = live_grants_of(&mut run, &b);
+        let list_grant = live.last().unwrap().clone();
+        for grant in [
+            &read_grant,
+            &lasting,
+            &reading_grant,
+            &session_grant,
+            &queued_grant,
+        ] {
+            assert!(live.contains(grant), "{grant:?}");
+        }
+        assert_eq!(live.len(), 6);
+        let epoch = run.core().read(|r| r.counters()).unwrap().revocation_epoch;
+        let head = run.ledger_head();
+        let (answer, out) = remove_out(&mut run, &b);
+
+        let result = &answer["result"];
+        assert_eq!(result["ended_grant_ids"], json!(live), "{answer}");
+        assert_eq!(result["agent"]["enrollment"], json!("removed"));
+        assert_eq!(result["agent"]["session"], Value::Null);
+        assert_eq!(run.ledger_head(), head + 1);
+        let (operation_type, ops) = ledger_row(&run, head + 1);
+        assert_eq!(operation_type, "owner.remove_agent");
+        let mut expected = vec![
+            "session_ended",
+            "grant_ended",
+            "counter_raised",
+            "agent_put",
+        ];
+        for _ in 0..live.len() - 1 {
+            expected.extend(["grant_ended", "counter_raised"]);
+        }
+        expected.push("authorization_voided");
+        expected.extend(["request_moved"; 4]);
+        expected.extend(["held_result_purged", "enrollment_put", "command_answered"]);
+        assert_eq!(ops, expected);
+        assert_eq!(
+            run.core().read(|r| r.counters()).unwrap().revocation_epoch,
+            epoch + 6
+        );
+        for grant in &live {
+            assert_eq!(
+                grant_end(&mut run, grant),
+                Some(GrantEndReason::AgentRemoved),
+                "{grant:?}"
+            );
+        }
+        assert_eq!(
+            grant_end(&mut run, &list_grant),
+            Some(GrantEndReason::AgentRemoved)
+        );
+        assert_eq!(
+            stored_void_reason(&run, &authorization),
+            VoidReason::AgentRemoved
+        );
+        for request in [&pending, &sessioned, &classified, &queued_id] {
+            assert_eq!(run.state(request), RequestState::Cancelled, "{request:?}");
+        }
+        assert_eq!(run.state(&change), RequestState::Dispatching);
+        assert_eq!(run.state(&reading), RequestState::Dispatching);
+        assert_eq!(run.state(&read_id), RequestState::Reconciled);
+        let held = run
+            .core()
+            .read(|r| r.held_result_of(&read_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            held.purged.map(|(_, cause)| cause),
+            Some(PurgeCause::AgentRemoved)
+        );
+        assert_eq!(out.close, vec![ConnectionId(1)]);
+        assert!(out.agent.is_empty(), "a reply to the held call");
+        assert!(run.core().connections.is_empty());
+        assert!(run.core().held.is_empty());
+        assert!(
+            !reading_order
+                .still_allowed
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let notices: Vec<Value> = out
+            .notices
+            .iter()
+            .map(|n| serde_json::to_value(n).unwrap())
+            .collect();
+        let last = notices.last().expect("notices");
+        assert_eq!(last["change"]["kind"], json!("agent"));
+        assert_eq!(last["change"]["agent"]["enrollment"], json!("removed"));
+        assert_eq!(
+            json!(last["sequence"]),
+            result["commit_sequence"],
+            "the agent notice is the last"
+        );
+
+        let shown = agent_of(&mut run, &b);
+        assert_eq!(shown["enrollment"], json!("removed"));
+        assert_eq!(shown["session"], Value::Null);
+
+        let head = run.ledger_head();
+        let out = run.attempt(
+            &change_order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert!(orders(&out).is_empty());
+        assert_eq!(run.state(&change), RequestState::Cancelled);
+        let (operation_type, ops) = ledger_row(&run, head + 1);
+        assert_eq!(operation_type, "request.attempt");
+        assert_eq!(
+            ops[ops.len() - 2..],
+            ["request_moved".to_owned(), "request_moved".to_owned()]
+        );
+        let head = run.ledger_head();
+        let out = read_answer(&mut run, &reading_order, no_events());
+        assert!(read_orders(&out).is_empty());
+        assert!(jobs(&out).is_empty());
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(
+            ledger_row(&run, head + 1),
+            (
+                "request.read".to_owned(),
+                vec![
+                    "read_finished".to_owned(),
+                    "request_moved".to_owned(),
+                    "request_moved".to_owned(),
+                ]
+            )
+        );
+        assert_eq!(
+            read_outcomes(&mut run, &reading),
+            vec![Some(fabric_storage::ReadOutcome::Stale)]
+        );
+        let open: Vec<Id> = run
+            .core()
+            .read(|r| r.open_requests())
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.row.request.agent_id == id(&b))
+            .map(|q| q.row.request.request_id)
+            .collect();
+        assert!(open.is_empty(), "{open:?} wait for a card or the pipeline");
+
+        let answer = handshake(&mut run, &b, 1, 30);
+        assert_eq!(answer["error"]["code"], json!("not_permitted"), "{answer}");
+        let record = run.core().read(|r| r.request(&pending)).unwrap().unwrap();
+        let answer = owner_command(
+            &mut run,
+            OwnerMethod::DecideRequest,
+            json!({"request_id": pending,
+                   "request_digest": record.row.request.request_digest,
+                   "expected_revision": record.row.request.revision,
+                   "decision": "approve", "selected": null,
+                   "duration": {"kind": "one_request"}}),
+        );
+        assert_eq!(answer["error"]["code"], json!("stale_request"), "{answer}");
+        assert_eq!(live_grants_of(&mut run, &b), Vec::<Id>::new());
+
+        run.now += u64::try_from(HANDSHAKE_AUDIT_WINDOW_MS).unwrap();
+        let _ = run.tick();
+        let details: Vec<Value> = raw_connection(&run)
+            .prepare("SELECT detail FROM audit WHERE kind = 'handshake_failed' ORDER BY audit_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|detail| serde_json::from_str(&detail.unwrap()).unwrap())
+            .collect();
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert_eq!(details[0]["cause"], json!("removed"));
+        assert_eq!(details[0]["enrollment_id"], json!(b));
+        run.verify();
+    }
+
+    /// ct17 (C.3.3, A.4.8, X22; rulings R5-147, R6-43) for a read in `retry_wait`: an approved
+    /// agent's read answered `Stopped` rests in `retry_wait` when `remove_agent` runs. The read
+    /// ends `cancelled` by a `request_moved` in the `owner.remove_agent` commit, the core's
+    /// memory holds no failed reads, proof job or order of it, and after the first backoff a
+    /// pump hands out nothing and writes nothing: no fresh permit starts for a removed agent.
+    /// The failed reads in memory are a reconcile's, so a calendar read has none before the
+    /// removal either, and its order and proof job ended with the `Stopped` answer; these
+    /// checks guard against new work of the read being added by the removal.
+    #[test]
+    fn a_removal_cancels_a_read_resting_in_retry_wait_and_nothing_retries_it() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let (reading, _, order) = dispatched_read(&mut run);
+        let _ = read_answer(&mut run, &order, crate::ports::ReadAnswer::Stopped);
+        assert_eq!(run.state(&reading), RequestState::RetryWait);
+
+        let head = run.ledger_head();
+        let answer = remove(&mut run, &b);
+        assert!(answer.get("result").is_some(), "{answer}");
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
+        assert_eq!(run.ledger_head(), head + 1);
+        assert_eq!(ledger_row(&run, head + 1).0, "owner.remove_agent");
+        let moves: i64 = raw_connection(&run)
+            .query_row(
+                "SELECT COUNT(*) FROM ledger AS l, json_each(l.payload, '$.mutations') AS m \
+                 WHERE l.seq = ?1 AND json_extract(m.value, '$.op') = 'request_moved' \
+                 AND json_extract(m.value, '$.request_id') = ?2 \
+                 AND json_extract(m.value, '$.status.state') = 'cancelled'",
+                rusqlite::params![i64::try_from(head + 1).unwrap(), reading.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(moves, 1);
+        let core = run.core();
+        assert!(!core.failed_reads.contains_key(&reading));
+        assert!(!core.in_flight.values().any(|j| j.request_id == reading));
+        assert!(!core.orders.values().any(|o| o.request_id == reading));
+
+        run.now += RetryPolicy::PLAN.backoff_ms[0];
+        let head = run.ledger_head();
+        let out = run.tick();
+        assert!(out.jobs.is_empty(), "the pump handed out work");
+        assert_eq!(run.ledger_head(), head);
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
+        run.verify();
+    }
+
+    /// ct18 (B.11.3, D.5; ruling R5-147) for a removal: answers that come after `remove_agent`
+    /// for the work of requests it cancelled change nothing: a `ProofDone` for a
+    /// classification in flight, a `SystemProofDone` for an update's observation before its
+    /// classification, an `ObserveDone` for another update whose observe order was in flight,
+    /// and a second `AttemptDone` for a change that X22 cancelled at its first answer. Removal
+    /// cancels no request that has a reconcile order (it leaves `outcome_unknown` and
+    /// `reconciling` as they are), so the `ReconcileDone` is one whose order nothing holds.
+    /// None writes a row, hands out an order or a job, or halts.
+    #[test]
+    fn late_answers_for_the_work_a_removal_ended_change_nothing() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let (classified, out) = run.propose();
+        let classification = job(&out, &classified, ProofPurpose::Classification);
+        let (observed, out) = propose_update(&mut run);
+        let system = system_jobs(&out).remove(0);
+        let (observing, out) = propose_update(&mut run);
+        let permitted = run.prove_system(system_permit(&system_jobs(&out)[0]));
+        let observe = observes(&permitted).remove(0);
+        let change = run.pending();
+        let (lasting, fresh) = run.approve(&change, DurationKind::UntilRevoked);
+        let out = run.prove(done(&fresh, "permit", &[&lasting]));
+        let order = orders(&out).remove(0);
+
+        let (answer, _) = remove_out(&mut run, &b);
+        assert!(answer.get("result").is_some(), "{answer}");
+        for request in [&classified, &observed, &observing] {
+            assert_eq!(run.state(request), RequestState::Cancelled, "{request:?}");
+        }
+        let transient = AttemptReport::Transient {
+            retry_after_ms: None,
+        };
+        let _ = run.attempt(&order, transient.clone());
+        assert_eq!(run.state(&change), RequestState::Cancelled);
+
+        let head = run.ledger_head();
+        let mut outs = vec![
+            run.prove(done(&classification, "permit", &[])),
+            run.prove_system(system_permit(&system)),
+            run.observed(&observe, found(NAMED)),
+            run.attempt(&order, transient),
+        ];
+        let late = crate::ports::ReconcileDone {
+            order_id: 9_999,
+            read_back: crate::ports::ReadBack::NotFound,
+            finished_at_ms: run.now,
+            account_signal: None,
+        };
+        outs.push(run.step(|core| core.reconciled(late, None).unwrap()));
+        for out in &outs {
+            assert!(out.jobs.is_empty(), "a late answer handed out work");
+            assert!(out.agent.is_empty() && out.notices.is_empty());
+        }
+        assert_eq!(run.ledger_head(), head);
+        for request in [&classified, &observed, &observing, &change] {
+            assert_eq!(run.state(request), RequestState::Cancelled, "{request:?}");
+        }
+        run.verify();
+    }
+
+    /// X22 at a start (A.4.8 `broker.started`; ruling R6-17): a read of a removed agent found
+    /// in `dispatching` finishes its attempt `no_answer_in_time`, moves to `retry_wait` and on
+    /// to `cancelled` by `AgentRemoved` in the recovery's commit. `remove_agent` leaves the
+    /// read dispatching; the kill comes before its provider answers.
+    #[test]
+    fn a_removed_agents_read_found_dispatching_at_a_start_is_cancelled() {
+        let mut run = Run::new();
+        let b = agent_in_session(&mut run);
+        let (reading, _, _) = dispatched_read(&mut run);
+        let answer = remove(&mut run, &b);
+        assert!(answer.get("result").is_some(), "{answer}");
+        assert_eq!(run.state(&reading), RequestState::Dispatching);
+        let head = run.ledger_head();
+        run.now += 1_000;
+        let _ = run.restart();
+        assert_eq!(run.state(&reading), RequestState::Cancelled);
+        assert_eq!(
+            read_outcomes(&mut run, &reading),
+            vec![Some(fabric_storage::ReadOutcome::NoAnswerInTime)]
+        );
+        let (operation_type, ops) = ledger_row(&run, head + 1);
+        assert_eq!(operation_type, "broker.started");
+        let moves = ops.iter().filter(|op| *op == "request_moved").count();
+        assert_eq!(moves, 2, "{ops:?}");
+        assert!(run.core().failed_reads.is_empty());
+        run.verify();
+    }
+
+    /// X22 leaves the agents that are approved alone: an approved agent's read answered
+    /// `Stopped` goes to `retry_wait` and stays there, and a seeded agent's change answered
+    /// `Transient` too. Only an agent with an enrollment that is not approved is matched (R6-13).
+    #[test]
+    fn x22_leaves_an_approved_and_a_seeded_agents_retry_alone() {
+        let mut run = Run::new();
+        let _ = agent_in_session(&mut run);
+        let (reading, _, order) = dispatched_read(&mut run);
+        let _ = read_answer(&mut run, &order, crate::ports::ReadAnswer::Stopped);
+        assert_eq!(run.state(&reading), RequestState::RetryWait);
+
+        let mut run = Run::new();
+        run.setup();
+        let change = run.pending();
+        let (lasting, fresh) = run.approve(&change, DurationKind::UntilRevoked);
+        let out = run.prove(done(&fresh, "permit", &[&lasting]));
+        let order = orders(&out).remove(0);
+        let _ = run.attempt(
+            &order,
+            AttemptReport::Transient {
+                retry_after_ms: None,
+            },
+        );
+        assert_eq!(run.state(&change), RequestState::RetryWait);
+        run.verify();
     }
 }

@@ -10,15 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use fabric_desktop_contracts::agent::{Action, AgentRequest, EventView, ToolResult};
+#[cfg(debug_assertions)]
+use fabric_desktop_contracts::agent::AgentRequest;
+use fabric_desktop_contracts::agent::{Action, EventView, ToolResult};
 use fabric_desktop_contracts::common::{CalendarRef, EventRef, FailureCode};
 use fabric_desktop_contracts::digest::sha256_hex;
 use fabric_desktop_contracts::owner::{
-    Authorization, Grant, ProfileRows, ProofOutcome, ProofPurpose, ProofReport, ProverHealth,
-    ProverProblem, RecipientSet, Ruling,
+    AgentClient, Authorization, Grant, ProfileRows, ProofOutcome, ProofPurpose, ProofReport,
+    ProverHealth, ProverProblem, RecipientSet, Ruling,
 };
 use fabric_desktop_contracts::scalar::{
-    Date, Digest, Email, Explanation, IanaZone, Id, Label, ProviderRef,
+    ConfigurationText, Date, Digest, Email, Explanation, IanaZone, Id, Label, ProviderRef,
 };
 use fabric_desktop_contracts::{Frame, RequestState, canonical};
 pub use fabric_storage::{
@@ -943,37 +945,142 @@ pub fn system_action_digest(action: &SystemAction) -> Digest {
     Digest::new(format!("sha256:{hex}")).expect("a SHA-256 in lowercase hex is a digest")
 }
 
+/// The configuration text of an agent (C.10): the text that starts the bridge for the agent's
+/// id in its kind of client, or `None` when the broker cannot name an installed bridge or the
+/// text would not fit the contract's bound. The process shell makes it once at start and
+/// `Broker::start` keeps it; the owner's `get_agent_configuration` calls it.
+pub type ConfigurationTexts = Box<dyn Fn(&Id, AgentClient) -> Option<ConfigurationText> + Send>;
+
 /// One agent connection of the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConnectionId(pub u64);
 
-/// What the agent adapter hands to the core.
+/// What the agent adapter hands to the core. A release build has no input that starts a
+/// session without the handshake: `Connect` and `Call` exist only in a debug build.
 #[allow(
     clippy::large_enum_variant,
     reason = "one input at a time on the main thread"
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentInput {
-    /// The adapter proved this enrolled agent's identity (CD-W06 handshake); opens a session.
-    Connect {
+    /// One raw line of a connection, without its line feed, at most `MAX_FRAME_BYTES`.
+    Line {
         /// The connection.
         connection: ConnectionId,
-        /// The agent.
-        agent_id: Id,
+        /// The line's bytes.
+        line: Vec<u8>,
     },
-    /// One decoded agent frame: a proposal, a status call (`fabric_request_status`), a result
-    /// request (`fabric_request_result`) or a cancel (`agent_cancel`).
-    Call {
+    /// A line longer than `MAX_FRAME_BYTES` on a connection.
+    Oversized {
         /// The connection.
         connection: ConnectionId,
-        /// The frame.
-        request: AgentRequest,
+    },
+    /// Refusals the adapter made before any frame of theirs reached the core: `too_many`,
+    /// `timed_out` and `peer_user`, with how many of each it made.
+    Refused {
+        /// Why the adapter refused.
+        cause: HandshakeFailure,
+        /// How many connections it refused for that cause.
+        count: u32,
     },
     /// The connection closed.
     Disconnect {
         /// The connection.
         connection: ConnectionId,
     },
+    /// A session for a seeded agent, with no handshake: the synthetic agent and the tests only.
+    #[cfg(debug_assertions)]
+    Connect {
+        /// The connection.
+        connection: ConnectionId,
+        /// The agent.
+        agent_id: Id,
+    },
+    /// One decoded agent frame of the synthetic agent and the tests: a proposal, a status call
+    /// (`fabric_request_status`), a result request (`fabric_request_result`) or a cancel
+    /// (`agent_cancel`).
+    #[cfg(debug_assertions)]
+    Call {
+        /// The connection.
+        connection: ConnectionId,
+        /// The frame.
+        request: AgentRequest,
+    },
+}
+
+/// Why a handshake failed: the `cause` of a `handshake_failed` audit row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HandshakeFailure {
+    /// A frame other than `agent_hello` first, or a frame that does not decode before the
+    /// handshake ended `approved`.
+    FrameBeforeHello,
+    /// A line over the frame bound before the handshake ended `approved`.
+    Oversized,
+    /// An `agent_hello` with another schema version.
+    UnsupportedSchema,
+    /// Too many connections in a handshake, or open.
+    TooMany,
+    /// No `agent_prove` in time.
+    TimedOut,
+    /// The peer runs as another user.
+    PeerUser,
+    /// The signature does not verify.
+    BadSignature,
+    /// No agent has the id.
+    UnknownId,
+    /// The agent was removed.
+    Removed,
+    /// An approved agent proved another key.
+    WrongKey,
+    /// Another enrollment holds the key.
+    KeyInUse,
+    /// A waiting agent changed its key too soon after the last change.
+    KeyChangeTooSoon,
+    /// A waiting agent changed its key too often.
+    TooManyKeys,
+    /// An agent started too many sessions in a minute.
+    TooManySessions,
+}
+
+impl HandshakeFailure {
+    /// Every cause, in the order of the design's list.
+    pub const ALL: [HandshakeFailure; 14] = [
+        HandshakeFailure::FrameBeforeHello,
+        HandshakeFailure::Oversized,
+        HandshakeFailure::UnsupportedSchema,
+        HandshakeFailure::TooMany,
+        HandshakeFailure::TimedOut,
+        HandshakeFailure::PeerUser,
+        HandshakeFailure::BadSignature,
+        HandshakeFailure::UnknownId,
+        HandshakeFailure::Removed,
+        HandshakeFailure::WrongKey,
+        HandshakeFailure::KeyInUse,
+        HandshakeFailure::KeyChangeTooSoon,
+        HandshakeFailure::TooManyKeys,
+        HandshakeFailure::TooManySessions,
+    ];
+
+    /// The cause as the audit writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            HandshakeFailure::FrameBeforeHello => "frame_before_hello",
+            HandshakeFailure::Oversized => "oversized",
+            HandshakeFailure::UnsupportedSchema => "unsupported_schema",
+            HandshakeFailure::TooMany => "too_many",
+            HandshakeFailure::TimedOut => "timed_out",
+            HandshakeFailure::PeerUser => "peer_user",
+            HandshakeFailure::BadSignature => "bad_signature",
+            HandshakeFailure::UnknownId => "unknown_id",
+            HandshakeFailure::Removed => "removed",
+            HandshakeFailure::WrongKey => "wrong_key",
+            HandshakeFailure::KeyInUse => "key_in_use",
+            HandshakeFailure::KeyChangeTooSoon => "key_change_too_soon",
+            HandshakeFailure::TooManyKeys => "too_many_keys",
+            HandshakeFailure::TooManySessions => "too_many_sessions",
+        }
+    }
 }
 
 /// A frame for one agent connection: `Frame::AgentResponse`.

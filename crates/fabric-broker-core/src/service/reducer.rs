@@ -78,6 +78,9 @@ pub(crate) enum Event {
     /// A read attempt finished without a held result and the retry budget allows another
     /// (BD8).
     ReadRetry,
+    /// The request's agent is not approved: it was removed, so its request is not carried on
+    /// (C.3.3, X22, R5-184).
+    AgentRemoved,
 }
 
 /// What the reconcile reads of a change concluded.
@@ -95,7 +98,7 @@ pub(crate) enum ReadVerdict {
 impl Event {
     /// Every event, for the exhaustive checks.
     #[cfg(test)]
-    pub(crate) const ALL: [Event; 33] = [
+    pub(crate) const ALL: [Event; 34] = [
         Event::Advance,
         Event::Checked { valid: true },
         Event::Checked { valid: false },
@@ -129,6 +132,7 @@ impl Event {
         Event::Release,
         Event::ReadStored,
         Event::ReadRetry,
+        Event::AgentRemoved,
     ];
 }
 
@@ -186,6 +190,18 @@ pub(crate) fn next(from: RequestState, event: Event) -> Option<RequestState> {
             | S::ProvingFreshPermit,
             Event::CallGone,
         ) => S::Cancelled,
+        (
+            S::Received
+            | S::Validating
+            | S::ProvingClassification
+            | S::Allowed
+            | S::Approved
+            | S::ProvingFreshPermit
+            | S::Queued
+            | S::RetryWait
+            | S::PendingApproval,
+            Event::AgentRemoved,
+        ) => S::Cancelled,
         (S::ProvingFreshPermit, Event::Release) => S::Completed,
         _ => return None,
     };
@@ -200,8 +216,8 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    /// The transitions the reducer drives: 40 of the contract's 43.
-    const DRIVEN: [(RequestState, RequestState); 40] = [
+    /// The transitions the reducer drives: all 43 of the contract's.
+    const DRIVEN: [(RequestState, RequestState); 43] = [
         (S::Received, S::Validating),
         (S::Validating, S::ProvingClassification),
         (S::Validating, S::TerminalFailure),
@@ -241,6 +257,9 @@ mod tests {
         (S::Allowed, S::Cancelled),
         (S::Approved, S::Cancelled),
         (S::ProvingFreshPermit, S::Cancelled),
+        (S::Queued, S::Cancelled),
+        (S::RetryWait, S::Cancelled),
+        (S::PendingApproval, S::Cancelled),
         (S::ProvingFreshPermit, S::Completed),
     ];
 
@@ -306,9 +325,10 @@ mod tests {
         }
     }
 
+    /// R6-17: with `AgentRemoved` the reducer drives every transition of the contract.
     #[test]
-    fn the_transitions_left_to_later_packages_are_not_driven() {
-        let contract: Vec<(RequestState, RequestState)> = RequestState::ALL
+    fn the_reducer_drives_every_transition_of_the_contract() {
+        let contract: BTreeSet<(RequestState, RequestState)> = RequestState::ALL
             .into_iter()
             .flat_map(|from| {
                 RequestState::ALL
@@ -318,20 +338,29 @@ mod tests {
             })
             .collect();
         assert_eq!(contract.len(), 43);
-        let driven = produced();
-        let left: Vec<_> = contract
-            .into_iter()
-            .filter(|pair| !driven.contains(pair))
-            .collect();
-        // The cancellations of a request that waits for the owner, for its handoff or for a
-        // retry.
-        let expected: BTreeSet<_> = [
-            (S::PendingApproval, S::Cancelled),
-            (S::Queued, S::Cancelled),
-            (S::RetryWait, S::Cancelled),
+        assert_eq!(produced(), contract);
+    }
+
+    /// 0.4.5: `AgentRemoved` moves a request in any of its nine states to `cancelled`, and
+    /// moves no other state.
+    #[test]
+    fn agent_removed_cancels_exactly_its_nine_states() {
+        let from: BTreeSet<RequestState> = [
+            S::Received,
+            S::Validating,
+            S::ProvingClassification,
+            S::Allowed,
+            S::Approved,
+            S::ProvingFreshPermit,
+            S::Queued,
+            S::RetryWait,
+            S::PendingApproval,
         ]
         .into_iter()
         .collect();
-        assert_eq!(left.into_iter().collect::<BTreeSet<_>>(), expected);
+        for state in RequestState::ALL {
+            let expected = from.contains(&state).then_some(S::Cancelled);
+            assert_eq!(next(state, Event::AgentRemoved), expected, "{state:?}");
+        }
     }
 }

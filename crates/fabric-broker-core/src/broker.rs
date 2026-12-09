@@ -66,6 +66,26 @@ pub const SESSION_IDLE_MS: i64 = 1_800_000;
 pub const AGENT_ANSWER_HOLD_MS: i64 = 20_000;
 /// The window of one `busy` audit row per agent.
 pub const BUSY_AUDIT_WINDOW_MS: i64 = 60_000;
+/// How long a connection has for its handshake: a challenge's deadline is its hello's time plus
+/// this, on the core clock.
+pub const HANDSHAKE_MS: i64 = 5_000;
+/// The most connections in a handshake at once: the core refuses one more hello `too_many`.
+pub const MAX_HANDSHAKES: usize = 8;
+/// The bytes of the nonce of a challenge.
+pub const NONCE_BYTES: usize = 32;
+/// The window of one `handshake_failed` audit row per cause and known agent id.
+pub const HANDSHAKE_AUDIT_WINDOW_MS: i64 = 60_000;
+/// The least time between two keys a waiting agent proves: a new key proved sooner after the
+/// current one is refused `key_change_too_soon`.
+pub const KEY_CHANGE_INTERVAL_MS: i64 = 60_000;
+/// The most keys a waiting agent may prove after its first: past it a new key is refused
+/// `too_many_keys`, and the owner removes the agent and adds it again.
+pub const MAX_KEY_CHANGES: u64 = 20;
+/// The most sessions one agent may start through the handshake within
+/// `SESSION_START_WINDOW_MS`: one more is answered `busy`.
+pub const SESSIONS_PER_AGENT_WINDOW: usize = 6;
+/// The window over which an agent's session starts are counted.
+pub const SESSION_START_WINDOW_MS: i64 = 60_000;
 
 /// How a transient provider failure is retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,13 +152,13 @@ pub enum ProviderKind {
 /// Opens the store; called by `Core::open` at start and for every reopen attempt.
 pub type Opener = Box<dyn FnMut(i64) -> Result<Store, OpenError> + Send>;
 
-/// An agent the seed enrolls.
+/// An agent the seed creates: an agents row and no enrollment, approved by construction (V13).
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 pub struct SeedAgent {
     /// The agent.
     pub agent_id: Id,
-    /// Its enrolled name.
+    /// Its registered name.
     pub registered_name: Label,
     /// Where data approved for it goes.
     pub destination: Destination,
@@ -149,7 +169,8 @@ pub struct SeedAgent {
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
-    /// Agents to enroll. Each counts as approved and gets the calendar list until revoked,
+    /// Agents to create, each as an agents row with no enrollment; an id that has an
+    /// enrollment is skipped. Each counts as approved and gets the calendar list until revoked,
     /// once ever (V13, V22).
     pub agents: Vec<SeedAgent>,
     /// Accounts to add.
@@ -218,6 +239,8 @@ pub struct Output {
     pub agent: Vec<AgentReply>,
     /// Agent connections to close.
     pub close: Vec<ConnectionId>,
+    /// The connections whose handshake this call ended `approved`: each now carries a session.
+    pub bound: Vec<ConnectionId>,
     /// Empty when `halt` is set: a halted step's jobs are dropped (D7).
     pub jobs: Vec<Job>,
     /// Fixed-text lines for stderr (the clock line of 5.1).
@@ -269,6 +292,8 @@ pub struct Broker {
     /// The attachments the next `Core::open` starts from; while the store is unavailable, the
     /// prover's health is the latest status told (R5-93).
     attachments: Attachments,
+    /// The configuration texts of agents, for `get_agent_configuration` (C.10).
+    texts: ConfigurationTexts,
     /// The fault of a failed write: the run is over (D7); every later call answers it again.
     halted: Option<StoreFault>,
     /// True after `quit`: no input is taken and no job begins.
@@ -282,6 +307,7 @@ fn drain(core: &mut Core, owner: &mut OwnerChannel, out: &mut Output) {
     out.owner.extend(owner.publish(outbox.notices));
     out.agent.extend(outbox.agent);
     out.close.extend(outbox.close);
+    out.bound.extend(outbox.bound);
     out.jobs.extend(outbox.jobs);
     out.stderr.extend(outbox.stderr);
 }
@@ -301,6 +327,7 @@ fn needs_store(line: &[u8]) -> bool {
 fn step_ready(
     core: &mut Core,
     owner: &mut OwnerChannel,
+    texts: &ConfigurationTexts,
     input: Input,
     raw_now_ms: u64,
     out: &mut Output,
@@ -310,7 +337,7 @@ fn step_ready(
     drain(core, owner, out);
     match input {
         Input::OwnerLine(line) => {
-            let (frames, fault) = owner.answer(core, &line, now);
+            let (frames, fault) = owner.answer(core, texts, &line, now);
             drain(core, owner, out);
             out.owner.extend(frames);
             if let Some(fault) = fault {
@@ -338,6 +365,7 @@ fn step_ready(
 
 impl Broker {
     /// `Core::open` (store, clock, recovery 5.8, first pump); the unavailable mode on `OpenError::Unavailable`.
+    /// `texts` gives the configuration text of an agent (C.10); the broker keeps it for its life.
     ///
     /// # Errors
     ///
@@ -347,6 +375,7 @@ impl Broker {
         mut opener: Opener,
         settings: Settings,
         attachments: Attachments,
+        texts: ConfigurationTexts,
         now_ms: u64,
     ) -> Result<(Broker, Output), StartError> {
         let mut owner = OwnerChannel::new(settings.build.clone());
@@ -371,6 +400,7 @@ impl Broker {
                 opener,
                 settings,
                 attachments,
+                texts,
                 halted: None,
                 stopped: false,
             },
@@ -408,11 +438,16 @@ impl Broker {
         now_ms: u64,
         out: &mut Output,
     ) -> Result<(), StoreFault> {
-        let Broker { state, owner, .. } = self;
+        let Broker {
+            state,
+            owner,
+            texts,
+            ..
+        } = self;
         let State::Ready(core) = state else {
             return Ok(());
         };
-        let result = step_ready(core, owner, input, now_ms, out);
+        let result = step_ready(core, owner, texts, input, now_ms, out);
         if result.is_err() {
             drain(core, owner, out);
         }
@@ -422,7 +457,11 @@ impl Broker {
     /// One input while the store cannot be used (3.4, D8, D9): `hello` answers, every other
     /// method `store_unavailable`; an owner frame that needs the store first tries to reopen it
     /// when the reason may pass and 5 s went by since the last attempt. A reopen runs the whole
-    /// `Core::open`, recovery and first pump included, before the frame is answered.
+    /// `Core::open`, recovery and first pump included, before the frame is answered. No listener
+    /// exists while the store cannot be used (CD15), and a ready store never becomes
+    /// unavailable again, so no agent input reaches this state from a real connection. Its arms
+    /// for an agent are a fallback: a line or an oversized line closes its connection with no
+    /// answer; a count of refusals and a disconnect are dropped.
     fn handle_unavailable(
         &mut self,
         input: Input,
@@ -466,7 +505,13 @@ impl Broker {
                     .extend(self.owner.answer_unavailable(reason, &line));
             }
             Input::OwnerOversized => out.owner.push(self.owner.oversized()),
+            // A connection is closed with no answer: no frame of it reaches a core.
+            Input::Agent(
+                AgentInput::Line { connection, .. } | AgentInput::Oversized { connection },
+            ) => out.close.push(connection),
+            #[cfg(debug_assertions)]
             Input::Agent(AgentInput::Connect { connection, .. }) => out.close.push(connection),
+            #[cfg(debug_assertions)]
             Input::Agent(AgentInput::Call {
                 connection,
                 request,
@@ -477,7 +522,7 @@ impl Broker {
                 fabric_desktop_contracts::error::AgentFault::Internal,
                 "The broker's store is unavailable; nothing was recorded.",
             )),
-            Input::Agent(AgentInput::Disconnect { .. })
+            Input::Agent(AgentInput::Disconnect { .. } | AgentInput::Refused { .. })
             | Input::ProofDone(_)
             | Input::SystemProofDone(_)
             | Input::Attempt(..)
@@ -506,7 +551,8 @@ impl Broker {
     }
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
-    /// deadlines, proof watchdogs, `busy` windows and held answers' deadlines.
+    /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
+    /// deadlines and held answers' deadlines.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {

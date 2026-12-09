@@ -81,6 +81,7 @@ fn main() -> ExitCode {
         shell::opener(&config),
         settings,
         plan.attachments(),
+        shell::configuration_texts(&config),
         now_ms(),
     ) {
         Ok(started) => started,

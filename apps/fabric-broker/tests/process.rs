@@ -1819,9 +1819,9 @@ fn end_of_input_ends_sessions_and_exits_within_the_bound() {
     assert_eq!(snapshot["agents"][0]["session"], Value::Null);
 }
 
-/// p07: the synthetic agent does nothing before the page subscribes; then it enrolls, asks,
-/// and an approval ends `undecided`, because the synthetic classifier never permits. Its proof
-/// reports are not shown as proofs. Its card proposes one request (D40), so until revoked is
+/// p07: the synthetic agent does nothing before the page subscribes; then it seeds its agent,
+/// asks, and an approval ends `undecided`, because the synthetic classifier never permits. Its
+/// proof reports are not shown as proofs. Its card proposes one request (D40), so until revoked is
 /// refused, and the one-request grant ends with its request. A second request follows. An
 /// until-revoked grant made and used is covered by the core's c37
 /// (`careful_create_in_agent_drafts_proposes_until_revoked`) and c05
