@@ -1163,3 +1163,119 @@ fn a_verdict_on_the_list_proof_ends_the_ask_made_meanwhile() {
     }
     h.verify();
 }
+
+// AuthLost ends the account's list (R8-57, R8-50).
+
+/// Where the account's list is when `AuthLost` arrives.
+#[derive(Clone, Copy, Debug)]
+enum ListAt {
+    /// Its order is in flight.
+    Order,
+    /// Its proof is in flight.
+    Proof,
+}
+
+/// R8-57, R8-50: `AuthLost` ends the account's list in flight, so a reconnect is listed. A list
+/// of the account is in flight at generation g, its order or its proof, when `AuthLost` arrives
+/// on the answer of an in-flight dispatch. The owner then reconnects through the broker
+/// (`connect_google` on the `reauthentication_required` account, which ends no list since the
+/// account is not `connected`, then the passing `Connected` at the new generation with the same
+/// subject). The new connection's list proof leaves in the outcome's step: no list proof of any
+/// account is in flight then, and the stale list no longer serves the ask. Its list is applied
+/// at the new generation: the provider account is at that generation and listed at the
+/// answer's time, and the record holds the second calendar the answer names. The stale list's
+/// answer or the stale proof's permit, fed afterwards, changes nothing.
+#[test]
+fn auth_lost_ends_the_accounts_list_so_a_reconnect_is_listed() {
+    for at in [ListAt::Order, ListAt::Proof] {
+        let (mut h, g) = fixture(&format!("gs-auth-lost-relist-{at:?}"));
+        let order = dispatched(&mut h, &g);
+        let stale = match at {
+            ListAt::Order => Ok(refreshed_list(&mut h, &g)),
+            ListAt::Proof => {
+                let (response, refreshed) =
+                    h.owner("refresh_calendars", json!({"account_id": g.account_id}));
+                let _ = result(&response);
+                Err(list_proofs(&refreshed).remove(0))
+            }
+        };
+        let _ = answer(&mut h, &InFlight::Dispatch(order), auth_lost(&g.account_id));
+        assert_auth_lost(&h, &g.account_id);
+        let old_generation = provider(&h, &g.account_id).connect_generation;
+
+        h.advance(1_000);
+        let (response, output) = h.owner("connect_google", json!({ "account_id": g.account_id }));
+        let _ = result(&response);
+        let connect: ConnectOrder = output
+            .jobs
+            .iter()
+            .find_map(|j| match j {
+                Job::Connect(order) => Some(order.clone()),
+                _ => None,
+            })
+            .expect("a Connect");
+        assert!(connect.generation > old_generation, "{at:?}");
+        let connected = h.handle(Input::Connected(ConnectOutcome {
+            account_id: connect.account_id.clone(),
+            generation: connect.generation,
+            result: ConnectResult::Connected {
+                subject: "subject-a".to_owned(),
+                email: Email::new("subject-a@example.com").expect("an address"),
+                scopes: FIVE.iter().map(|s| (*s).to_owned()).collect(),
+                refresh_token_ends_at_ms: Some(TOKEN_ENDS_MS),
+                token_ref: format!("refresh-token-v1.{}", g.account_id),
+            },
+        }));
+        assert!(connected.halt.is_none());
+        assert_eq!(account(&h, &g.account_id)["state"], json!("connected"));
+        assert_eq!(
+            proofs_of(&connected, &g.account_id),
+            1,
+            "{at:?}: the new connection's list proof leaves at once"
+        );
+
+        let list = permit_list(&mut h, &connected, &g.account_id);
+        let listed_at = i64::try_from(h.now).expect("a time fits i64");
+        let second = ListedCalendarEntry {
+            provider_calendar_id: "second-a@group.calendar.google.com".to_owned(),
+            is_primary: false,
+            ..primary_entry("subject-a")
+        };
+        let _ = list_answer(
+            &mut h,
+            list.order_id,
+            &g.account_id,
+            ListAnswer::Listed(vec![primary_entry("subject-a"), second]),
+            None,
+        );
+        let row = provider(&h, &g.account_id);
+        assert_eq!(row.connect_generation, connect.generation, "{at:?}");
+        assert_eq!(row.calendars_listed_at_ms, Some(listed_at), "{at:?}");
+        let record = account(&h, &g.account_id);
+        assert_eq!(
+            record["calendars"].as_array().expect("calendars").len(),
+            2,
+            "{at:?}: the new list is applied"
+        );
+
+        let head = h.ledger_head();
+        let late = match stale {
+            Ok(order) => list_answer(
+                &mut h,
+                order.order_id,
+                &g.account_id,
+                ListAnswer::Listed(vec![primary_entry("subject-a")]),
+                None,
+            ),
+            Err(proof) => h.prove_system(system_done(&proof, Outcome::Permit)),
+        };
+        assert_eq!(
+            h.ledger_head(),
+            head,
+            "{at:?}: the stale list changes nothing"
+        );
+        assert!(late.jobs.is_empty() && notices(&late).is_empty(), "{at:?}");
+        assert_eq!(account(&h, &g.account_id), record, "{at:?}");
+        h.verify();
+    }
+}
