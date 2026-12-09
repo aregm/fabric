@@ -4294,6 +4294,8 @@ the bridge answers `broker_not_running` (W06 4.4 expected `internal` there; this
 
 As built (rulings R6-57, R6-59, R6-65, R6-80): the one line has the form
 `the agent channel is not listening (<name>): <check>: <path>`. The error output gets nothing for a connection.
+Every line the listener writes to the error output, these and the lines of C.9.2 and C.9.6, begins with the broker's
+prefix `fabric-broker: ` (`listener::standard_error`, ruling R6-93).
 The core starts from no value, which `health` shows as `not_listening` with a null problem. So on unix `health` shows
 that for one step after a start or a reopen, until the shell feeds the bind's result. The accept thread
 ends only by a panic (C.9.2); the next turn's start then feeds `not_listening` with `bind_failed`. On Windows nothing
@@ -4318,6 +4320,7 @@ stream, in this order:
 
 The accept thread never sends on the main channel. The main thread reads and zeroes the atomics at the start of
 each `turn` and feeds each non-zero count as `Input::Agent(AgentInput::Refused { cause, count })` (CD17).
+As built (rulings R6-80, R6-89): the accept thread sends nothing on the main channel but the one event of its end.
 
 As built (rulings R6-58, R6-59, R6-60, R6-61, R6-64, R6-65, R6-75 (b)): the thread loops over `listener.accept()`. An
 interrupted accept is tried again at once. Any other error sleeps `ACCEPT_RETRY_MS` and goes on; the error output gets
@@ -4326,14 +4329,17 @@ the thread first takes the handshake's deadline, `HANDSHAKE_MS` from that instan
 a flood cannot stretch it. Then, in this order: once `Shell::stop` has called `stop_accepting`, the stream is refused
 with no count; then `admission` refuses a peer whose user id cannot be read or is not `euid` (`peer_user`), then a
 stream over either cap (`too_many`). Every refused stream is ended, write half first and then both directions, and then
-dropped; it takes no id. The reader's thread is made with `thread::Builder`; when it cannot be started, the accept
-thread lowers both counts again, counts no refusal and refuses the stream. The main thread also takes the counts once
-more before the quit's commit, and feeds them only while the store is ready.
+dropped. A stream refused before it is admitted takes no id. The reader's thread is made with `thread::Builder`; when it
+cannot be started, the accept thread lowers both counts again, counts no refusal and refuses the stream, which has
+taken an id. The main thread also takes the counts once more before the quit's commit, and feeds them only while the
+store is ready.
 
-As built (ruling R6-80): the accept thread ends only by a panic. Its guard then raises `accept_ended` and sends one
-`AgentEvent::AcceptEnded` with `try_send`, so the thread never waits on the channel (CD17): a full channel already means
-a turn is coming. This is the one event the accept thread sends. The shell maps it to no input and makes `bind_failed`
-pending once; the turn then due at once feeds it at its start.
+As built (rulings R6-80, R6-89): the accept thread ends only by a panic. Its guard then raises `accept_ended` and
+sends one `AgentEvent::AcceptEnded` with `try_send`, so the thread never waits on the channel (CD17); the event is lost
+when the channel is full. This is the one event the accept thread sends. The raised flag itself makes a turn due:
+`Shell::next_due_ms` gives zero while a listener exists whose accept thread has ended and whose end the shell has not
+fed. The event wakes a loop that waits with nothing due. The shell maps it to no input. `Shell::accept_end`, called
+for the event and at the start of every turn, makes `bind_failed` pending once, and a turn's start feeds it.
 
 #### C.9.3 The peer's user id
 
@@ -4374,9 +4380,12 @@ As built (rulings R6-58, R6-59, R6-73 (c)): the reader is `Reader::run` in BR `l
 thread, then sends `Opened`, with `writer: None` when the writer could not be started (the closing then follows at
 once), and then reads. `Deadline` holds the stream, the instant the accept thread took plus `HANDSHAKE_MS`, and the
 connection's two flags, `proven` and `closing`, which it shares with the writer. The reader's end is announced by a
-guard, `Announce`, also when the reader panics: it ends the stream, write half first and then both directions, sends the
-opening with `writer: None` if it was not sent, and then `Closed`. The shell's `From<AgentEvent>` must not panic,
-because the guard calls it during an unwind.
+guard, `Announce`, also when the reader panics. `Reader::run` makes the guard and calls `Reader::read`, which takes the
+reader by value and does the reading, so the reader's own holder of the stream and the `Deadline`'s are dropped when
+`read` returns or unwinds (ruling R6-90). Then the guard ends the stream, write half first and then both directions,
+drops its own holder, sends the opening with `writer: None` if it was not sent, and then `Closed`. So the reader's
+thread holds no descriptor of the stream while it waits to announce its end. The shell's `From<AgentEvent>` must not
+panic, because the guard calls it during an unwind.
 
 As built (rulings R6-58, R6-75 (a), R6-78 (f)): no read waits without a timeout, in either phase. Before the proof each
 read waits the smaller of what is left of the deadline and `READ_POLL_MS`; a deadline that has passed is a timeout at
@@ -4457,7 +4466,10 @@ has `AGENT_WRITE_TIMEOUT_MS` in all; once the connection is closed, the frames s
 the close. One watcher thread for the whole process, `WriteDeadlines`, ends the stream of a frame still being written
 at its deadline, which ends the write. It is started at the first frame that needs it. When it cannot be started, that
 frame's write fails before anything is written, so its writer thread ends the stream; the first such failure writes
-one fixed line to the error output, the next frame tries again, and at most one watcher runs (ruling R6-82).
+one fixed line to the error output, the next frame tries again, and at most one watcher runs (ruling R6-82). The line
+is `the agent channel's write deadline watcher could not be started, so no frame is written to an agent until a later
+frame starts it`. Whether to write it is decided under the watcher's lock, and it is written after the lock is
+released, so a slow error output holds no writer (ruling R6-91).
 
 The writer thread ends the stream when it is told to close, after the frames before the close, when a write fails or
 passes its deadline, and when its sender is dropped. `close` sets `closing`, records the instant and sends `Close`;
@@ -4525,16 +4537,22 @@ and then kills it. That leaves no margin for the wait for the end of input in th
 store's close, so in the worst case the margin is below zero; it is recorded for step P7b, which owns the relay
 (ruling R6-26; C.16 OPC16).
 
-As built (ruling R6-78 (a), (c)): what gives a peer that waits in a blocking read with no timeout the end of its
-stream is the close of the broker's last descriptor of the stream. A shutdown does not, and neither does the order of
-its two halves (the measurement is in C.9.4). The listener reaches that close on every path. A refused stream is
-dropped by the accept thread at once. For an accepted stream, the writer thread ends the stream and drops its
-descriptor when it ends; the reader then reads the end within one poll at the latest (`READ_POLL_MS`, C.9.4), drops
-its descriptor and announces the closing; the shell removes the entry and so drops the `AgentWriter`, the last holder.
-The write deadline's watcher holds a descriptor only while the write it watches lasts, or until it has ended the
-stream. So a peer that waits with no timeout sees the end at the latest about one poll after the broker ended the
-stream, and usually at once (bt20). At a stop the entries are dropped before the rule checker's stop, so the same
-holds there (ruling R6-84). A stream that a child process inherited is a residual (C.16 OPC13).
+As built (rulings R6-78 (a), (c), R6-84, R6-90): what gives a peer that waits in a blocking read with no timeout the
+end of its stream is the close of the broker's last descriptor of the stream. A shutdown does not, and neither does
+the order of its two halves (the measurement is in C.9.4). The listener reaches that close on every path. A refused
+stream is dropped by the accept thread at once. For an accepted stream, in this order: the writer thread ends the
+stream and drops its descriptor when it ends; the reader reads the end within one poll at the latest (`READ_POLL_MS`,
+C.9.4); the reader's thread ends the stream again, drops every descriptor it holds, and only then announces the
+closing (C.9.4); the shell takes the closing, removes the entry and so drops the `AgentWriter`. The last of these
+holders to let go closes the stream. The write deadline's watcher holds a descriptor only while the write it watches
+lasts, or until it has ended the stream. So a peer that waits with no timeout sees the end at the latest when the main
+loop takes the closing, which the reader announces at the latest about one poll after the broker ended the stream;
+usually it sees it at once (bt20). At a stop the shell drops the entries, and with them the `AgentWriter`s, right
+after the agent channel's steps and before the rule checker's stop. A reader holds nothing while it waits to announce
+its end, so there a waiting peer sees the end once the writer thread and the reader have let go, whether or not
+anything takes the events. A reader still blocked at a stop, sending a line or its opening into a full channel,
+keeps its holders of the stream until something takes its event (the drain during the rule checker's stop) or the
+process exits. A stream that a child process inherited is a residual (C.16 OPC13).
 
 #### C.9.7 Handshake limits in the binary
 
@@ -4846,7 +4864,12 @@ for each way the listener ends a stream (`a_waiting_peer_sees_the_end_once_the_l
 and `..._after_a_close`, `..._after_a_shutdown`, `..._after_the_write_deadline` and `..._after_the_reader_ends`), and
 that every read waits at most the poll (`every_read_waits_at_most_the_poll_before_and_after_the_proof`). One ignored
 stress test, `a_peer_that_shuts_down_both_directions_and_keeps_its_descriptor_is_closed_in_time`, runs 30,000 rounds
-in which the reader must close within two polls; the lead runs it by name.
+in which the reader must close within two polls; it is run by name by hand (ruling R6-92). The listener's test
+`a_waiting_peer_sees_the_end_while_the_reader_waits_to_announce_its_closing` shows that a reader blocked in the
+announcement of its closing holds no descriptor of the stream (ruling R6-90). The shell's test
+`a_waiting_peer_sees_the_end_once_the_agent_steps_are_done_and_the_entries_dropped` shows that such a peer sees the
+end once `end_agent_channel` has taken the agent channel's steps of the stop and dropped the entries; that
+`Shell::stop` calls it before the rule checker's stop is met by reading `Shell::stop` (ruling R6-92).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -6795,7 +6818,8 @@ FABRIC_BROKER_RULES_DIR="$PWD/isabelle" \
 Use a new `D` for every run: the practice calendar lives in memory (PW X3), so a reused store names events the next
 run does not have; their next observe answers `Absent` and the request ends `terminal_failure` or `stale` (CO6), never
 a change. The socket path under `mktemp -d` on macOS is about 71 bytes, below the 103-byte limit; the listener
-checks it anyway (W06 LR-B2, section C). The Keychain is not touched: the store has the test key and the bridge
+checks it anyway (W06 LR-B2, section C). As built (ruling R6-93): that path is about 85 bytes, not 71, still below the
+limit. The Keychain is not touched: the store has the test key and the bridge
 the key directory.
 
 #### E.1.9 Amendments to W04 and PW (new wording; OD9)
@@ -8543,7 +8567,7 @@ main `62173af`, after a reading pass by twelve readers and a critic. Step P6 is 
 P6a to P6d below (ruling R6-1). This section records the rulings as each pull request builds what they rule; the
 first pull request records R6-1 to R6-12, and R6-28 to R6-32 after its review. The second records R6-13 to R6-24,
 R6-37 to R6-44 made during its build, R6-45 to R6-49 after its review, and R6-50 and R6-51 after a second
-look. The third records R6-25, R6-26, R6-33 to R6-36 and R6-52 to R6-88.
+look. The third records R6-25, R6-26, R6-33 to R6-36 and R6-52 to R6-93.
 The section I.20 is taken by step P7a, which is built at the same time.
 Where a ruling and the design differ, the ruling wins, and the design is corrected in the pull request that builds
 the thing. The design cites them as "ruling R6-n". The rulings of the earlier steps (I.14 to I.19) still hold,
@@ -8646,7 +8670,7 @@ used, which cannot happen because nothing listens before the store is open (CD15
 | R6-50 | Where the pairing code is (corrects C.2.1; closes the reading's point A-3). The store keeps the key and has no column or mutation of its own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the store only inside the stored answers of owner commands that carry the agent's record (`approve_agent`, `remove_agent`, `pause_agent`). The code is no secret: it is a short form of the public key, shown so the owner can compare it | C.2.1 |
 | R6-51 | The second look's other points. The test of the owner's budget pins the widest form by a figure written in the test, not by the function it tests. The built-in agent's comment says which arm reads the refusal of a handshake frame. W04 gains three amendments: 10.4 (the start of the broker takes the function for the configuration text; the next due time includes a challenge's deadline and the end of a handshake window; the new numbers and the list of bound connections), 5.5 with D24 and section 4 (a line on a connection with no binding is refused, closed and counted; the audit row `not_permitted` is written only for a debug build's call), and 5.6 (`remove_agent` raises the revocation epoch once when it ends no grant). The prover wiring design's list of what the shell holds gains the configuration text's items | C.14.1; BR `synthetic.rs`; W04 10.4, 5.5, 5.6, D24, section 4; PW |
 
-**The third pull request: the listener and the bundle (R6-25, R6-26, R6-33 to R6-36, R6-52 to R6-88).**
+**The third pull request: the listener and the bundle (R6-25, R6-26, R6-33 to R6-36, R6-52 to R6-93).**
 
 | # | Ruling | Where |
 |---|---|---|
@@ -8693,3 +8717,8 @@ used, which cannot happen because nothing listens before the store is open (CD15
 | R6-86 | Tests added where a small seam fits: the second look at the run directory, the accept loop's lines, the undo of the counts when a reader cannot be started, and the accept thread's end. R6-78 (f)'s sleep of one poll is not tested, because the system gives no way to reach it | C.14.2 |
 | R6-87 | Residuals, not built. (a) On macOS an accepted stream can be inherited by a child the rule checker's worker starts at the same instant, so a bridge that waits with no timeout could miss the end until that child ends; the bridge's own read timeout closes it. (b) A proof handed to the queue in the last moments of the handshake's time can lose its connection when the core handles it after the reader's deadline; a shell test pins a clean end state | C.16 OPC13, OPC14 |
 | R6-88 | Small corrections: the doc of `Shell::input`, the doc and the ignore reason of the real bridge's test, which `scripts/verify-desktop.sh` runs by name, and the comment in `apps/fabric-desktop/.gitignore` | C.14.2 |
+| R6-89 | The accept thread's end makes a turn due by itself (corrects R6-80, whose claim that a full channel means a turn is coming is false): `Shell::next_due_ms` gives zero while a listener exists whose accept thread has ended and whose end the shell has not fed. The event of R6-80 stays and wakes a loop that waits with nothing due; it is lost when the channel is full. A shell test loses the event on a full channel and sees the next turn send the health notice | C.9.2 |
+| R6-90 | The reader lets go of the stream before it announces its end (makes R6-78 (a) true as written): the stream is ended, every holder the reader's thread has is dropped, then the opening, if it was not sent, and the closing are sent. A listener test: nobody takes events, the writer is dropped, and a peer that waits in a blocking read with no timeout still sees the end | C.9.4, C.9.6, C.14.2 |
+| R6-91 | The write deadline's watcher: the failure of its start is decided under its lock, and its one line is written after the lock is released, so a slow error output holds no writer | C.9.6 |
+| R6-92 | Names say what a test shows: the test of R6-84 is named for the end a waiting peer sees once the agent channel's steps are done and the entries are dropped; that the stop takes those steps before the rule checker's stop is met by reading. The stress test's ignore reason names no role: "a stress run; run it by name" | C.14.2 |
+| R6-93 | Sentences the second look found in the documents: the accept thread's one event and the ids of refused streams (C.9.2), the broker's prefix on every line of the listener (C.9.1), the chain of R6-78 as R6-90 makes it (C.9.6), the socket's path under a temporary directory of macOS (E.1.8), the data directory's owner (W04 3.3), and the desktop README's parts C and G | C.9.1, C.9.2, C.9.6, E.1.8, W04 3.3, `apps/fabric-desktop/README.md` |

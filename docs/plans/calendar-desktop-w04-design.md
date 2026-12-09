@@ -304,7 +304,9 @@ meaning; 78 configuration; 75 halt after a failed write (5.2).
 Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
 Unix the data directory also holds `run/` (mode 0700, made at the bind when it is absent) and in it `agent.sock`
 (mode 0600), which a stop removes. In a debug build with the test key it also holds `bridge-keys/` (mode 0700, made
-after the bind when it is absent). See D28, phase 2 design C.9.1, and rulings R6-56 and R6-66.
+after the bind when it is absent). See D28, phase 2 design C.9.1, and rulings R6-56 and R6-66. The data directory
+still has no owner-uid check (L2), although the listener reads the effective user id through `nix` on unix (phase 2
+design C.9.3, ruling R6-93).
 
 ### 3.4 Start-up, in order (PLAN 11 para 8)
 
