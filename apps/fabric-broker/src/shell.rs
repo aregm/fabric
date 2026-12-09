@@ -754,8 +754,8 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
-    /// The input of a reader or worker event: an event of the agent channel through its
-    /// connection's entry ([`Shell::agent_input`]), any other as [`input_of`] maps it.
+    /// The input of a reader or worker event: on unix an event of the agent channel through
+    /// its connection's entry (`Shell::agent_input`), any other as [`input_of`] maps it.
     pub fn input(&mut self, broker: &Broker, event: Event) -> Option<Input> {
         #[cfg(unix)]
         if let Event::Agent(event) = event {
@@ -771,7 +771,9 @@ impl<W: Write> Shell<W> {
     /// input only while its connection has an entry, the shell has not acted on its close and
     /// the store is ready; otherwise it is dropped. The closing removes the entry, lowers the
     /// listener's counts once, and gives the disconnect when the core was told of the
-    /// connection and its disconnect was not fed before.
+    /// connection and its disconnect was not fed before. The end of the accept thread gives no
+    /// input: it makes `bind_failed` pending once, and the turn that is then due at once feeds
+    /// it at its start (R6-80).
     #[cfg(unix)]
     pub fn agent_input(&mut self, broker: &Broker, event: AgentEvent) -> Option<Input> {
         let ready = broker.store_ready();
@@ -797,6 +799,10 @@ impl<W: Write> Shell<W> {
             AgentEvent::Oversized { connection } => {
                 self.tell(ready, connection)?;
                 Some(Input::Agent(AgentInput::Oversized { connection }))
+            }
+            AgentEvent::AcceptEnded => {
+                self.accept_end();
+                None
             }
             AgentEvent::Closed { connection } => {
                 let entry = self.connections.remove(&connection)?;
@@ -928,6 +934,20 @@ impl<W: Write> Shell<W> {
     /// are fed as `Refused`, one input per cause (R6-64), and only while the store is ready.
     #[cfg(unix)]
     fn feed_channel(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
+        self.accept_end();
+        if let Some(state) = self.pending_channel.take() {
+            let mut output = broker.handle(Input::AgentChannel(state), now_ms);
+            self.agent_replies(&mut output, now_ms);
+            self.settle(broker, output, now_ms)?;
+        }
+        self.feed_refusals(broker, now_ms)
+    }
+
+    /// Makes `bind_failed` the listener's pending state, once, when its accept thread ended
+    /// (R6-59, R6-80). The pending state makes the next turn due at once, and that turn's start
+    /// feeds it.
+    #[cfg(unix)]
+    fn accept_end(&mut self) {
         if !self.accept_ended
             && self
                 .listener
@@ -937,12 +957,6 @@ impl<W: Write> Shell<W> {
             self.accept_ended = true;
             self.pending_channel = Some(Err(AgentChannelProblem::BindFailed));
         }
-        if let Some(state) = self.pending_channel.take() {
-            let mut output = broker.handle(Input::AgentChannel(state), now_ms);
-            self.agent_replies(&mut output, now_ms);
-            self.settle(broker, output, now_ms)?;
-        }
-        self.feed_refusals(broker, now_ms)
     }
 
     /// The refusals the listener counted since the last feed, as one `Refused` for each cause
@@ -1273,11 +1287,13 @@ impl<W: Write> Shell<W> {
 
     /// The stop, on a quit and after a fault alike (R6-61). On unix the agent channel ends
     /// first, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
-    /// (`stop_agent_channel`), while the events still queued wait. Then the Isabelle worker
-    /// stops within `QUIT_BOUND`, draining `events` meanwhile, so a worker blocked on the full
-    /// channel can read its stop. False when the worker did not acknowledge in time; its work
-    /// directory is then removed by this thread. True when no Isabelle worker runs. The other
-    /// workers end when their channels close, with the shell. `main` closes the store after.
+    /// (`end_agent_channel`), while the events still queued wait; its connections' entries are
+    /// dropped then, so the broker's last descriptors of the agents' streams are closed before
+    /// the Isabelle worker's stop begins (R6-84). Then the Isabelle worker stops within
+    /// `QUIT_BOUND`, draining `events` meanwhile, so a worker blocked on the full channel can
+    /// read its stop. False when the worker did not acknowledge in time; its work directory is
+    /// then removed by this thread. True when no Isabelle worker runs. The other workers end
+    /// when their channels close, with the shell. `main` closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
         #[cfg(unix)]
         let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
@@ -1288,11 +1304,11 @@ impl<W: Write> Shell<W> {
             #[cfg(unix)]
             listener,
             #[cfg(unix)]
-            mut connections,
+            connections,
             ..
         } = self;
         #[cfg(unix)]
-        let _ = stop_agent_channel(listener.as_ref(), &mut connections, deadline);
+        let _ = end_agent_channel(listener.as_ref(), connections, deadline);
         drop(provider);
         drop(sender);
         match prover {
@@ -1362,7 +1378,8 @@ fn after_ms(instant: Instant, ms: u64) -> Instant {
 /// 4. the writers still running are shut down;
 /// 5. the socket file is removed if it is still this user's socket.
 ///
-/// The entries stay, with their writers, until the caller drops them.
+/// The entries stay, with their writers, until the caller drops them; the stop drops them at
+/// once after these steps, before the rule checker's stop ([`end_agent_channel`]).
 #[cfg(unix)]
 fn stop_agent_channel(
     listener: Option<&AgentListener>,
@@ -1378,6 +1395,22 @@ fn stop_agent_channel(
     if let Some(listener) = listener {
         let _ = listener.remove_socket();
     }
+    ended
+}
+
+/// The agent channel's steps at a stop ([`stop_agent_channel`]), and then the drop of every
+/// connection's entry, with its writer's descriptor of the stream (R6-78 (c), R6-84): once
+/// the listener's reader and writer threads have let go too, a peer that waits in a read sees
+/// the end, without waiting for the rule checker's stop. Whether every writer ended before
+/// `deadline`.
+#[cfg(unix)]
+fn end_agent_channel(
+    listener: Option<&AgentListener>,
+    mut connections: HashMap<ConnectionId, AgentConnection>,
+    deadline: Instant,
+) -> bool {
+    let ended = stop_agent_channel(listener, &mut connections, deadline);
+    drop(connections);
     ended
 }
 
@@ -4288,7 +4321,7 @@ mod tests {
     #[cfg(all(unix, debug_assertions))]
     mod agent_channel {
         use super::*;
-        use crate::listener::{SUN_PATH_MAX, path_fits};
+        use crate::listener::{READ_POLL_MS, SUN_PATH_MAX, path_fits};
         use crate::synthetic::SyntheticAgent;
         use fabric_broker_core::ports::HandshakeFailure;
         use fabric_broker_core::{
@@ -4647,6 +4680,13 @@ mod tests {
                 self.pump_until(|run| !run.shell.connections.contains_key(&connection));
             }
 
+            /// Ends a connection the test held in its handshake, once the shell's entry of it
+            /// is gone. The core never heard from it, so no disconnect is fed.
+            fn release(&mut self, (client, connection): (Client, ConnectionId)) {
+                client.hang_up();
+                self.await_closing(connection);
+            }
+
             fn hello(&mut self, client: &mut Client, enrollment: &Id, key: &AgentKey) -> Nonce {
                 let frame = id("hello-1");
                 client.send(&hello_line(&frame, enrollment, key));
@@ -4925,12 +4965,14 @@ mod tests {
         /// is fed, and a line still queued for it is dropped and never reaches the core as a new
         /// connection. The lines are given to the shell by the test: one in the instant before
         /// the connection's closing comes, and one, with a second closing, after its entry is
-        /// gone; neither feeds anything or lowers a count again.
+        /// gone; neither feeds anything or lowers a count again. A second connection stays in
+        /// its handshake across the checks, so a count lowered twice would show (R6-85).
         #[test]
         fn a_line_after_a_close_the_shell_acted_on_is_dropped() {
             let scratch = Scratch::new();
             let mut run = Run::begin(&scratch, ProverChoice::None, true);
             run.pump();
+            let held = run.connect(&scratch.socket());
             let (mut client, connection) = run.connect(&scratch.socket());
             client.send("not a frame\n");
             run.pump_until(|run| {
@@ -4955,7 +4997,7 @@ mod tests {
             run.await_end(&mut client);
             run.await_closing(connection);
             assert_eq!(run.shell.disconnects, vec![connection]);
-            assert_eq!(run.counts(), (0, 0));
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
             let line = AgentEvent::Line {
                 connection,
                 line: status_call("call-1").into_bytes(),
@@ -4967,8 +5009,11 @@ mod tests {
                     .is_none()
             );
             assert_eq!(run.shell.disconnects, vec![connection]);
-            assert_eq!(run.counts(), (0, 0));
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
             client.hang_up();
+            run.release(held);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
             assert!(run.stop());
         }
 
@@ -5019,9 +5064,11 @@ mod tests {
         }
 
         /// R6-63, CD18: a disconnect is fed exactly once on each way a connection ends, and the
-        /// counts return to zero after each: the peer closes; the core closes it; its writer
-        /// fills. The frames that fill the writer are the test's: the core never sends so many
-        /// in one step.
+        /// counts return to what is still open after each: the peer closes; the core closes
+        /// it; its writer fills. The frames that fill the writer are the test's: the core never
+        /// sends so many in one step. In each way a second connection stays in its handshake
+        /// across the checks, so a count lowered twice would show (R6-85); it is then let go
+        /// and the counts return to zero.
         #[test]
         fn a_disconnect_is_fed_once_on_each_way_a_connection_ends() {
             let scratch = Scratch::new();
@@ -5029,22 +5076,28 @@ mod tests {
             run.pump();
 
             // The peer closes, after the core was told of it.
+            let held = run.connect(&scratch.socket());
             let (mut client, connection) = run.connect(&scratch.socket());
             let _ = run.hello(&mut client, &id("agent-1"), &key());
             client.hang_up();
             run.await_closing(connection);
             assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
+            run.release(held);
             assert_eq!(run.counts(), (0, 0));
 
             // The core closes it.
             run.shell.disconnects.clear();
+            let held = run.connect(&scratch.socket());
             let (mut client, connection) = run.connect(&scratch.socket());
             client.send("not a frame\n");
             run.await_end(&mut client);
             run.await_closing(connection);
             assert_eq!(run.shell.disconnects, vec![connection]);
-            assert_eq!(run.counts(), (0, 0));
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
             client.hang_up();
+            run.release(held);
+            assert_eq!(run.counts(), (0, 0));
 
             // Its writer fills: the peer reads nothing.
             run.shell.disconnects.clear();
@@ -5054,6 +5107,8 @@ mod tests {
             let Ok(frame) = fabric_desktop_contracts::decode(Entry::AgentResponse, &answer) else {
                 panic!("not an agent response");
             };
+            // Connected after the answer, so its handshake's deadline is far from the checks.
+            let held = run.connect(&scratch.socket());
             let replies = (0..4_096)
                 .map(|_| AgentReply {
                     connection,
@@ -5075,8 +5130,11 @@ mod tests {
             assert_eq!(run.shell.disconnects, vec![connection]);
             run.await_closing(connection);
             assert_eq!(run.shell.disconnects, vec![connection]);
-            assert_eq!(run.counts(), (0, 0));
+            assert_eq!(run.counts(), (1, 1), "the held connection stays");
             client.hang_up();
+            run.release(held);
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert_eq!(run.counts(), (0, 0));
             assert!(run.stop());
         }
 
@@ -5384,6 +5442,192 @@ mod tests {
                 std::fs::read_to_string(scratch.socket()).expect("the file"),
                 "a file"
             );
+        }
+
+        /// The health notices in what the shell wrote, each the agent channel's state and its
+        /// problem.
+        fn channel_notices(run: &mut Run) -> Vec<(Value, Value)> {
+            run.shell
+                .stdout_mut()
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter(|frame| frame["change"]["kind"] == json!("health"))
+                .map(|frame| {
+                    let health = &frame["change"]["health"];
+                    (
+                        health["agent_channel"].clone(),
+                        health["agent_channel_problem"].clone(),
+                    )
+                })
+                .collect()
+        }
+
+        /// R6-80, R6-59: the accept thread's guard, dropped as the thread ends, reaches the
+        /// core's health as not listening with `bind_failed` with no owner line. Its event
+        /// gives no input and makes the next turn due at once; that turn, a tick as main makes
+        /// it, feeds the state at its start, once. The guard is dropped by the test; the accept
+        /// thread drops it only when it panics, and its socket still accepts here.
+        #[test]
+        fn the_end_of_the_accept_thread_reaches_the_health_with_no_owner_line() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert_eq!(snapshot["health"]["agent_channel"], json!("listening"));
+            run.owner("subscribe", json!({"cursor": snapshot["cursor"].clone()}));
+            run.shell.stdout_mut().clear();
+
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            drop(crate::listener::AcceptEnded::of(
+                listener,
+                &run.shell.events,
+            ));
+            let event = run
+                .events
+                .recv_timeout(WATCHDOG)
+                .expect("the guard's event");
+            assert!(matches!(event, Event::Agent(AgentEvent::AcceptEnded)));
+            assert!(run.shell.input(&run.broker, event).is_none());
+            assert_eq!(
+                run.shell.pending_channel,
+                Some(Err(AgentChannelProblem::BindFailed))
+            );
+            let due = run.shell.next_due_ms(&run.broker);
+            assert_eq!(due, Some(0));
+            assert!(next_event(&run.events, due).is_none(), "the turn is due");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, Input::Tick, now).unwrap();
+            assert!(run.shell.pending_channel.is_none());
+            let not_listening = (json!("not_listening"), json!("bind_failed"));
+            assert_eq!(
+                channel_notices(&mut run),
+                std::slice::from_ref(&not_listening)
+            );
+
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert!(run.shell.pending_channel.is_none());
+            assert_eq!(channel_notices(&mut run), [not_listening]);
+            assert!(run.stop());
+        }
+
+        /// R6-84, R6-78 (c): the stop drops the connections' entries right after the agent
+        /// channel's steps (`end_agent_channel`), so a peer that waits in a blocking read with
+        /// no timeout from before the stop sees the end then: within the reader's poll and a
+        /// margin, before the rule checker's stop, which the test runs only after. The test runs
+        /// `end_agent_channel` by itself; that `Shell::stop` calls it before the rule checker's
+        /// stop is kept by reading `Shell::stop`, not by this test.
+        #[test]
+        fn a_waiting_peer_sees_the_end_after_the_agent_steps_of_the_stop() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (client, _) = run.approved(&scratch.socket());
+            let waiting = client.stream.try_clone().expect("a second handle");
+            waiting.set_nonblocking(false).expect("a stream that waits");
+            waiting
+                .set_read_timeout(None)
+                .expect("a read with no timeout");
+            let (done, ended) = mpsc::channel();
+            thread::spawn(move || {
+                let mut waiting = waiting;
+                let mut bytes = Vec::new();
+                let _ = done.send(waiting.read_to_end(&mut bytes).map(|_| bytes));
+            });
+            thread::sleep(Duration::from_millis(5));
+
+            let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
+            let connections = std::mem::take(&mut run.shell.connections);
+            assert!(end_agent_channel(
+                run.shell.listener.as_ref(),
+                connections,
+                deadline
+            ));
+            let within = 2 * Duration::from_millis(READ_POLL_MS) + Duration::from_secs(1);
+            match ended.recv_timeout(within) {
+                Ok(read) => assert!(read.expect("the end, not an error").is_empty()),
+                Err(_) => panic!("the peer waited in its read for {within:?} and saw no end"),
+            }
+            assert!(run.stop());
+            client.hang_up();
+        }
+
+        /// R6-87 (b), a residual: a proof the reader handed over in the last moments of the
+        /// handshake's time, which the core handles after the reader's deadline passed. The
+        /// reader has ended the stream and announced the closing; the core still takes the
+        /// proof inside its own window and binds the connection; then the closing feeds the
+        /// disconnect, once, which ends the session. The end state is clean: the entry is gone,
+        /// the counts are back, and the agent has no session. The test holds the proof and the
+        /// closing and gives them to the shell in that order, as a flood can delay them.
+        #[test]
+        fn a_proof_handled_after_the_reader_s_deadline_ends_in_a_clean_state() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let (client, first) = run.approved(&scratch.socket());
+            client.hang_up();
+            run.await_closing(first);
+            run.shell.disconnects.clear();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            let agent = id(snapshot["agents"][0]["agent_id"]
+                .as_str()
+                .expect("the agent"));
+            let key = key();
+
+            let (mut late, connection) = run.connect(&scratch.socket());
+            let hello_at = run.now();
+            let nonce = run.hello(&mut late, &agent, &key);
+            let line = prove_line(&id("prove-1"), signature(&key, &agent, &nonce));
+            let proof = AgentEvent::Line {
+                connection,
+                line: line.trim_end_matches('\n').as_bytes().to_vec(),
+            };
+            let closed = match run.events.recv_timeout(WATCHDOG) {
+                Ok(Event::Agent(AgentEvent::Closed { connection: c })) if c == connection => {
+                    Event::Agent(AgentEvent::Closed { connection: c })
+                }
+                Ok(_) => panic!("expected the reader's closing at its deadline"),
+                Err(e) => panic!("no closing at the reader's deadline: {e}"),
+            };
+
+            let input = run
+                .shell
+                .agent_input(&run.broker, proof)
+                .expect("the proof maps");
+            run.shell
+                .turn(&mut run.broker, input, hello_at + 1_000)
+                .unwrap();
+            assert_eq!(run.shell.connections[&connection].phase, Phase::Bound);
+            assert_eq!(run.counts(), (1, 0));
+            assert!(run.shell.disconnects.is_empty());
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(
+                !snapshot["agents"][0]["session"].is_null(),
+                "the proof opened a session: {}",
+                snapshot["agents"][0]
+            );
+
+            let input = run
+                .shell
+                .input(&run.broker, closed)
+                .expect("the disconnect");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, input, now).unwrap();
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert_eq!(run.shell.disconnects, vec![connection]);
+            assert!(!run.shell.connections.contains_key(&connection));
+            assert_eq!(run.counts(), (0, 0));
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(
+                snapshot["agents"][0]["session"].is_null(),
+                "{}",
+                snapshot["agents"][0]
+            );
+            late.hang_up();
+            assert!(run.stop());
         }
     }
 }

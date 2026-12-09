@@ -1107,7 +1107,9 @@ fn fill(socket: &Path, agent: &Id, key: &AgentKey) -> io::Error {
 /// that filled), the counts are back: eight handshakes are accepted again, the ninth is closed
 /// at once, and after one closes a new one is accepted. Each place freed by a hang-up is taken
 /// within [`AT_ONCE`] and before any held connection reaches its handshake's time, so no
-/// timeout can free it. A leaking count would refuse, a count lowered twice would admit a ninth.
+/// timeout can free it. A leaking count would refuse the freed place. The failure rounds run
+/// one connection at a time, and a count stops at zero, so a count lowered twice is caught only
+/// when another connection is open at that moment (R6-85).
 #[test]
 fn bt08_the_ninth_handshake_is_refused_and_the_counts_return_after_each_failure() {
     let _serial = serial();
@@ -1307,7 +1309,10 @@ fn keyless(socket: PathBuf, n: u8, stop: Arc<AtomicBool>) -> usize {
 /// its answers, while eight peers without a key loop through a hello for an unknown id, a
 /// proof that does not hold, the close and a new connection. Every owner `hello` is answered
 /// within a second; the agent's connection stays open and its answers keep coming in each
-/// second of the flood; and a quit during the flood ends within the relay's drain time.
+/// second of the flood; and a quit during the flood ends within the relay's drain time. The
+/// agent keeps at most `MAX_HELD_PER_CONNECTION` calls unanswered (R6-85), so the broker's
+/// queue for it cannot fill however late the test's reader runs: the flood tests starvation,
+/// not bt11's close of a client that does not read.
 #[test]
 fn bt12_an_agent_flood_does_not_starve_the_owner_and_a_quit_ends_in_time() {
     let _serial = serial();
@@ -1337,10 +1342,15 @@ fn bt12_an_agent_flood_does_not_starve_the_owner_and_a_quit_ends_in_time() {
         })
     };
     let writing = {
+        let answers = Arc::clone(&answers);
         let stop = Arc::clone(&stop);
         thread::spawn(move || {
-            let mut n = 0_u64;
+            let mut n = 0_usize;
             while !stop.load(Ordering::SeqCst) {
+                if n.saturating_sub(answers.load(Ordering::SeqCst)) >= MAX_HELD_PER_CONNECTION {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 n += 1;
                 if writer.send(&status_call(&format!("call-{n}"))).is_err() {
                     return;
@@ -1710,9 +1720,9 @@ fn rpc_response(lines: &Receiver<Vec<u8>>, id: u64) -> Value {
 /// directory and a home there, so it never opens the Keychain. Its first tool call answers
 /// with the pairing code the owner sees; after the owner approves, its next call reaches the
 /// broker, which has no rule prover, and is answered `prover_unavailable`. Marked ignored: it
-/// needs the built bridge, and the lead runs it by name.
+/// needs the built bridge, and `scripts/verify-desktop.sh` runs it by name with that bridge.
 #[test]
-#[ignore = "needs the debug bridge named by FABRIC_BRIDGE_UNDER_TEST; the lead runs it by name"]
+#[ignore = "needs the bridge in FABRIC_BRIDGE_UNDER_TEST; scripts/verify-desktop.sh runs it by name"]
 fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
     let _serial = serial();
     let bridge = std::env::var_os("FABRIC_BRIDGE_UNDER_TEST").unwrap_or_else(|| {
