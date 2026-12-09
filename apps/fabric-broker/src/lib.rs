@@ -6,15 +6,19 @@
 //! its decisions are the authority core's (`fabric-broker-core`). The executable composes them:
 //! it checks its configuration before anything starts, opens the store with the key its
 //! configuration names, runs the core on its main thread and the prover and the provider on
-//! worker threads, and writes frames. When its main loop ends it stops the Isabelle worker, then
-//! closes the store.
+//! worker threads, and writes frames. When its main loop ends it ends the agent channel, stops
+//! the Isabelle worker, then closes the store.
 //!
 //! The rule prover is Isabelle, started once the store is open when the three Isabelle variables
 //! name it, and pinned to the rule theory the broker was built with. Without a ready rule checker
 //! a call that would make a request is refused `prover_unavailable` and records nothing, and a
 //! request left open by an earlier run ends undecided. No Google account can be connected
-//! (CD-W05). The core holds the agent handshake and answers the owner's agent commands, but
-//! nothing listens for agents, so no agent program can connect.
+//! (CD-W05). The core holds the agent handshake and answers the owner's agent commands. On
+//! unix, in a debug and in a release build, the broker listens for agents on the socket
+//! `run/agent.sock` in its data directory once its store is open: a connection is accepted only
+//! from a process of the same user, within the caps on connections and on handshakes, and is
+//! closed when it does not prove an approved agent's key within the handshake's time. Other
+//! systems have no listener, so no agent program can connect there.
 //! A debug build started with the test key, a scratch data directory and
 //! `FABRIC_BROKER_SYNTHETIC_AGENT=1` runs a synthetic agent so a person can see requests; with
 //! Isabelle too, it runs the practice calendar, so a request the prover proves allowed is carried
@@ -22,7 +26,7 @@
 //!
 //! - [`config`]: the eight variables the broker reads, and its exit codes.
 //! - `listener` (unix): the agent channel's socket, its checks, and the threads that accept,
-//!   read and write its connections. Nothing in the shell calls it.
+//!   read and write its connections. The shell binds it.
 //! - [`reader`]: the bounded line reader for stdin and for the agent channel's connections.
 //! - [`prover`]: the Isabelle prover adapter, pinned to the rule theory the broker was built
 //!   with.

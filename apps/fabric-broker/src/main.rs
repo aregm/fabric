@@ -5,7 +5,9 @@
 //! (exit 78) before it reads stdin or starts a thread; it opens the store through the authority
 //! core, reads stdin as bounded lines on a thread, runs the prover and the provider on worker
 //! threads through `fabric_broker::shell`, runs due work, and writes frames to stdout one at a
-//! time. stdout carries frames only; diagnostics go to stderr. End of input on stdin is the order
+//! time. On unix, once the store is open, the shell binds the agent channel's socket in the data
+//! directory, and its connections' frames reach the core through the same loop (C.9). stdout
+//! carries frames only; diagnostics go to stderr. End of input on stdin is the order
 //! to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write to the
 //! store ends the run with exit 75. Every exit after the shell exists first stops the shell
 //! (`Shell::stop`) within its bounds, then closes the store.

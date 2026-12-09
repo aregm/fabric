@@ -169,8 +169,8 @@ pub struct Plan {
     /// The synthetic agent of a synthetic run.
     #[cfg(debug_assertions)]
     pub agent: Option<crate::synthetic::SyntheticAgent>,
-    /// The agent channel's listener (R6-56). `None` binds nothing; `Plan::of` gives `None`,
-    /// so the executable binds nothing.
+    /// The agent channel's listener (R6-56). `None` binds nothing; `Plan::of` gives the plan of
+    /// [`listener_plan`], so the executable listens on unix, in a debug and a release build.
     pub listener: Option<ListenerPlan>,
 }
 
@@ -184,9 +184,37 @@ pub struct ListenerPlan {
     pub key_dir: Option<PathBuf>,
 }
 
+/// Where the executable's listener binds (R6-56, C.9.1): on unix, in every build, the data
+/// directory of `config`, with the bridge's key directory when the build is a debug build with
+/// the test key, the directory its configuration text names (`debug_paths`). `None` on other
+/// systems, which have no listener.
+#[must_use]
+pub fn listener_plan(config: &Config) -> Option<ListenerPlan> {
+    #[cfg(unix)]
+    {
+        #[cfg(debug_assertions)]
+        let key_dir = match config.key_source {
+            KeySource::Test => Some(config.data_dir.join(BRIDGE_KEY_DIR)),
+            #[cfg(target_os = "macos")]
+            KeySource::Keychain | KeySource::KeychainDebug => None,
+        };
+        #[cfg(not(debug_assertions))]
+        let key_dir = None;
+        Some(ListenerPlan {
+            data_dir: config.data_dir.clone(),
+            key_dir,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        None
+    }
+}
+
 impl Plan {
     /// The plan of a configuration (the table below); the practice calendar with
-    /// `Faults::default()`. Main's only way to make one.
+    /// `Faults::default()`; the listener of [`listener_plan`]. Main's only way to make one.
     ///
     /// | Configuration | Prover | Provider |
     /// |---|---|---|
@@ -227,7 +255,7 @@ impl Plan {
                 work_dir: config.data_dir.join("prover"),
                 practice,
                 agent,
-                listener: None,
+                listener: listener_plan(config),
             }
         }
         #[cfg(not(debug_assertions))]
@@ -236,7 +264,7 @@ impl Plan {
             Plan {
                 prover,
                 work_dir: config.data_dir.join("prover"),
-                listener: None,
+                listener: listener_plan(config),
             }
         }
     }
@@ -1699,6 +1727,46 @@ mod tests {
         assert!(!dir.data().exists(), "a plan made the data directory");
     }
 
+    /// R6-56, C.9.1: the executable's plan names the listener on unix, in a debug and in a
+    /// release build: the data directory, and the bridge's key directory only in a debug build
+    /// with the test key. Only plans are built here; nothing binds. A release build on Linux
+    /// has no key source, so no configuration can be made there: its plan is checked by
+    /// reading `listener_plan` and by CI's release lint, not by this test.
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[test]
+    fn the_plan_names_the_listener_on_unix_in_every_build() {
+        let dir = TempDir::new("listener-plan");
+        let plan = Plan::of(&config(&dir.data(), false, None), 0);
+        #[cfg(unix)]
+        {
+            let listener = plan.listener.expect("a listener on unix");
+            assert_eq!(listener.data_dir, dir.data());
+            let key_dir = cfg!(debug_assertions).then(|| dir.data().join("bridge-keys"));
+            assert_eq!(listener.key_dir, key_dir);
+        }
+        #[cfg(not(unix))]
+        assert!(plan.listener.is_none());
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            let mut keychain = config(&dir.data(), false, None);
+            keychain.key_source = KeySource::KeychainDebug;
+            let listener = Plan::of(&keychain, 0).listener.expect("a listener");
+            assert_eq!(listener.data_dir, dir.data());
+            assert_eq!(listener.key_dir, None);
+        }
+        assert!(!dir.data().exists(), "a plan made the data directory");
+    }
+
+    /// The plan of `config` with no listener: the tests that use it are not about the agent
+    /// channel, so they bind nothing on any system (R6-56).
+    #[cfg(debug_assertions)]
+    fn plan_of(config: &Config, now_ms: u64) -> Plan {
+        Plan {
+            listener: None,
+            ..Plan::of(config, now_ms)
+        }
+    }
+
     /// A broker on `config`'s store, started now.
     #[cfg(debug_assertions)]
     fn start(config: &Config, plan: &Plan) -> (Broker, Output) {
@@ -1720,7 +1788,7 @@ mod tests {
         let dir = TempDir::new("in-use");
         let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
         let held = (opener(&config))(0).expect("the test holds the store");
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         let (mut broker, started) = start(&config, &plan);
         assert!(!broker.store_ready());
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -1754,7 +1822,7 @@ mod tests {
         let left = plant();
 
         let held = (opener(&config))(0).expect("the test holds the store");
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         assert!(matches!(plan.prover, ProverChoice::None));
         let (broker, started) = start(&config, &plan);
         assert!(!broker.store_ready());
@@ -1769,7 +1837,7 @@ mod tests {
         drop(broker);
         drop(held);
 
-        let plan = Plan::of(&config, now_ms());
+        let plan = plan_of(&config, now_ms());
         let (broker, started) = start(&config, &plan);
         assert!(broker.store_ready());
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
@@ -3338,7 +3406,7 @@ mod tests {
 
         let dir = TempDir::new("stamp");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -3849,7 +3917,7 @@ mod tests {
 
         let dir = TempDir::new("stamp-five");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, _events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -3947,7 +4015,7 @@ mod tests {
     fn with_no_provider_each_kind_is_dropped() {
         let dir = TempDir::new("no-provider");
         let config = config(&dir.data(), false, None);
-        let plan = Plan::of(&config, 0);
+        let plan = plan_of(&config, 0);
         let (broker, _) = start(&config, &plan);
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
         let mut shell = Shell::new(Vec::new(), plan, sender);
@@ -5147,16 +5215,27 @@ mod tests {
             let (mut client, _) = run.approved(&scratch.socket());
             let _jobs = run.fifteen_held(&mut client);
 
+            // The reader polls: on macOS a blocking read can miss the end that its peer's
+            // shutdown gives and wait for its whole timeout.
             let reader = client.stream.try_clone().expect("a second handle");
-            reader.set_nonblocking(false).expect("a stream that waits");
-            reader
-                .set_read_timeout(Some(WATCHDOG))
-                .expect("a read timeout");
+            reader.set_nonblocking(true).expect("a stream that polls");
             let reading = thread::spawn(move || {
+                let deadline = Instant::now() + WATCHDOG;
                 let mut bytes = Vec::new();
+                let mut buf = [0_u8; 65_536];
                 let mut reader = reader;
-                reader.read_to_end(&mut bytes).expect("the end in time");
-                bytes
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => return bytes,
+                        Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no end in time");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => panic!("the end in time: {e}"),
+                    }
+                }
             });
 
             let now = run.now();

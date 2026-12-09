@@ -3105,7 +3105,11 @@ fn a_request_is_proved_through_the_installed_layout() {
         "{}",
         config.installation.line().unwrap_or_default()
     );
-    let plan = Plan::of(&config, now_ms());
+    // This test is not about the agent channel, so its run binds nothing (R6-56).
+    let plan = Plan {
+        listener: None,
+        ..Plan::of(&config, now_ms())
+    };
     let ProverChoice::Isabelle(options) = &plan.prover else {
         panic!("the installed layout's plan proves with Isabelle")
     };

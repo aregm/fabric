@@ -120,7 +120,7 @@ impl Relay {
 
     /// A session with the broker's three variables and `more`, which the relay must pass too.
     fn start_with(program: &Path, more: Vec<(OsString, OsString)>) -> Relay {
-        let dir = TempDir::new("fabric relay round trip");
+        let dir = TempDir::short();
         let expected = 3 + more.len();
         let mut host = environment(&dir.data());
         host.extend(more);
@@ -339,7 +339,9 @@ fn notices_are_pushed_over_time() {
         panic!()
     };
     let cursor = snapshot.cursor.get();
-    assert_eq!(cursor, 0);
+    // On unix the listener's state reached the core before the first owner line, as one health
+    // notice; other systems have no listener (R6-57).
+    assert_eq!(cursor, if cfg!(unix) { 1 } else { 0 });
     let OwnerResult::Subscribe(subscribed) = relay.result(&subscribe(cursor)) else {
         panic!()
     };
@@ -608,6 +610,30 @@ impl TempDir {
         let path = std::env::temp_dir().join(format!("{name} {} {nanos} {n}", std::process::id()));
         std::fs::create_dir(&path).expect("a fresh temporary directory");
         TempDir(path)
+    }
+
+    /// A fresh directory for a broker's data directory, with a short name that keeps one space:
+    /// on unix the broker binds the agent channel's socket `data/run/agent.sock`, and a socket's
+    /// path has a limit of about a hundred bytes. The length is asserted, so a long temporary
+    /// directory fails here instead of testing a broker that cannot listen (R6-26, R6-67).
+    fn short() -> TempDir {
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("fr {} {n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).expect("a fresh temporary directory");
+        let dir = TempDir(path);
+        #[cfg(unix)]
+        {
+            let socket = fabric_broker::shell::agent_socket(&dir.data());
+            assert!(
+                fabric_broker::listener::path_fits(&socket),
+                "the socket path {} is {} bytes, over {}",
+                socket.display(),
+                socket.as_os_str().len(),
+                fabric_broker::listener::SUN_PATH_MAX
+            );
+        }
+        dir
     }
 
     /// The broker's data directory: a child that the store creates.

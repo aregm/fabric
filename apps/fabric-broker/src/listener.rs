@@ -1311,12 +1311,27 @@ mod tests {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
-    /// Reads until the end, within the watchdog; the bytes read.
+    /// Reads until the end, within the watchdog; the bytes read. The stream is polled and never
+    /// waits in the kernel: on macOS a blocking read can miss the end that its peer's shutdown
+    /// gives and wait for its whole timeout, and a read timeout cannot be set on a stream whose
+    /// peer has shut it down already.
     fn read_to_end_within(stream: &mut UnixStream, within: Duration) -> Vec<u8> {
-        stream.set_read_timeout(Some(within)).expect("a timeout");
+        stream.set_nonblocking(true).expect("a stream that polls");
+        let deadline = Instant::now() + within;
         let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).expect("the end in time");
-        bytes
+        let mut buf = [0_u8; 65_536];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return bytes,
+                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no end within {within:?}");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => panic!("the end in time: {e}"),
+            }
+        }
     }
 
     /// Waits until `done` holds, within the watchdog.
@@ -2122,6 +2137,10 @@ mod tests {
     #[test]
     fn a_peer_that_reads_slowly_is_closed_at_the_deadline_of_the_frame() {
         let (writer, theirs) = writer_pair();
+        // A read that misses the end still returns at its timeout, so the join below ends.
+        theirs
+            .set_read_timeout(Some(watchdog(write_time())))
+            .expect("a timeout");
         let slow = thread::spawn(move || {
             let mut theirs = theirs;
             let mut buf = [0; 1024];
