@@ -44,6 +44,7 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::RevokeGrant => "owner.revoke_grant",
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
         OwnerMethod::SelectCalendars => "owner.select_calendars",
+        OwnerMethod::RefreshCalendars => "owner.refresh_calendars",
         OwnerMethod::ResolveOutcome => "owner.resolve_outcome",
         OwnerMethod::AddAgent => "owner.add_agent",
         OwnerMethod::ApproveAgent => "owner.approve_agent",
@@ -56,7 +57,6 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         | OwnerMethod::Subscribe
         | OwnerMethod::GetAgentConfiguration
         // not implemented in this build (contract schema version 3)
-        | OwnerMethod::RefreshCalendars
         | OwnerMethod::ListEndedRequests => return None,
     })
 }
@@ -101,6 +101,10 @@ fn execute(
         OwnerCall::SelectCalendars(p) => {
             OwnerResult::SelectCalendars(calendars::select_calendars(tx, cx, p)?)
         }
+        // Reached only in a run that attached Google (R8-6).
+        OwnerCall::RefreshCalendars(p) => {
+            OwnerResult::RefreshCalendars(calendars::refresh_calendars(tx, cx, p)?)
+        }
         OwnerCall::SaveProfile(p) => OwnerResult::SaveProfile(profiles::save_profile(tx, cx, p)?),
         OwnerCall::SavePreferences(p) => {
             OwnerResult::SavePreferences(preferences::save_preferences(tx, cx, p)?)
@@ -122,7 +126,6 @@ fn execute(
         | OwnerCall::Subscribe(_)
         | OwnerCall::GetAgentConfiguration(_)
         // not implemented in this build (contract schema version 3): answered before dedup
-        | OwnerCall::RefreshCalendars(_)
         | OwnerCall::ListEndedRequests(_) => {
             return Err(TxError::Fault(invariant("only a command is executed")));
         }

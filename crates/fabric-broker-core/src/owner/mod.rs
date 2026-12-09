@@ -160,7 +160,14 @@ impl OwnerChannel {
                 OwnerFault::UnknownMethod,
                 frames::CONNECT_GOOGLE_MESSAGE,
             )),
-            // not implemented in this build (contract schema version 3)
+            // A stored command only in a run that attached Google (R8-6).
+            OwnerCall::RefreshCalendars(_) if core.google_attached() => {
+                let (notices, answer) = dedup::command(core, request)?;
+                out.extend(self.publish(notices));
+                out.push(answer);
+            }
+            // Not stored: not implemented in this build (contract schema version 3), and
+            // `refresh_calendars` in a run without Google.
             OwnerCall::RefreshCalendars(_) | OwnerCall::ListEndedRequests(_) => {
                 out.push(frames::refuse(
                     &frame_id,

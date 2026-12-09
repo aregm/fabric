@@ -707,7 +707,10 @@ pub type ConfigurationTexts = Box<dyn Fn(&Id, AgentClient) -> Option<Configurati
 
 As built (rulings R5-72, R5-92): `NARROWING_COMMANDS` and `NOT_NARROWING` are in CORE `service/epochs.rs`, beside
 the epoch rule, under `cfg(all(test, debug_assertions))`, so only debug test builds compile them; each entry carries
-one line of reason. `NARROWING_COMMITS` is not built: the commits it lists are step P7b's (D.9.4).
+one line of reason. `NARROWING_COMMITS` is not built: the commits it lists are step P7b's (D.9.4). As built in the
+first pull request of step P7b (ruling R8-35, I.22), `provider.calendars` exists and raises the revocation epoch
+exactly when it changes the record, which its own tests pin; `NARROWING_COMMITS` and its part of the D.9.4 test come
+with the second pull request of step P7b, which builds the other commits it lists.
 
 As built in the second pull request of step P5b (rulings R5-158, R5-166, R5-183): `result_source(r, agent_id,
 target, now_ms)` takes the time. For a read it returns `Held` when the held result exists, is the agent's, is of the
@@ -727,7 +730,14 @@ As built in step P4: `Job`, `Input` and `Output` live in CORE `broker.rs`; `Job`
 `Output` derives only `Default`, as before step P4 (ruling R4-2). Step P4 added `Job::Observe`, `Read`, `Reconcile` and
 `List` and `Input::Observed`, `ReadDone`, `Reconciled` and `Listed` (ruling R4-1); `ProveSystem` and `SystemProofDone`
 come with step P5a, and `Connect`, `Supersede`, `Unlink`, `Forget`, `Connected`, `Superseded` and `Unlinked` with step
-P7b.
+P7b. As built in the first pull request of step P7b (rulings R8-2 to R8-4, I.22): it adds no `Job` or `Input`
+variant and no member to `Output`. The core now numbers `Job::List` from `next_order_id` in `after_commit` and keeps
+it in the lists' state (D.5), and CORE `broker.rs` `step_ready` reads `Input::Listed` through `Core::listed`
+(D.9.2). The seven variants of the account link come with the second pull request of step P7b, after the third pull
+request of step P6 is merged (ruling R8-46): BR `shell.rs` `ProviderOrder::of` matches `Job` with no wildcard arm,
+which makes the compiler prove that the binary routes every kind of job, so a new `Job` variant needs the shell's
+change in the same pull request, and a commit that should send an `Unlink` and cannot is half of a safety rule
+(ruling R8-2).
 
 ```rust
 pub enum Job { Prove(ProofJob), ProveSystem(SystemProofJob), Dispatch(DispatchOrder), Observe(ObserveOrder),
@@ -786,7 +796,7 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `RetryPolicy::PLAN` | 3 retries, 2_000 / 4_000 / 8_000 ms, budget 120_000 | CORE `broker.rs:45-50` | one copy for dispatches, reads, observes and reconciles (REV-core CO9 d) |
 | `FRESH_CREATE_ABSENT_MS` | 300_000 | CORE | W05 CO6 table ("created in the last five minutes") |
 | `SIGN_IN_WAIT_MS` | 300_000 | BR | W05 OQ2 |
-| `MAX_CALENDARS_PER_ACCOUNT` | 250; a list past it fails as a whole | GC and CORE (the list commit, D.9.2; no store guard, A.2 R8) | W05 PD23, ST2; REV-store ST2 e fixes W05 6.2 |
+| `MAX_CALENDARS_PER_ACCOUNT` | 250; a list past it fails as a whole | GC and CORE (the list commit, D.9.2; no store guard, A.2 R8). As built in the first pull request of step P7b, CORE `service/lists.rs`, a `usize` re-exported by the crate; it bounds the entries of one list, not the account's rows (rulings R8-10, R8-28) | W05 PD23, ST2; REV-store ST2 e fixes W05 6.2 |
 | `MAX_LIST_PAGES` | 20; a calendar list past it fails as a whole | GC and CORE | W05 6.2; D.2 |
 | `MAX_READ_RESULT_BYTES` | 786_432; a read result past it is `rejected` | CORE `broker.rs` (`usize`) | W05 PD23, 6.4; B.3.4 step 2.1 |
 | `ZONE_SLACK_MS` | 50_400_000 (14 h, the widest UTC offset); an all-day span is widened by it each way for the overlap check of a read only, never stored or released | CORE `broker.rs` (`i64`) | the lead's ruling of 2026-11-18 (DD17; B.3.4 step 2.1); exact bounds wait for a zone database, CD-W09's (I.5 D-18) |
@@ -797,8 +807,9 @@ validation of W05 5.3 runs in the adapter on the observe order, before classific
 | `MAX_DETAIL_VIEWS_BYTES` | 458_752 (448 KiB), the before-view and the after-view of one request's details together, in canonical form. When the two pass it, `private.after` is null and the before-view stays; each view alone is still bounded by `MAX_BEFORE_VIEW_BYTES`. So an event of up to 224 KiB can show both views. Added in the first half of step P5a; the second half applies it where it fills `private.after` | CORE `broker.rs` | rulings R5-34 and R5-48 (R5-34 first gave 524_288) |
 | `MAX_DETAIL_SYSTEM_PROOFS` | 20; `get_request_details` sends the newest 20 system proofs of a request (`system_proofs_of`). The schema allows 200; the broker sends fewer so that the largest answer fits one frame. The frame test of D.6.2 holds 20 at their largest (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_system_proofs` (P2-43) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
 | `MAX_DETAIL_RELEASES` | 20; `get_request_details` sends the newest 20 release records of a request (`releases_of_subject`). One request can have more: an agent may ask for a change's outcome as often as it likes, and each release is kept. The schema allows 200; the frame test of D.6.2 holds 20 at their largest, each with 50 grant ids (50 failed it, ruling R5-34). The view reads one entry more than the limit to learn whether older ones exist, sends the newest 20 and sets `more_releases` (P2-43). The constant comes with the releases, in step P5b: the second half of step P5a builds neither, and `releases` stays empty with `more_releases` false (ruling R5-49). The first pull request of step P5b builds both: a `fabric_request_result` request reads its own release (`release_of`), every other request `releases_of_subject` for `MAX_DETAIL_RELEASES + 1` rows (ruling R5-119) | CORE `owner/views.rs` | the lead's rulings of 2026-11-22 (X3-9, X3-24); ruling R5-34 |
-| `ACCOUNT_RESERVE_BYTES` | 98_304 (96 KiB) per account in `owner_state_bytes`; a list whose account record would pass it fails as a whole | CORE `owner/views.rs` | D.11 (DD11); owner OD4 |
-| `OWNER_STATE_BUDGET_BYTES` | 737_280 (720 KiB), now also counting every account at `ACCOUNT_RESERVE_BYTES` (with D.11, step P7b) and, in every budget check, each agent at its widest form built from the store's rows (removed agents stay in the snapshot; ruling R6-19); `add_agent` past it is refused `invalid_params` at `/params/registered_name`, `connect_google` at `/params/account_id` | CORE `owner/views.rs:33` | P10; C.3.1, D.11 |
+| `ACCOUNT_RESERVE_BYTES` | 98_304 (96 KiB) per account in `owner_state_bytes`; a list whose account record would pass it fails as a whole | CORE `owner/views.rs`. As built in the first pull request of step P7b, CORE `service/lists.rs`, a `usize` re-exported by the crate: the bound of one account, its record and its provider account entry in canonical form, in the list commit, less `ACCOUNT_GROWTH_MARGIN_BYTES`; it is not yet in `owner_state_bytes` (rulings R8-9, R8-10, R8-27) | D.11 (DD11); owner OD4 |
+| `ACCOUNT_GROWTH_MARGIN_BYTES` | 2_048; the room a list leaves under `ACCOUNT_RESERVE_BYTES` for what an account can grow by without a list beyond its widest record: the state's longest text, a reconnect's address, the provider account entry's problems and times. A list whose rebuilt record, measured at its widest form (every calendar flag false, the largest revision), and entry would pass the reserve less this fails `too_large` | CORE `service/lists.rs` (first pull request of step P7b) | rulings R8-10, R8-27 |
+| `OWNER_STATE_BUDGET_BYTES` | 737_280 (720 KiB), now also counting every account at `ACCOUNT_RESERVE_BYTES` (with D.11, step P7b) and, in every budget check, each agent at its widest form built from the store's rows (removed agents stay in the snapshot; ruling R6-19); `add_agent` past it is refused `invalid_params` at `/params/registered_name`, `connect_google` at `/params/account_id` | CORE `owner/views.rs:33`. As built in the first pull request of step P7b, no account is counted yet: the accounts' term comes with the second pull request, which puts to the owner that only an account with a provider account counts (rulings R8-1, R8-9) | P10; C.3.1, D.11 |
 | `CARD_REOBSERVE_MS` | 600_000 (deferred) | CORE | W05 CO12 |
 | `MAX_FRAME_BYTES` | 1_048_576 | CC `common.rs:263` | unchanged |
 | `QUEUED_EVENTS` | 4 | BR `shell.rs:47` | unchanged |
@@ -1580,7 +1591,12 @@ an apply branch, so "migration 3 names no gated branch" holds.
 The readers are those of 0.5.2 and one more, `provider_calendar(&CalendarRef)`, one row by its key whatever `listed`
 says, for the calendar target of D.3; `provider_calendars(&Id)` returns every row of the account, listed or not, in
 calendar id order (ruling R7-16). None is gated by version. No path of the core writes or reads the two tables in
-this step: `has_provider_account` (ruling R4-10) stays false until step P7b (ruling R7-1).
+this step: `has_provider_account` (ruling R4-10) stays false until step P7b (ruling R7-1). As built in the first
+pull request of step P7b (rulings R8-7, R8-8, I.22), `has_provider_account` reads `provider_account`, the snapshot
+reads `provider_accounts()`, the calendar target reads `provider_calendar`, and the list commit reads
+`provider_calendars` and writes `ProviderCalendarPut` and `ProviderAccountPut`. No path of the core creates a
+`provider_accounts` row before the second pull request of step P7b, so no store of a binary has one and every run
+answers as before. ST9's test with marker tokens ships with the third pull request of step P7b (ruling R8-48).
 
 The frozen version 2 store was made from main `62173af` and added in the first commit of the pull request (ruling
 R7-17; A.8.1). The test of ST9 with marker tokens ships with step P7b, not with this step (ruling R7-20; A.9).
@@ -1630,6 +1646,16 @@ cancelled`, BD5). `get_agent_configuration` is a query and writes no row. `delet
 needs a reader over terminal requests ordered by `received_at_ms` and `request_id`.
 `deleted_profiles` is not in migration 2 nor in phase 2 (the lead's ruling of 2026-11-17, AO8). Idempotency keys
 stay as ADR-115 D2 says: `owner_command` on the owner types, none on the others.
+
+As built in the first pull request of step P7b (rulings R8-17, R8-18, R8-24, R8-25, I.22), existing types that now
+carry Google mutations or none: `system.proof` also records a list's system proof, which serves no request, and in
+its accepted case hands out the list order; the start of a list is a `system.proof` write that applies no mutation,
+which the store accepts and records nothing of, so it leaves no ledger row. `provider.calendars` (row 37) carries
+`ProviderCalendarPut`, `ProviderAccountPut`, `AccountPut`, the grant ends and stale moves of a reduction, and one
+raise of the revocation epoch when the record changed and no grant ended, which a new or a renamed calendar also
+does (D.9.2, ruling R8-31). `owner.refresh_calendars` (row 40) carries the command's answer only, in a run with Google
+attached (D.9.5). `owner.disconnect_google`, `broker.started` and the `AuthLost` branch of a result commit carry a
+`ProviderAccountPut` from the second pull request of step P7b on (I.20).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -2883,6 +2909,16 @@ As built in the first half of step P5a:
   proof's result, its watchdog or its missing report has the operation type `system.proof` (ruling R5-14); it names
   the proof as its cause when a report is recorded, and a commit `provider.observation` names the system proof of
   its order (ruling R5-45).
+
+As built in the first pull request of step P7b (rulings R8-17, R8-18, I.22), the system proof of a list serves no
+request. It starts in a `system.proof` write that applies no mutation and so leaves no ledger row, and the core keeps
+with it the account's `connect_generation` instead of a request's state. `system_proof_done` hands a result of a job
+that serves no request and proves `ListCalendars` to `Core::list_proved` (CORE `service/lists.rs`), which judges it
+with `judge_system` as above and records a bound report in a `system.proof` commit with no request. When accepted,
+that commit hands out `Job::List` only if the account is still a connected Google account at that generation. A
+changed fence, no report or an unbound report starts the list again, at most `MAX_REPROOFS` times for one wanted
+list; every other verdict drops the list, and no problem is set. Its watchdog is D.5's. No list order is sent in a
+binary run before the third pull request of step P7b, since only a run with Google attached lists (D.9.1).
 
 #### B.11.4 Where their reports are stored and shown
 
@@ -4973,7 +5009,17 @@ As built in step P4, `resolve_target` has only the practice row (a debug build w
 attached) and the fault row, and only the dispatch's commit `request.dispatch` calls it. `has_provider_account`
 answers false until step P7a gives it the store's reader; the Google row is step P7b's (rulings R4-10, R4-13). As
 built in step P7a, the reader `provider_account` exists and the function still answers false: step P7b makes the
-call (ruling R7-1).
+call (ruling R7-1). As built in the first pull request of step P7b (rulings R8-8, R8-11, I.22), CORE
+`service/provider.rs` `has_provider_account` reads `provider_account`, and `resolve_target` has the Google row: with
+Google attached, an account with a provider account gets the Google id, zone and primary flag of the calendar's row,
+read by `provider_calendar` whatever `listed` says. A Google account's calendar with no row, and a Google account in
+a run with any other attachment, are the invariant fault. No store of a binary has a provider account before the
+second pull request of step P7b, so `can_carry_out` and `resolve_target` answer every run as before. Tests: CORE
+`tests/google_accounts.rs` `a_practice_run_without_provider_rows_dispatches_to_the_practice_target`,
+`a_google_run_dispatches_to_the_stored_target_of_a_google_calendar`,
+`a_google_calendar_that_is_not_listed_still_resolves_to_its_row` and
+`a_run_that_is_not_a_google_run_cannot_carry_out_a_change_on_a_google_account`; CORE `service/provider.rs`
+`resolve_target_gives_the_stored_row_under_google` and the three tests of the fault beside it.
 
 ### D.4 Proofs on orders (PO8)
 
@@ -5042,6 +5088,24 @@ table (A.6); none is added. The sign-in watchdog's is `provider.connect` (D.8.6)
 
 A list has no request; its watchdog is a core timer read by `pump` (the earliest `orders` deadline joins the next
 due time). The prover's `PROOF_WATCHDOG_MS` (35 000) applies to system proofs as to agent proofs.
+
+As built in the first pull request of step P7b (rulings R8-14, R8-19 to R8-23, I.22): a list order is numbered from
+`next_order_id` like every order, in `after_commit`'s `Job::List` arm, and kept not in `orders`, whose entries need a
+request, but in the lists' own state (CORE `service/lists.rs` `Lists`) with its account, its deadline and the
+account's `connect_generation` when its proof started (rulings R8-14, R8-20). Two watchdogs of the core, read by
+`pump` in `Core::lists_due` (ruling R8-19): a list proof past its deadline leaves `system_in_flight` and the lists'
+state and is handled as a result with no report, so the list starts again within `MAX_REPROOFS`; a list order past
+`deadline_ms + ORDER_WATCHDOG_MARGIN_MS` is handled as its answer `Failed(Transient)`, through the same match as an
+answer, so for an account that is no longer a connected Google account at the order's generation it writes nothing
+(ruling R8-21). Both deadlines join `next_due_raw_ms`, through `Lists::next_due_ms`. A late answer is ignored by its
+order id, and the entry leaves the lists' state in every case. The account signal of a list's answer is not read in
+this pull request; the account signals, and so the `AuthLost` exceptions above, come with the second pull request of
+step P7b (ruling R8-22). Quit forgets the lists as it forgets the orders (ruling R8-23). Tests: CORE
+`tests/google_lists.rs` `a_list_proof_past_its_deadline_starts_the_list_again_then_drops_it`,
+`a_list_order_past_its_watchdog_sets_unreachable` (with no request due, the watchdog fires and the next due time
+moves past it) and `a_list_order_of_a_disconnected_account_writes_nothing_at_its_watchdog`; CORE `service/lists.rs`
+`a_list_proof_past_its_deadline_leaves_every_state_of_the_core` and
+`the_next_due_time_names_the_list_proof_deadline`.
 
 ### D.6 The observation (PO2, CO6)
 
@@ -5799,6 +5863,23 @@ has none (V17). A stored `revocation` of `None` is sent as `not_requested`; the 
 X21 from `RevocationState` to `Revocation` (0.5.2). `missing_scope` stays the open point of migration 3 it already is
 (A-11, W5-7) and is not settled here. Ruled 2026-11-22 by the lead (X3-8).
 
+As built in the first pull request of step P7b (rulings R8-12, R8-13, I.22): CORE `owner/views.rs`
+`provider_account_view` builds the entry of one row, and `get_snapshot`'s `provider_accounts` holds one entry for
+each row of `provider_accounts()`, in the reader's order (account id order). `last_connect_problem` and
+`last_list_problem` are the stored values, `refresh_token_ends_at` the stored time as a timestamp, a stored `None`
+revocation is `not_requested` and the four stored values map one to one. `missing_scope` is the stored text as a
+label; a stored text that is no label is an invariant fault. The open point of the sentence above is closed: ruling
+R7-7 made `missing_scope` a stored member (I.20), and when the core sets and clears it is ruled for the second pull
+request of step P7b (ruling R8-42). The change `provider_account` is sent by a commit that changes what the entry
+shows: the entry built from the row before the put is compared with the one after it, so a put that changes only
+`calendars_listed_at_ms` sends none; when the same commit changes the account record, the account's notice comes
+after it and is the last (ruling R8-13). In this pull request only a list commit sends it (D.9.2). The practice
+account has no row and gets no entry. Tests: CORE `tests/google_accounts.rs`
+`a_snapshot_without_provider_accounts_sends_none`,
+`the_snapshot_sends_every_stored_provider_account_with_each_member_mapped` and
+`a_stored_missing_scope_that_is_no_label_is_an_invariant_fault`; CORE `owner/views.rs`
+`each_stored_provider_value_maps_to_the_contract_value_of_its_text`.
+
 ### D.9 Calendars (PO5, CO7, ST2)
 
 #### D.9.1 When the broker lists
@@ -5810,6 +5891,41 @@ is true for the account. Each list is a system proof on
 and the adapter maps it (ruling R5-15); no list order is built before step P7b, and Google connection waits for that
 step (OP6; REV-port PO5). The practice account gets its calendars from
 the seed and is never listed.
+
+As built in the first pull request of step P7b (rulings R8-6, R8-7, R8-14 to R8-20, I.22), the list order is built
+in the core, and no binary sends one: only a run with `ProviderKind::Google` attached lists, and no binary attaches
+it before the third pull request of step P7b (DD13). CORE `service/lists.rs` keeps the lists of a run in memory, in
+`Lists`, a field of `Core` (ruling R8-14). What asks for a list here: a start, for every account that has a provider
+account and is `connected` after recovery (CORE `service/recovery.rs`, only with Google attached), and a
+`refresh_calendars` that commits (D.9.5). A commit asks through `AfterCommit::list`, which only marks the account as
+wanted (ruling R8-15). The `Connected` outcome and `AccessChanged` ask from the second pull request of step P7b on
+(rulings R8-15, R8-22). The gate departs from the text above: `can_carry_out` alone is not it, because it is true
+for the practice account under the practice provider (ruling R8-16). `Core::lists_due`, called by `pump` after
+`purge_due_results`, starts a wanted list when Google is attached, the account has a provider account and is
+`connected`, the prover is Isabelle and `Ready`, and no list proof or list order of the account is in flight. While
+an Isabelle prover is not ready the list stays wanted; in a run with no Google or no Isabelle prover it is dropped;
+an account that is no longer a connected Google account leaves the wanted set and nothing is written. The start is
+one `system.proof` write that applies no mutation, so it leaves no ledger row; it hands out `Job::ProveSystem` for
+`ListCalendars { account_id }`, serving no request, and the core keeps the account's `connect_generation` with the
+proof (ruling R8-17). `Core::list_proved`, reached from `system_proof_done` for a job that serves no request and
+proves `ListCalendars`, judges the result as every system proof is judged and records a bound report in a
+`system.proof` commit; an accepted permit hands out `Job::List` in that commit, when the account is still a connected
+Google account at that generation (ruling R8-18). A changed fence, no report or an unbound report starts the list
+again, at most `MAX_REPROOFS` times; every other verdict drops it, and a dropped list sets no problem. A list order
+is numbered from `next_order_id` in `after_commit` and kept in the lists' state with its account, its deadline and
+the generation; at most one list of an account is in flight, proof or order (ruling R8-20). The two watchdogs and
+the next due time are D.5's (ruling R8-19). Quit forgets the lists (ruling R8-23). The practice account has no
+provider account and is never listed (ruling R8-7). Tests: CORE `tests/google_lists.rs`
+`a_start_proves_the_list_of_each_connected_google_account`,
+`only_a_connected_google_account_in_a_google_run_is_listed`,
+`a_permitted_list_proof_is_recorded_and_sends_one_list_order`,
+`a_list_proof_that_does_not_permit_sends_no_order_and_sets_no_problem`,
+`a_changed_fence_proves_the_list_again_at_most_max_reproofs_times`, `a_list_start_writes_no_ledger_row`,
+`an_answer_that_matches_no_list_in_flight_changes_nothing` and
+`a_restart_lists_again_and_ignores_the_old_runs_answer`; CORE `service/lists.rs`
+`an_accepted_list_proof_of_an_account_at_another_generation_sends_no_order`,
+`a_run_without_an_isabelle_prover_lists_nothing`, `the_reproof_count_ends_with_the_order_and_with_a_dropped_list`
+and, for the lists that quit forgets (ruling R8-23), `quit_leaves_the_lists_idle`.
 
 #### D.9.2 The list commit (`provider.calendars`)
 
@@ -5857,6 +5973,59 @@ Core tests (step P7b; ruled 2026-11-18 by the lead): `a_list_answered_too_many_s
 equal failure writes no commit); `a_list_past_the_account_reserve_sets_too_large`;
 `a_list_of_more_than_250_entries_sets_too_many_calendars`; `a_list_that_succeeds_clears_the_list_problem`;
 `no_failed_list_ends_a_grant_or_raises_an_epoch`.
+
+As built in the first pull request of step P7b (rulings R8-13, R8-21, R8-27 to R8-34, I.22), CORE `service/lists.rs`
+`list_commit` applies a list's answer in one `provider.calendars` commit by the broker, and only when the answer
+matches its list in flight: its order id is in the lists' state, its account is that entry's, and the account has a
+provider account, is `connected` and is at the `connect_generation` the list's proof started with; otherwise
+nothing is written (ruling R8-21). `Core::listed` matches the answer; CORE `broker.rs` `step_ready` now calls it for
+`Input::Listed`. Every check comes before the first write (`rebuild`, ruling R8-27): more than
+`MAX_CALENDARS_PER_ACCOUNT` entries, `too_many_calendars`; two entries with one Google id, an access that is not one
+of the contract's five texts, a Google id that is empty or longer than 1,024 bytes, or not exactly one primary entry,
+`rejected`; a rebuilt record and provider account entry past `ACCOUNT_RESERVE_BYTES` less
+`ACCOUNT_GROWTH_MARGIN_BYTES` in canonical form, the record measured at its widest form (every calendar flag
+false, the largest revision), `too_large`. Through the Google adapter a listing that names one
+Google id twice never reaches the core: the adapter fails it itself as `Failed(Transient)`, so the label then is
+`unreachable`, and the core's own check is the net behind it (the CD-W05 session's review of 2026-12-08). Item 5
+departs: its measure counts the provider account
+entry too, and keeps a margin for what an account can grow without a list (ruling R8-27). Item 6 is corrected: the
+bound is on the entries of one list, not on the account's rows, which are never deleted (ruling R8-28). The rows
+(ruling R8-29): each entry is matched by its Google id against every row of the account, listed or not; a known row
+is put again, revision plus one, when its role, primary flag or zone differs or it is not `listed`, so the row of a
+calendar that returns gets `listed: true`; a listed row that no entry names gets `listed: false`, with `last_seen_ms`
+the account's `calendars_listed_at_ms` as it was before the commit; item 1's "or name" changes the record only
+(ruling R7-8). The record (ruling R8-30) is decided by the stored record and the answer, never by a row's flag: the
+calendars that stay keep the record's order and their `selected` and `agent_drafts` flags (`agent_drafts` cleared
+when the access is no longer `owner` or `writer`), and the ones that come follow in the answer's order, not
+selected, so a list that only reorders changes nothing. A reduction (ruling R8-31) ends the calendar's live grants
+`authority_reduced` and moves its pending approvals to `stale` through `end_grants_naming_calendar` and
+`stale_pending_of_calendars`, as `select_calendars` does; the revocation epoch rises once more only when the record
+changed and no grant ended. The writes come in this order (ruling R8-32): the grant ends, the stale moves, the one
+raise, each `ProviderCalendarPut`, the `ProviderAccountPut` with `calendars_listed_at_ms` the commit's time and no
+list problem, then the `AccountPut`, revision plus one, with its notice last, only when the record changed. The
+change `provider_account` is sent only when the entry the owner sees changed (ruling R8-13), so a list that changes
+nothing and clears no problem sends no notice. A failed list (`list_failed`, ruling R8-33) writes only the
+`ProviderAccountPut` with its label and its notice, and only when the label differs from the stored one; it leaves
+`calendars_listed_at_ms` as it was. After every list commit the record's calendars are exactly the rows
+`listed: true`: the store does not check it, and the tests check it after each case (ruling R8-34). Two sentences
+of the text above read differently in this build. "The problem is cleared ... by the commit that disconnects the
+account": `disconnect_google` writes no provider account before the second pull request of step P7b (ruling R8-43),
+so until then a stored problem stays through a disconnect. "The core does not retry a list on its own" holds for a
+list that failed; a list whose proof ended with no report, with a report bound to another job, at its watchdog, or
+as a permit whose fence changed starts again by itself, at most `MAX_REPROOFS` times (ruling R8-18). Tests, in CORE
+`tests/google_lists.rs`: the five above, with these names, and `the_first_list_makes_the_rows_and_the_record`,
+`an_unchanged_list_writes_only_the_provider_account`,
+`a_calendar_that_leaves_and_returns_keeps_its_id_and_comes_back_unselected`,
+`the_record_decides_whether_a_calendar_stays_or_comes`,
+`a_selected_calendar_that_leaves_or_falls_ends_its_grants_and_stales_its_approvals`,
+`an_unselected_calendar_that_leaves_or_falls_ends_no_grant`,
+`a_list_that_clears_a_problem_and_changes_the_record_sends_the_account_notice_last`,
+`each_refused_list_sets_rejected_and_changes_no_calendar`, `calendars_that_come_and_go_never_lock_the_account` and
+`the_owner_sees_the_list_and_its_problem`; in CORE `service/lists.rs`,
+`a_list_answer_for_another_generation_writes_nothing`, `the_account_reserve_less_the_margin_is_an_exact_bound` and
+`an_unchanged_list_at_the_bound_is_applied_after_the_owner_deselects`.
+Each test writes its Google account by hand, in one write, which the broker never does before the second pull
+request of step P7b (ruling R8-36).
 
 #### D.9.3 `select_calendars` and Agent Drafts
 
@@ -5932,6 +6101,19 @@ so a reordered list is no change. `remove_agent` removes another agent, approved
 proof and `approve_agent` before the fixture is made, not the agent whose requests the test watches; the end of
 that agent's list grant raises the epoch.
 
+As built in the first pull request of step P7b (ruling R8-35, I.22): `provider.calendars` is a narrowing commit when
+it changes the record (D.9.2). The first pull request pins the raise itself, in CORE `tests/google_refresh.rs`:
+with a request approved and its fresh proof in flight, a list that changes the record raises the revocation epoch,
+and the permit proved under the fence before it is no longer accepted
+(`a_list_that_changes_the_record_changes_the_fence_of_a_proof_in_flight`); a list that changes nothing raises no
+counter, and the permit is accepted and dispatched
+(`a_list_that_changes_nothing_leaves_the_fence_of_a_proof_in_flight`). An authorization already queued meets the
+handoff's check, which every raise of the epoch reaches in the same way and which the test above holds for the
+other commits; a test outside the core's own test module cannot hold a queued authorization, because the pump hands
+it off in the step of its permit. `NARROWING_COMMITS` and this commit's place in the test above, with the `AuthLost`
+case and `connect_google`, come with the second pull request of step P7b, which builds the other commits of that
+list. `refresh_calendars` stays in `NOT_NARROWING` (ruling R8-26).
+
 #### D.9.5 `refresh_calendars`
 
 One commit, `owner.refresh_calendars` (operation type 40; DRAFT README section 7 and choice 71). Built in step P7b:
@@ -5954,6 +6136,39 @@ connected." for an account whose state is not `connected`. Then:
   orders no second list: the list in flight serves it.
 
 Ruled 2026-11-22 by the lead (X3-6).
+
+As built in the first pull request of step P7b (rulings R8-6, R8-24 to R8-26, I.22), CORE `owner/calendars.rs`
+`refresh_calendars` answers the command only in a run with `ProviderKind::Google` attached. With any other
+attachment it is refused `unknown_method` with the text it had before, not stored. That it is refused
+`unknown_method` and not stored stays so once the binary's part exists (ruling R8-6): a run without Google never
+stores the command. Its text gets new wording in the third pull request (ruling R8-47). The refusal comes before the
+stored commands are looked at, so a command id whose answer a run with Google stored is answered `unknown_method`
+again by a later run without Google on the same store, and the stored row stays. No binary attaches Google
+before the third pull request of step P7b, so every run answers as before. With Google attached it is a stored
+command, operation type `owner.refresh_calendars`, refused in this order: no such account, `not_found`; an account
+with no provider account, `invalid_params` at `/params/account_id`, "This account is not a Google account."; an
+account that is not `connected`, `invalid_params` at `/params/account_id`, "This account is not connected.". The
+commit then stores the answer and changes nothing: no row, no revision, no epoch, no notice (ruling R8-24). The
+text above does not say which sequence the answer names when the commit sends no notice: its `commit_sequence` is
+the store's notice sequence read in the commit's own transaction, the last notice the commit follows, which is what
+the cursor of `get_snapshot` means; a sequence of 0 is an invariant fault. This is the core's answer to the
+contract's open point CCR-3 for this command, and the contract session is asked for the sentence on a command with
+no effect (ruling R8-25). The account's list
+becomes wanted (D.9.1) only when a new command commits, never on a stored repeat or a refusal; it is served by a
+list in flight, and while the prover is not ready it waits (ruling R8-26). The command stays in `NOT_NARROWING`
+(D.9.4). Tests (CORE `tests/google_refresh.rs`): `refresh_calendars_without_google_is_unknown_method_and_not_stored`
+(the practice provider, no provider, no prover and the synthetic run);
+`each_refused_refresh_stores_its_answer_and_asks_for_no_list`;
+`an_accepted_refresh_sends_no_notice_and_starts_the_list`;
+`a_refresh_while_a_list_is_in_flight_starts_no_second_list`;
+`a_refresh_while_the_prover_starts_lists_once_it_is_ready`;
+`the_same_refresh_twice_returns_the_stored_answer_and_asks_for_no_second_list`;
+`a_refresh_repeated_after_a_restart_gets_the_stored_answer`;
+`a_refresh_on_a_store_with_no_notice_is_an_invariant_fault`;
+`a_refresh_in_a_run_without_an_isabelle_prover_lists_nothing`;
+`a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing`;
+`a_refresh_after_a_dropped_list_starts_with_a_fresh_reproof_count`;
+`a_stored_refresh_is_unknown_method_in_a_later_run_without_google`.
 
 ### D.10 The fence (DD5)
 
@@ -6000,6 +6215,17 @@ its reserve.
   reconnected, and failed new connects reuse one placeholder (CO2).
 - Test (limits): `a_connect_past_the_budget_is_refused_and_stores_nothing`; the existing
   `the_owner_records_are_bounded_so_a_snapshot_fits_in_one_frame` (W04 9.3) is rerun with seeded accounts.
+
+As built in the first pull request of step P7b (rulings R8-9, R8-10, R8-27, I.22): none of this section but the
+bound of one account in the list commit. `owner_state_bytes` does not count accounts yet. The list commit
+(D.9.2 item 5) keeps an account's record, measured at its widest form (every calendar flag false, the largest
+revision), and its provider account entry within `ACCOUNT_RESERVE_BYTES` less `ACCOUNT_GROWTH_MARGIN_BYTES`, the room
+for what else an account can grow by without a list; the sentence above that D.9.2 "keeps each account within its
+reserve" is true with this measure and this margin. Ruling R8-9 proposes an amendment of this section, which
+the owner approves or refuses with the merge of the second pull request of step P7b, which builds the rest of it:
+only an account that has a provider account counts at the reserve. The question for the owner: may the debug
+practice account, which is never listed and cannot grow, be left out of the 96 KiB reserve, so that a practice run
+still holds the largest recipient set, while every Google account counts at 96 KiB.
 
 ### D.12 What the practice provider must answer (DD14)
 
@@ -6055,7 +6281,7 @@ a `provider_accounts` row. Never both in one run (P11).
 | PO2 | an observe order under `System_refresh` | Accepted. Stored (`observations`, `observation_evidence`) before the proof; the proof starts in that commit; the fence carries the stored revision; the shell hook goes | D.6, D.10 |
 | PO3 | a read order, every page, a `still_allowed` flag | Accepted. Its own order with no effect row; the flag is an early stop, kept in `OrderInFlight` and cleared by `after_commit` after every commit that raises an epoch, before that step's jobs leave (B.13); the core checks authority again in the storing commit (section B, V6) | D.2, B.13 |
 | PO4 | a reconcile order; the core applies `reconcile::decide` | Accepted with the review's form: the provider answers `ReadBack`; the core owns the table. GC's `reconcile::decide` becomes a test oracle | D.7.3 |
-| PO5 | a calendar-list order under a system proof | Accepted; not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits for it | D.9.1 |
+| PO5 | a calendar-list order under a system proof | Accepted; not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits for it. Built in the core by the first pull request of step P7b, sent only with Google attached (I.22) | D.9.1 |
 | PO6 | `Applied { confirmed, notification }`; account signals | Accepted. The core stores the event (`EffectEventRecorded`). An `Applied` that does not fit the order, or an unconfirmed delete, is an unknown outcome (V9); a fitting, unconfirmed `Applied` of a create, update, invitation or response is applied and waits for the owner (V23); a delete is confirmed by the adapter's one GET in its order (D.2), agreed with the CD-W05 session (W5-6). One optional signal on every answer, applied in the result's commit or alone (DD15). Ruled 2026-11-18 by the lead | D.2, D.7.1, D.8.2 |
 | PO7 | sign-in on its own worker | Accepted as `AccountLink`. The core rechecks subject uniqueness and scopes in `provider.connect` and sends `Forget` on a mismatch. Two workers: sign-in, and unlink (revoke and forget as one job) for a disconnect and at start; a sign-in is superseded under the lock of its token write, as a job of the unlink worker, never on the main loop (DD18, ruled 2026-11-18 by the lead; I.9 row 13) | D.2, D.8 |
 | PO8 | every order names its proof | Accepted as a type (`OrderProof`); the worker checks the digest; the FAKE log test | D.4 |
@@ -6453,7 +6679,8 @@ As built in the second pull request of step P5b, the core also makes `Job::Read`
 a read (D.2). The practice provider answers it by the rows C1 to C3 and the read rows above; its code did not change.
 It answers at once and has no fault rows for a read: an order that passes the rows while its flag is true gets
 `Done` with one page, which the core stores as a held result when its storing check holds (B.3.4). No code makes
-`Job::List`.
+`Job::List`. As built in the first pull request of step P7b, the core makes `Job::List` only for a Google account in
+a run with Google attached (D.9.1, rulings R8-6, R8-16), so the practice provider still gets none.
 
 The hook goes in step P5, not in step P4 (ED4; ruling R4-4): step P4 leaves it in the code, where `Shell::prove`
 still sets `facts.event` from `PracticeCalendar::observation`. In step P5 `Shell::prove` (BR `shell.rs:384-392`) hands
@@ -6688,7 +6915,7 @@ Each step ends in one pull request that the owner merges, unless the row says tw
 | P5 | Results, held answers and system proofs (section B): CO5, CO9, CO13, the D17, D18, D33 and `used` amendments, held answers (P7), releases, purges, P8's `prover_unavailable`; and, provider-neutral (ED5), the fence fix, the order watchdogs, observe before a proof (CO6) and reconcile (CO8, PD20); the hook goes (ED4). The Q10 tests on `Input::Attempt` and on the practice provider. Two pull requests in this order (the lead's ruling of 2026-11-17, I.6 E-9): P5a (fence, watchdogs, system proofs with `Prover::prove_system`, observe, reconcile, V23 with the edge `dispatching -> needs_owner_resolution` and its evidence (B.14), the stored cause of every move to `needs_owner_resolution` with `resolution_reason_of` and D.7.2 step 1 for a disconnected account (D.7.6), hook, `resolve_outcome` (D.7.5) with its check 3 (P2-34) and `select_calendars` (D.9.3), both of which need only migration 2 and work on the practice account; steps 1 and 3 of D.8.3 (a disconnect moves the account's requests in `outcome_unknown` and `reconciling` to `needs_owner_resolution` and drops its orders and the system proofs that serve a moved request), which need only migration 2 and apply to the practice account; DD10, and the test of D.9.4 with the partition of `OwnerMethod::ALL` and the entries built so far; step P6 adds `remove_agent`; step P7b adds `connect_google` and `NARROWING_COMMITS`) and P5b (results, held answers, release, the purge at `disconnect_google` (D.8.3 step 2, B.9), `ProofAction::Disclose`, Q10; and the list's authority: `grants::create_enrollment_grant` (C.4.1), the debug seed's call of it (E.1.3), X16's handling of `GrantOrigin::Enrollment`, and CD21: `scope_of(CalendarList)` and the `""` purpose in `create_grant`, so that r01, e14 and Q17 can pass in step P5; the list cell of `proposed_duration` and a list approved through a card ending `approved -> cancelled` right after the approval, in the pump's next step (C.4.2 item 3, BD5; ct28, ct34 to ct38)). `list_ended_requests` and `delete_custom` stay `unknown_method` in phase 2 (A.6, AO8). P5a itself is built as two pull requests (ruling R5-1). P5a-1 holds the fence fix; the ports and the broker binary's path for system proofs; the orders in flight with the dispatch and observe watchdogs and the match of an answer by order id; system proofs on `Refresh` in the core; the observation before a proof with every row of D.6.3; the removal of the shell's observation hook; `system_proofs` and `private.before` in `get_request_details` with the frame test; and the hook's amendments in PW (new CORE `service/observe.rs`, `service/system.rs` and `tests/observe.rs`). P5a-2 holds B.14 (V7, V9, V23, the unconfirmed delete), the recovery of `applied`, D.7.1's due times, reconciliation, the stored causes, the other detail members, `resolve_outcome`, `select_calendars`, DD10, steps 1 and 3 of D.8.3 and the D.9.4 test. As built (ruling R5-49), P5a-2 also holds the after-view (the default method `Provider::view`, ruling R5-55), `notification` and `provider_event` in `get_request_details`, and the practice provider's and the practice script's part (rulings R5-75 to R5-77); it builds no result, held answer, release (the `releases` member stays empty), purge, read, list order or account signal, and neither `remove_agent` nor `connect_google`. B.10's `prover_unavailable` (P8) and the W04 D14 amendment are step P5b's (ruling R5-2). P5b is built as two pull requests too (ruling R5-95). P5b-1 holds held answers, the answer `prover_unavailable`, the list's authority (the enrollment grant, CD21, the list cell of the duration rule, BD5) and the release of a list (`Accepted::Release`, the commit `request.release`, the release record, `releases` in request details). P5b-2 is built from main after P5b-1 merges and holds reads and read orders, held results, `ProofAction::Disclose` and `fabric_request_result`, the release of a read's result and of a change's outcome, the D18 and `used` amendments, the purges, the checkpoint and the close at quit, and the tests of question 10. P5b-1 left `fabric_request_result` ending `terminal_failure` at validation, a read's fresh permit ending `undecided` with the cause `read_tool`, and CORE `ports.rs` unchanged (ruling R5-96). As built, P5b-2 holds reads carried out end to end and stored as held results; the release request `fabric_request_result` with its own `Disclose` proof (VC1 to VC4, `result_source`, the release of a read's result and of a change's outcome); the D18 and `used` amendments; the purges at a release, at `disconnect_google`, after 24 hours and at a start; the checkpoint after a purge and `Broker::close` at quit; and the tests of question 10 but Q18 (rulings R5-146, R5-176). It leaves to step P6 everything about a removed agent (X22, `AgentRemoved`, the purge at removal, Q18) and the check before a release that the agent's enrollment is approved (rulings R5-147, R5-184) | CORE `service/{pipeline,facts,grants,reducer,requests,agent,core,recovery,epochs}.rs`, `service/durations.rs` (the list cell, P5b), new `service/held.rs`, new `service/results.rs` (B.4.1), new `service/reads.rs` and `service/purge.rs` (P5b-2), `service/provider.rs` (the calls of D.3 for system orders), `ports.rs` (`ProofAction::Disclose`, `Prover::prove_system`, `SystemProofJob`, `SystemProofDone`), `owner/{commands,dedup,mod,views}.rs` (`resolve_outcome`, `select_calendars`; `resolution_reason_of`, `owner_resolution_reason` and `private.after` in `get_request_details`; in `views.rs`, through the maps of X21 (0.5.2), `notification` from `effect_event` and `system_proofs` from `system_proofs_of` with `MAX_DETAIL_SYSTEM_PROOFS` in P5a, `releases` from `releases_of_subject` with `MAX_DETAIL_RELEASES`, and from `release_of` for a `fabric_request_result` request, in P5b; each reader asked for one entry more, which sets `more_system_proofs` and `more_releases` (P2-43); X3-9, X3-24), `owner/preferences.rs` (DD10), `broker.rs`, new `tests/q10.rs`; BR `prover/map.rs` (B.5.2), `prover/mod.rs` (the Isabelle handle's path for `Job::ProveSystem`), `synthetic.rs` (`SyntheticClassifier::prove_system`, which answers with no report; `Practice::a_event` accepts `reconciled`, V7), `apps/fabric-broker/tests/live.rs`, `shell.rs` (the hook), `practice.rs` comments; W04 D14, D17, D18, D33, 5.6, 5.7, 5.8; PW X6, 4.2 to 4.4, decision P2, practice rules P3 and P4 | P3 and P4 merged; OD3, OD9 (the hook), OD11, OD15, OD16, OD17, OD18 and OD20 (W04 5.6 to 5.8) answered (2026-11-30, PLAN 15.5); the screens' text for `completed` merged | lead |
 | P6 | The agent channel (section C) in the core and the binary, with the practice mode: enrollment commands, the handshake in the core, removal, `approve_agent`'s call of `create_enrollment_grant` (the helper is P5b's), the listener, the peer check, the configuration text with ED10's debug extras and for the agent's stored client (P2-35); `practice_calendar` in `hello.capabilities` (P2-24); E.1.1 to E.1.8. ED14's part for the host and the store's key: `keychain-debug` for a scratch directory, the store's key under the debug service, and the host's refusal of the application's data directory, or a directory inside it, as a scratch directory (I.13 LK9, LK10; tests e21, e22). Q18 is built with ct17 (ruling R6-23). From step P5b it takes over everything about a removed agent: X22 at its three sites (the commits `request.read`, `broker.started` and `request.attempt`), the reducer event `AgentRemoved`, the purge at removal and Q18 (ruling R5-147); and the check before `ResultReleased` that the agent's enrollment, when one exists, is approved, for the release of a list, of a read and of a change (ruling R5-184). Before S07 is put to the owner, the lead, who owns the host, tries the copy control in the packaged debug window: the button, Cmd+C and the context menu (SR-1); if the button fails the host gains a copy command, if Cmd+C fails the host gains the standard Edit menu (ruled 2026-11-18 by the lead). Step P6 is built as four pull requests, each safe to merge alone, in this order (ruling R6-1): ED14's part for the host and the store's key; the agent channel in the core with no listener (the agent record, the ports, the handshake, the owner's agent commands, removal and the configuration text); the listener in the binary and the bridge in the bundle; the practice mode for a real agent and the wording the owner approves by merge (OD9, OD19). The first pull request builds ED14's part (I.13 LK9, LK10; tests e21 and e22 but for e22's part on the configuration text (the second pull request) and on the token service (step P7b)) in BR `config.rs`, `shell.rs` and `tests/process.rs` and the host's `host.rs`, and nothing about agents. The second pull request builds the agent channel in the core with no listener: C.2.1, C.3, C.5, C.6 and C.7 in the core, removal with X22, `AgentRemoved`, the check before a release and Q18, the configuration text of C.10, and e22's part on it. After it the owner can add an agent, read its configuration text and remove it; no agent can connect, because nothing listens, so no agent can be approved in a run (rulings R6-1, R6-2). It leaves the listener (C.9), the peer check and the bridge in the bundle to the third pull request, and the practice mode for a real agent (E.1) and the wording of OD9 and OD19 to the fourth | CORE new `service/handshake.rs`, new `service/release_tests.rs` (ct30), `service/mod.rs`, `service/{agent,sessions,grants,core,limits,recovery,reducer,requests,pipeline,facts}.rs` (C.6.1, C.3.3, C.2.1), `service/{reads,purge}.rs` (X22 and the purge at removal, ruling R6-6), `service/tests.rs`, new `tests/{agents,handshake}.rs`, `tests/{common/mod,q10}.rs` (ruling R6-23), new `owner/agents.rs` (C.3), `owner/{commands,views,dedup,mod,tests}.rs`, `ports.rs` (`AgentInput`, LR-C7), `broker.rs` (`Output.bound`), `crates/fabric-broker-core/Cargo.toml` (`ed25519-dalek` for CD8; the core does not depend on it today); BR new `listener.rs`, `lib.rs`, `config.rs`, `shell.rs`, `main.rs`, `practice.rs`, `synthetic.rs`, `Cargo.toml` (bridge crate for `config_text`, `nix` for the peer's user id), `tests/{live,process,support/mod}.rs`; root `Cargo.toml`, `Cargo.lock`; `scripts/build-desktop.sh` (bundle the bridge, W06 7.5); `scripts/verify-desktop.sh` needs no change: its release step already runs the core's library tests, ct30 among them (ruling R6-6); `apps/fabric-desktop/README.md` ("The practice run", "The synthetic demonstration", and for ED14 the store's table in "The store" and the table in "Identifiers") and the harness lines of `apps/fabric-desktop/harness/serve.ts` (E.1.9, SR-12); `apps/fabric-desktop/src-tauri/src/host.rs` (ED14), and the rest of `apps/fabric-desktop/src-tauri/**` only if the copy check fails; W04 D8, D10, D11, D13, D21, D24, D25, D26, D28, D38, L2, 3.2, 5.5, 5.10, 6.1, 10.6; PW X2, X5, 3.3, 4.1, practice rules P1, P2, P5, P4/O1, 9.3, 9.4 | P5 merged; the CD-W06 session's bridge on the contract's handshake types merged; P2-19 merged and the bridge's practice text (W6-2) merged (P11: the run is labelled for the agent); OD8, OD9, OD19, OD21 and OD22 (its OPC rows) answered (2026-11-30, PLAN 15.5); the Agents screen, SR-17 and SR-18 merged for the owner's run | lead, with the CD-W06 session reviewing |
 | P7a | Migration 3 (ST1, ST2; V1): `provider_accounts`, `provider_calendars`, operation types 35 to 40 (40 is `owner.refresh_calendars`: P2-11 is in the draft at `97b315d`, so store version 3 has 40 types once pull request 36 merges with it; X3-6), invariants I22, I23, the v3 fixture and a v2 to v3 rehearsal | `crates/fabric-storage/**` only | P3 merged; runs beside P5 and P6 (they do not edit storage, E.2.3) | lead |
-| P7b | The Google core and binary (section D): CO1 to CO3, and steps 4 and 5 of D.8.3 (CO4: `provider_accounts.revocation`, `connect_generation`, `Unlink`, `provider.revoke`) with the unlinks at start of D.8.4 (DD18), CO7, CO10, CO11, `refresh_calendars` (D.9.5), `can_carry_out` for Google, the sign-in, unlink and provider workers, the Google variables and ED2, the token service of ED14, the relay's and the host's names, process tests against FAKE. CO12 (re-observe a waiting card) stays deferred (D.13) | CORE `service/*`, `owner/*`, `broker.rs`; BR `config.rs`, `shell.rs`, `main.rs`, new workers, `Cargo.toml`, tests; `apps/fabric-desktop/relay/src/config.rs`, `apps/fabric-desktop/src-tauri/src/host.rs`; `apps/fabric-desktop/README.md` ("The store" and "Identifiers": the token service of ED14); W04 D27; PW X2's Google clause | P6, P7a, the CD-W05 session's GC phase 2 merged; TH1 merged (P2-6); OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered (2026-11-30, PLAN 15.5) | lead, with the CD-W05 session |
+| P7b | The Google core and binary (section D): CO1 to CO3, and steps 4 and 5 of D.8.3 (CO4: `provider_accounts.revocation`, `connect_generation`, `Unlink`, `provider.revoke`) with the unlinks at start of D.8.4 (DD18), CO7, CO10, CO11, `refresh_calendars` (D.9.5), `can_carry_out` for Google, the sign-in, unlink and provider workers, the Google variables and ED2, the token service of ED14, the relay's and the host's names, process tests against FAKE. CO12 (re-observe a waiting card) stays deferred (D.13). Step P7b is built as three pull requests, each safe to merge alone, in this order (ruling R8-1): the calendars in the core (the stored provider account as the core reads it, the calendar target of a Google account, the calendar list from its cause to its commit, and `refresh_calendars`, answered only in a run with Google attached, which no binary builds: ruling R8-6); the account link in the core (`connect_google`, the sign-in outcome, steps 4 and 5 of `disconnect_google`, `provider.revoke`, recovery with the unlinks at a start, the sign-in watchdog, the supersede at quit, the account signals, the list after a `Connected` outcome, D.11's reserve in the owner's budget, and the four `Job` variants with their drop in the binary's shell: ruling R8-2); the binary (the workers, the configuration and ED2, the token service of ED14, the relay's and the host's names, the process tests against FAKE, and ST9's marker test). The first pull request changes only `crates/fabric-broker-core` and the designs, and adds no `Job` or `Input` variant (ruling R8-3); it needs P7a and GC phase 2 merged, not P6, and runs beside the third and fourth pull request of step P6 (E.2.3; rulings R8-4, R8-5). The second adds its `Job` variants and the shell's hunk after the third pull request of step P6 is merged (ruling R8-46) | CORE `service/*`, `owner/*`, `broker.rs`; BR `config.rs`, `shell.rs`, `main.rs`, new workers, `Cargo.toml`, tests; `apps/fabric-desktop/relay/src/config.rs`, `apps/fabric-desktop/src-tauri/src/host.rs`; `apps/fabric-desktop/README.md` ("The store" and "Identifiers": the token service of ED14); W04 D27; PW X2's Google clause | P6 (not for the first pull request of step P7b: ruling R8-5), P7a, the CD-W05 session's GC phase 2 merged; TH1 merged (P2-6); OD4, OD6, OD12, OD13, OD20 (W04 D38, R24) and OD27 answered (2026-11-30, PLAN 15.5) | lead, with the CD-W05 session |
 
 Outside the lead's chain, each its own pull request:
 
@@ -6741,9 +6968,11 @@ same file has merged.
 | P3 to P6 and bridge phase 2 | the bridge writes `apps/fabric-mcp-bridge/**`, and `Cargo.lock` for its new dependencies; P6 writes `Cargo.lock` too: merge one, rebase the other |
 | P5, P6 and GC phase 2 | GC writes `crates/fabric-google-calendar/**`, and `Cargo.lock` for its new dependencies; P6 writes `Cargo.lock` too: merge one, rebase the other |
 | P5, P6 and P7a | P7a writes storage only, and P5 and P6 do not (P3 writes `crates/fabric-storage`, two test files, `crates/fabric-broker-core/tests/faults.rs` and `apps/fabric-broker/tests/process.rs`, the core test s18, CORE `owner/views.rs`, and the documents of A.3): every store reader and mutation they need is in P3. A reader found missing waits for P7a or goes into it |
+| The third and fourth pull request of step P6, and the first pull request of step P7b | the first pull request of step P7b writes only `crates/fabric-broker-core` and the designs (ruling R8-3). Of the files step P6 writes it changes these lines only. CORE `broker.rs`: the arm `Input::Listed` of `step_ready`, which becomes its own arm calling the core, with the doc comment of `Input::Listed` and the doc of the next due time. CORE `service/core.rs`: the import of `Lists`, one field of `Core` after `orders` with its initial value, the body of the `Job::List` arm of `after_commit`, one member in its destructuring of `AfterCommit` with the lines that apply it, one call in `pump` after `purge_due_results`, one term of `next_due_raw_ms`, and the doc comments of `after_commit`, of `pump` and of `next_due_raw_ms`. Each hunk is at least four unchanged lines from the hunks of the lead's commit `1440cf3`, the one commit of the third pull request's branch that changes the core, and that branch changes no other file this pull request writes (ruling R8-4). The files of the fourth pull request are not written yet; of the files it is to change, this pull request leaves CORE `owner/frames.rs`, `service/pipeline.rs` and `service/release_tests.rs` alone. Both append a section at the end of this design: whoever merges second keeps both, I.21 first (ruling R8-5) |
 
 Not together: P2 with P0, P3 or P4 (PR 36 writes CORE and ST files); P4 with P0 (`ports.rs`); P5 with P4 or P6
-(`pipeline.rs`, `broker.rs`, `shell.rs`); P6 with P7b (`config.rs`, `shell.rs`, `main.rs`, owner files); P7a with P3.
+(`pipeline.rs`, `broker.rs`, `shell.rs`); P6 with the second and third pull request of step P7b (`config.rs`,
+`shell.rs`, `main.rs`, owner files); P7a with P3.
 
 P4 waits for P3 (X21), so P3 and P4 no longer run together. The lead ruled so on 2026-11-17 (I.6 E-10); this
 changes P12's "P4, in parallel with P3".
@@ -6932,7 +7161,7 @@ the first one named owns it.
 | PO2 | an observe order under `System_refresh` | Accepted: stored before the proof, the proof starts in that commit, the fence carries the stored revision, the shell hook goes | D.6, D.10 |
 | PO3 | a read order, every page, a `still_allowed` flag | Accepted: own order, no `effects` row; the flag is a hint kept in `OrderInFlight` and cleared after every commit that raises an epoch (B.13), the storing commit re-checks authority | D.2, B.3.3, B.3.4, B.13 |
 | PO4 | a reconcile order; the core applies `reconcile::decide` | Accepted in the review's form: the provider answers `ReadBack`, the core owns the table; `decide` becomes a test oracle | D.7.3 |
-| PO5 | a calendar-list order under a system proof | Accepted, not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits | D.9.1; open OP6 |
+| PO5 | a calendar-list order under a system proof | Accepted, not built before step P7b (TH1, P2-6, is merged with pull request 50); Google connection waits. Built in the core by the first pull request of step P7b, sent only with Google attached (I.22) | D.9.1; open OP6 |
 | PO6 | `Applied { confirmed, notification }`; account signals | Accepted: event recorded by `EffectEventRecorded`; an unfitting `Applied` or an unconfirmed delete is unknown, a fitting unconfirmed one waits for the owner (V23, ruled 2026-11-18); a delete is confirmed by one GET in its order; one optional signal per answer | D.2, D.7.1, D.8.2, B.14 |
 | PO7 | sign-in on its own worker | Accepted as `AccountLink` on two workers, sign-in and unlink (ruled 2026-11-18, DD18); the core rechecks subject and scopes | D.2, D.8 |
 | PO8 | every order names its proof | Accepted: `OrderProof`, digest checked by the worker, FAKE log test | D.4 |
@@ -7192,7 +7421,7 @@ collected in E.3 (OD1 to OD27); where a row is the lead's and the owner's, only 
 | OP3 | After `Stopped`, or a failed authority check when a read's result is stored, the read goes `retry_wait` (REV-core); REV-results recommended `terminal_failure` | lead | `retry_wait` (V5); the release still needs its own proof. **Ruled 2026-11-17:** `retry_wait` |
 | OP4 | When a read's result is stored, V6 checks the whole fence; the narrower per-order test was not chosen | lead | Whole fence in version 1; measure on the practice calendar (also BOP3). **Ruled 2026-11-17:** the whole fence in version 1, measured on the practice calendar in step P5. Measured on the built tree on 2026-12-08 by the live test `bop3_a_read_in_flight_restarts_when_an_unrelated_grant_ends` (ruling R5-192): a read in flight was restarted three times by the end of an unrelated grant; each restart's fresh proof, offered one grant, took 1 481 ms, 1 474 ms and 1 566 ms; the waits were 2 000, 4 000 and 8 000 ms; the read reconciled at its fourth attempt, 14 000 ms after its first, against a budget of 120 000 ms. The measurement prices one restart. It cannot say how often restarts happen, because the practice provider answers at once; that is measured against Google in step P7b. The owner's question on proof time stays open (ruling R5-145, PW K28): one of the three fresh proofs took over 1.5 s |
 | OP5 | V7 drops the read after an applied change: W05 ST7 is not built and the theory is unchanged | lead with the CD-W05 session | Drop it (W5-6). **Ruled 2026-11-17:** dropped; W05 ST7 is not built; to be agreed with the CD-W05 session (W5-6). Agreed by it on 2026-11-18, with a delete confirmed by one GET in its own order (I.5 D-13) |
-| OP6 | The list order (PO5) waits for TH1 (P2-6), merged with pull request 50, and for step P7b; until then the practice account gets its calendars from the seed only | contract session | Build PO5 in the port, issue it only after TH1 |
+| OP6 | The list order (PO5) waits for TH1 (P2-6), merged with pull request 50, and for step P7b; until then the practice account gets its calendars from the seed only | contract session | Build PO5 in the port, issue it only after TH1. Built in the core by the first pull request of step P7b (rulings R8-6, R8-16, I.22): the core issues it only in a run with Google attached, which no binary builds before the third pull request of step P7b, so the practice account still gets its calendars from the seed only |
 | OP7 | A connected account sent through `connect_google` again is not connected until the sign-in ends, is cancelled or times out (D.8.6) | owner (screens wording) | Wording on the page, no contract change (OD13, SR-14). Answered 2026-11-30: accepted (OD13; PLAN 15.5) |
 | OP8 | Until P2-4 merges, a held result that expires unreleased ends its one-request grant `consumed` | contract session | `consumed`, then `result_expired`. Closed 2026-12-08 by ruling R5-159: the contract has `result_expired`, so the purge after 24 hours, by the timer and at a start, ends the read's one-request grant `result_expired`, never `consumed` |
 | OP9 | `MAX_AGENT_CONNECTIONS = 32` is in no ruling | lead | Keep 32. **Ruled 2026-11-17:** 32 connections |
@@ -8401,3 +8630,132 @@ used, which cannot happen because nothing listens before the store is open (CD15
 |---|---|---|
 | R6-50 | Where the pairing code is (corrects C.2.1; closes the reading's point A-3). The store keeps the key and has no column or mutation of its own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the store only inside the stored answers of owner commands that carry the agent's record (`approve_agent`, `remove_agent`, `pause_agent`). The code is no secret: it is a short form of the public key, shown so the owner can compare it | C.2.1 |
 | R6-51 | The second look's other points. The test of the owner's budget pins the widest form by a figure written in the test, not by the function it tests. The built-in agent's comment says which arm reads the refusal of a handshake frame. W04 gains three amendments: 10.4 (the start of the broker takes the function for the configuration text; the next due time includes a challenge's deadline and the end of a handshake window; the new numbers and the list of bound connections), 5.5 with D24 and section 4 (a line on a connection with no binding is refused, closed and counted; the audit row `not_permitted` is written only for a debug build's call), and 5.6 (`remove_agent` raises the revocation epoch once when it ends no grant). The prover wiring design's list of what the shell holds gains the configuration text's items | C.14.1; BR `synthetic.rs`; W04 10.4, 5.5, 5.6, D24, section 4; PW |
+
+### I.22 The rulings for step P7b (2026-12-08)
+
+These are the rulings for the build of step P7b (the Google core and binary of section D), made by the step P7b
+session, acting for the lead in the core, on main `45af330`, after a reading pass by eight readers and a critic, and
+taking in the lead's answer of 2026-12-08 (six readers and a refuter of its own against these rulings, the store's
+guards and its branch). Step P7b is built as three pull requests (ruling R8-1): the first, the calendars in the
+core; the second, the account link in the core; the third, the binary. The first pull request builds R8-1 to R8-38
+and records them here. R8-39 to R8-50 are recorded now for the later two, as the state of the reading and of the
+lead's answer; the pull request that builds them records them in full, or rules again. Where a ruling and the design
+differ, the ruling wins, and the design is corrected in the pull request that builds the thing. The design cites
+them as "ruling R8-n"; they are not the store's rule R8 of A.2. The rulings of the earlier steps (I.14 to I.21)
+still hold, except where a ruling below says it amends one. Of the two lists for step P7b at the end of I.20, the
+first pull request answers the rows of a list (R8-28, R8-29), the two stored forms of "no revocation asked" (R8-12)
+and the core's net after a list (R8-34); the account points are R8-39 to R8-43, for the second pull request. Line
+numbers the design cites for code are old: code is found by name.
+
+**The cut (R8-1 to R8-5).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-1 | Three pull requests. Step P7b is built as three pull requests. The first, the calendars in the core: the stored provider account as the core reads it, the calendar target of a Google account, the calendar list from its cause to its commit, and `refresh_calendars`. Core only. The second, the account link in the core: `connect_google`, the sign-in outcome, steps 4 and 5 of `disconnect_google`, `provider.revoke`, recovery with the unlinks at a start, the sign-in watchdog, the supersede at quit, the account signals, the list after a `Connected` outcome, the account reserve in the owner's budget (D.11), and the four `Job` variants with their drop in the binary's shell. The third, the binary: the workers, the configuration and ED2, the token service of ED14, the relay's and the host's names, the process tests against the fake, and ST9's marker test | E.2.1 P7b |
+| R8-2 | Why the account link is not in the first pull request. The design's `Job::Connect`, `Supersede`, `Unlink` and `Forget` (0.5.4) break the binary: `ProviderOrder::of` in BR `shell.rs` matches `Job` with no wildcard arm, in every build. That match is worth keeping: it makes the compiler prove that the binary routes every kind of job. A second list of jobs on `Output` would keep the binary building, but every path that carries jobs today (`drain`, `Broker::halt`, the jobs of a start and of a reopen, the shell's `emit`, `synthetic::merge`) would need a second copy, and a forgotten one is silent. So the design's variants stay, and the commits that send those jobs wait for the shell's change. A commit that should send an `Unlink` and cannot is half of a safety rule, so none of D.8.1 to D.8.6 is built without its jobs | 0.5.4, D.8 |
+| R8-3 | The first pull request adds no `Job` variant, no `Input` variant, no member to `Output`, `Attachments`, `Seed` or a port type, and no trait method. Nothing outside `crates/fabric-broker-core` and `docs/plans` changes: no `Cargo.toml`, no `Cargo.lock`, no file of the store, the contract, the adapter, the fake, the bridge or the page | 0.5.4, E.2.1 P7b |
+| R8-4 | The files step P6 is changing, in the first pull request (agreed by the lead). CORE `broker.rs`: the arm `Input::Listed(_) \| Input::Tick => {}` of `step_ready` becomes two arms, `Listed` calling the core; the doc comment of `Input::Listed` and the doc of the next due time, which this change makes untrue, are corrected. CORE `service/core.rs`: the import of `Lists`, one field of `Core` after `orders` with its initial value, the body of the `Job::List` arm of `after_commit`, one new member in `after_commit`'s destructuring of `AfterCommit` with the lines that apply it, one call in `pump`, one term in `next_due_raw_ms`, and the doc comments of `after_commit`, of `pump` and of `next_due_raw_ms`, which this change makes incomplete. The call in `pump` comes before the loop over due requests, after `purge_due_results`: the loop returns from inside when no request is due, so a call after it would almost never run. Each hunk is at least four unchanged lines from the hunks of the lead's commit `1440cf3`. Not touched: `handle_unavailable` (a list's answer while the store cannot be used is still dropped), `health`, `set_prover_health`, `service/held.rs`, `owner/frames.rs`, `service/pipeline.rs`, `service/release_tests.rs`, `service/tests.rs`, `tests/common/mod.rs`, `tests/handshake.rs` | E.2.3, E.2.4 |
+| R8-5 | The design's rows change with the first pull request, for the owner to approve by the merge. E.2.1's P7b row names the three pull requests; the first waits for step P7a and the adapter's phase 2 only, not for step P6. E.2.3 gains one row in its "Together" table for the third and fourth pull request of step P6 beside the first of step P7b, saying which lines each writes; "Not together: P6 with P7b" then holds for the second and third pull request of step P7b. D.9.1 (the gate of a list, R8-16) and D.9.5 (`unknown_method` without Google, for good, R8-6; no notice, R8-25) get as-built notes. E.2.4 is left to the lead. I.22 goes after I.21; both sessions append at the end of the file, so whoever merges second keeps both, I.21's rows first | E.2.1 P7b, E.2.3, D.9.1, D.9.5 |
+
+**What keeps every run as it is (R8-6 to R8-10).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-6 | The gate is what is attached. The core answers `refresh_calendars`, starts a list and applies a list's answer only in a run whose provider is `ProviderKind::Google`. No binary attaches it (DD13): the shell attaches the practice provider in a debug practice run and nothing otherwise, and the broker does not depend on a Google crate. With any other attachment `refresh_calendars` is refused `unknown_method` with today's text, not stored, exactly as now. That it is refused `unknown_method` and not stored stays so once the binary's part exists; its text gets new wording there (R8-47). The refusal comes before the stored commands are looked at, so a command id whose answer a run with Google stored is answered `unknown_method` again by a later run without Google on the same store, and the stored row stays. `connect_google` is not changed at all in the first pull request. No cargo feature, no `cfg`, no test seam | D.0 DD13, D.9.1, D.9.5 |
+| R8-7 | The second gate is the stored row. Everything the first pull request does for an account needs its `provider_accounts` row, and no path of it creates one. So the practice account, which has none, is never listed, never gets a provider account entry and never loses its fixed target | D.3, D.8.7, D.9.1 |
+| R8-8 | `has_provider_account` reads `provider_account(id)`. With no row in any store of a binary, `can_carry_out` and `resolve_target` answer as before. A test pins a practice run on a store without provider rows | D.3, A.5, I.20 R7-1 |
+| R8-9 | D.11 is not in the first pull request. As merged, D.11 counts every account at `ACCOUNT_RESERVE_BYTES`, the debug practice account too: the schema's largest recipient set (about 659 KB) would no longer fit beside it, and two tests pin that it fits. Agreed with the lead, as an amendment of D.11 that the owner approves with the merge of the second pull request: only an account that has a provider account counts at the reserve. The question for the owner in one sentence: may the debug practice account, which is never listed and cannot grow, be left out of the 96 KiB reserve, so that a practice run still holds the largest recipient set, while every Google account counts at 96 KiB. The second pull request puts the accounts' term into `owner_state_bytes` together with `connect_google`'s check, so that one formula serves every command; under this rule it changes no run, since no store of a binary has a row. The amendment keeps D.11's protection under three conditions, each written into the design and tested in the second pull request: `connect_google` on an account with no provider account stays refused (D.8.1 item 2); a provider account is never deleted; the placeholder counts from the commit that creates it | D.11, 0.6, W04 D38, R24 |
+| R8-10 | The first pull request defines `MAX_CALENDARS_PER_ACCOUNT` (250), `ACCOUNT_RESERVE_BYTES` (98,304) as the bound of one account in the list commit, and `ACCOUNT_GROWTH_MARGIN_BYTES` (2,048), the room a list leaves under the reserve (R8-27) | 0.6, D.9.2, D.11 |
+
+**The provider account as the core reads it (R8-11 to R8-13).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-11 | `resolve_target` gains D.3's Google row: for an account with a provider account in a run with Google attached, the target is `provider_calendar_id`, `time_zone` and `is_primary` of the calendar's `provider_calendars` row, whatever `listed` says. No row is the invariant fault it is today. With a provider account and any other attachment the fault stays | D.3 |
+| R8-12 | D.8.7. `get_snapshot`'s `provider_accounts` is built from `provider_accounts()`, one entry for each row, in the reader's order. `last_connect_problem` and `last_list_problem` are the stored values. `refresh_token_ends_at` is the stored time as a timestamp. `revocation`: a stored `None` is sent as `not_requested`, and the four stored values map one to one. `missing_scope` is the stored text as a label; a stored text that is no label is an invariant fault | D.8.7, I.20 |
+| R8-13 | The change `provider_account` is sent by a commit that changes what the account's entry shows the owner: the entry built from the row before the put is compared with the one after it. In the first pull request that is a list commit that sets, changes or clears `last_list_problem`. A put that changes only `calendars_listed_at_ms` sends none. The notice follows the put; when the same commit also changes the account record, the account's notice comes after it and is the last | D.8.7, D.9.2 |
+
+**A list, from its cause to its order (R8-14 to R8-23).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-14 | The core keeps the lists of a run in memory, in one value owned by `Core`: the accounts whose list is wanted, the list proofs in flight, the list orders in flight, and the count of proofs started again for each account. Lists keep their own map; D.5's `orders` is not used, because an entry there needs a request. After a restart nothing is in flight | D.5, D.9.1 |
+| R8-15 | What asks for a list in the first pull request: a start, for every Google account that is `connected` after recovery, and a `refresh_calendars` that commits. The second pull request adds the `Connected` outcome and the signal `AccessChanged`. A commit asks through `AfterCommit`, and the ask only marks the account as wanted | D.9.1, D.8.4 |
+| R8-16 | A wanted list starts in `pump` when all of this holds, read in one transaction at the start: Google is attached; the account has a provider account and is `connected`; the prover is Isabelle and `Ready`; no list proof and no list order of the account is in flight. While an Isabelle prover is not ready the list stays wanted (D.8.4: "once the prover is `Ready`"). In a run whose prover is not Isabelle the list is dropped: no other prover can prove it. An account that is no longer a connected Google account is dropped from the wanted set, and nothing is written. D.9.1's "`can_carry_out`" alone is not the gate: it is true for the practice account under the practice provider. The wanted set joins no timer: every input runs the pump, the prover's `Ready` included | D.9.1 |
+| R8-17 | The start hands out `Job::ProveSystem` for `ListCalendars { account_id }`, serving no request, and the core remembers the account's `connect_generation` of that moment with the proof. It runs as a write that applies no mutation and sends no notice: the store accepts such a write and records nothing, so a list's start leaves no ledger row. (The start of a system proof that serves a request writes one, because it schedules its request.) The write is there to read the facts and the fence in one transaction and to hand the job out after it | D.9.1, B.11.3 |
+| R8-18 | The proof's result is matched by its job id. `system_proof_done` gets a branch for a job that serves no request and proves `ListCalendars`; before, such a result was dropped. It is judged as every system proof (`judge_system`: the digest, Isabelle, `Permit`, the fence with no observed revision). When a report bound to the job exists the proof is recorded (`SystemProofRecorded` with no request) in a commit `system.proof`. Accepted: the same commit checks that the account still has a provider account, is `connected` and has the generation the proof started with, and then hands out `Job::List(ListOrder)` with `deadline_ms` the commit's time plus `PROVIDER_CALL_MS`; when the check fails the proof is recorded and the list is dropped. A permit whose fence changed, a result with no report and a report bound to another digest: the account is wanted again and its list starts again through R8-16, at most `MAX_REPROOFS` times for one wanted list, then the list is dropped. The usual cause of a changed fence is a disconnect, which R8-16 then sees. Any other verdict (Isabelle decided and did not permit, or another prover's report): the list is dropped. A dropped list sets no problem (D.9.2: a list never sent sets none) and is not tried again by the core | D.9.1, B.11.3 |
+| R8-19 | Watchdogs. A list proof past its deadline (`PROOF_WATCHDOG_MS`) leaves `system_in_flight` and the lists' own state, and is handled as a result with no report (R8-18: wanted again within the count). A list order past `deadline_ms + ORDER_WATCHDOG_MARGIN_MS` is handled as its answer `Failed(Transient)` (D.5), through R8-21's checks: for an account that is no longer a connected Google account at the order's generation it writes nothing. Both are timers of the core read by `pump`, and both deadlines join `next_due_raw_ms` | D.5 |
+| R8-20 | A list order is numbered from `next_order_id` like every order, and kept in the lists' map with its account, its deadline and the generation. At most one list of an account is in flight, proof or order, whatever asked for it; an ask from a start or from `refresh_calendars` while one is in flight is served by it (D.9.5) | D.5, D.9.5 |
+| R8-21 | A list's answer changes calendars only when its `order_id` is in the lists' map, its `account_id` is that entry's, the account has a provider account, is `connected`, and its `connect_generation` is the entry's. Otherwise nothing is written. So an old answer never reaches an account that was disconnected, or connected again, since the order. The entry leaves the map in every case. From the second pull request on, the account signal that such an answer carries follows D.5 and DD15 (an `AuthLost` is still applied) | D.5, D.9.2 |
+| R8-22 | The signal a list's answer carries is not read in the first pull request. The second reads the signals of all five answers in one way. Ruled with the lead for the second pull request: the `AccessChanged` that a list's own answer carries asks for nothing (a list answered 403 would otherwise prove and list without end), and the signal of an ignored answer asks for nothing. A list asked by `AccessChanged` waits a least interval of 60 s for each account, kept in memory, counted from the start of the account's last list. The ask is remembered, never dropped: the account stays wanted with that not-before time, and the time joins `next_due_raw_ms`. An `AccessChanged` that arrives while a list of the account is in flight keeps the account wanted, since that list may have read Google before the change. Only asks from `AccessChanged` wait; a start, a `Connected` outcome and `refresh_calendars` never do | D.5, D.9.1 |
+| R8-23 | Quit clears the lists' state as it clears the orders (R5-46). `disconnect_google` needs no change in the first pull request: R8-21 ignores the answer and the watchdog of a list in flight | D.5, D.8.3 |
+
+**`refresh_calendars` (R8-24 to R8-26).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-24 | With Google attached, `refresh_calendars` is a stored command, operation type `owner.refresh_calendars`. Refusals in this order: no such account, `not_found`; an account with no provider account, `invalid_params` at `/params/account_id`, "This account is not a Google account."; an account that is not `connected`, `invalid_params` at `/params/account_id`, "This account is not connected.". Then the commit stores the answer and changes nothing: no row, no revision, no epoch, no notice. The account's list becomes wanted (R8-15) only when a new command commits, never on a stored repeat or a refusal | D.9.5 |
+| R8-25 | Its `commit_sequence` (changed by the lead's answer; D.9.5 says the commit records the answer "and nothing else"). The commit sends no notice. The answer's `commit_sequence` is the store's notice sequence read in the commit's own transaction: the last notice the commit follows, which is what the cursor of `get_snapshot` means. It is at least 1 for every account the broker made; a sequence of 0 is an invariant fault, as an impossible state is elsewhere in the core. This is the core's answer to the contract's open point CCR-3 for this command: the contract's README defines `commit_sequence` for a command that has an effect, and the sentence for a command with none goes to the contract session as a change request. The page reads no `commit_sequence` and waits for nothing after a refresh | D.9.5, A.6 row 40 |
+| R8-26 | It stays in `NOT_NARROWING` (D.9.4). It is allowed while a list of the account is in flight, and while the prover is not ready: the list then waits (R8-16). A test pins what it answers without Google (`unknown_method`, the fixed text, not stored, nothing committed) over the practice provider, no provider and the synthetic run | D.9.4, D.9.5 |
+
+**The list commit, `provider.calendars` (R8-27 to R8-35).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-27 | Every check comes before the first write, in the commit's own transaction. A `Listed` answer fails as a whole, with no calendar changed, when: it has more than `MAX_CALENDARS_PER_ACCOUNT` entries (`too_many_calendars`); two entries name one Google id (`rejected`); an entry's `access_role` is not one of the contract's five texts (`rejected`); an entry's Google id is empty or longer than 1,024 bytes (`rejected`); it does not have exactly one primary entry, an answer with no entry among them (`rejected`); the rebuilt account record plus the account's provider account entry, in canonical form, would pass `ACCOUNT_RESERVE_BYTES` minus `ACCOUNT_GROWTH_MARGIN_BYTES` (`too_large`). `TooMany` gives `too_many_calendars`, `Failed(Rejected)` gives `rejected`, `Failed(Transient)` and the order's watchdog give `unreachable`. The record is measured at the widest form it can take without a list: every calendar flag false, which is one byte longer than true, and a revision of the largest safe integer, as the owner's budget counts an agent (R6-19). So a later change of the selection or of the revision cannot push an unchanged list past the bound (the lead's review of 2026-12-08). The margin is what else an account can grow by without a list: the state can take its longest text, a reconnect another address, the entry its problems and times. D.11's sentence "keeps each account within its reserve" is true with this measure and this margin, not by the size at the list alone. The adapter leaves out an entry whose zone, role or id it cannot use, so an answer with no primary most likely lost it; applying it would unlist the primary, end its grants and lose the selection, while failing changes nothing and shows the owner a problem. The CD-W05 session answered on 2026-12-08: by Google's pages a real account lists exactly one primary, and failing such an answer is right; the adapter leaves the primary out in three cases, none expected (no zone of the contract's shape, an id that is not printable ASCII, a role that is none of Google's five), and the live run checks that each test account's primary has a zone | D.9.2 items 5 and 6, D.11 |
+| R8-28 | D.9.2 item 6 is corrected: the bound is on the entries of one list, and so on the rows a list leaves `listed`. The rows of an account are not counted: they are never deleted, and an account whose calendars come and go must not fail every list for good. Known and accepted: the rows of one account can grow without a bound while Google keeps naming new ids, at most 250 in one list | D.9.2 item 6, I.20 |
+| R8-29 | The rows. Each entry is matched by its Google id against every `provider_calendars` row of the account, listed or not. No row: a new id `cal-<32 hex>`, a row with revision 1, `listed: true`, `first_seen_ms` and `last_seen_ms` the commit's time. A row exists: it is put again, revision plus one, when its role, primary flag or zone differs from the entry's or it is not `listed`; it then takes the entry's role, primary flag and zone, `listed: true` and `last_seen_ms` the commit's time, and keeps its id, its Google id and `first_seen_ms`. A row that is `listed` and that no entry names: put with `listed: false` and `last_seen_ms` the account's `calendars_listed_at_ms` as it was before the commit, or the row's own `last_seen_ms` when the account was never listed. A row that needs no change is not put. Rows are never deleted. Because every Google id of the answer is distinct and is matched against all rows, the store's unique index can never refuse the commit | D.9.2 item 1, I.20 |
+| R8-30 | The record. Whether a calendar stays or comes is decided by the stored record and the answer, never by a row's flag: a calendar of the record whose row an entry names stays; an entry whose calendar is not in the record comes, as a new or a returning calendar; a calendar of the record that no entry names leaves. The account's `calendars` keeps the record's order for the calendars that stay and appends the ones that come in the answer's order, so a list that only reorders changes nothing. A calendar that stays keeps `selected` and `agent_drafts`; `agent_drafts` is cleared when its access is no longer `owner` or `writer`. A calendar that comes is not selected. The name and the access are the answer's. "Changed" means the rebuilt list differs from the stored one in any member | D.9.2 item 2 |
+| R8-31 | A reduction is a selected calendar that leaves the record or whose access fell (`owner`, `writer`, `writer_without_private_access`, `reader`, `free_busy_reader`). A cleared Agent Drafts flag is always one of these, since the Agent Drafts calendar is selected. For each reduced calendar its live grants end `authority_reduced` and the pending approvals that name it go `stale`, through the functions `select_calendars` uses. The epoch is raised once more only when the record changed and no grant ended (R5-86) | D.9.2 items 3 and 4 |
+| R8-32 | The writes, in this order: the grant ends, the stale moves, the one raise, each `ProviderCalendarPut`, `ProviderAccountPut` with `calendars_listed_at_ms` the commit's time and `last_list_problem` null, with its notice when a problem was stored (R8-13), then `AccountPut` with revision plus one and its notice, only when the record changed. A list that changes no calendar writes only the `ProviderAccountPut` (and the rows whose zone or primary flag changed): no epoch, no account notice (CO7 d). The store does not care about the order inside a commit; this order keeps the account's notice last | D.9.2 item 4 |
+| R8-33 | A failed list writes one commit `provider.calendars` with only `ProviderAccountPut` setting the label, and its notice, and only when the label differs from the stored one. The same failure again writes nothing. `calendars_listed_at_ms` is not changed by a failed list | D.9.2 |
+| R8-34 | After every list commit the record's calendars are exactly the rows `listed: true`. This is the core's own net: the store checks only that every calendar of the record has a row. A core test checks it after each case, as I.20 asks. `warning_calendars` that name a calendar which left the record are left as they are: no proof fact reads a calendar outside the record | D.9.2, I.20 |
+| R8-35 | `provider.calendars` is a narrowing commit when it changes the record. The first pull request pins the raise itself: a list that changes the record raises the revocation epoch, and a permit proved under the fence before it is no longer accepted; a list that changes nothing raises no counter, and the permit is accepted. An authorization already queued meets the handoff's check, which every raise of the epoch reaches in the same way and which D.9.4's test holds for the other commits; a test outside the core's own test module cannot hold a queued authorization, because the pump hands it off in the step of its permit. The constant `NARROWING_COMMITS` and this commit's place in the D.9.4 test come with the second pull request, which builds the other commits of that list | D.9.4, 0.5.3 |
+
+**Tests of the first pull request (R8-36 to R8-38).**
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-36 | A test gets a Google account by writing `AccountPut`, `ProviderAccountPut` with a subject and, where wanted, `ProviderCalendarPut` rows in one write, so I22 and I23 hold. The broker never makes that write before the second pull request, and every such test says so in its doc comment. Such a fixture keeps the record equal to the listed rows, unless the test is about a difference and says so. No member is added to `Seed` | D.9.2, A.5 |
+| R8-37 | The helpers are local to new test files. Tests attach `ProviderKind::Google` and an Isabelle prover, answer `Job::ProveSystem` by hand, and answer `Job::List` with `Input::Listed`. No test uses the adapter or the fake: the adapter depends on the core. Unit tests that need the practice provider are debug only, because the core's unit tests also run in the release profile | D.9.2 |
+| R8-38 | The design's five list tests are built with their names (`a_list_answered_too_many_sets_too_many_calendars_once`, `a_list_past_the_account_reserve_sets_too_large`, `a_list_of_more_than_250_entries_sets_too_many_calendars`, `a_list_that_succeeds_clears_the_list_problem`, `no_failed_list_ends_a_grant_or_raises_an_epoch`), with tests for every ruling above that states a behaviour. Among them, asked by the lead: with no request due, a list order's watchdog still fires and the next due time moves past it; a disconnect while a list order is in flight, then the watchdog, writes no commit; after a list proof's watchdog both `system_in_flight` and the lists' state hold nothing of it | D.9.2 |
+
+**Recorded for the second pull request, the account link in the core (R8-39 to R8-46, R8-49 and R8-50).** These
+are the state of the reading, of the lead's answer and of its review of the first pull request; the second pull
+request records them in full, or rules again.
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-39 | A new account is one `AccountPut` at revision 1 and one `ProviderAccountPut` with `connect_generation` 1, and its `Connect` carries 1. D.8.1 item 3's "plus one" is for an account that exists. That commit sends the account's notice, so the store's notice sequence is at least 1 for every account the broker made; R8-25 rests on it | D.8.1, I.20 |
+| R8-40 | A `connect_google` on an account that is `awaiting_consent` keeps the stored `state_before_connect`. The core never stores `awaiting_consent` there. Recovery restores `connected` only on a row that has a subject; a null `state_before_connect` on a row with a subject recovers to `cancelled` | D.8.1 item 2, D.8.4, I.20 |
+| R8-41 | An outcome is applied only to an account that is `awaiting_consent` at exactly its current generation. Before a `Connected` is written the core checks, in the commit: the scopes are the five; the subject is not empty and, on a reconnect, is the stored one; `provider_account_by_subject` finds no other account; `token_ref` is exactly `refresh-token-v1.` and the account id. A failed check is a failed outcome followed by `Forget`. The store would refuse each of these and halt, except an empty subject, which it would accept and which is no identity | D.8.2, I.20 |
+| R8-42 | Every outcome that leaves no token clears `token_ref` and empties `granted_scopes`. `missing_scope` is set only by a partial grant, as Google's name of the first missing scope in the port's order, from a table of four rows in the core with a test. `Connected` clears `last_connect_problem`, `auth_lost`, `missing_scope` and `state_before_connect`. Recovery's `cancelled` of a placeholder leaves `last_connect_problem` null | D.8.2, D.8.4, I.20 |
+| R8-43 | `disconnect_google` writes a `ProviderAccountPut` only for an account that has a provider account: on the practice account it would create a row and fail I22. Step 4 also clears `last_list_problem`, `missing_scope`, `token_ref` and `state_before_connect`, and drops the account's list in flight and its wanted list. The put and its notice come before the `AccountPut` | D.8.3 |
+| R8-44 | An unlink's answer is matched by an id of the run on `UnlinkOrder`, echoed by `Unlinked`, since one account can have two unlinks in a row. The `Forget` rule is D.8.2's whole rule, with the lead: no `Forget` while a newer `Connect` of the account is queued or running; and when that newer outcome is not `Connected`, or fails a check, `Forget` follows it in any case, reconnect or not (DD18). So the core remembers that it skipped one. Without the second half an old browser tab can finish as another Google user and leave that user's token under the account's name until the next start. The case "a stale `Connected` on an account connected at a newer generation" cannot happen: one sign-in worker thread and the adapter's supersede under the token-write lock put the outcome of generation g before that of g plus one. The third pull request therefore keeps exactly one sign-in worker, with `Connect` and `Forget` on its one queue. The CD-W05 session confirmed this reading on 2026-12-08, with one precision: the order of the outcomes comes from the one thread, and the lock of the token write is the second net. So the worker keeps three things: one thread takes the orders in the core's order; it hands each outcome to the core before it takes the next order; the way from the worker into the core keeps that order. The adapter's `unlink` takes no generation and holds no lock over its steps, so only the core's `unlink_in_flight` keeps an older unlink from a newer sign-in's token (D.8.1 item 4, D.8.3) | D.8.2, D.8.3, D.0 DD18 |
+| R8-45 | The sign-in watchdog is a timer in memory. Recovery settles every `awaiting_consent` account at each open, so no stored time is needed | D.8.6 |
+| R8-46 | The four `Job` variants and the shell, with the lead. The second pull request adds the variants and the shell's hunk after the third pull request of step P6 is merged; the lead reviews the hunk. The drop is not an arm of `ProviderOrder::of`, which has no outcome that means "drop": it goes in `Shell::route` before `of`, or `of` gets a third outcome; the match keeps no wildcard. The drop prints one fixed line and is recorded as the shell records a dropped order today, with no made-up input to the core and no panic. The real guard is in the core, because unlike a dropped order these jobs have no watchdog behind them: every link job, the unlinks at a start and the quit's `Supersede` included, is sent only when `ProviderKind::Google` is attached. A core test pins it: a run with the practice provider or with none, on a store that has provider rows, sends none of the four. The second pull request's new `Input` variants meet the arm for the listener's state in `handle_unavailable`, which also waits for that merge | 0.5.4, E.2.3 |
+| R8-49 | The lists and the one prover (the lead, after its review of the first pull request, 2026-12-08). One list proof is in flight at a time over all accounts; the other accounts stay wanted. As built in the first pull request a start hands out every account's proof in one step, with one deadline, against a prover that works one job at a time, so with many accounts the later ones run out before their turn, and they all sit ahead of an agent's first proof. A cause that is not a verdict (no report, a report bound to another job, the watchdog, a changed fence) never drops a list for the run: when the count of new starts is used up, the account stays wanted with a not-before time of 60 s, and the count starts again. A verdict other than `Permit` still drops the list. While the prover is not `Ready` the gate holds the list, so nothing loops. So no account is left stale without a sign for a whole run. This amends R8-18 from the second pull request on, where the not-before time of R8-22 is built | D.9.1, I.22 R8-18, R8-22 |
+| R8-50 | A commit that raises `connect_generation` without a disconnect, as `connect_google` on an account that is still `connected` does, drops the account's list in flight and its count, as R8-43 does at a disconnect. Otherwise an order of the old generation is in flight, the outcome of the new sign-in asks for a list, the ask is served by that order, its answer is ignored for its generation (R8-21), and nothing lists the new connection until the next start. The other way to the same end: an answer or a watchdog that is ignored for its generation marks the account wanted again when it is connected now | D.8.1, D.9.1, I.22 R8-21, R8-43 |
+
+**Recorded for the third pull request, the binary (R8-47 and R8-48).** These are the state of the reading and of
+the lead's answer; the third pull request records them in full, or rules again.
+
+| # | Ruling | Where |
+|---|---|---|
+| R8-47 | What a run with no Google provider answers to `connect_google` once the binary's part exists stays `unknown_method`, not stored, with a new text in CORE `owner/frames.rs` worded with the screens session. Today's text names CD-W05 and becomes untrue then. The same holds for `refresh_calendars` without Google (R8-6): its text, "This build cannot do this yet", gets its wording there too | D.8.1, D.9.5, W04 5.3 |
+| R8-48 | The quit's wait for the supersede is built inside the `Shell::stop` of the third pull request of step P6 (that pull request's ruling on the stop): after the closes are sent to the agent writers and before the rule checker's stop and its drain, which would otherwise throw `Input::Superseded` away; only when this quit sent a `Supersede`; one deadline for the writers and the supersede together. The lead gives the figures when that stop is built. ST9's marker test and the fake as a dev-dependency are the broker's (R7-20). No request to the CD-W05 session blocks the binary: its view override and its check of a repeated id are merged. From its review of 2026-12-08: the adapter reads no `deadline_ms`, so the provider worker makes the adapter's `until` from the order's `deadline_ms`; and the fake gives an account no primary calendar by itself, so a process test adds one | D.8.6, A.9 ST9, F ST9 |
+
+**Open, with who answers.**
+
+| Point | Who | State |
+|---|---|---|
+| D.11: only accounts with a provider account count at the reserve (R8-9) | the owner, by the merge of the second pull request of step P7b | agreed with the lead; an amendment of a merged row |
+| A sentence in the contract's README for the `commit_sequence` of a command with no effect (R8-25, CCR-3) | the contract session, then the owner | drafted as https://github.com/aregm/fabric/pull/84 on 2026-12-08: the sentence, and no schema, fixture or type change. It waits for the owner's decision whether a new sentence of the README raises the schema version. Until then R8-25 is the record; it does not block |
+| Can a real Google account list no primary calendar (R8-27 fails such an answer) | CD-W05 | answered 2026-12-08: no, by Google's pages; failing is right (R8-27). Whether a primary always has a zone is a check of the live run |
+| The reading of the sign-in flow that R8-44 rests on | CD-W05 | confirmed 2026-12-08, with what the worker must keep (R8-44) |
+| W05 3.2.1 says the system browser checks the address; the code has no such check | CD-W05 | told |
+| A calendar that returns comes back not selected and its grants are gone | the owner, told | accepted as fail closed; the store has no member to remember it |
+| 96 KiB for one account when names are long and not Latin | the owner, told | kept; a test with 250 names of 200 three-byte characters shows the refusal (`a_list_of_250_long_names_of_three_byte_characters_is_too_large`) |
+| The figures of the stop's one deadline (R8-48) | the lead | when the stop of the third pull request of step P6 is built |
+| A list that is dropped after its proof was started again three times leaves no sign beside the account, and the fence of a list's proof is the global one, so a change elsewhere also uses up the count (R8-18) | the lead | ruled 2026-12-08 for the second pull request (R8-49): a cause that is not a verdict never drops a list for the run, and one list proof is in flight at a time. No binary reaches the first pull request's rule |
+| A selected calendar whose access rises at Google, for example from reader to writer, becomes writable for agents with no step of the owner. Selection is by calendar, not by access (D.9.2, R8-30) | the owner, told | D.9.2 as written |

@@ -10,10 +10,11 @@
 //! a change in doubt is due for a read (D.7.4); a list or a release that no call can wait for
 //! any more is cancelled (BD4); every other request the pipeline drives is due now; every held
 //! result past its time is purged `expired`, its read's one-request grant ended
-//! `result_expired` (B.9, V15). Quit is the matching transaction at the end of input.
+//! `result_expired` (B.9, V15); with Google attached, every connected Google account asks for
+//! its calendar list (R8-15). Quit is the matching transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
-use fabric_desktop_contracts::owner::AttemptOutcome;
+use fabric_desktop_contracts::owner::{AccountState, AttemptOutcome};
 use fabric_storage::{
     Actor, IdempotencyScope, Mutation, ObservationPurpose, PurgeCause, ReadOutcome,
     SessionEndReason, StoreFault, VoidReason, WriteTx,
@@ -22,6 +23,7 @@ use fabric_storage::{
 use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, RetryPolicy};
 use crate::service::core::Core;
 use crate::service::held::needs_its_call;
+use crate::service::lists::Lists;
 use crate::service::pipeline::{no_retry_when_removed, retry_due};
 use crate::service::purge::purge_held;
 use crate::service::reads::{budget_spent, finish_read};
@@ -30,8 +32,15 @@ use crate::service::sessions::end_session;
 use crate::service::{Cx, plain};
 
 /// The recovery's changes, inside its transaction; `policy` is the run's retry policy, which a
-/// read left in `dispatching` retries under (BD8, R5-155).
-fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, policy: &RetryPolicy) -> Result<(), StoreFault> {
+/// read left in `dispatching` retries under (BD8, R5-155). With `google`, true when Google is
+/// attached, every account that has a provider account and is `connected` after recovery asks
+/// for its calendar list (R8-15).
+fn recover(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    policy: &RetryPolicy,
+    google: bool,
+) -> Result<(), StoreFault> {
     let now = cx.now_ms;
     let first_read = now.saturating_add(RECONCILE_FIRST_READ_DELAY_MS);
     tx.apply(Mutation::RunStarted {
@@ -166,6 +175,17 @@ fn recover(tx: &mut WriteTx<'_>, cx: &mut Cx<'_>, policy: &RetryPolicy) -> Resul
     for row in tx.read().due_purges(now)? {
         let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
     }
+    if google {
+        for row in tx.read().provider_accounts()? {
+            let connected = tx
+                .read()
+                .account(&row.account_id)?
+                .is_some_and(|a| a.state == AccountState::Connected);
+            if connected {
+                cx.after.list(row.account_id);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -175,7 +195,8 @@ impl Core {
         let mut meta = self.meta("broker.started", Actor::broker(), None, None);
         meta.idempotency = Some((IdempotencyScope::Startup, self.run_id.to_string()));
         let policy = self.settings.retry;
-        self.commit(meta, |tx, cx| recover(tx, cx, &policy))
+        let google = self.google_attached();
+        self.commit(meta, |tx, cx| recover(tx, cx, &policy, google))
     }
 
     /// End of input (5.8): one `broker.quit` transaction ends the live sessions and their
@@ -184,10 +205,10 @@ impl Core {
     /// The held answers still valid before it are answered with their status once it returned,
     /// before the connections close; a fault of the commit answers nothing (B.8.4). No
     /// job begins after it and no answer is matched: the agent and system proofs and the orders
-    /// in flight are forgotten, and so are the observe tries, the failed reconcile reads and the
-    /// system re-proof counts; `dispatching` effects are left for the next start. Every bound
-    /// connection and every connection in a handshake is closed, and the core forgets every
-    /// connection it knew.
+    /// in flight are forgotten, and so are the observe tries, the failed reconcile reads, the
+    /// system re-proof counts and the calendar lists wanted and in flight (R8-23); `dispatching`
+    /// effects are left for the next start. Every bound connection and every connection in a
+    /// handshake is closed, and the core forgets every connection it knew.
     pub(crate) fn quit(&mut self) -> Result<(), StoreFault> {
         let answers = self.take_held_for_quit()?;
         let windows = self.take_windows(true);
@@ -222,6 +243,7 @@ impl Core {
         self.observe_tries.clear();
         self.failed_reads.clear();
         self.orders.clear();
+        self.lists = Lists::default();
         Ok(())
     }
 }
