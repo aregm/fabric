@@ -565,9 +565,10 @@ impl Core {
     /// never records a revocation that nobody attempted. No outcome writes nothing. Then, when
     /// no unlink of the account is left in flight, a `Connect` held for it leaves, with the
     /// `Supersede` it needs, while its generation is still the account's and the account is
-    /// still `awaiting_consent`; otherwise it is dropped with its watchdog (D.8.1 item 4). That drop is a guard: every commit that raises the generation or ends
-    /// `awaiting_consent` while a `Connect` is held either hands out a newer `Connect`, which
-    /// replaces the held one, or an `Unlink`, which drops it earlier.
+    /// still `awaiting_consent`; otherwise it is dropped with its watchdog (D.8.1 item 4). That
+    /// drop is a guard: every commit that raises the generation or ends `awaiting_consent` while
+    /// a `Connect` is held either hands out a newer `Connect`, which replaces the held one, or an
+    /// `Unlink`, which drops it earlier.
     pub(crate) fn unlinked(
         &mut self,
         unlink_id: u64,
@@ -621,20 +622,25 @@ impl Core {
     /// ignored, `sign_in` is cleared when it names the watched flow, and `Unlink` with no
     /// revocation and the watched generation to supersede follows; otherwise nothing is
     /// written. No `Forget` follows: the unlink forgets the token, and the sign-in worker may
-    /// still be inside the flow.
+    /// still be inside the flow. Watchdogs that pass together are handled in the order of their
+    /// deadlines, then of their account ids, so their commits, their notices and the ids of their
+    /// unlinks are the same from run to run (R8-65).
     pub(in crate::service) fn link_due(&mut self) -> Result<(), StoreFault> {
         if self.link.watchdogs.is_empty() {
             return Ok(());
         }
         let now = self.now;
-        let due: Vec<(Id, u64)> = self
+        let mut due: Vec<(i64, Id, u64)> = self
             .link
             .watchdogs
             .iter()
             .filter(|(_, (_, deadline))| now >= *deadline)
-            .map(|(account_id, (generation, _))| (account_id.clone(), *generation))
+            .map(|(account_id, (generation, deadline))| {
+                (*deadline, account_id.clone(), *generation)
+            })
             .collect();
-        for (account_id, generation) in due {
+        due.sort();
+        for (_, account_id, generation) in due {
             self.link.watchdogs.remove(&account_id);
             let meta = self.meta("provider.connect", Actor::broker(), None, None);
             let applied = self.commit(meta, |tx, cx| {
@@ -838,8 +844,7 @@ impl Core {
 /// list ends with the commit. No job (R8-64). Where a refresh failed, the adapter has deleted the
 /// stored token before it signals. Where a call was refused for a missing permission, the token
 /// stays stored under the account's name, unused, until a reconnect replaces it, a disconnect's
-/// unlink removes it or the next start's unlink forgets it; a `Forget` here would delete it
-/// without a revocation, and a later disconnect could then not revoke it.
+/// unlink removes it or the next start's unlink forgets it.
 fn auth_lost_commit(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

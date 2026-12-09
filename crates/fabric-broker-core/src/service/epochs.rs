@@ -96,8 +96,9 @@ pub(crate) const NOT_NARROWING: &[OwnerMethod] = &[
     OwnerMethod::RefreshCalendars,
 ];
 
-/// The commits of the broker, by operation type, that narrow authority or change a fact a proof
-/// or a card reads, each of which raises an epoch of the fence (D.9.4, R8-35).
+/// The commits of the broker on a Google account, by operation type, that narrow authority or
+/// change a fact a proof or a card reads, each of which raises an epoch of the fence; the test of
+/// D.9.4 drives each of them (R8-35).
 #[cfg(all(test, debug_assertions))]
 pub(crate) const NARROWING_COMMITS: &[&str] = &[
     // An applied outcome of a sign-in or a sign-in's watchdog: the account's state changes.

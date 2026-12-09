@@ -1009,6 +1009,78 @@ fn a_sign_in_with_no_outcome_is_cancelled_by_its_watchdog() {
     h.verify();
 }
 
+/// Two connected accounts made by the broker, then a reconnect of each, the one with the larger
+/// id first and the other `gap_ms` later, so both are `awaiting_consent` with a sign-in watchdog
+/// set: the second `Connect` supersedes the first sign-in, which ends no watchdog. Then the clock
+/// passes both deadlines and one tick runs. Returns the two ids, the smaller first, the ledger
+/// rows that tick wrote and its output.
+fn two_watchdogs_pass(label: &str, gap_ms: u64) -> (String, String, Vec<String>, Output) {
+    let mut h = google_run(label);
+    let x = connected_account(&mut h, "subject-x");
+    let y = connected_account(&mut h, "subject-y");
+    let (small, large) = if x < y { (x, y) } else { (y, x) };
+    let _ = connect_order(&mut h, Some(&large));
+    h.advance(gap_ms);
+    let _ = connect_order(&mut h, Some(&small));
+    assert_eq!(state(&h, &large), json!("awaiting_consent"));
+    assert_eq!(state(&h, &small), json!("awaiting_consent"));
+    h.advance(WATCHDOG_MS);
+    let head = h.ledger_head();
+    let fired = h.tick();
+    assert!(fired.halt.is_none());
+    let rows = h
+        .ledger()
+        .into_iter()
+        .filter(|r| r.seq > head)
+        .map(|r| r.operation_type)
+        .collect();
+    assert_eq!(state(&h, &large), json!("cancelled"));
+    assert_eq!(state(&h, &small), json!("cancelled"));
+    h.verify();
+    (small, large, rows, fired)
+}
+
+/// The accounts of the account notices in `output`, in order.
+fn account_notices(output: &Output) -> Vec<String> {
+    notices_of(output, "account")
+        .iter()
+        .map(|n| {
+            n["change"]["account"]["account_id"]
+                .as_str()
+                .expect("an account id")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// D.8.6, R8-65: sign-in watchdogs that pass in the same tick are handled in the order of their
+/// deadlines, then of their account ids: two `provider.connect` commits in that order, the
+/// account notices in that order, and the ids of the two unlinks rising in that order. With
+/// equal deadlines the smaller account id goes first, though its `Connect` left second; with
+/// the larger id's deadline 1 ms earlier, the larger id goes first.
+#[test]
+fn watchdogs_that_pass_together_are_handled_by_deadline_then_account_id() {
+    for (label, gap_ms) in [("gu-watchdogs-equal", 0), ("gu-watchdogs-apart", 1)] {
+        let (small, large, rows, fired) = two_watchdogs_pass(label, gap_ms);
+        let expected = if gap_ms == 0 {
+            [small.clone(), large.clone()]
+        } else {
+            [large.clone(), small.clone()]
+        };
+        assert_eq!(rows, ["provider.connect", "provider.connect"], "{label}");
+        assert_eq!(account_notices(&fired), expected, "{label}");
+        let sent = unlinks(&fired);
+        assert_eq!(
+            sent.iter()
+                .map(|u| u.account_id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            expected,
+            "{label}"
+        );
+        assert!(sent[0].unlink_id < sent[1].unlink_id, "{label}: {sent:?}");
+    }
+}
+
 /// D.8.6: an outcome of the watched generation that arrives in time ends the watchdog: the next
 /// due time no longer names it, and past its deadline nothing is written.
 #[test]

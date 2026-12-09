@@ -432,7 +432,7 @@ fn step_ready(
         // A tick brings no input: the pumps before and after it do the due work.
         Input::Tick => {}
         Input::Connected(outcome) => core.connected(outcome)?,
-        // A supersede's answer writes nothing: only the shell waits for it, at quit.
+        // The core keeps nothing for a superseded flow and does nothing with this input.
         Input::Superseded { .. } => {}
         Input::Unlinked {
             unlink_id,
@@ -643,8 +643,8 @@ impl Broker {
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
     /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
-    /// deadlines, held answers' deadlines, the list proofs' and list orders' watchdogs, and the
-    /// sign-in watchdogs.
+    /// deadlines, held answers' deadlines, the list proofs' and list orders' watchdogs, the times
+    /// of the wanted lists that are still ahead, and the sign-in watchdogs.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {

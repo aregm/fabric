@@ -126,7 +126,7 @@ impl Lists {
     }
 
     /// Marks the account's list as wanted from `at`; when it is wanted already, the earlier time
-    /// wins and the ask keeps its number.
+    /// wins and the ask keeps its number. A new ask gets the next number.
     fn want_at(&mut self, account_id: Id, at: i64) {
         if let Some(wanted) = self.wanted.get_mut(&account_id) {
             wanted.at = wanted.at.min(at);
@@ -202,17 +202,24 @@ impl Lists {
     /// list starts again (R8-18, R8-49): from `now` while its re-proof count is below
     /// `MAX_REPROOFS`, and the count rises; otherwise not before `now` plus
     /// `LIST_MIN_INTERVAL_MS`, and the count starts again from zero. Such a cause never drops a
-    /// list for the run.
+    /// list for the run. The account always takes a new ask number, behind the accounts already
+    /// waiting (R8-61, R8-65): an ask of `AccessChanged` that waits for it is taken out, and the
+    /// account is wanted again from the earlier of the two times.
     fn again(&mut self, account_id: &Id, now: i64) {
         self.proving.remove(account_id);
         let count = self.reproofs.get(account_id).copied().unwrap_or(0);
-        if count < MAX_REPROOFS {
+        let at = if count < MAX_REPROOFS {
             self.reproofs.insert(account_id.clone(), count + 1);
-            self.want_at(account_id.clone(), now);
+            now
         } else {
             self.reproofs.remove(account_id);
-            self.want_at(account_id.clone(), now.saturating_add(LIST_MIN_INTERVAL_MS));
-        }
+            now.saturating_add(LIST_MIN_INTERVAL_MS)
+        };
+        let at = self
+            .wanted
+            .remove(account_id)
+            .map_or(at, |waiting| waiting.at.min(at));
+        self.want_at(account_id.clone(), at);
     }
 
     /// Drops the account's list, wanted or proving: it leaves the wanted set, its list proof
@@ -1276,6 +1283,38 @@ mod tests {
         assert!(!lists.started.contains_key(&a) && !lists.wanted.contains_key(&a));
         lists.want_after_change(a.clone(), 80_000);
         assert_eq!(lists.wanted[&a].at, 80_000);
+    }
+
+    /// R8-61, R8-65: an account wanted again after a list proof with no verdict takes a new
+    /// place behind the accounts already waiting, also when an ask of `AccessChanged` made while
+    /// its proof ran was waiting for it; its time is the earlier of the two.
+    #[test]
+    fn an_account_wanted_again_after_no_verdict_goes_behind_the_waiting_ones() {
+        let a = Id::new("acct-a").unwrap();
+        let b = Id::new("acct-b").unwrap();
+        let mut lists = Lists::default();
+        lists.started.insert(a.clone(), 5_000);
+        lists.proving.insert(a.clone(), 1);
+        lists.want_after_change(a.clone(), 6_000);
+        let waiting = lists.wanted[&a];
+        assert_eq!(
+            waiting.at,
+            5_000 + LIST_MIN_INTERVAL_MS,
+            "kept while in flight"
+        );
+        lists.want(b.clone(), 7_000);
+        assert!(lists.wanted[&b].ask > waiting.ask, "B asked after A");
+
+        lists.again(&a, 7_000);
+        assert!(!lists.proving.contains_key(&a));
+        assert_eq!(lists.wanted[&a].at, 7_000, "the earlier of the two times");
+        assert!(
+            lists.wanted[&a].ask > lists.wanted[&b].ask,
+            "a new ask number"
+        );
+        assert_eq!(lists.ready(70_000), Some(b.clone()), "B starts first");
+        lists.wanted.remove(&b);
+        assert_eq!(lists.ready(70_000), Some(a.clone()), "then A");
     }
 
     /// R8-18: `sent` clears the account's re-proof count when its order is handed out, and a

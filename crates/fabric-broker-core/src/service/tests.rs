@@ -3436,7 +3436,17 @@ fn every_narrowing_commit_raises_an_epoch_of_the_fence() {
         }
         committed.push(operation);
     }
-    assert_eq!(committed, NARROWING_COMMITS);
+    // Written out here, not taken from the list: a new entry with no case, or a case whose entry
+    // left the list, fails.
+    assert_eq!(
+        committed,
+        [
+            "provider.connect",
+            "provider.calendars",
+            "provider.auth_lost",
+            "broker.started",
+        ]
+    );
 }
 
 /// B.8.1: a held entry whose connection is still open is valid only while that connection is
