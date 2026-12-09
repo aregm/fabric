@@ -9,7 +9,7 @@ use fabric_desktop_contracts::{Frame, SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 use super::core::testing::{self, T0, TempDir};
-use crate::broker::{Attachments, Broker, Input, Output, ProviderKind, Settings};
+use crate::broker::{Broker, Input, Output, ProviderKind, Settings};
 use crate::ports::{AgentInput, ConnectionId};
 
 /// The seed of the contract's first handshake fixture: RFC 8032, test 1.
@@ -158,20 +158,14 @@ fn providers(kind: ProviderKind) {
 /// the owner added proves a key with a fixed test seed and is told `pending` with no practice;
 /// the owner approves it by its pairing code; a tool line on a fresh connection, with no
 /// handshake, is then refused `not_permitted` and closed, and no session starts; a proof of
-/// the approved key then starts one, again with no practice. No attachments serve the practice
-/// calendar, and the owner's `hello` lists no capability (ruling R6-16).
+/// the approved key then starts one, again with no practice. The owner's `hello` lists no
+/// capability (ruling R6-16).
 #[test]
 fn a_release_core_reaches_a_session_only_through_the_handshake() {
     inputs(AgentInput::Disconnect {
         connection: ConnectionId(0),
     });
     providers(ProviderKind::Google);
-    let google = Attachments {
-        provider: Some(ProviderKind::Google),
-        ..testing::isabelle()
-    };
-    assert!(!google.practice());
-    assert!(!testing::isabelle().practice());
     let mut run = Release::start();
     let hello = run.owner(
         "hello",

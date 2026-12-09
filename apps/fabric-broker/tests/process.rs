@@ -2128,7 +2128,8 @@ fn a_practice_run_without_the_synthetic_agent_says_so_everywhere() {
     let dir = TempDir::new();
     let fake = FakeIsabelle::new(&dir.0.join("fake"));
     let mut broker = Broker::spawn_from(fake.command(&dir.data(), false), true);
-    let OwnerResult::Hello(hello) = broker.result(&hello(3)) else {
+    let OwnerResult::Hello(hello) = broker.result(&hello(fabric_desktop_contracts::SCHEMA_VERSION))
+    else {
         panic!()
     };
     assert_eq!(
