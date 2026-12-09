@@ -2119,8 +2119,8 @@ fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_noth
 /// key and the stand-in Isabelle and without the synthetic agent is a practice run, and says so:
 /// `hello` names the build `<version> CD-W04 practice` and the capability `practice_calendar`;
 /// stderr holds the practice line exactly once and no line of a run without a rule prover; and
-/// the snapshot holds the practice account with the practice calendar's name and no agent. The
-/// stand-in cannot start, so nothing is proved.
+/// the snapshot holds the practice account with its address (E.1.6), the practice calendar's
+/// name and no agent. The stand-in cannot start, so nothing is proved.
 #[cfg(unix)]
 #[test]
 fn a_practice_run_without_the_synthetic_agent_says_so_everywhere() {
@@ -2143,6 +2143,10 @@ fn a_practice_run_without_the_synthetic_agent_says_so_everywhere() {
     let accounts = snapshot["accounts"].as_array().expect("accounts");
     assert_eq!(accounts.len(), 1, "{snapshot}");
     assert_eq!(accounts[0]["account_id"], "synthetic-account", "{snapshot}");
+    assert_eq!(
+        accounts[0]["email"], "synthetic@example.invalid",
+        "{snapshot}"
+    );
     let calendars = accounts[0]["calendars"].as_array().expect("calendars");
     assert_eq!(calendars.len(), 1, "{snapshot}");
     assert_eq!(

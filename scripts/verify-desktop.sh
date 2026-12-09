@@ -62,7 +62,10 @@
 # place from FABRIC_BROKER_ISABELLE_HOME, FABRIC_BROKER_ISABELLE_USER_HOME and
 # FABRIC_BROKER_RULES_DIR, all three or none; with none, the repository's development layout
 # (.tooling/isabelle and isabelle). The test that starts Isabelle from the relay's environment
-# (its variables and a fixed PATH) runs first, by name. Every store uses the test key in a
+# (its variables and a fixed PATH) runs first, by name. Before the other live tests it builds the
+# debug MCP bridge beside the debug broker and names it in FABRIC_BRIDGE_UNDER_TEST: one live test
+# runs a real agent in a practice run through that bridge, which it starts from the broker's own
+# configuration text, with --key-dir and a scratch home. Every store uses the test key in a
 # temporary directory; nothing reaches the Keychain. The first run can build Isabelle's session
 # heap for several minutes.
 #
@@ -491,7 +494,12 @@ live() {
     echo "[3/4] The rule theory's corpus"
     sh "$RUN" cargo test --locked -p fabric-broker-policy --test corpus -- --ignored --test-threads=1
 
-    echo "[4/4] The broker's live tests"
+    echo "[4/4] The broker's live tests, with the debug MCP bridge"
+    # The bridge sits beside the debug broker, so the broker's configuration text names it, and
+    # the live test of a real agent in a practice run starts it from that text.
+    sh "$RUN" cargo build --locked -p fabric-mcp-bridge
+    FABRIC_BRIDGE_UNDER_TEST="$ROOT/target/debug/fabric-mcp-bridge"
+    export FABRIC_BRIDGE_UNDER_TEST
     sh "$RUN" cargo test --locked -p fabric-broker --test live -- --ignored --test-threads=1 --nocapture
 }
 

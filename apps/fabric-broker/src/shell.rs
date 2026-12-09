@@ -1952,7 +1952,9 @@ mod tests {
     }
 
     /// PW sh02: while another holder keeps the store, the broker runs in the unavailable mode and
-    /// the Isabelle worker never starts, so it never touches `<data_dir>/prover`.
+    /// the Isabelle worker never starts, so it never touches `<data_dir>/prover`. Its
+    /// configuration, the test key and Isabelle without the synthetic agent, is a practice run
+    /// (row 4 of E.1.2) whose store is held, so nothing is seeded.
     #[cfg(debug_assertions)]
     #[test]
     fn the_isabelle_worker_does_not_start_while_the_store_is_in_use() {
