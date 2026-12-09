@@ -347,7 +347,10 @@ fn jobs(out: &Outbox) -> Vec<ProofJob> {
             | Job::Observe(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -370,7 +373,10 @@ fn orders(out: &Outbox) -> Vec<DispatchOrder> {
             | Job::Observe(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -1614,6 +1620,9 @@ fn outbox_shape(
             Job::Read(_) => "read",
             Job::Reconcile(_) => "reconcile",
             Job::List(_) => "list",
+            Job::Connect(_) => "connect",
+            Job::Supersede(_) => "supersede",
+            Job::Forget(_) => "forget",
         })
         .collect();
     (

@@ -157,6 +157,14 @@ impl Lists {
         self.proving.remove(account_id);
         self.reproofs.remove(account_id);
     }
+
+    /// Ends every list of the account (R8-50): it leaves the wanted set, and its list proof, its
+    /// list orders in flight and its re-proof count are forgotten. A late result or answer of
+    /// them then matches nothing and is ignored.
+    fn drop_account(&mut self, account_id: &Id) {
+        self.drop_list(account_id);
+        self.orders.retain(|_, o| &o.account_id != account_id);
+    }
 }
 
 /// The account the list proof `job` lists.
@@ -423,14 +431,17 @@ fn rebuild(
 }
 
 /// Puts the provider account `after` over `before`, and sends its notice when the entry the
-/// owner sees changed (R8-13).
-fn put_provider_account(
+/// owner sees changed (R8-13). A new provider account, with no `before`, always sends it.
+pub(crate) fn put_provider_account(
     tx: &mut WriteTx<'_>,
-    before: &ProviderAccountRow,
+    before: Option<&ProviderAccountRow>,
     after: ProviderAccountRow,
 ) -> Result<(), StoreFault> {
     let shown = provider_account_view(&after)?;
-    let changed = provider_account_view(before)? != shown;
+    let changed = match before {
+        Some(before) => provider_account_view(before)? != shown,
+        None => true,
+    };
     tx.apply(Mutation::ProviderAccountPut { row: after })?;
     if changed {
         tx.notify(Change::ProviderAccount(shown))?;
@@ -453,7 +464,7 @@ fn list_failed(
         last_list_problem: Some(problem),
         ..stored.clone()
     };
-    put_provider_account(tx, stored, after)
+    put_provider_account(tx, Some(stored), after)
 }
 
 /// The `provider.calendars` commit of a matched list answer (D.9.2, R8-21, R8-27 to R8-34). An
@@ -514,7 +525,7 @@ fn list_commit(
     for row in rebuilt.puts {
         tx.apply(Mutation::ProviderCalendarPut { row })?;
     }
-    put_provider_account(tx, &provider, listed_row(&provider, cx.now_ms))?;
+    put_provider_account(tx, Some(&provider), listed_row(&provider, cx.now_ms))?;
     if rebuilt.changed {
         tx.apply(Mutation::AccountPut {
             account: rebuilt.record.clone(),
@@ -528,6 +539,16 @@ impl Core {
     /// True when this run attached Google: only then does the core list calendars (R8-6).
     pub(crate) fn google_attached(&self) -> bool {
         self.attachments.provider == Some(ProviderKind::Google)
+    }
+
+    /// Ends every list of the account (R8-50): its wanted list, its list proof, its list orders
+    /// in flight and its re-proof count, and its list proof's job leaves `system_in_flight`. A
+    /// late result, answer or watchdog of them then matches nothing, and cannot reach a list of
+    /// the account started later.
+    pub(in crate::service) fn drop_lists_of(&mut self, account_id: &Id) {
+        self.lists.drop_account(account_id);
+        self.system_in_flight
+            .retain(|_, job| listed_account(job) != Some(account_id));
     }
 
     /// The lists' due work, from the pump (R8-16, R8-17, R8-19): first the list proofs past

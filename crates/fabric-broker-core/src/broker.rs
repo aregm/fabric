@@ -215,6 +215,16 @@ pub enum Input {
     Reconciled(ReconcileDone, Option<EventView>),
     /// A provider worker's answer to a list order.
     Listed(ListDone),
+    /// The sign-in worker's outcome of a sign-in.
+    Connected(ConnectOutcome),
+    /// The unlink worker's answer to a supersede: `ended` is true when it ended a sign-in that
+    /// was running.
+    Superseded {
+        /// The sign-in the supersede named.
+        flow: FlowName,
+        /// Whether it ended a running sign-in.
+        ended: bool,
+    },
 }
 
 /// Work for a worker thread.
@@ -234,6 +244,12 @@ pub enum Job {
     Reconcile(ReconcileOrder),
     /// A list of one account's calendars for the provider worker.
     List(ListOrder),
+    /// A sign-in for the sign-in worker.
+    Connect(ConnectOrder),
+    /// The end of a sign-in, for the unlink worker.
+    Supersede(FlowName),
+    /// Forgets the account's stored token, for the sign-in worker.
+    Forget(fabric_desktop_contracts::scalar::Id),
 }
 
 /// What one call to the broker produced.
@@ -363,6 +379,9 @@ fn step_ready(
         Input::Listed(done) => core.listed(done)?,
         // A tick brings no input: the pumps before and after it do the due work.
         Input::Tick => {}
+        Input::Connected(outcome) => core.connected(outcome)?,
+        // A supersede's answer writes nothing: only the shell waits for it, at quit.
+        Input::Superseded { .. } => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -551,6 +570,8 @@ impl Broker {
                     prover.health = status;
                 }
             }
+            // No sign-in runs while the store cannot be used: its answers are dropped.
+            Input::Connected(_) | Input::Superseded { .. } => {}
         }
         Ok(())
     }

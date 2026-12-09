@@ -22,6 +22,7 @@ pub(crate) mod grants;
 pub(crate) mod handshake;
 pub(crate) mod held;
 pub(crate) mod limits;
+pub(crate) mod link;
 pub(crate) mod lists;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
@@ -102,6 +103,10 @@ pub(crate) struct AfterCommit {
     /// The accounts whose calendar list this commit asks for: each is marked as wanted once
     /// the commit is made (R8-15).
     pub(crate) lists: Vec<Id>,
+    /// The accounts whose calendar list this commit ends: each leaves the wanted set, and its
+    /// list proof, its list order in flight and its re-proof count are forgotten once the
+    /// commit is made (R8-50).
+    pub(crate) lists_dropped: Vec<Id>,
 }
 
 impl AfterCommit {
@@ -126,6 +131,11 @@ impl AfterCommit {
     /// Asks for the calendar list of `account_id` once the commit is made.
     pub(crate) fn list(&mut self, account_id: Id) {
         self.lists.push(account_id);
+    }
+
+    /// Ends the calendar list of `account_id`, wanted or in flight, once the commit is made.
+    pub(crate) fn drop_list(&mut self, account_id: Id) {
+        self.lists_dropped.push(account_id);
     }
 }
 

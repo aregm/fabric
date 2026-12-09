@@ -27,6 +27,7 @@ use crate::service::clock::Clock;
 use crate::service::handshake::Challenge;
 use crate::service::held::Held;
 use crate::service::limits::{BusyWindows, HandshakeWindows};
+use crate::service::link::Link;
 use crate::service::lists::Lists;
 use crate::service::purge::purge_held;
 use crate::service::requests::calendars_of;
@@ -206,6 +207,8 @@ pub(crate) struct Core {
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     /// The calendar lists wanted and in flight (R8-14).
     pub(in crate::service) lists: Lists,
+    /// The account link of this run: the sign-in under way and the `Forget`s owed (R8-52).
+    pub(in crate::service) link: Link,
     /// The bound connections: each carries a session of its agent.
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
     /// The connections that sent `agent_hello` and wait to prove it, at most `MAX_HANDSHAKES`.
@@ -272,6 +275,7 @@ impl Core {
             next_order_id: 0,
             orders: BTreeMap::new(),
             lists: Lists::default(),
+            link: Link::default(),
             connections: HashMap::new(),
             handshakes: HashMap::new(),
             closing: HashSet::new(),
@@ -492,16 +496,17 @@ impl Core {
         }
     }
 
-    /// Applies what a commit changed in memory: first the asks for calendar lists, which mark
-    /// their accounts as wanted, then sessions, then the connections they leave without a
-    /// session, whose held answers are dropped with no reply, then the work of the ended
-    /// requests, then the released results, kept for the held answers of this step, then, when
-    /// the commit raised an epoch, `false` into the flag of every read order in flight, then the
-    /// jobs, each proof and system proof numbered and kept in flight, each dispatch, observe,
-    /// reconcile and read numbered and kept in flight with the state its commit handed over, and
-    /// each list order numbered and kept in the lists' state. The first observe of a need starts
-    /// its tries. A read order this commit hands out keeps its flag: its authority was read in
-    /// this commit.
+    /// Applies what a commit changed in memory: first the calendar lists it ends, then the asks
+    /// for calendar lists, which mark their accounts as wanted, then sessions, then the
+    /// connections they leave without a session, whose held answers are dropped with no reply,
+    /// then the work of the ended requests, then the released results, kept for the held answers
+    /// of this step, then, when the commit raised an epoch, `false` into the flag of every read
+    /// order in flight, then the jobs, each proof and system proof numbered and kept in flight,
+    /// each dispatch, observe, reconcile and read numbered and kept in flight with the state its
+    /// commit handed over, each list order numbered and kept in the lists' state, and each link
+    /// job through the account link, which drops it without Google attached (R8-46, R8-52). The
+    /// first observe of a need starts its tries. A read order this commit hands out keeps its
+    /// flag: its authority was read in this commit.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -514,7 +519,11 @@ impl Core {
             // `Core::write` checkpoints after a purge once this returned.
             purged: _,
             lists,
+            lists_dropped,
         } = after;
+        for account_id in &lists_dropped {
+            self.drop_lists_of(account_id);
+        }
         for account_id in lists {
             self.lists.want(account_id);
         }
@@ -698,6 +707,8 @@ impl Core {
                     self.lists.sent(&order);
                     self.outbox.jobs.push(Job::List(order));
                 }
+                Job::Connect(order) => self.send_connect(order),
+                job @ (Job::Supersede(_) | Job::Forget(_)) => self.send_link_job(job),
             }
         }
     }

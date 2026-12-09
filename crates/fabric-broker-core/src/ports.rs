@@ -834,6 +834,16 @@ pub struct ConnectOutcome {
     pub result: ConnectResult,
 }
 
+/// A sign-in named by the core's numbers: the account and that account's `connect_generation`
+/// when its `Connect` was sent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FlowName {
+    /// The account.
+    pub account_id: Id,
+    /// The account's connect generation when the sign-in was sent.
+    pub generation: u64,
+}
+
 /// How a sign-in ended.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConnectResult {

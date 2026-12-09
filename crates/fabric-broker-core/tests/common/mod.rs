@@ -608,7 +608,10 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
             | Job::Observe(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -626,7 +629,10 @@ pub fn system_jobs(output: &Output) -> Vec<SystemProofJob> {
             | Job::Observe(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -644,7 +650,10 @@ pub fn observe_orders(output: &Output) -> Vec<ObserveOrder> {
             | Job::Dispatch(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -714,7 +723,10 @@ pub fn read_orders(output: &Output) -> Vec<ReadOrder> {
             | Job::Dispatch(_)
             | Job::Observe(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -815,7 +827,10 @@ pub fn reconcile_orders(output: &Output) -> Vec<ReconcileOrder> {
             | Job::Dispatch(_)
             | Job::Observe(_)
             | Job::Read(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }
@@ -928,7 +943,10 @@ pub fn dispatches(output: &Output) -> Vec<DispatchOrder> {
             | Job::Observe(_)
             | Job::Read(_)
             | Job::Reconcile(_)
-            | Job::List(_) => None,
+            | Job::List(_)
+            | Job::Connect(_)
+            | Job::Supersede(_)
+            | Job::Forget(_) => None,
         })
         .collect()
 }

@@ -266,6 +266,9 @@ fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, 
             Job::Read(_) => "read".to_owned(),
             Job::Reconcile(_) => "reconcile".to_owned(),
             Job::List(_) => "list".to_owned(),
+            Job::Connect(_) => "connect".to_owned(),
+            Job::Supersede(_) => "supersede".to_owned(),
+            Job::Forget(_) => "forget".to_owned(),
         })
         .collect();
     (
