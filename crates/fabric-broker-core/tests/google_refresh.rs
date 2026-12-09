@@ -860,20 +860,33 @@ fn a_list_that_changes_nothing_leaves_the_fence_of_a_proof_in_flight() {
 
 // Hostile answers.
 
-/// R8-22: a list's answer that carries the account signal `AuthLost` or `AccessChanged` is
-/// applied as if it carried none: the list is applied (the provider account, never listed in
-/// the fixture, is listed at the commit's time and its revision rises by one), the account
-/// stays `connected`, its provider account records no lost authorization, and no further list
-/// is asked for, then or later. The Google account is written by hand; the broker never makes
-/// that write.
+/// R8-22, R8-57: a list's answer that carries an account signal is applied as a list first (the
+/// provider account, never listed in the fixture, is listed at the commit's time and its
+/// revision rises by one), and asks for no further list, then or later. `AccessChanged` on a
+/// list's own answer changes nothing else (R8-22): the account stays `connected` and its
+/// provider account records no lost authorization.
+///
+/// R8-57 changed the two `AuthLost` cases. Before, the signal was not read, and they asserted
+/// what `AccessChanged` asserts: provider account revision 2, no notice, the account
+/// `connected`, no cause recorded. Now the signal is applied in its own commit after the list's:
+/// provider account revision 3, the notice `account` only (the hand-written provider account
+/// names no token's end, so the owner's entry does not change), the account
+/// `reauthentication_required`, the cause recorded and no token's name.
+/// The Google account is written by hand; the broker never makes that write.
 #[test]
-fn a_list_answer_with_an_account_signal_changes_no_account_state_and_asks_for_no_list() {
+fn a_list_answer_with_an_account_signal_is_applied_as_a_list_first_and_asks_for_no_list() {
     let signals = [
-        AccountSignalKind::AuthLost(AuthLostCause::GrantEnded),
-        AccountSignalKind::AuthLost(AuthLostCause::ClientRejected),
-        AccountSignalKind::AccessChanged,
+        (
+            AccountSignalKind::AuthLost(AuthLostCause::GrantEnded),
+            Some(AuthLostCause::GrantEnded),
+        ),
+        (
+            AccountSignalKind::AuthLost(AuthLostCause::ClientRejected),
+            Some(AuthLostCause::ClientRejected),
+        ),
+        (AccountSignalKind::AccessChanged, None),
     ];
-    for signal in signals {
+    for (signal, lost) in signals {
         let mut h = stopped("gr-signal");
         h.advance(1_000);
         let started = h.start();
@@ -882,22 +895,36 @@ fn a_list_answer_with_an_account_signal_changes_no_account_state_and_asks_for_no
         assert_eq!(listed_at(&h), (1, None), "never listed");
         let answered_at = i64::try_from(h.now).expect("a time fits i64");
         let output = answer_with(&mut h, &order, ListAnswer::Listed(same()), Some(signal));
+        let revision = if lost.is_some() { 3 } else { 2 };
         assert_eq!(
             listed_at(&h),
-            (2, Some(answered_at)),
+            (revision, Some(answered_at)),
             "the answer was applied as a list"
         );
-        assert!(notices(&output).is_empty());
+        if lost.is_some() {
+            let kinds: Vec<String> = notices(&output)
+                .iter()
+                .map(|n| n["change"]["kind"].as_str().expect("a kind").to_owned())
+                .collect();
+            // The hand-written provider account names no token's end, so the owner's entry
+            // does not change and only the account's notice is sent.
+            assert_eq!(kinds, ["account"]);
+        } else {
+            assert!(notices(&output).is_empty());
+        }
         assert!(list_proofs(&output).is_empty());
         no_list_later(&mut h, 1_000);
         no_list_later(&mut h, 600_000);
         let _ = h.quit();
         let (account, provider, _) = stored(&mut h);
-        assert_eq!(
-            serde_json::to_value(account.state).unwrap(),
-            json!("connected")
-        );
-        assert_eq!(provider.auth_lost, None);
+        let state = if lost.is_some() {
+            "reauthentication_required"
+        } else {
+            "connected"
+        };
+        assert_eq!(serde_json::to_value(account.state).unwrap(), json!(state));
+        assert_eq!(provider.auth_lost, lost);
+        assert_eq!(provider.token_ref.is_none(), lost.is_some());
         assert_eq!(provider.last_list_problem, None);
         assert_eq!(provider.connect_generation, 1);
         h.verify();
@@ -1047,6 +1074,7 @@ fn a_refresh_in_a_run_without_an_isabelle_prover_lists_nothing() {
 /// R8-16: a refresh while the prover starts, then `disconnect_google` before the prover is
 /// ready: once it is ready the account is no longer a connected Google account, so it leaves
 /// the wanted set; no list proof leaves, then or later, and nothing is written for the list.
+/// The disconnect itself puts the provider account (R8-43); the list changes nothing after it.
 /// The Google account is written by hand; the broker never makes that write.
 #[test]
 fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing() {
@@ -1063,6 +1091,17 @@ fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing
     let _ = result(&response);
     assert!(list_proofs(&output).is_empty());
     disconnect(&mut h, GOOGLE);
+    let disconnected: ProviderAccountRow = {
+        let record: String = h
+            .raw()
+            .query_row(
+                "SELECT record FROM provider_accounts WHERE account_id = ?1",
+                [GOOGLE],
+                |row| row.get(0),
+            )
+            .expect("the provider account");
+        serde_json::from_str(&record).expect("a provider account record")
+    };
     let head = h.ledger_head();
     let ready = h.handle(Input::ProverHealth(ProverStatus::Ready));
     assert!(list_proofs(&ready).is_empty(), "no list proof once ready");
@@ -1076,14 +1115,18 @@ fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing
     );
     let _ = h.quit();
     let (_, provider, _) = stored(&mut h);
-    assert_eq!(provider.revision, 1, "the provider account is untouched");
+    assert_eq!(
+        provider, disconnected,
+        "the provider account is as the disconnect left it"
+    );
     assert_eq!(provider.last_list_problem, None);
     h.verify();
 }
 
-/// Answers the list proof `job` with no report until the list is dropped: `MAX_REPROOFS` new
-/// proofs follow, then none.
-fn drop_by_reproofs(h: &mut Harness, mut job: SystemProofJob) {
+/// Answers the list proof `job` with no report until its new starts are used up:
+/// `MAX_REPROOFS` new proofs follow, then none at once, nor a second later (R8-49: the list then
+/// waits `LIST_MIN_INTERVAL_MS`).
+fn use_up_reproofs(h: &mut Harness, mut job: SystemProofJob) {
     for round in 0..=MAX_REPROOFS {
         let answered = h.prove_system(system_no_report(&job));
         assert!(list_orders(&answered).is_empty(), "round {round}");
@@ -1092,26 +1135,27 @@ fn drop_by_reproofs(h: &mut Harness, mut job: SystemProofJob) {
             assert_eq!(again.len(), 1, "round {round}: a new proof");
             job = again.into_iter().next().expect("a proof");
         } else {
-            assert!(again.is_empty(), "the list is dropped");
+            assert!(again.is_empty(), "no new proof at once");
         }
     }
     no_list_later(h, 1_000);
 }
 
-/// R8-18: after a list was dropped because its proof was started again `MAX_REPROOFS` times, a
-/// new `refresh_calendars` starts a list again, and that list again has the full count of
+/// R8-18, R8-22, R8-49: after a list's proof was started again `MAX_REPROOFS` times and the list
+/// waits its interval (R8-49 replaced the drop), a new `refresh_calendars` starts a list at once
+/// (only asks from `AccessChanged` wait, R8-22), and that list again has the full count of
 /// re-proofs: a new ask starts with a fresh count. The Google account is written by hand; the
 /// broker never makes that write.
 #[test]
-fn a_refresh_after_a_dropped_list_starts_with_a_fresh_reproof_count() {
+fn a_refresh_after_the_reproofs_are_used_up_starts_at_once_with_a_fresh_reproof_count() {
     let mut h = idle("gr-fresh-count");
     let (response, output) = refresh(&mut h, "command-1", GOOGLE);
     let _ = result(&response);
-    drop_by_reproofs(&mut h, list_proof_of(&output, GOOGLE));
+    use_up_reproofs(&mut h, list_proof_of(&output, GOOGLE));
 
     let (response, output) = refresh(&mut h, "command-2", GOOGLE);
     let _ = result(&response);
-    drop_by_reproofs(&mut h, list_proof_of(&output, GOOGLE));
+    use_up_reproofs(&mut h, list_proof_of(&output, GOOGLE));
     h.verify();
 }
 

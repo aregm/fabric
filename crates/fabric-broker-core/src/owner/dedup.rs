@@ -26,7 +26,7 @@ use fabric_storage::{
 use serde_json::json;
 
 use super::frames::{refusal_frame, refuse, result_frame};
-use super::{agents, calendars, commands, groups, preferences, profiles};
+use super::{accounts, agents, calendars, commands, groups, preferences, profiles};
 use crate::service::core::Core;
 use crate::service::{Cx, OwnerRefusal, invariant};
 
@@ -42,6 +42,7 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::DecideRequest => "owner.decide_request",
         OwnerMethod::PauseAgent => "owner.pause_agent",
         OwnerMethod::RevokeGrant => "owner.revoke_grant",
+        OwnerMethod::ConnectGoogle => "owner.connect_google",
         OwnerMethod::DisconnectGoogle => "owner.disconnect_google",
         OwnerMethod::SelectCalendars => "owner.select_calendars",
         OwnerMethod::RefreshCalendars => "owner.refresh_calendars",
@@ -51,7 +52,6 @@ fn operation_type(method: OwnerMethod) -> Option<&'static str> {
         OwnerMethod::RemoveAgent => "owner.remove_agent",
         OwnerMethod::Hello
         | OwnerMethod::GetSnapshot
-        | OwnerMethod::ConnectGoogle
         | OwnerMethod::GetRequestDetails
         | OwnerMethod::GetProof
         | OwnerMethod::Subscribe
@@ -101,6 +101,10 @@ fn execute(
         OwnerCall::SelectCalendars(p) => {
             OwnerResult::SelectCalendars(calendars::select_calendars(tx, cx, p)?)
         }
+        // Reached only in a run that attached Google (R8-56).
+        OwnerCall::ConnectGoogle(p) => {
+            OwnerResult::ConnectGoogle(accounts::connect_google(tx, cx, p)?)
+        }
         // Reached only in a run that attached Google (R8-6).
         OwnerCall::RefreshCalendars(p) => {
             OwnerResult::RefreshCalendars(calendars::refresh_calendars(tx, cx, p)?)
@@ -120,7 +124,6 @@ fn execute(
         OwnerCall::RemoveAgent(p) => OwnerResult::RemoveAgent(agents::remove_agent(tx, cx, p)?),
         OwnerCall::Hello(_)
         | OwnerCall::GetSnapshot(_)
-        | OwnerCall::ConnectGoogle(_)
         | OwnerCall::GetRequestDetails(_)
         | OwnerCall::GetProof(_)
         | OwnerCall::Subscribe(_)
