@@ -500,7 +500,7 @@ fn list_commit(
 
 impl Core {
     /// True when this run attached Google: only then does the core list calendars (R8-6).
-    pub(in crate::service) fn google_attached(&self) -> bool {
+    pub(crate) fn google_attached(&self) -> bool {
         self.attachments.provider == Some(ProviderKind::Google)
     }
 

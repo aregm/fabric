@@ -1,11 +1,13 @@
 //! `select_calendars` (design D.9.3): which calendars of an account agents may use, and its
-//! Agent Drafts calendar.
+//! Agent Drafts calendar. `refresh_calendars` (D.9.5): the owner asks for a Google account's
+//! calendar list.
 
 use fabric_desktop_contracts::common::{CalendarAccess, CalendarRef};
 use fabric_desktop_contracts::owner::{
-    Calendar, Change, SelectCalendarsParams, SelectCalendarsResult,
+    AccountState, Calendar, Change, RefreshCalendarsParams, RefreshCalendarsResult,
+    SelectCalendarsParams, SelectCalendarsResult,
 };
-use fabric_desktop_contracts::scalar::{Id, List};
+use fabric_desktop_contracts::scalar::{Id, List, PositiveCount};
 use fabric_storage::{Counter, Mutation, TxError, WriteTx};
 
 use super::commands::{conflict, next_revision, not_found, refused};
@@ -17,6 +19,12 @@ use crate::service::{Cx, OwnerRefusal, epochs, invariant};
 /// The answer to an Agent Drafts calendar that is not selected or not writable.
 pub(crate) const AGENT_DRAFTS_MESSAGE: &str =
     "The Agent Drafts calendar must be selected, and the account must own it or write to it.";
+
+/// The answer to `refresh_calendars` on an account that has no provider account.
+pub(crate) const NOT_GOOGLE_MESSAGE: &str = "This account is not a Google account.";
+
+/// The answer to `refresh_calendars` on an account that is not `connected`.
+pub(crate) const NOT_CONNECTED_MESSAGE: &str = "This account is not connected.";
 
 /// `select_calendars` (D.9.3). Checks in this order: the account, its revision, every named
 /// calendar, then the Agent Drafts calendar. Allowed in any account state. A calendar no longer
@@ -107,4 +115,31 @@ pub(crate) fn select_calendars(
         commit_sequence: sequence,
         account,
     })
+}
+
+/// `refresh_calendars` (D.9.5, R8-24, R8-25), answered only in a run that attached Google.
+/// Checks in this order: the account, its provider account, its state `connected`. The commit
+/// stores the answer and changes nothing else: no row, no revision, no epoch, no notice. Its
+/// `commit_sequence` is the store's notice sequence in this transaction, the last notice the
+/// commit follows. After the commit the account's list is wanted; a list of the account in
+/// flight serves it, and while the prover is not ready it waits.
+pub(crate) fn refresh_calendars(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    p: &RefreshCalendarsParams,
+) -> Result<RefreshCalendarsResult, TxError<OwnerRefusal>> {
+    let r = tx.read();
+    let Some(account) = r.account(&p.account_id)? else {
+        return not_found("account");
+    };
+    if r.provider_account(&p.account_id)?.is_none() {
+        return refused(invalid_params("/params/account_id"), NOT_GOOGLE_MESSAGE);
+    }
+    if account.state != AccountState::Connected {
+        return refused(invalid_params("/params/account_id"), NOT_CONNECTED_MESSAGE);
+    }
+    let commit_sequence = PositiveCount::new(r.meta()?.notice_sequence)
+        .map_err(|_| invariant("a command's commit follows a notice"))?;
+    cx.after.list(p.account_id.clone());
+    Ok(RefreshCalendarsResult { commit_sequence })
 }
