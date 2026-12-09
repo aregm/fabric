@@ -418,7 +418,7 @@ and you can allow it.
 ### 12.5 The run
 
 Connect test accounts A and B on the Accounts and calendars screen, then go through the checks the session
-gives you (the rows of gate `CD-G2b` and the live checks LV1 to LV18 of the CD-W05 design, section 15). Every
+gives you (the rows of gate `CD-G2b` and the live checks LV1 to LV19 of the CD-W05 design, section 15). Every
 request an agent stands behind comes from the client of 12.4.
 
 Tell the session what you saw at each step, in words. Do not paste a token, the content of the client file, or
