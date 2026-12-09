@@ -847,18 +847,21 @@ fn bt02_the_next_broker_removes_a_killed_broker_s_socket_and_binds() {
     let scratch = Scratch::new();
     let first = Broker::on(&scratch.data());
     assert!(socket_at(&scratch.socket()));
-    let left = std::fs::symlink_metadata(scratch.socket())
-        .expect("the socket")
-        .ino();
     first.kill();
     assert!(socket_at(&scratch.socket()), "the killed broker's socket");
+    // Nobody listens on the killed broker's socket: a connect to it is refused. A bind on a path
+    // that still holds a socket fails, so the handshake below shows that the next broker removed
+    // the stale socket and bound its own. The file's number is no evidence of that: a file
+    // system may give a new file the number of the one just removed.
+    let refused = match Agent::try_connect(&scratch.socket()) {
+        Ok(_) => panic!("a connection to the socket of a killed broker"),
+        Err(refused) => refused,
+    };
+    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused, "{refused}");
 
     let mut next = Broker::on(&scratch.data());
     assert_eq!(next.channel(), (json!("listening"), Value::Null));
-    let bound = std::fs::symlink_metadata(scratch.socket())
-        .expect("the socket")
-        .ino();
-    assert_ne!(bound, left, "the stale socket was not bound anew");
+    assert!(socket_at(&scratch.socket()));
     let key = key(1);
     let agent = next.enroll(&scratch.socket(), "Agent after a kill", &key);
     Broker::bind(&scratch.socket(), &agent, &key).hang_up();

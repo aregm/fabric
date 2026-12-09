@@ -8567,7 +8567,7 @@ main `62173af`, after a reading pass by twelve readers and a critic. Step P6 is 
 P6a to P6d below (ruling R6-1). This section records the rulings as each pull request builds what they rule; the
 first pull request records R6-1 to R6-12, and R6-28 to R6-32 after its review. The second records R6-13 to R6-24,
 R6-37 to R6-44 made during its build, R6-45 to R6-49 after its review, and R6-50 and R6-51 after a second
-look. The third records R6-25, R6-26, R6-33 to R6-36 and R6-52 to R6-93.
+look. The third records R6-25, R6-26, R6-33 to R6-36 and R6-52 to R6-94.
 The section I.20 is taken by step P7a, which is built at the same time.
 Where a ruling and the design differ, the ruling wins, and the design is corrected in the pull request that builds
 the thing. The design cites them as "ruling R6-n". The rulings of the earlier steps (I.14 to I.19) still hold,
@@ -8670,7 +8670,7 @@ used, which cannot happen because nothing listens before the store is open (CD15
 | R6-50 | Where the pairing code is (corrects C.2.1; closes the reading's point A-3). The store keeps the key and has no column or mutation of its own for the code. The code is worked out from the key whenever the agent's record is built. It appears in the store only inside the stored answers of owner commands that carry the agent's record (`approve_agent`, `remove_agent`, `pause_agent`). The code is no secret: it is a short form of the public key, shown so the owner can compare it | C.2.1 |
 | R6-51 | The second look's other points. The test of the owner's budget pins the widest form by a figure written in the test, not by the function it tests. The built-in agent's comment says which arm reads the refusal of a handshake frame. W04 gains three amendments: 10.4 (the start of the broker takes the function for the configuration text; the next due time includes a challenge's deadline and the end of a handshake window; the new numbers and the list of bound connections), 5.5 with D24 and section 4 (a line on a connection with no binding is refused, closed and counted; the audit row `not_permitted` is written only for a debug build's call), and 5.6 (`remove_agent` raises the revocation epoch once when it ends no grant). The prover wiring design's list of what the shell holds gains the configuration text's items | C.14.1; BR `synthetic.rs`; W04 10.4, 5.5, 5.6, D24, section 4; PW |
 
-**The third pull request: the listener and the bundle (R6-25, R6-26, R6-33 to R6-36, R6-52 to R6-93).**
+**The third pull request: the listener and the bundle (R6-25, R6-26, R6-33 to R6-36, R6-52 to R6-94).**
 
 | # | Ruling | Where |
 |---|---|---|
@@ -8722,3 +8722,4 @@ used, which cannot happen because nothing listens before the store is open (CD15
 | R6-91 | The write deadline's watcher: the failure of its start is decided under its lock, and its one line is written after the lock is released, so a slow error output holds no writer | C.9.6 |
 | R6-92 | Names say what a test shows: the test of R6-84 is named for the end a waiting peer sees once the agent channel's steps are done and the entries are dropped; that the stop takes those steps before the rule checker's stop is met by reading. The stress test's ignore reason names no role: "a stress run; run it by name" | C.14.2 |
 | R6-93 | Sentences the second look found in the documents: the accept thread's one event and the ids of refused streams (C.9.2), the broker's prefix on every line of the listener (C.9.1), the chain of R6-78 as R6-90 makes it (C.9.6), the socket's path under a temporary directory of macOS (E.1.8), the data directory's owner (W04 3.3), and the desktop README's parts C and G | C.9.1, C.9.2, C.9.6, E.1.8, W04 3.3, `apps/fabric-desktop/README.md` |
+| R6-94 | After the first run of CI on Linux: bt02 compared the number of the socket's file before and after the next broker bound, and Linux gave the new file the number of the removed one, so the test failed although the broker had removed the stale socket and bound its own. The test now shows the same thing on every file system: after the kill a connect to the socket is refused, and after the next broker's start a client completes a handshake; a bind on a path that still holds a socket fails, so the stale one was removed. No code of the broker changed | C.14.2 bt02; BR `tests/agent_socket.rs` |
