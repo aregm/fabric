@@ -79,6 +79,7 @@ fn shape(output: &Output) -> (usize, usize, Vec<u64>, Vec<String>, Vec<String>, 
             Job::Connect(_) => "connect".to_owned(),
             Job::Supersede(_) => "supersede".to_owned(),
             Job::Forget(_) => "forget".to_owned(),
+            Job::Unlink(_) => "unlink".to_owned(),
         })
         .collect();
     (

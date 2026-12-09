@@ -1,22 +1,26 @@
-//! The account link of Google accounts (D.8.1, D.8.2; R8-41, R8-42, R8-46, R8-52, R8-54,
-//! R8-55): the link of this run in memory, the link jobs a commit hands out, and the
-//! `provider.connect` commit that applies a sign-in's outcome.
+//! The account link of Google accounts (D.8.1 to D.8.3, D.8.6; R8-41 to R8-46, R8-52, R8-54,
+//! R8-55, R8-59): the link of this run in memory, the link jobs a commit hands out, the
+//! `provider.connect` commit that applies a sign-in's outcome or a sign-in's watchdog, and the
+//! `provider.revoke` commit that records an unlink's revocation.
 //!
 //! A commit hands out a link job through `AfterCommit::job`. `after_commit` gives it to this
 //! file, the one place of the guard of R8-46: with any attachment but Google the job is
 //! dropped and nothing of it is kept. After a restart no sign-in is under way.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fabric_desktop_contracts::owner::{Account, AccountState, Change};
 use fabric_desktop_contracts::scalar::Id;
 use fabric_storage::{
-    Actor, ConnectProblem, Counter, Mutation, ProviderAccountRow, StoreFault, WriteTx,
+    Actor, ConnectProblem, Counter, Mutation, ProviderAccountRow, RevocationState, StoreFault,
+    WriteTx,
 };
 
 use crate::broker::Job;
 use crate::owner::commands::next_revision;
-use crate::ports::{ConnectOrder, ConnectOutcome, ConnectResult, FlowName};
+use crate::ports::{
+    ConnectOrder, ConnectOutcome, ConnectResult, FlowName, RevokeOutcome, UnlinkOrder,
+};
 use crate::service::core::Core;
 use crate::service::lists::put_provider_account;
 use crate::service::reconcile::reads_due_of_account;
@@ -45,11 +49,25 @@ const MISSING_LABELS: [(&str, &str); 4] = [
 /// The fixed start of a token's name; the account id follows it.
 const TOKEN_REF_PREFIX: &str = "refresh-token-v1.";
 
+/// How long a sign-in may go without an outcome, counted from the commit that sent or held its
+/// `Connect` (D.8.6, R8-59): the browser's wait, five provider calls and the order watchdog's
+/// margin.
+pub(crate) const CONNECT_WATCHDOG_MS: i64 = 455_000;
+
 /// The account link of one run, in memory (R8-52). After a restart nothing is under way.
 #[derive(Default)]
 pub(in crate::service) struct Link {
     /// The latest `Connect` sent whose outcome has not arrived (D.8.1 item 4).
     sign_in: Option<FlowName>,
+    /// The unlinks in flight, by account, by their ids (R8-44).
+    unlinks: HashMap<Id, BTreeSet<u64>>,
+    /// The id of the last unlink of this run; ids start at 1.
+    next_unlink_id: u64,
+    /// The `Connect` held for an account while an unlink of it is in flight (D.8.1 item 4).
+    held: HashMap<Id, ConnectOrder>,
+    /// The sign-in watchdogs: by account, the watched generation and its deadline on the core
+    /// clock (D.8.6, R8-45).
+    watchdogs: HashMap<Id, (u64, i64)>,
     /// The accounts owed a `Forget`: a stale `Connected` outcome came while a newer `Connect` of
     /// the account was sent and its outcome not applied (R8-44, R8-55).
     forget_owed: HashSet<Id>,
@@ -69,6 +87,49 @@ impl Link {
         if self.sign_in.as_ref() == Some(flow) {
             self.sign_in = None;
         }
+    }
+
+    /// The unlink `order` leaves (D.8.3 step 5): it takes the next id of the run, the account
+    /// joins the unlinks in flight, a `Connect` held for it is dropped, `sign_in` is cleared when
+    /// it names the account, its watchdog ends, and no `Forget` is owed for it any more: the
+    /// unlink forgets the token.
+    fn unlink(&mut self, mut order: UnlinkOrder) -> UnlinkOrder {
+        self.next_unlink_id += 1;
+        order.unlink_id = self.next_unlink_id;
+        let account_id = &order.account_id;
+        self.unlinks
+            .entry(account_id.clone())
+            .or_default()
+            .insert(order.unlink_id);
+        self.held.remove(account_id);
+        if self
+            .sign_in
+            .as_ref()
+            .is_some_and(|flow| &flow.account_id == account_id)
+        {
+            self.sign_in = None;
+        }
+        self.watchdogs.remove(account_id);
+        self.forget_owed.remove(account_id);
+        order
+    }
+
+    /// The answer of the unlink `unlink_id` of `account_id`: true when it was in flight, and it
+    /// is no longer.
+    fn unlinked(&mut self, unlink_id: u64, account_id: &Id) -> bool {
+        let Some(ids) = self.unlinks.get_mut(account_id) else {
+            return false;
+        };
+        let was = ids.remove(&unlink_id);
+        if ids.is_empty() {
+            self.unlinks.remove(account_id);
+        }
+        was
+    }
+
+    /// The earliest deadline of the sign-in watchdogs, on the core clock.
+    pub(in crate::service) fn next_due_ms(&self) -> Option<i64> {
+        self.watchdogs.values().map(|(_, deadline)| *deadline).min()
     }
 }
 
@@ -251,13 +312,48 @@ fn connect_commit(
             }
         });
     };
-    let failed = match &outcome.result {
+    let applied = apply_outcome(tx, cx, account, &stored, &outcome.result, false)?;
+    if applied.connected {
+        return Ok(Settled::Connected);
+    }
+    if applied.forget || owed {
+        cx.after.job(Job::Forget(account_id.clone()));
+    }
+    Ok(Settled::Failed)
+}
+
+/// What an applied outcome did.
+struct Applied {
+    /// It was a passing `Connected`.
+    connected: bool,
+    /// It was any other outcome, and a `Forget` follows it: the account had a token before this
+    /// sign-in, or the outcome was `Connected` (the worker stored a token).
+    forget: bool,
+}
+
+/// Applies `result` to `account`, which is `awaiting_consent` at the generation of its provider
+/// account `stored` (R8-41, R8-54), and writes, in this order: the one raise of the revocation
+/// epoch, the provider account with its notice when the owner's entry changed, and the account
+/// with its notice last. With `raise_generation` the provider account's `connect_generation`
+/// rises by one too, so a late outcome of this generation is ignored (D.8.6). A passing
+/// `Connected` then asks for the account's list and makes its changes in doubt due. Hands out no
+/// job.
+fn apply_outcome(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    account: Account,
+    stored: &ProviderAccountRow,
+    result: &ConnectResult,
+    raise_generation: bool,
+) -> Result<Applied, StoreFault> {
+    let account_id = account.account_id.clone();
+    let failed = match result {
         ConnectResult::Connected {
             subject,
             scopes,
             token_ref,
             ..
-        } => check_connected(tx, &stored, subject, scopes, token_ref)?,
+        } => check_connected(tx, stored, subject, scopes, token_ref)?,
         ConnectResult::ConsentDenied => Some(Failed::new(AccountState::ConsentDenied, None)),
         ConnectResult::PartialGrant { missing } => Some(Failed {
             missing_scope: missing_scope_of(missing),
@@ -277,7 +373,7 @@ fn connect_commit(
         }
     };
     let revision = stored.revision + 1;
-    let (row, record) = match (&failed, &outcome.result) {
+    let (row, record) = match (&failed, result) {
         (
             None,
             ConnectResult::Connected {
@@ -333,32 +429,55 @@ fn connect_commit(
             return Err(invariant("only a connected outcome passes its checks"));
         }
     };
+    let row = ProviderAccountRow {
+        connect_generation: stored.connect_generation + u64::from(raise_generation),
+        ..row
+    };
     // The account's state changes and no grant ends, so the revocation epoch rises once.
     epochs::raise(tx, Counter::RevocationEpoch)?;
-    put_provider_account(tx, Some(&stored), row)?;
+    put_provider_account(tx, Some(stored), row)?;
     tx.apply(Mutation::AccountPut {
         account: record.clone(),
     })?;
     tx.notify(Change::Account(record))?;
     if failed.is_none() {
         cx.after.list(account_id.clone());
-        reads_due_of_account(tx, cx, account_id)?;
-        return Ok(Settled::Connected);
+        reads_due_of_account(tx, cx, &account_id)?;
+        return Ok(Applied {
+            connected: true,
+            forget: false,
+        });
     }
-    if stored.token_ref.is_some() || outcome_connected || owed {
-        cx.after.job(Job::Forget(account_id.clone()));
-    }
-    Ok(Settled::Failed)
+    Ok(Applied {
+        connected: false,
+        forget: stored.token_ref.is_some() || matches!(result, ConnectResult::Connected { .. }),
+    })
 }
 
 impl Core {
-    /// A `Connect` a commit handed out (D.8.1 item 4, R8-46, R8-52). Without Google attached it
-    /// is dropped and nothing of it is kept. Otherwise, when another sign-in is under way, its
-    /// `Supersede` leaves first, then the `Connect`, which becomes the sign-in under way.
+    /// A `Connect` a commit handed out (D.8.1 item 4, D.8.6, R8-46, R8-52, R8-59). Without
+    /// Google attached it is dropped and nothing of it is kept. Otherwise the account's watchdog
+    /// watches the order's generation until the commit's time plus `CONNECT_WATCHDOG_MS`. While
+    /// an unlink of the account is in flight the order is held, in place of an older held one,
+    /// and nothing leaves; otherwise it leaves as `push_connect` hands it out.
     pub(in crate::service) fn send_connect(&mut self, order: ConnectOrder) {
         if !self.google_attached() {
             return;
         }
+        let deadline = self.now.saturating_add(CONNECT_WATCHDOG_MS);
+        self.link
+            .watchdogs
+            .insert(order.account_id.clone(), (order.generation, deadline));
+        if self.link.unlinks.contains_key(&order.account_id) {
+            self.link.held.insert(order.account_id.clone(), order);
+            return;
+        }
+        self.push_connect(order);
+    }
+
+    /// Hands out the `Connect` `order`: when another sign-in is under way, its `Supersede`
+    /// leaves first; then the `Connect`, which becomes the sign-in under way (D.8.1 item 4).
+    fn push_connect(&mut self, order: ConnectOrder) {
         let flow = FlowName {
             account_id: order.account_id.clone(),
             generation: order.generation,
@@ -367,6 +486,19 @@ impl Core {
             self.outbox.jobs.push(Job::Supersede(older));
         }
         self.outbox.jobs.push(Job::Connect(order));
+    }
+
+    /// An `Unlink` a commit handed out (D.8.3 step 5, D.8.4, D.8.6; R8-44, R8-46, R8-52).
+    /// Without Google attached it is dropped and nothing of it is kept. Otherwise it is numbered
+    /// from the run's unlink ids, the account joins the unlinks in flight, a `Connect` held for
+    /// the account is dropped, `sign_in` is cleared when it names the account, the account's
+    /// watchdog ends, no `Forget` is owed for it any more, and the job leaves.
+    pub(in crate::service) fn send_unlink(&mut self, order: UnlinkOrder) {
+        if !self.google_attached() {
+            return;
+        }
+        let order = self.link.unlink(order);
+        self.outbox.jobs.push(Job::Unlink(order));
     }
 
     /// A `Supersede` or a `Forget` a commit handed out (R8-46, R8-52): it leaves as it is with
@@ -382,7 +514,8 @@ impl Core {
     /// kept. `sign_in` is cleared when it names the outcome's flow. A stale `Connected` for an
     /// account `awaiting_consent` at a newer generation leaves a `Forget` owed; a
     /// passing `Connected` clears the owed mark, and any other applied outcome hands out the
-    /// owed `Forget` and clears the mark.
+    /// owed `Forget` and clears the mark. An applied outcome of the watched generation ends the
+    /// account's watchdog.
     pub(crate) fn connected(&mut self, outcome: ConnectOutcome) -> Result<(), StoreFault> {
         // The account link acts only with Google attached (R8-46): nothing is read or written.
         if !self.google_attached() {
@@ -399,17 +532,195 @@ impl Core {
             }
             Settled::Connected | Settled::Failed => {
                 self.link.forget_owed.remove(&outcome.account_id);
+                // An applied outcome of the watched generation ends its watchdog.
+                if self
+                    .link
+                    .watchdogs
+                    .get(&outcome.account_id)
+                    .is_some_and(|(generation, _)| *generation == outcome.generation)
+                {
+                    self.link.watchdogs.remove(&outcome.account_id);
+                }
             }
         }
         Ok(())
     }
+
+    /// The answer of an unlink (D.8.3 step 5, R8-44). Without Google attached it is dropped, and
+    /// nothing is read, written or kept. An answer whose id is not in flight for its account is
+    /// ignored. Otherwise the id leaves; a revocation's outcome is recorded in one
+    /// `provider.revoke` commit by the broker, which puts the provider account with `revoked` or
+    /// `not_confirmed` and its notice only while its `revocation` is `pending`. No outcome writes
+    /// nothing. Then, when no unlink of the account is left in flight, a `Connect` held for it
+    /// leaves, with the `Supersede` it needs, while its generation is still the account's and
+    /// the account is still `awaiting_consent`; otherwise it is dropped with its watchdog (D.8.1
+    /// item 4). That drop is a guard: every commit that raises the generation or ends
+    /// `awaiting_consent` while a `Connect` is held either hands out a newer `Connect`, which
+    /// replaces the held one, or an `Unlink`, which drops it earlier.
+    pub(crate) fn unlinked(
+        &mut self,
+        unlink_id: u64,
+        account_id: &Id,
+        outcome: Option<RevokeOutcome>,
+    ) -> Result<(), StoreFault> {
+        // The account link acts only with Google attached (R8-46): nothing is read or written.
+        if !self.google_attached() {
+            return Ok(());
+        }
+        if !self.link.unlinked(unlink_id, account_id) {
+            return Ok(());
+        }
+        if let Some(outcome) = outcome {
+            let meta = self.meta("provider.revoke", Actor::broker(), None, None);
+            self.commit(meta, |tx, _| revoke_commit(tx, account_id, &outcome))?;
+        }
+        if self.link.unlinks.contains_key(account_id) {
+            return Ok(());
+        }
+        let Some(order) = self.link.held.remove(account_id) else {
+            return Ok(());
+        };
+        let current = self.read(|r| {
+            let awaiting = r
+                .account(account_id)?
+                .is_some_and(|a| a.state == AccountState::AwaitingConsent);
+            let generation = r
+                .provider_account(account_id)?
+                .map(|p| p.connect_generation);
+            Ok(awaiting && generation == Some(order.generation))
+        })?;
+        if current {
+            self.push_connect(order);
+        } else if self
+            .link
+            .watchdogs
+            .get(account_id)
+            .is_some_and(|(generation, _)| *generation == order.generation)
+        {
+            // The dropped order's sign-in never starts, so nothing is left to watch.
+            self.link.watchdogs.remove(account_id);
+        }
+        Ok(())
+    }
+
+    /// The sign-in watchdogs past their deadline, from the pump (D.8.6; R8-45, R8-59). Each
+    /// leaves, and one `provider.connect` commit by the broker reads the account again: when it
+    /// is still `awaiting_consent` at the watched generation, it is applied as the outcome
+    /// `Cancelled(timed_out)` with its generation raised by one more, so a late outcome is
+    /// ignored, `sign_in` is cleared when it names the watched flow, and `Unlink` with no
+    /// revocation and the watched generation to supersede follows; otherwise nothing is
+    /// written. No `Forget` follows: the unlink forgets the token, and the sign-in worker may
+    /// still be inside the flow.
+    pub(in crate::service) fn link_due(&mut self) -> Result<(), StoreFault> {
+        if self.link.watchdogs.is_empty() {
+            return Ok(());
+        }
+        let now = self.now;
+        let due: Vec<(Id, u64)> = self
+            .link
+            .watchdogs
+            .iter()
+            .filter(|(_, (_, deadline))| now >= *deadline)
+            .map(|(account_id, (generation, _))| (account_id.clone(), *generation))
+            .collect();
+        for (account_id, generation) in due {
+            self.link.watchdogs.remove(&account_id);
+            let meta = self.meta("provider.connect", Actor::broker(), None, None);
+            let applied = self.commit(meta, |tx, cx| {
+                watchdog_commit(tx, cx, &account_id, generation)
+            })?;
+            if applied {
+                self.link.arrived(&FlowName {
+                    account_id,
+                    generation,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// At quit, with Google attached: the `Supersede` of the sign-in under way, when there is
+    /// one, goes out with the quit's jobs (D.8.1 item 4, R8-59). Then the account link of this
+    /// run is forgotten.
+    pub(in crate::service) fn quit_link(&mut self) {
+        if self.google_attached()
+            && let Some(flow) = self.link.sign_in.take()
+        {
+            self.outbox.jobs.push(Job::Supersede(flow));
+        }
+        self.link = Link::default();
+    }
+}
+
+/// The `provider.revoke` commit of a revocation's `outcome` (D.8.3 step 5): the account's
+/// provider account is put with `revoked` or `not_confirmed`, revision plus one, and its notice,
+/// only while its `revocation` is `pending`; otherwise nothing is written.
+fn revoke_commit(
+    tx: &mut WriteTx<'_>,
+    account_id: &Id,
+    outcome: &RevokeOutcome,
+) -> Result<(), StoreFault> {
+    let Some(stored) = tx.read().provider_account(account_id)? else {
+        return Ok(());
+    };
+    if stored.revocation != Some(RevocationState::Pending) {
+        return Ok(());
+    }
+    let revocation = match outcome {
+        RevokeOutcome::Revoked => RevocationState::Revoked,
+        RevokeOutcome::NotConfirmed => RevocationState::NotConfirmed,
+    };
+    let after = ProviderAccountRow {
+        revision: stored.revision + 1,
+        revocation: Some(revocation),
+        ..stored.clone()
+    };
+    put_provider_account(tx, Some(&stored), after)
+}
+
+/// The `provider.connect` commit of a sign-in watchdog of `account_id` at `generation`
+/// (D.8.6): applied as `Cancelled(timed_out)` with the generation raised by one, then `Unlink`
+/// with no revocation and `generation` to supersede, only when the account is still
+/// `awaiting_consent` at `generation`. True when it was applied.
+fn watchdog_commit(
+    tx: &mut WriteTx<'_>,
+    cx: &mut Cx<'_>,
+    account_id: &Id,
+    generation: u64,
+) -> Result<bool, StoreFault> {
+    let (account, stored) = {
+        let r = tx.read();
+        match (r.account(account_id)?, r.provider_account(account_id)?) {
+            (Some(account), Some(stored))
+                if account.state == AccountState::AwaitingConsent
+                    && stored.connect_generation == generation =>
+            {
+                (account, stored)
+            }
+            _ => return Ok(false),
+        }
+    };
+    let result = ConnectResult::Cancelled(ConnectProblem::TimedOut);
+    // No `Forget` follows, whatever the account held: the unlink forgets the token.
+    let _ = apply_outcome(tx, cx, account, &stored, &result, true)?;
+    cx.after.job(Job::Unlink(UnlinkOrder {
+        unlink_id: 0,
+        account_id: account_id.clone(),
+        revoke: false,
+        supersede: Some(generation),
+    }));
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use fabric_desktop_contracts::scalar::Label;
+    use fabric_storage::ProverKind;
 
     use super::*;
+    use crate::broker::{Attachments, ProviderKind};
+    use crate::ports::{ProverIdentity, ProverStatus};
+    use crate::service::core::testing::{self, T0, TempDir};
 
     fn flow(account: &str, generation: u64) -> FlowName {
         FlowName {
@@ -481,5 +792,114 @@ mod tests {
         link.arrived(&flow("acct-b", 2));
         assert_eq!(link.sign_in, None);
         assert_eq!(link.connect(flow("acct-a", 2)), None, "nothing under way");
+    }
+
+    /// A `Connect` of `account` at `generation`, for a new account.
+    fn connect_order(account: &str, generation: u64) -> ConnectOrder {
+        ConnectOrder {
+            account_id: Id::new(account).unwrap(),
+            generation,
+            subject: None,
+            known_subjects: Vec::new(),
+        }
+    }
+
+    /// An `Unlink` of `account` with no revocation, not numbered yet.
+    fn unlink_order(account: &str) -> UnlinkOrder {
+        UnlinkOrder {
+            unlink_id: 0,
+            account_id: Id::new(account).unwrap(),
+            revoke: false,
+            supersede: Some(1),
+        }
+    }
+
+    /// True when the link of this run holds nothing.
+    fn empty(link: &Link) -> bool {
+        link.sign_in.is_none()
+            && link.unlinks.is_empty()
+            && link.next_unlink_id == 0
+            && link.held.is_empty()
+            && link.watchdogs.is_empty()
+            && link.forget_owed.is_empty()
+    }
+
+    /// Google with a ready Isabelle prover.
+    fn google_isabelle() -> Attachments {
+        Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            provider: Some(ProviderKind::Google),
+        }
+    }
+
+    /// D.8.3 step 5, R8-44, R8-52: unlinks are numbered from 1 in the run; an unlink drops the
+    /// `Connect` held for its account, clears `sign_in` when it names the account, ends its
+    /// watchdog and its owed `Forget`; an answer leaves only its own id, and only for its account.
+    #[test]
+    fn an_unlink_is_numbered_and_clears_what_its_account_held() {
+        let mut link = Link::default();
+        let a = Id::new("acct-a").unwrap();
+        assert_eq!(link.connect(flow("acct-a", 1)), None);
+        link.held.insert(a.clone(), connect_order("acct-a", 2));
+        link.watchdogs.insert(a.clone(), (2, 10));
+        link.forget_owed.insert(a.clone());
+        let first = link.unlink(unlink_order("acct-a"));
+        let second = link.unlink(unlink_order("acct-b"));
+        assert_eq!((first.unlink_id, second.unlink_id), (1, 2));
+        assert!(link.sign_in.is_none());
+        assert!(link.held.is_empty() && link.watchdogs.is_empty() && link.forget_owed.is_empty());
+        assert!(!link.unlinked(2, &a), "another account's id");
+        assert!(!link.unlinked(7, &a), "an unknown id");
+        assert!(link.unlinked(1, &a));
+        assert!(!link.unlinked(1, &a), "twice");
+        assert!(!link.unlinks.contains_key(&a));
+    }
+
+    /// R8-59: quit with Google attached hands out the `Supersede` of the sign-in under way and
+    /// leaves the account link of the run empty, with an unlink in flight, a held `Connect` and a
+    /// watchdog: no next due time is left for it.
+    #[test]
+    fn quit_leaves_the_link_empty() {
+        let dir = TempDir::new();
+        let mut core = testing::open(&dir, google_isabelle(), T0);
+        core.send_connect(connect_order("acct-a", 1));
+        core.send_unlink(unlink_order("acct-b"));
+        core.send_connect(connect_order("acct-b", 2));
+        assert!(core.link.held.contains_key(&Id::new("acct-b").unwrap()));
+        assert!(core.link.next_due_ms().is_some());
+        let _ = core.take_outbox();
+        core.quit().unwrap();
+        let jobs = core.take_outbox().jobs;
+        assert!(
+            matches!(jobs.as_slice(), [Job::Supersede(f)] if *f == flow("acct-a", 1)),
+            "the quit's Supersede"
+        );
+        assert!(empty(&core.link));
+        assert_eq!(core.link.next_due_ms(), None);
+    }
+
+    /// R8-46, R8-52: without Google attached a link job is dropped and nothing of it is kept,
+    /// and quit hands out no `Supersede`. The `sign_in` set by hand is a state the broker never
+    /// makes without Google.
+    #[test]
+    fn without_google_nothing_of_a_link_job_is_kept() {
+        let dir = TempDir::new();
+        let attachments = Attachments {
+            provider: None,
+            ..google_isabelle()
+        };
+        let mut core = testing::open(&dir, attachments, T0);
+        let _ = core.take_outbox();
+        core.send_connect(connect_order("acct-a", 1));
+        core.send_unlink(unlink_order("acct-a"));
+        assert!(empty(&core.link));
+        assert!(core.take_outbox().jobs.is_empty());
+        core.link.sign_in = Some(flow("acct-a", 1));
+        core.quit().unwrap();
+        assert!(core.take_outbox().jobs.is_empty());
+        assert!(empty(&core.link));
     }
 }

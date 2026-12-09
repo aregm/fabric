@@ -707,8 +707,9 @@ fn a_list_order_of_a_disconnected_account_writes_nothing_at_its_watchdog() {
 
 /// R8-21: with one list in flight for the account, an answer with an unknown order id, one with
 /// another account's id, one for an account disconnected since the order, and an answer sent
-/// twice change nothing. The Google accounts are written by hand; the broker never makes that
-/// write.
+/// twice change nothing. The disconnect itself puts the provider account (R8-43); the late
+/// answer changes nothing after it. The Google accounts are written by hand; the broker never
+/// makes that write.
 #[test]
 fn an_answer_that_matches_no_list_in_flight_changes_nothing() {
     let changed = vec![
@@ -764,6 +765,17 @@ fn an_answer_that_matches_no_list_in_flight_changes_nothing() {
     let _ = h.subscribe();
     let order = permit(&mut h, &output);
     disconnect(&mut h);
+    let disconnected: ProviderAccountRow = {
+        let record: String = h
+            .raw()
+            .query_row(
+                "SELECT record FROM provider_accounts WHERE account_id = ?1",
+                [GOOGLE],
+                |row| row.get(0),
+            )
+            .expect("the provider account");
+        serde_json::from_str(&record).expect("a provider account record")
+    };
     let head = h.ledger_head();
     let _ = answer(&mut h, &order, ListAnswer::Listed(changed.clone()));
     assert_eq!(
@@ -773,7 +785,7 @@ fn an_answer_that_matches_no_list_in_flight_changes_nothing() {
     );
     let _ = h.quit();
     let (_, provider, rows) = stored(&mut h);
-    assert_eq!(provider.revision, 1);
+    assert_eq!(provider, disconnected, "as the disconnect left it");
     assert!(rows.iter().all(|r| r.revision == 1));
 
     // Twice.

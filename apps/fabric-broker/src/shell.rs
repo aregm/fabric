@@ -1019,9 +1019,9 @@ impl<W: Write> Shell<W> {
     /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
     /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. The account link's jobs
-    /// (`Connect`, `Supersede`, `Forget`) have no worker in this binary: each prints its fixed
-    /// line and is dropped, with no input for the core (R8-53). Then binds the agent channel's
-    /// listener once, when the plan names one.
+    /// (`Connect`, `Supersede`, `Forget`, `Unlink`) have no worker in this binary: each prints
+    /// its fixed line and is dropped, with no input for the core (R8-53). Then binds the agent
+    /// channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -1554,6 +1554,9 @@ impl ProviderOrder {
             )),
             Job::Forget(_) => Err(NotAnOrder::NoWorker(
                 "fabric-broker: a forget came with no account link attached; it is not carried out",
+            )),
+            Job::Unlink(_) => Err(NotAnOrder::NoWorker(
+                "fabric-broker: an unlink came with no account link attached; it is not carried out",
             )),
         }
     }
@@ -4109,12 +4112,13 @@ mod tests {
     }
 
     /// R8-53, R8-46: no worker of this binary carries out a job of the account link. Each of
-    /// `Connect`, `Supersede` and `Forget` is dropped with its own fixed stderr line, in order:
-    /// nothing reaches a worker or the events channel, and no input is made for the core.
+    /// `Connect`, `Supersede`, `Forget` and `Unlink` is dropped with its own fixed stderr line,
+    /// in order: nothing reaches a worker or the events channel, and no input is made for the
+    /// core.
     #[cfg(debug_assertions)]
     #[test]
     fn each_link_job_is_dropped_with_its_line() {
-        use fabric_broker_core::ports::{ConnectOrder, FlowName};
+        use fabric_broker_core::ports::{ConnectOrder, FlowName, UnlinkOrder};
 
         let dir = TempDir::new("link-jobs");
         let config = config(&dir.data(), false, None);
@@ -4135,7 +4139,13 @@ mod tests {
                 account_id: account_id.clone(),
                 generation: 1,
             }),
-            Job::Forget(account_id),
+            Job::Forget(account_id.clone()),
+            Job::Unlink(UnlinkOrder {
+                unlink_id: 1,
+                account_id,
+                revoke: true,
+                supersede: Some(1),
+            }),
         ];
         shell.route(&broker, jobs);
         assert!(
@@ -4151,6 +4161,7 @@ mod tests {
                 "fabric-broker: a sign-in came with no account link attached; it is not carried out",
                 "fabric-broker: a supersede came with no account link attached; it is not carried out",
                 "fabric-broker: a forget came with no account link attached; it is not carried out",
+                "fabric-broker: an unlink came with no account link attached; it is not carried out",
             ]
         );
         assert!(shell.stop(&events));

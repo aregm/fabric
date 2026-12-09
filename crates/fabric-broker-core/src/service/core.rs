@@ -207,7 +207,8 @@ pub(crate) struct Core {
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
     /// The calendar lists wanted and in flight (R8-14).
     pub(in crate::service) lists: Lists,
-    /// The account link of this run: the sign-in under way and the `Forget`s owed (R8-52).
+    /// The account link of this run: the sign-in under way, the unlinks in flight, the held
+    /// `Connect`s, the sign-in watchdogs and the `Forget`s owed (R8-52).
     pub(in crate::service) link: Link,
     /// The bound connections: each carries a session of its agent.
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
@@ -408,8 +409,8 @@ impl Core {
 
     /// What the store's due requests and held results to purge, the live sessions' idle
     /// deadlines, the open `busy` and `handshake_failed` windows, the challenges' deadlines, the
-    /// held answers' deadlines, the list proofs' deadlines and the list orders' watchdogs next
-    /// need, on the raw wall clock; `None` when nothing waits.
+    /// held answers' deadlines, the list proofs' deadlines, the list orders' watchdogs and the
+    /// sign-in watchdogs next need, on the raw wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let (stored, purge) = self
             .store
@@ -424,6 +425,7 @@ impl Core {
             self.handshakes.values().map(|c| c.deadline_ms).min(),
             self.held.next_deadline_ms(),
             self.lists.next_due_ms(&self.system_in_flight),
+            self.link.next_due_ms(),
         ]
         .into_iter()
         .flatten()
@@ -709,6 +711,7 @@ impl Core {
                 }
                 Job::Connect(order) => self.send_connect(order),
                 job @ (Job::Supersede(_) | Job::Forget(_)) => self.send_link_job(job),
+                Job::Unlink(order) => self.send_unlink(order),
             }
         }
     }
@@ -742,13 +745,15 @@ impl Core {
     /// Due work (5.7): idle sessions end, the challenges past their deadline are closed, ended
     /// `busy` and `handshake_failed` windows are written, the held results past their time are
     /// purged, the list proofs and list orders past their watchdogs end and the wanted lists
-    /// start, then every due request takes one step, one commit each.
+    /// start, the sign-ins past their watchdog end, then every due request takes one step, one
+    /// commit each.
     pub(crate) fn pump(&mut self) -> Result<(), StoreFault> {
         self.end_idle_sessions()?;
         self.close_late_challenges();
         self.flush_windows()?;
         self.purge_due_results()?;
         self.lists_due()?;
+        self.link_due()?;
         for _ in 0..PUMP_STEPS {
             let now = self.now;
             let due = self.store.read(|r| r.due_requests(now, 1))?;

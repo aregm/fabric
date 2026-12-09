@@ -611,7 +611,8 @@ pub fn proof_jobs(output: &Output) -> Vec<ProofJob> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -632,7 +633,8 @@ pub fn system_jobs(output: &Output) -> Vec<SystemProofJob> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -653,7 +655,8 @@ pub fn observe_orders(output: &Output) -> Vec<ObserveOrder> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -726,7 +729,8 @@ pub fn read_orders(output: &Output) -> Vec<ReadOrder> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -830,7 +834,8 @@ pub fn reconcile_orders(output: &Output) -> Vec<ReconcileOrder> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -946,7 +951,8 @@ pub fn dispatches(output: &Output) -> Vec<DispatchOrder> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }

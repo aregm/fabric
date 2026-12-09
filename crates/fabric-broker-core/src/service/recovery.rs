@@ -10,31 +10,38 @@
 //! a change in doubt is due for a read (D.7.4); a list or a release that no call can wait for
 //! any more is cancelled (BD4); every other request the pipeline drives is due now; every held
 //! result past its time is purged `expired`, its read's one-request grant ended
-//! `result_expired` (B.9, V15); with Google attached, every connected Google account asks for
-//! its calendar list (R8-15). Quit is the matching transaction at the end of input.
+//! `result_expired` (B.9, V15); every account `awaiting_consent` with a provider account is
+//! settled (D.8.4, R8-58); with Google attached, the unlinks of a start leave, then every
+//! connected Google account asks for its calendar list (R8-15). Quit is the matching
+//! transaction at the end of input.
 
 use fabric_desktop_contracts::RequestState;
-use fabric_desktop_contracts::owner::{AccountState, AttemptOutcome};
+use fabric_desktop_contracts::owner::{Account, AccountState, AttemptOutcome, Change};
 use fabric_storage::{
-    Actor, IdempotencyScope, Mutation, ObservationPurpose, PurgeCause, ReadOutcome,
-    SessionEndReason, StoreFault, VoidReason, WriteTx,
+    Actor, Counter, IdempotencyScope, Mutation, ObservationPurpose, ProviderAccountRow, PurgeCause,
+    ReadOutcome, RevocationState, SessionEndReason, StoreFault, VoidReason, WriteTx,
 };
 
-use crate::broker::{RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, RetryPolicy};
+use crate::broker::{Job, RECONCILE_FIRST_READ_DELAY_MS, RECONCILE_SECOND_READ_MS, RetryPolicy};
+use crate::owner::commands::next_revision;
+use crate::ports::UnlinkOrder;
 use crate::service::core::Core;
 use crate::service::held::needs_its_call;
-use crate::service::lists::Lists;
+use crate::service::lists::{Lists, put_provider_account};
 use crate::service::pipeline::{no_retry_when_removed, retry_due};
 use crate::service::purge::purge_held;
 use crate::service::reads::{budget_spent, finish_read};
 use crate::service::requests::{holds_result, move_request};
 use crate::service::sessions::end_session;
-use crate::service::{Cx, plain};
+use crate::service::{Cx, epochs, invariant, plain};
 
 /// The recovery's changes, inside its transaction; `policy` is the run's retry policy, which a
-/// read left in `dispatching` retries under (BD8, R5-155). With `google`, true when Google is
-/// attached, every account that has a provider account and is `connected` after recovery asks
-/// for its calendar list (R8-15).
+/// read left in `dispatching` retries under (BD8, R5-155). Every account `awaiting_consent` with
+/// a provider account is settled, whatever is attached (D.8.4). With `google`, true when Google
+/// is attached, the unlinks of a start are handed out first (R8-58): one with a revocation for
+/// each provider account whose revocation is `pending`, and one without for each other account
+/// with a provider account that is not `connected` after recovery; then every account that has a
+/// provider account and is `connected` after recovery asks for its calendar list (R8-15).
 fn recover(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -175,16 +182,96 @@ fn recover(
     for row in tx.read().due_purges(now)? {
         let _ = purge_held(tx, cx, &row, PurgeCause::Expired)?;
     }
+    recover_accounts(tx)?;
     if google {
+        let mut connected = Vec::new();
         for row in tx.read().provider_accounts()? {
-            let connected = tx
+            let account = tx
                 .read()
                 .account(&row.account_id)?
-                .is_some_and(|a| a.state == AccountState::Connected);
-            if connected {
-                cx.after.list(row.account_id);
+                .ok_or(invariant("a provider account has its account"))?;
+            let is_connected = account.state == AccountState::Connected;
+            let revoke = row.revocation == Some(RevocationState::Pending);
+            if revoke || !is_connected {
+                cx.after.job(Job::Unlink(UnlinkOrder {
+                    unlink_id: 0,
+                    account_id: row.account_id.clone(),
+                    revoke,
+                    supersede: None,
+                }));
+            }
+            if is_connected {
+                connected.push(row.account_id);
             }
         }
+        // The unlinks of a start leave before the lists are asked for (R8-58).
+        for account_id in connected {
+            cx.after.list(account_id);
+        }
+    }
+    Ok(())
+}
+
+/// Recovery of accounts (D.8.4; R8-40, R8-42, R8-58): every account that has a provider account
+/// and is `awaiting_consent` takes the state in `state_before_connect` when its provider account
+/// has a subject and that state is not `awaiting_consent`, and becomes `cancelled` otherwise. Its provider account is put
+/// with `state_before_connect` cleared, and when it becomes `cancelled` also `missing_scope`,
+/// `last_connect_problem`, the token's name and end and the scopes, with its notice when the
+/// owner's entry changed; the account is
+/// put with revision plus one and its notice. The revocation epoch rises once, first, when any
+/// account changes.
+fn recover_accounts(tx: &mut WriteTx<'_>) -> Result<(), StoreFault> {
+    let mut changes = Vec::new();
+    for row in tx.read().provider_accounts()? {
+        let account = tx
+            .read()
+            .account(&row.account_id)?
+            .ok_or(invariant("a provider account has its account"))?;
+        if account.state == AccountState::AwaitingConsent {
+            changes.push((account, row));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // The accounts' states change and no grant ends, so the revocation epoch rises once.
+    epochs::raise(tx, Counter::RevocationEpoch)?;
+    for (account, stored) in changes {
+        // The core never leaves an account `awaiting_consent` across a start (R8-40), so a
+        // stored state before of `awaiting_consent` recovers as none does.
+        let state = match (&stored.subject, stored.state_before_connect) {
+            (Some(_), Some(state)) if state != AccountState::AwaitingConsent => state,
+            _ => AccountState::Cancelled,
+        };
+        let restored = ProviderAccountRow {
+            revision: stored.revision + 1,
+            state_before_connect: None,
+            ..stored.clone()
+        };
+        // A cancelled account names no token, like every write that leaves an account without
+        // a usable one; the start's `Unlink` forgets the token.
+        let after = if state == AccountState::Cancelled {
+            ProviderAccountRow {
+                missing_scope: None,
+                last_connect_problem: None,
+                token_ref: None,
+                refresh_token_ends_at_ms: None,
+                granted_scopes: Vec::new(),
+                ..restored
+            }
+        } else {
+            restored
+        };
+        put_provider_account(tx, Some(&stored), after)?;
+        let account = Account {
+            revision: next_revision(account.revision.get())?,
+            state,
+            ..account
+        };
+        tx.apply(Mutation::AccountPut {
+            account: account.clone(),
+        })?;
+        tx.notify(Change::Account(account))?;
     }
     Ok(())
 }
@@ -208,7 +295,9 @@ impl Core {
     /// in flight are forgotten, and so are the observe tries, the failed reconcile reads, the
     /// system re-proof counts and the calendar lists wanted and in flight (R8-23); `dispatching`
     /// effects are left for the next start. Every bound connection and every connection in a
-    /// handshake is closed, and the core forgets every connection it knew.
+    /// handshake is closed, and the core forgets every connection it knew. With Google attached,
+    /// the `Supersede` of the sign-in under way goes out with the quit's jobs; then the account
+    /// link of this run is forgotten (R8-59).
     pub(crate) fn quit(&mut self) -> Result<(), StoreFault> {
         let answers = self.take_held_for_quit()?;
         let windows = self.take_windows(true);
@@ -244,6 +333,7 @@ impl Core {
         self.failed_reads.clear();
         self.orders.clear();
         self.lists = Lists::default();
+        self.quit_link();
         Ok(())
     }
 }

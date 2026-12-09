@@ -1047,6 +1047,7 @@ fn a_refresh_in_a_run_without_an_isabelle_prover_lists_nothing() {
 /// R8-16: a refresh while the prover starts, then `disconnect_google` before the prover is
 /// ready: once it is ready the account is no longer a connected Google account, so it leaves
 /// the wanted set; no list proof leaves, then or later, and nothing is written for the list.
+/// The disconnect itself puts the provider account (R8-43); the list changes nothing after it.
 /// The Google account is written by hand; the broker never makes that write.
 #[test]
 fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing() {
@@ -1063,6 +1064,17 @@ fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing
     let _ = result(&response);
     assert!(list_proofs(&output).is_empty());
     disconnect(&mut h, GOOGLE);
+    let disconnected: ProviderAccountRow = {
+        let record: String = h
+            .raw()
+            .query_row(
+                "SELECT record FROM provider_accounts WHERE account_id = ?1",
+                [GOOGLE],
+                |row| row.get(0),
+            )
+            .expect("the provider account");
+        serde_json::from_str(&record).expect("a provider account record")
+    };
     let head = h.ledger_head();
     let ready = h.handle(Input::ProverHealth(ProverStatus::Ready));
     assert!(list_proofs(&ready).is_empty(), "no list proof once ready");
@@ -1076,7 +1088,10 @@ fn a_refresh_of_an_account_disconnected_before_the_prover_is_ready_lists_nothing
     );
     let _ = h.quit();
     let (_, provider, _) = stored(&mut h);
-    assert_eq!(provider.revision, 1, "the provider account is untouched");
+    assert_eq!(
+        provider, disconnected,
+        "the provider account is as the disconnect left it"
+    );
     assert_eq!(provider.last_list_problem, None);
     h.verify();
 }

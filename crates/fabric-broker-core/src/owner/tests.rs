@@ -161,7 +161,8 @@ fn jobs(output: &Output) -> Vec<ProofJob> {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .collect()
 }
@@ -1115,7 +1116,8 @@ fn details_carry_a_reason_only_when_undecided() {
             | Job::List(_)
             | Job::Connect(_)
             | Job::Supersede(_)
-            | Job::Forget(_) => None,
+            | Job::Forget(_)
+            | Job::Unlink(_) => None,
         })
         .expect("a dispatch order");
     let now = run.now;

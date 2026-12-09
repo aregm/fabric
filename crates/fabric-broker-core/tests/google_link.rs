@@ -1580,20 +1580,31 @@ fn an_outcome_for_the_practice_account_writes_nothing() {
 }
 
 /// D.8.1, R8-40: `known_subjects` holds the subject of every other provider account, whatever
-/// its state: one `disconnected` by `disconnect_google` and one `consent_denied` after a failed
-/// reconnect. A reconnect of each stores its state before the sign-in: `disconnected` and
-/// `consent_denied`.
+/// its state: one `disconnected` by `disconnect_google`, whose unlink has answered, and one
+/// `consent_denied` after a failed reconnect. A reconnect of each stores its state before the
+/// sign-in: `disconnected` and `consent_denied`.
 #[test]
 fn known_subjects_and_the_state_before_cover_every_state() {
     let mut h = google_run("gl-known");
     let a = connected_account(&mut h, "subject-a");
     let revision = account(&h, &a)["revision"].clone();
-    let _ = h.ok(
+    let (response, output) = h.owner(
         "disconnect_google",
         json!({"account_id": a, "expected_revision": revision,
                "revoke_provider_token": false}),
     );
+    let _ = result(&response);
     assert_eq!(account(&h, &a)["state"], json!("disconnected"));
+    // A `Connect` of the account is held while its unlink is in flight (D.8.1 item 4).
+    for job in &output.jobs {
+        if let Job::Unlink(order) = job {
+            let _ = h.handle(Input::Unlinked {
+                unlink_id: order.unlink_id,
+                account_id: order.account_id.clone(),
+                outcome: None,
+            });
+        }
+    }
     let b = connected_account(&mut h, "subject-b");
     let (_, reconnect) = connected_google(&mut h, Some(&b));
     let _ = outcome(&mut h, &reconnect, ConnectResult::ConsentDenied);

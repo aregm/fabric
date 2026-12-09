@@ -225,6 +225,16 @@ pub enum Input {
         /// Whether it ended a running sign-in.
         ended: bool,
     },
+    /// The unlink worker's answer to an unlink: `outcome` is the revocation attempt's, `None`
+    /// when none was asked.
+    Unlinked {
+        /// The id of the unlink, as its order carried it.
+        unlink_id: u64,
+        /// The account.
+        account_id: fabric_desktop_contracts::scalar::Id,
+        /// How the revocation attempt ended.
+        outcome: Option<RevokeOutcome>,
+    },
 }
 
 /// Work for a worker thread.
@@ -250,6 +260,8 @@ pub enum Job {
     Supersede(FlowName),
     /// Forgets the account's stored token, for the sign-in worker.
     Forget(fabric_desktop_contracts::scalar::Id),
+    /// The unlink of an account, for the unlink worker.
+    Unlink(UnlinkOrder),
 }
 
 /// What one call to the broker produced.
@@ -382,6 +394,11 @@ fn step_ready(
         Input::Connected(outcome) => core.connected(outcome)?,
         // A supersede's answer writes nothing: only the shell waits for it, at quit.
         Input::Superseded { .. } => {}
+        Input::Unlinked {
+            unlink_id,
+            account_id,
+            outcome,
+        } => core.unlinked(unlink_id, &account_id, outcome)?,
     }
     drain(core, owner, out);
     core.pump()?;
@@ -570,8 +587,9 @@ impl Broker {
                     prover.health = status;
                 }
             }
-            // No sign-in runs while the store cannot be used: its answers are dropped.
-            Input::Connected(_) | Input::Superseded { .. } => {}
+            // No sign-in or unlink runs while the store cannot be used: their answers are
+            // dropped.
+            Input::Connected(_) | Input::Superseded { .. } | Input::Unlinked { .. } => {}
         }
         Ok(())
     }
@@ -585,7 +603,8 @@ impl Broker {
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
     /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
-    /// deadlines, held answers' deadlines, and the list proofs' and list orders' watchdogs.
+    /// deadlines, held answers' deadlines, the list proofs' and list orders' watchdogs, and the
+    /// sign-in watchdogs.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {
