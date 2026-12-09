@@ -17,9 +17,9 @@ use fabric_broker_core::ports::{
 use fabric_broker_core::{
     ACCOUNT_RESERVE_BYTES, Attachments, Input, Job, MAX_CALENDARS_PER_ACCOUNT, Output, ProviderKind,
 };
-use fabric_desktop_contracts::MAX_FRAME_BYTES;
 use fabric_desktop_contracts::owner::ProfileRows;
 use fabric_desktop_contracts::scalar::{Email, IanaZone};
+use fabric_desktop_contracts::{Frame, MAX_FRAME_BYTES};
 use fabric_storage::{ListProblem, ProviderAccountRow, SystemAction};
 use serde_json::{Value, json};
 
@@ -33,8 +33,17 @@ const FIVE: [&str; 5] = [
 ];
 /// The refusal of a new account past the owner's budget.
 const NO_ROOM: &str = "Fabric cannot hold another account.";
-/// The owner's budget, `OWNER_STATE_BUDGET_BYTES` (720 KiB), which is not public.
+/// The owner's budget: a literal copy of the core's `OWNER_STATE_BUDGET_BYTES` (720 KiB),
+/// which is not public. The `const` assertion in the test, which counts seven accounts at
+/// `ACCOUNT_RESERVE_BYTES` within it and not eight, is what ties this copy to the reserve.
 const OWNER_BUDGET_BYTES: usize = 720 * 1024;
+/// The edge of a list: the longest name, in bytes, that all 250 calendars of a list can have
+/// and the list still be applied. It moves when the form of an account's record or of a
+/// calendar's entry changes, or `ACCOUNT_RESERVE_BYTES` or the growth margin.
+const EDGE_NAME_BYTES: usize = 262;
+/// At `EDGE_NAME_BYTES`, how many of the 250 names can be one byte longer and the list still be
+/// applied; one more is `too_large`. It moves with `EDGE_NAME_BYTES`.
+const EDGE_LONGER_NAMES: usize = 145;
 
 /// Attachments with Google as the provider and a ready Isabelle prover.
 fn google() -> Attachments {
@@ -44,8 +53,10 @@ fn google() -> Attachments {
     }
 }
 
-/// Every owner frame the test saw: each is checked against `MAX_FRAME_BYTES`, and the largest is
-/// kept with the step that sent it.
+/// Every owner frame the test saw, with the largest kept with the step that sent it. The
+/// broker cuts an owner frame that is too long before the test sees it (a notice becomes a
+/// `snapshot_required` change that ends the subscription, a response the `internal` error), so
+/// each step is also checked for those two.
 #[derive(Default)]
 struct Frames {
     largest: usize,
@@ -53,9 +64,24 @@ struct Frames {
 }
 
 impl Frames {
-    /// Checks every owner frame of `output`, sent by the step `what`.
+    /// Checks every owner frame of `output`, sent by the step `what`: none was cut, and none is
+    /// longer than `MAX_FRAME_BYTES`.
     fn see(&mut self, what: &str, output: &Output) {
         assert!(output.halt.is_none(), "{what} halted the broker");
+        assert!(
+            notices_of(output, "snapshot_required").is_empty(),
+            "{what}: a notice was cut to snapshot_required"
+        );
+        for frame in &output.owner {
+            if matches!(frame, Frame::OwnerResponse(_)) {
+                let response = frame.to_value();
+                assert_ne!(
+                    response["error"]["code"],
+                    json!("internal"),
+                    "{what}: a response was cut: {response}"
+                );
+            }
+        }
         for frame in &output.owner {
             let bytes = frame.to_line().len() - 1;
             assert!(
@@ -179,14 +205,29 @@ fn provider(h: &Harness, account_id: &str) -> ProviderAccountRow {
     serde_json::from_str(&record).expect("a provider account record")
 }
 
+/// The stored revision of `account_id`'s record, read with a second connection.
+fn revision(h: &Harness, account_id: &str) -> Value {
+    let record: String = h
+        .raw()
+        .query_row(
+            "SELECT record FROM accounts WHERE account_id = ?1",
+            [account_id],
+            |row| row.get(0),
+        )
+        .expect("the account");
+    serde_json::from_str::<Value>(&record).expect("a JSON record")["revision"].clone()
+}
+
 /// Answers the list order `order` with `entries`; true when the list was applied, false when
-/// it was answered `too_large`.
+/// it was answered `too_large`. A list applied that changed the record sent the account's
+/// notice, with its calendars, in that step.
 fn answer_list(
     h: &mut Harness,
     frames: &mut Frames,
     order: &ListOrder,
     entries: Vec<ListedCalendarEntry>,
 ) -> bool {
+    let before = revision(h, order.account_id.as_str());
     let output = h.handle(Input::Listed(ListDone {
         order_id: order.order_id,
         account_id: order.account_id.clone(),
@@ -195,8 +236,19 @@ fn answer_list(
         account_signal: None,
     }));
     frames.see("the list commit", &output);
-    match provider(h, order.account_id.as_str()).last_list_problem {
-        None => true,
+    let account_id = order.account_id.as_str();
+    match provider(h, account_id).last_list_problem {
+        None => {
+            if revision(h, account_id) != before {
+                assert!(
+                    notices_of(&output, "account")
+                        .iter()
+                        .any(|n| n["change"]["account"]["account_id"] == json!(account_id)),
+                    "the account's notice of an applied list"
+                );
+            }
+            true
+        }
         Some(ListProblem::TooLarge) => false,
         Some(other) => panic!("the list failed {other:?}"),
     }
@@ -263,10 +315,16 @@ fn assert_over_budget(response: &Value, pointer: &str) {
 /// one for the budget. Each is listed to the widest record the list commit allows: 250
 /// calendars whose names stand at the edge of the account reserve less the growth margin,
 /// found here by lists the broker applies or answers `too_large`, so one more byte of one name
-/// is refused. Then the owner's other records are filled until the budget refuses each kind: the
-/// schema's largest recipient set, custom profiles with the longest names, the smallest sets.
-/// Every owner frame of every step, the list commits' included, and the answer of
-/// `get_snapshot` are at most `MAX_FRAME_BYTES`.
+/// is refused: 250 names of `EDGE_NAME_BYTES`, `EDGE_LONGER_NAMES` of them one byte longer.
+/// Then two kinds of the owner's own records are filled until the budget refuses each: recipient
+/// sets (the schema's largest is refused; then sets of one address and no domain) and custom
+/// profiles with the longest names. Grants and agents are not filled here; the test of
+/// `tests/limits.rs` fills a grant on the practice account. No owner frame of any step, the list
+/// commits' included, is cut by the broker or longer than `MAX_FRAME_BYTES`; each list that
+/// changes a record sends the account's notice; the largest owner frame is the answer of the
+/// `get_snapshot` at the end; and the owner is still subscribed after it. On 2026-12-09 one run
+/// saw 247 owner frames and a largest frame of 723,320 bytes; these are one run's measure and
+/// are not asserted.
 #[test]
 fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
     let mut h = Harness::new("budget-google", google());
@@ -312,6 +370,7 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
         }
     }
     let bytes = fits;
+    assert_eq!(bytes, EDGE_NAME_BYTES, "the edge of a list moved");
     let (mut longer, mut too_many) = (0, MAX_CALENDARS_PER_ACCOUNT);
     while too_many - longer > 1 {
         let mid = (longer + too_many) / 2;
@@ -321,6 +380,7 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
             too_many = mid;
         }
     }
+    assert_eq!(longer, EDGE_LONGER_NAMES, "the edge of a list moved");
     // At the edge: one more byte of one name is refused, and the edge itself is applied.
     assert!(
         !probe(&mut h, &mut frames, &mut order, bytes, longer + 1),
@@ -336,8 +396,14 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
         let Some(order) = new_account(&mut h, &mut frames, &subject) else {
             break;
         };
+        let before = revision(&h, order.account_id.as_str());
         let applied = answer_list(&mut h, &mut frames, &order, edge_list(bytes, longer));
         assert!(applied, "{subject} at the edge");
+        assert_ne!(
+            revision(&h, order.account_id.as_str()),
+            before,
+            "{subject} listed"
+        );
         accounts.push(order.account_id.as_str().to_owned());
         assert!(accounts.len() < 100, "the accounts were never bounded");
     }
@@ -381,7 +447,8 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
     }
     assert!(profiles > 0, "no custom profile fitted beside the accounts");
 
-    // The smallest sets take what is left.
+    // Sets of one address of 320 bytes, no domain and a name of 200 characters take what is
+    // left.
     let mut sets = 0;
     loop {
         let response = save_group(
@@ -398,7 +465,7 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
     }
 
     let (response, output) = h.owner("get_snapshot", json!({}));
-    frames.see("get_snapshot", &output);
+    frames.see("the get_snapshot at the end", &output);
     let snapshot = result(&response);
     let google: Vec<&Value> = snapshot["accounts"]
         .as_array()
@@ -423,6 +490,32 @@ fn google_accounts_at_their_reserve_and_the_owners_records_fit_one_frame() {
         "{} sent {} bytes",
         frames.which,
         frames.largest
+    );
+    assert_eq!(
+        frames.which, "the get_snapshot at the end",
+        "the largest owner frame, of {} bytes",
+        frames.largest
+    );
+
+    // The owner is still subscribed: a command after the last step still sends its notice.
+    let agent = snapshot["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|a| a["agent_id"] == json!(AGENT))
+        .cloned()
+        .expect("the seeded agent");
+    let (response, output) = h.owner(
+        "pause_agent",
+        json!({"target": {"kind": "agent", "agent_id": AGENT,
+                          "expected_revision": agent["revision"]},
+               "paused": true}),
+    );
+    frames.see("pause_agent", &output);
+    let _ = result(&response);
+    assert!(
+        !notices_of(&output, "agent").is_empty(),
+        "the owner is no longer subscribed"
     );
     h.verify();
 }

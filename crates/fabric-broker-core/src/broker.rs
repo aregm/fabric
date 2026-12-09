@@ -432,7 +432,8 @@ fn step_ready(
         // A tick brings no input: the pumps before and after it do the due work.
         Input::Tick => {}
         Input::Connected(outcome) => core.connected(outcome)?,
-        // The core keeps nothing for a superseded flow and does nothing with this input.
+        // The core does nothing with this input: a superseded sign-in ends through its own
+        // outcome or its watchdog.
         Input::Superseded { .. } => {}
         Input::Unlinked {
             unlink_id,
