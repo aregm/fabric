@@ -11,14 +11,16 @@ mod common;
 
 use common::*;
 use fabric_broker_core::ports::{
-    AttemptReport, ConnectOrder, ConnectOutcome, ConnectProblem, ConnectResult, FlowName,
-    ListAnswer, ListDone, ListOrder, ListedCalendarEntry, SystemProofJob,
+    AccountSignal, AccountSignalKind, AttemptReport, AuthLostCause, ConnectOrder, ConnectOutcome,
+    ConnectProblem, ConnectResult, FlowName, ListAnswer, ListDone, ListOrder, ListedCalendarEntry,
+    ReadBack, ReadFailure, ReconcileDone, RevokeOutcome, SystemProofJob, UnlinkOrder,
 };
 use fabric_broker_core::{
     Attachments, Input, Job, Output, ProviderKind, RECONCILE_FIRST_READ_DELAY_MS,
 };
+use fabric_desktop_contracts::owner::AccountState;
 use fabric_desktop_contracts::scalar::{Email, IanaZone};
-use fabric_storage::{ProviderAccountRow, SystemAction};
+use fabric_storage::{ProviderAccountRow, RevocationState, SystemAction};
 use serde_json::{Value, json};
 
 /// Google's names of the five scopes, in the port's order.
@@ -60,9 +62,10 @@ enum Link {
     Connect(ConnectOrder),
     Supersede(FlowName),
     Forget(String),
+    Unlink(UnlinkOrder),
 }
 
-/// The link jobs in `output`, in order.
+/// The link jobs in `output`, in order: all four kinds.
 fn link_jobs(output: &Output) -> Vec<Link> {
     output
         .jobs
@@ -71,6 +74,7 @@ fn link_jobs(output: &Output) -> Vec<Link> {
             Job::Connect(order) => Some(Link::Connect(order.clone())),
             Job::Supersede(flow) => Some(Link::Supersede(flow.clone())),
             Job::Forget(account_id) => Some(Link::Forget(account_id.as_str().to_owned())),
+            Job::Unlink(order) => Some(Link::Unlink(order.clone())),
             _ => None,
         })
         .collect()
@@ -84,6 +88,7 @@ fn connect_of(output: &Output) -> ConnectOrder {
             Link::Connect(order) => Some(order),
             Link::Supersede(_) => None,
             Link::Forget(_) => panic!("a connect_google hands out no Forget"),
+            Link::Unlink(_) => panic!("a connect_google hands out no Unlink"),
         })
         .collect();
     assert_eq!(orders.len(), 1, "one Connect");
@@ -1068,6 +1073,21 @@ fn failed_cases() -> Vec<Case> {
             true,
         ),
         case(
+            "check: the account id behind a wrong prefix",
+            false,
+            |o| {
+                connected_as(
+                    o,
+                    "subject-a",
+                    &format!("refresh-token-v2.{}", o.account_id.as_str()),
+                )
+            },
+            "cancelled",
+            Some("identity_check_failed"),
+            None,
+            true,
+        ),
+        case(
             "check: an empty subject",
             false,
             |o| {
@@ -1355,9 +1375,9 @@ fn an_outcome_that_is_not_applied_writes_nothing() {
 /// way, then quits; the same store is started with the practice provider, and then with no
 /// provider. Each run is driven through what a link job could come from: `connect_google`, with
 /// no account id and with each account's, and the outcomes of the placeholder's sign-in, stale
-/// and current. No `Connect`, `Supersede` or `Forget` is in any output, and the outcomes, fed by
-/// hand, change nothing: the ledger head and the stored accounts and provider accounts are as
-/// before them.
+/// and current. No `Connect`, `Supersede`, `Unlink` or `Forget` is in any output, and the
+/// outcomes, fed by hand, change nothing: the ledger head and the stored accounts and provider
+/// accounts are as before them.
 #[test]
 fn no_link_job_leaves_a_run_without_google() {
     let mut h = google_run("gl-guard");
@@ -1445,19 +1465,13 @@ fn tick_at(h: &mut Harness, at: i64) -> Output {
     output
 }
 
-/// D.7.2, R8-55: the commit of a passing `Connected` makes the account's changes in doubt due
-/// `RECONCILE_FIRST_READ_DELAY_MS` after it. A Google account is connected, listed and one of
-/// its calendars selected, all by the broker; a create on it is approved and dispatched and its
-/// answer is lost, so the request is `outcome_unknown`. A reconnect makes the account
-/// `awaiting_consent`: when the read falls due nothing is read and the request is parked with
-/// no due time. The passing `Connected` makes it due at the commit's time plus 10,000 ms, and at
-/// that time, not before, the reconcile's system proof starts.
-#[test]
-fn a_passing_connected_makes_the_accounts_changes_in_doubt_due() {
-    let mut h = google_run("gl-reads-due");
-    let (_, order) = connected_google(&mut h, None);
+/// A new Google account connected as `subject`, listed with one primary calendar whose Google id
+/// is `google_id`, and that calendar selected, all by the broker. No other list proof may be in
+/// flight. Returns the account and its calendar.
+fn listed_and_selected(h: &mut Harness, subject: &str, google_id: &str) -> (String, String) {
+    let (_, order) = connected_google(h, None);
     let account_id = order.account_id.as_str().to_owned();
-    let answered = outcome(&mut h, &order, passing(&order, "subject-a"));
+    let answered = outcome(h, &order, passing(&order, subject));
     let proofs = list_proofs(&answered);
     assert_eq!(proofs.len(), 1);
     let permitted = h.prove_system(system_done(&proofs[0], Outcome::Permit));
@@ -1472,12 +1486,15 @@ fn a_passing_connected_makes_the_accounts_changes_in_doubt_due() {
     let listed = h.handle(Input::Listed(ListDone {
         order_id: list.order_id,
         account_id: list.account_id.clone(),
-        answer: ListAnswer::Listed(vec![primary_entry()]),
+        answer: ListAnswer::Listed(vec![ListedCalendarEntry {
+            provider_calendar_id: google_id.to_owned(),
+            ..primary_entry()
+        }]),
         finished_at_ms: h.now,
         account_signal: None,
     }));
     assert!(listed.halt.is_none());
-    let record = account(&h, &account_id);
+    let record = account(h, &account_id);
     let calendar_id = record["calendars"][0]["calendar_id"]
         .as_str()
         .expect("the listed calendar")
@@ -1487,30 +1504,105 @@ fn a_passing_connected_makes_the_accounts_changes_in_doubt_due() {
         json!({"account_id": account_id, "expected_revision": record["revision"],
                "selected": [calendar_id], "agent_drafts": null}),
     );
+    (account_id, calendar_id)
+}
 
-    let (request_id, grant, fresh) =
-        h.approved_on(1, "call-1", &account_id, &calendar_id, "one_request");
+/// A create on `calendar_id` of `account_id`, approved and dispatched, whose answer is lost: the
+/// request is `outcome_unknown`, due `RECONCILE_FIRST_READ_DELAY_MS` after the loss. Returns the
+/// request and the time of the loss.
+fn lost_create(h: &mut Harness, call: &str, account_id: &str, calendar_id: &str) -> (String, i64) {
+    let (request_id, grant, fresh) = h.approved_on(1, call, account_id, calendar_id, "one_request");
     let dispatch = h.dispatch(&fresh, &[&grant]);
     let lost_at = i64::try_from(h.now).expect("a time fits");
     let lost = h.attempt(&dispatch, AttemptReport::NoAnswer);
     assert!(lost.halt.is_none());
     assert_eq!(h.state(&request_id), "outcome_unknown");
     assert_eq!(
-        due_of(&h, &request_id),
+        due_of(h, &request_id),
         Some(lost_at + RECONCILE_FIRST_READ_DELAY_MS)
     );
+    (request_id, lost_at)
+}
+
+/// D.7.2, R8-55: the commit of a passing `Connected` makes the account's changes in doubt due
+/// `RECONCILE_FIRST_READ_DELAY_MS` after it, those in `outcome_unknown` and those in
+/// `reconciling`, and no other account's. A Google account is connected, listed and one of its
+/// calendars selected, all by the broker, and a second Google account the same way. A create on
+/// the first is lost and read back once, and the read fails, so the request is `reconciling`
+/// with nothing in flight; a second create on it is lost, so that request is `outcome_unknown`.
+/// A reconnect makes the account `awaiting_consent`: when each read falls due nothing is read
+/// and the request is parked with no due time. The second account then loses a create of its
+/// own. The passing `Connected`
+/// makes both requests of the first account due at the commit's time plus 10,000 ms, leaves the
+/// second account's change in doubt at its own due time, and at that time, not before, the
+/// first account's reconcile's system proof starts.
+#[test]
+fn a_passing_connected_makes_the_accounts_changes_in_doubt_due() {
+    let mut h = google_run("gl-reads-due");
+    let (account_id, calendar_id) = listed_and_selected(&mut h, "subject-a", "primary-a");
+    let (other, other_calendar) = listed_and_selected(&mut h, "subject-b", "primary-b");
+
+    let (reconciling, lost_first) = lost_create(&mut h, "call-2", &account_id, &calendar_id);
+    let read = tick_at(&mut h, lost_first + RECONCILE_FIRST_READ_DELAY_MS);
+    let job = system_jobs(&read)
+        .into_iter()
+        .find(|j| {
+            matches!(j.action, SystemAction::Reconcile { .. })
+                && j.serves.as_ref().map(|r| r.as_str()) == Some(reconciling.as_str())
+        })
+        .expect("the reconcile's system proof");
+    let permitted = h.prove_system(system_done(&job, Outcome::Permit));
+    let read_order = reconcile_orders(&permitted).remove(0);
+    let failed = h.handle(Input::Reconciled(
+        ReconcileDone {
+            order_id: read_order.order_id,
+            read_back: ReadBack::Failed(ReadFailure::Transient {
+                retry_after_ms: None,
+            }),
+            finished_at_ms: h.now,
+            account_signal: None,
+        },
+        None,
+    ));
+    assert!(failed.halt.is_none());
+    assert_eq!(h.state(&reconciling), "reconciling");
+    let retry = due_of(&h, &reconciling).expect("a read again");
+
+    let (request_id, lost_at) = lost_create(&mut h, "call-1", &account_id, &calendar_id);
 
     let (_, again) = connected_google(&mut h, Some(&account_id));
     let parked = tick_at(&mut h, lost_at + RECONCILE_FIRST_READ_DELAY_MS);
     assert_eq!(reconcile_proofs(&parked, &request_id), 0, "nothing is read");
     assert_eq!(h.state(&request_id), "outcome_unknown");
     assert_eq!(due_of(&h, &request_id), None, "the read waits");
+    let now = i64::try_from(h.now).expect("a time fits");
+    let parked = tick_at(&mut h, retry.max(now));
+    assert_eq!(
+        reconcile_proofs(&parked, &reconciling),
+        0,
+        "nothing is read"
+    );
+    assert_eq!(h.state(&reconciling), "reconciling");
+    assert_eq!(due_of(&h, &reconciling), None, "the read waits");
+
+    let (other_request, other_lost) = lost_create(&mut h, "call-3", &other, &other_calendar);
+    let other_due = other_lost + RECONCILE_FIRST_READ_DELAY_MS;
 
     h.advance(5_000);
     let connected_at = i64::try_from(h.now).expect("a time fits");
     let _ = outcome(&mut h, &again, passing(&again, "subject-a"));
     let due = connected_at + RECONCILE_FIRST_READ_DELAY_MS;
     assert_eq!(due_of(&h, &request_id), Some(due));
+    assert_eq!(
+        due_of(&h, &reconciling),
+        Some(due),
+        "a request in reconciling is made due too"
+    );
+    assert_eq!(
+        due_of(&h, &other_request),
+        Some(other_due),
+        "another account's change in doubt keeps its due time"
+    );
     let early = tick_at(&mut h, due - 1);
     assert_eq!(
         reconcile_proofs(&early, &request_id),
@@ -1679,5 +1771,217 @@ fn a_superseded_answer_changes_nothing() {
         account(&h, order.account_id.as_str())["state"],
         json!("awaiting_consent")
     );
+    h.verify();
+}
+
+// An outcome at another generation (R8-63).
+
+/// R8-55, R8-63: a `Connected` at a generation above the waiting account's is not applied and
+/// owes its `Forget`: none leaves then, and nothing changes. When the account's real outcome
+/// passes, the account is `connected` and no `Forget` leaves; when the real outcome is
+/// `ConsentDenied` on a new account, which held no token, the owed `Forget` follows it. Each case
+/// has its own run.
+#[test]
+fn a_connected_above_the_accounts_generation_owes_its_forget() {
+    for real_passes in [true, false] {
+        let mut h = google_run(&format!("gl-above-{real_passes}"));
+        let (_, order) = connected_google(&mut h, None);
+        let account_id = order.account_id.as_str().to_owned();
+        let above = ConnectOrder {
+            generation: order.generation + 1,
+            ..order.clone()
+        };
+        let head = h.ledger_head();
+        let (record, row) = (account(&h, &account_id), provider(&h, &account_id));
+        let output = outcome(&mut h, &above, passing(&above, "subject-a"));
+        assert_nothing_written(&h, &output, head);
+        assert!(link_jobs(&output).is_empty(), "owed, not sent");
+        assert_eq!(account(&h, &account_id), record);
+        assert_eq!(provider(&h, &account_id), row);
+
+        let result = if real_passes {
+            passing(&order, "subject-a")
+        } else {
+            ConnectResult::ConsentDenied
+        };
+        let output = outcome(&mut h, &order, result);
+        assert_eq!(h.ledger_head(), head + 1, "the real outcome is applied");
+        if real_passes {
+            assert_eq!(account(&h, &account_id)["state"], json!("connected"));
+            assert!(link_jobs(&output).is_empty(), "no Forget");
+        } else {
+            assert_eq!(account(&h, &account_id)["state"], json!("consent_denied"));
+            assert_eq!(link_jobs(&output), [Link::Forget(account_id.clone())]);
+        }
+        h.verify();
+    }
+}
+
+// What a passing `Connected` clears, and what a failed one clears (R8-42, R8-54).
+
+/// What a provider account holds before a reconnect.
+#[derive(Clone, Copy, Debug)]
+enum Earlier {
+    /// A failed outcome set `last_connect_problem`.
+    Problem,
+    /// A partial grant set `missing_scope`.
+    PartialGrant,
+    /// An `AuthLost` set `auth_lost`.
+    AuthLost,
+    /// A disconnect with revoke whose unlink answered `Revoked` set `revocation`.
+    Revoked,
+}
+
+/// R8-54: a passing `Connected` on a reconnect leaves `last_connect_problem`, `missing_scope`,
+/// `auth_lost` and `revocation` null, whatever earlier events stored there. Each case reaches its
+/// state through the broker, in a run of its own, and checks that the member was set: a new
+/// account's sign-in ends `Cancelled(network)`; a new account's sign-in ends in a partial grant;
+/// a connected account loses its authorization (`AuthLost` on a list's answer); a connected
+/// account is disconnected with revoke and its unlink answers `Revoked`.
+#[test]
+fn a_passing_connected_clears_what_earlier_events_left() {
+    for earlier in [
+        Earlier::Problem,
+        Earlier::PartialGrant,
+        Earlier::AuthLost,
+        Earlier::Revoked,
+    ] {
+        let mut h = google_run(&format!("gl-clears-{earlier:?}"));
+        let (_, order) = connected_google(&mut h, None);
+        let a = order.account_id.as_str().to_owned();
+        match earlier {
+            Earlier::Problem => {
+                let _ = outcome(
+                    &mut h,
+                    &order,
+                    ConnectResult::Cancelled(ConnectProblem::Network),
+                );
+                assert_eq!(
+                    provider(&h, &a).last_connect_problem,
+                    Some(ConnectProblem::Network)
+                );
+            }
+            Earlier::PartialGrant => {
+                let _ = outcome(&mut h, &order, partial(&["events"]));
+                assert!(provider(&h, &a).missing_scope.is_some());
+            }
+            Earlier::AuthLost => {
+                let _ = outcome(&mut h, &order, passing(&order, "subject-a"));
+                let lost = h.handle(Input::Listed(ListDone {
+                    order_id: 999_999,
+                    account_id: id(&a),
+                    answer: ListAnswer::Failed(ReadFailure::Transient {
+                        retry_after_ms: None,
+                    }),
+                    finished_at_ms: h.now,
+                    account_signal: Some(AccountSignal {
+                        account_id: id(&a),
+                        kind: AccountSignalKind::AuthLost(AuthLostCause::GrantEnded),
+                    }),
+                }));
+                assert!(lost.halt.is_none());
+                assert_eq!(account(&h, &a)["state"], json!("reauthentication_required"));
+                assert!(provider(&h, &a).auth_lost.is_some());
+            }
+            Earlier::Revoked => {
+                let _ = outcome(&mut h, &order, passing(&order, "subject-a"));
+                let revision = account(&h, &a)["revision"].clone();
+                let (response, output) = h.owner(
+                    "disconnect_google",
+                    json!({"account_id": a, "expected_revision": revision,
+                           "revoke_provider_token": true}),
+                );
+                let _ = result(&response);
+                let unlinks: Vec<UnlinkOrder> = link_jobs(&output)
+                    .into_iter()
+                    .filter_map(|job| match job {
+                        Link::Unlink(order) => Some(order),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(unlinks.len(), 1, "one Unlink");
+                assert!(unlinks[0].revoke);
+                let answered = h.handle(Input::Unlinked {
+                    unlink_id: unlinks[0].unlink_id,
+                    account_id: id(&a),
+                    outcome: Some(RevokeOutcome::Revoked),
+                });
+                assert!(answered.halt.is_none());
+                assert_eq!(provider(&h, &a).revocation, Some(RevocationState::Revoked));
+            }
+        }
+        let (_, again) = connected_google(&mut h, Some(&a));
+        let _ = outcome(&mut h, &again, passing(&again, "subject-a"));
+        assert_eq!(account(&h, &a)["state"], json!("connected"), "{earlier:?}");
+        let row = provider(&h, &a);
+        assert_eq!(row.last_connect_problem, None, "{earlier:?}");
+        assert_eq!(row.missing_scope, None, "{earlier:?}");
+        assert_eq!(row.auth_lost, None, "{earlier:?}");
+        assert_eq!(row.revocation, None, "{earlier:?}");
+        h.verify();
+    }
+}
+
+/// R8-42, R8-54: a failed outcome stores its own problem and missing scope, and clears what an
+/// earlier failed outcome left. A new account's sign-in ends `Cancelled(network)`; a reconnect
+/// ends in a partial grant, which clears the problem and sets the missing scope; a second
+/// reconnect ends `ConsentDenied`, which leaves neither.
+#[test]
+fn a_failed_outcome_clears_the_problem_and_the_missing_scope_of_an_earlier_one() {
+    let mut h = google_run("gl-failed-clears");
+    let (_, order) = connected_google(&mut h, None);
+    let a = order.account_id.as_str().to_owned();
+    let _ = outcome(
+        &mut h,
+        &order,
+        ConnectResult::Cancelled(ConnectProblem::Network),
+    );
+    let row = provider(&h, &a);
+    assert_eq!(row.last_connect_problem, Some(ConnectProblem::Network));
+    assert_eq!(row.missing_scope, None);
+
+    let (_, partial_order) = connected_google(&mut h, Some(&a));
+    let _ = outcome(&mut h, &partial_order, partial(&["events"]));
+    let row = provider(&h, &a);
+    assert_eq!(account(&h, &a)["state"], json!("partial_grant"));
+    assert_eq!(row.last_connect_problem, None, "the partial grant's own");
+    assert_eq!(
+        row.missing_scope.as_deref(),
+        Some("https://www.googleapis.com/auth/calendar.events")
+    );
+
+    let (_, denied) = connected_google(&mut h, Some(&a));
+    assert_eq!(
+        provider(&h, &a).state_before_connect,
+        Some(AccountState::PartialGrant)
+    );
+    let _ = outcome(&mut h, &denied, ConnectResult::ConsentDenied);
+    let row = provider(&h, &a);
+    assert_eq!(account(&h, &a)["state"], json!("consent_denied"));
+    assert_eq!(row.missing_scope, None, "set only by a partial grant");
+    assert_eq!(row.last_connect_problem, None, "what ConsentDenied leaves");
+    h.verify();
+}
+
+// The bounds of a subject (R8-41).
+
+/// R8-41: a subject of 255 bytes over the whole printable range, `!` to `~`, is at the bounds of
+/// the shape the adapter makes: it passes, and the account is `connected` with that subject.
+#[test]
+fn a_subject_of_255_bytes_over_the_printable_range_passes() {
+    let subject: String = (b'!'..=b'~').cycle().take(255).map(char::from).collect();
+    assert_eq!(subject.len(), 255);
+    assert!(subject.contains('!') && subject.contains('~'));
+    let mut h = google_run("gl-subject-bounds");
+    let (_, order) = connected_google(&mut h, None);
+    let a = order.account_id.as_str().to_owned();
+    let output = outcome(
+        &mut h,
+        &order,
+        connected_as(&order, &subject, &format!("refresh-token-v1.{a}")),
+    );
+    assert_eq!(account(&h, &a)["state"], json!("connected"));
+    assert_eq!(provider(&h, &a).subject.as_deref(), Some(subject.as_str()));
+    assert!(link_jobs(&output).is_empty(), "no Forget");
     h.verify();
 }

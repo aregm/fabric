@@ -16,7 +16,7 @@ mod common;
 use common::*;
 use fabric_broker_core::ports::{
     ConnectOrder, ConnectOutcome, ConnectResult, FlowName, ListAnswer, ListDone, ListOrder,
-    ListedCalendarEntry, RevokeOutcome, SystemProofJob, UnlinkOrder,
+    ListedCalendarEntry, ReadFailure, RevokeOutcome, SystemProofJob, UnlinkOrder,
 };
 use fabric_broker_core::{Attachments, Input, Job, Output, ProviderKind};
 use fabric_desktop_contracts::owner::AccountState;
@@ -603,17 +603,26 @@ fn the_watchdog_cleanup_is_one_unlink_job_without_revoke_and_holds_a_new_connect
 /// D.8.3 step 4: a disconnect during the account's own sign-in raises its generation, so the
 /// late `Connected` of the old generation is not applied, and the account stays `disconnected`;
 /// a `Forget` of the account follows it, since the account is not connected and awaits no newer
-/// sign-in. The disconnect hands out its `Unlink` only: the supersede is the unlink's.
+/// sign-in. The disconnect hands out its `Unlink` only: the supersede is the unlink's. It clears
+/// the state before the sign-in that the reconnect stored (R8-43).
 #[test]
 fn a_disconnect_during_its_own_sign_in_leaves_the_account_disconnected() {
     let mut h = google_run("gu-own-sign-in");
     let a = connected_account(&mut h, "subject-a");
     let order = connect_order(&mut h, Some(&a));
+    assert_eq!(
+        provider(&h, &a).state_before_connect,
+        Some(AccountState::Connected)
+    );
     let (_, output) = disconnect(&mut h, &a, true);
     let jobs = link_jobs(&output);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     assert!(matches!(&jobs[0], Link::Unlink(u) if u.supersede == Some(order.generation)));
     let before = provider(&h, &a);
+    assert_eq!(
+        before.state_before_connect, None,
+        "cleared by the disconnect"
+    );
     let head = h.ledger_head();
     let late = outcome(&mut h, &order, passing(&order, "subject-a"));
     assert!(notices(&late).is_empty());
@@ -637,7 +646,10 @@ fn a_disconnect_during_its_own_sign_in_leaves_the_account_disconnected() {
 /// revocation epoch rises once for the three. The owner is sent each account's notice, and the
 /// placeholder's provider account notice before it: its entry lost the connect problem of its
 /// first sign-in; the entries of the other two show nothing that changed. A second restart, with
-/// no account `awaiting_consent`, changes nothing and raises no epoch.
+/// no account `awaiting_consent`, changes nothing and raises no epoch. Then the placeholder,
+/// which has no subject, is signed in again: a partial grant stores a missing scope, and one
+/// more `connect_google` stores `partial_grant` as the state before the sign-in; a third restart
+/// makes it `cancelled` with no missing scope and no connect problem (R8-58).
 #[test]
 fn recovery_settles_every_account_awaiting_consent() {
     let mut h = google_run("gu-recovery");
@@ -743,13 +755,45 @@ fn recovery_settles_every_account_awaiting_consent() {
         .iter()
         .map(|id| account(&h, id)["revision"].clone())
         .collect();
-    let _ = h.restart();
+    let restarted = h.restart();
     assert_eq!(epoch(&h), epoch_after, "no account changed, no epoch");
     let again: Vec<Value> = [&a, &b, &p]
         .iter()
         .map(|id| account(&h, id)["revision"].clone())
         .collect();
     assert_eq!(again, revisions);
+
+    // This case differs from the three above: the account has no subject, and its stored state
+    // before the sign-in is `partial_grant`, neither `cancelled` nor `awaiting_consent`. Only the
+    // check of the subject makes it `cancelled` (restoring the state before would make it
+    // `partial_grant`), and only the clears of that cancel drop its missing scope.
+    for unlink in unlinks(&restarted) {
+        let _ = unlinked(&mut h, &unlink, None);
+    }
+    let retry = connect_order(&mut h, Some(&p));
+    let _ = outcome(
+        &mut h,
+        &retry,
+        ConnectResult::PartialGrant {
+            missing: vec!["events".to_owned()],
+        },
+    );
+    assert_eq!(state(&h, &p), json!("partial_grant"));
+    let _ = connect_order(&mut h, Some(&p));
+    let stored = provider(&h, &p);
+    assert_eq!(state(&h, &p), json!("awaiting_consent"));
+    assert_eq!(stored.subject, None);
+    assert_eq!(
+        stored.state_before_connect,
+        Some(AccountState::PartialGrant)
+    );
+    assert!(stored.missing_scope.is_some());
+    let _ = h.restart();
+    assert_eq!(state(&h, &p), json!("cancelled"));
+    let after = provider(&h, &p);
+    assert_eq!(after.state_before_connect, None);
+    assert_eq!(after.missing_scope, None);
+    assert_eq!(after.last_connect_problem, None);
     h.verify();
 }
 
@@ -821,7 +865,8 @@ fn recovery_cancels_an_account_with_a_subject_and_no_usable_state_before() {
 /// for a `connected` one, each with its own id and nothing to supersede; they come before the
 /// start's list proof. A restart after an unanswered revocation sends it again; its
 /// `NotConfirmed` answer ends the pending state, and the next start unlinks the account with no
-/// revocation.
+/// revocation. It pins the order of the jobs in the start's output, which holds whatever order
+/// recovery asks in.
 #[test]
 fn the_unlinks_of_a_start_come_before_the_lists() {
     let mut h = google_run("gu-start");
@@ -1210,5 +1255,170 @@ fn a_watchdog_of_a_held_connect_cancels_the_account_and_drops_the_order() {
     assert!(link_jobs(&unlinked(&mut h, &first, None)).is_empty());
     assert!(link_jobs(&unlinked(&mut h, &second[0], None)).is_empty());
     assert_eq!(state(&h, &a), json!("cancelled"));
+    h.verify();
+}
+
+// An outcome for a `Connect` held behind an unlink (R8-63).
+
+/// R8-63: an outcome for an account whose `Connect` is held behind an unlink is dropped unread,
+/// since that `Connect` was never sent. A connected account is disconnected (its unlink in
+/// flight) and `connect_google` is sent for it again (the `Connect` is held); a passing
+/// `Connected` at the account's generation writes nothing (the ledger head, the account and its
+/// provider account are as before), the account still waits, and no job leaves. When the unlink
+/// answers, the held `Connect` leaves. When its real outcome passes, the account is `connected`
+/// and no `Forget` leaves; when it is `ConsentDenied`, the `Forget` the dropped `Connected` owed
+/// follows it (the disconnect cleared the token's name, so only the owed mark sends it). Each
+/// case has its own run.
+#[test]
+fn an_outcome_for_a_held_connect_is_dropped_and_owes_its_forget() {
+    for real_passes in [true, false] {
+        let mut h = google_run(&format!("gu-held-outcome-{real_passes}"));
+        let a = connected_account(&mut h, "subject-a");
+        let unlink = disconnect_unlink(&mut h, &a, false);
+        let (_, held) = connect(&mut h, Some(&a));
+        assert!(link_jobs(&held).is_empty(), "the Connect is held");
+        let current = ConnectOrder {
+            account_id: id(&a),
+            generation: provider(&h, &a).connect_generation,
+            subject: Some("subject-a".to_owned()),
+            known_subjects: Vec::new(),
+        };
+        let head = h.ledger_head();
+        let (record, row) = (account(&h, &a), provider(&h, &a));
+        let dropped = outcome(&mut h, &current, passing(&current, "subject-a"));
+        assert_eq!(h.ledger_head(), head, "nothing is written");
+        assert!(notices(&dropped).is_empty());
+        assert!(dropped.jobs.is_empty(), "no job leaves");
+        assert_eq!(account(&h, &a), record);
+        assert_eq!(provider(&h, &a), row);
+        assert_eq!(state(&h, &a), json!("awaiting_consent"));
+
+        let released = unlinked(&mut h, &unlink, None);
+        assert_eq!(
+            link_jobs(&released),
+            [Link::Connect(current.clone())],
+            "the held Connect leaves"
+        );
+        let result = if real_passes {
+            passing(&current, "subject-a")
+        } else {
+            ConnectResult::ConsentDenied
+        };
+        let output = outcome(&mut h, &current, result);
+        assert_eq!(h.ledger_head(), head + 1, "the real outcome is applied");
+        if real_passes {
+            assert_eq!(state(&h, &a), json!("connected"));
+            assert!(link_jobs(&output).is_empty(), "no Forget");
+        } else {
+            assert_eq!(state(&h, &a), json!("consent_denied"));
+            assert_eq!(link_jobs(&output), [Link::Forget(a.clone())]);
+        }
+        h.verify();
+    }
+}
+
+// The revoke flag of an unlink (R8-63).
+
+/// R8-60, R8-63: only the answer of an unlink that asked to revoke records a revocation. A
+/// disconnect without revoke sends U1 with no attempt; a second disconnect with revoke makes the
+/// revocation `pending` and sends U2 with the attempt. U1 answered `Revoked` writes nothing and
+/// the revocation stays `pending`; U2's answer is recorded.
+#[test]
+fn only_the_answer_of_an_unlink_that_asked_records_the_revocation() {
+    let mut h = google_run("gu-revoke-flag");
+    let a = connected_account(&mut h, "subject-a");
+    let u1 = disconnect_unlink(&mut h, &a, false);
+    assert!(!u1.revoke);
+    let u2 = disconnect_unlink(&mut h, &a, true);
+    assert!(u2.revoke);
+    let pending = provider(&h, &a);
+    assert_eq!(pending.revocation, Some(RevocationState::Pending));
+
+    let head = h.ledger_head();
+    let output = unlinked(&mut h, &u1, Some(RevokeOutcome::Revoked));
+    assert_eq!(h.ledger_head(), head, "nothing is written");
+    assert!(notices(&output).is_empty());
+    assert_eq!(provider(&h, &a), pending, "still pending");
+
+    let output = unlinked(&mut h, &u2, Some(RevokeOutcome::NotConfirmed));
+    assert_eq!(h.ledger_head(), head + 1, "recorded");
+    assert_eq!(last_operation(&h), "provider.revoke");
+    assert_eq!(kinds(&output), ["provider_account"]);
+    assert_eq!(
+        provider(&h, &a).revocation,
+        Some(RevocationState::NotConfirmed)
+    );
+    h.verify();
+}
+
+/// R8-60: a stored `not_requested`, not asked again, stays `not_requested`: two disconnects
+/// without revoke leave `not_requested`, and the second `Unlink` makes no attempt.
+#[test]
+fn two_disconnects_without_revoke_leave_not_requested() {
+    let mut h = google_run("gu-not-requested-twice");
+    let a = connected_account(&mut h, "subject-a");
+    let first = disconnect_unlink(&mut h, &a, false);
+    assert!(!first.revoke);
+    assert_eq!(
+        provider(&h, &a).revocation,
+        Some(RevocationState::NotRequested)
+    );
+    let second = disconnect_unlink(&mut h, &a, false);
+    assert!(!second.revoke, "no attempt");
+    assert_eq!(
+        provider(&h, &a).revocation,
+        Some(RevocationState::NotRequested)
+    );
+    h.verify();
+}
+
+// What a disconnect clears (R8-43).
+
+/// R8-43: a disconnect clears a stored list problem and a stored missing scope. One account's
+/// list fails (`last_list_problem` set), then it is disconnected; another account's reconnect
+/// ends in a partial grant (`missing_scope` set), then it is disconnected. Each run checks that
+/// the member was set before the disconnect and is null after it.
+#[test]
+fn a_disconnect_clears_a_list_problem_and_a_missing_scope() {
+    let mut h = google_run("gu-clears-list-problem");
+    let order = connect_order(&mut h, None);
+    let a = order.account_id.as_str().to_owned();
+    let answered = outcome(&mut h, &order, passing(&order, "subject-a"));
+    let proofs = list_proofs(&answered);
+    assert_eq!(proofs.len(), 1);
+    let permitted = h.prove_system(system_done(&proofs[0], Outcome::Permit));
+    let list = list_orders(&permitted).remove(0);
+    let failed = h.handle(Input::Listed(ListDone {
+        order_id: list.order_id,
+        account_id: list.account_id.clone(),
+        answer: ListAnswer::Failed(ReadFailure::Transient {
+            retry_after_ms: None,
+        }),
+        finished_at_ms: h.now,
+        account_signal: None,
+    }));
+    assert!(failed.halt.is_none());
+    assert!(
+        provider(&h, &a).last_list_problem.is_some(),
+        "the list failed"
+    );
+    let _ = disconnect_unlink(&mut h, &a, false);
+    assert_eq!(provider(&h, &a).last_list_problem, None);
+    h.verify();
+
+    let mut h = google_run("gu-clears-missing-scope");
+    let a = connected_account(&mut h, "subject-a");
+    let reconnect = connect_order(&mut h, Some(&a));
+    let _ = outcome(
+        &mut h,
+        &reconnect,
+        ConnectResult::PartialGrant {
+            missing: vec!["events".to_owned()],
+        },
+    );
+    assert_eq!(state(&h, &a), json!("partial_grant"));
+    assert!(provider(&h, &a).missing_scope.is_some(), "a partial grant");
+    let _ = disconnect_unlink(&mut h, &a, false);
+    assert_eq!(provider(&h, &a).missing_scope, None);
     h.verify();
 }

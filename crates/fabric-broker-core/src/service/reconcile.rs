@@ -150,7 +150,7 @@ pub(crate) fn reads_due_of_account(
         }
         tx.apply(Mutation::RequestScheduled {
             request_id,
-            due_at_ms: Some(cx.now_ms + RECONCILE_FIRST_READ_DELAY_MS),
+            due_at_ms: Some(cx.now_ms.saturating_add(RECONCILE_FIRST_READ_DELAY_MS)),
             reproofs: record.reproofs,
         })?;
     }

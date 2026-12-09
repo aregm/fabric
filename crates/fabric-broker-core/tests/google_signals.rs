@@ -1281,3 +1281,61 @@ fn auth_lost_ends_the_accounts_list_so_a_reconnect_is_listed() {
         h.verify();
     }
 }
+
+// The order of an answer is in flight by its id and its kind (R8-61).
+
+/// R8-61: an answer's order is in flight when the core's orders hold its id with the answer's
+/// kind. A read's answer that carries the order id of a dispatch in flight, and `AccessChanged`
+/// for that dispatch's account, asks for no list: the read's handler ignores it and writes
+/// nothing, and no list proof leaves at the answer, at the interval after the account's last
+/// list, or later.
+#[test]
+fn access_changed_on_an_answer_of_another_kind_than_its_order_asks_for_nothing() {
+    let (mut h, g) = fixture("gs-access-kind");
+    let order = dispatched(&mut h, &g);
+    let head = h.ledger_head();
+    let output = h.handle(Input::ReadDone(ReadDone {
+        order_id: order.order_id,
+        answer: ReadAnswer::Failed(ReadFailure::Transient {
+            retry_after_ms: None,
+        }),
+        finished_at_ms: h.now,
+        account_signal: access_changed(&g.account_id),
+    }));
+    assert!(output.halt.is_none());
+    assert_eq!(h.ledger_head(), head, "the read's handler ignores it");
+    assert!(list_proofs(&output).is_empty(), "nothing at the answer");
+    for at in [
+        g.listed_from + LIST_MIN_INTERVAL_MS,
+        g.listed_from + 10 * LIST_MIN_INTERVAL_MS,
+    ] {
+        let at = at.max(h.now);
+        let ticked = tick_at(&mut h, at);
+        assert!(list_proofs(&ticked).is_empty(), "nothing at {at}");
+    }
+    h.verify();
+}
+
+// `AuthLost` naming another account than its order's (R8-57).
+
+/// R8-57: `AuthLost` is applied to the signal's account, whatever account the answer's order was
+/// for. With two Google accounts, an in-flight dispatch of account A answered with `AuthLost`
+/// naming account B: the answer's commit, then the `provider.auth_lost` commit of B; B is
+/// `reauthentication_required`, and A stays `connected` with its token.
+#[test]
+fn auth_lost_naming_another_account_than_its_order_changes_that_account() {
+    let mut h = google_run("gs-auth-lost-other");
+    let a = listed_account(&mut h, "subject-a");
+    let b = listed_account(&mut h, "subject-b");
+    let order = in_flight(&mut h, &a, Kind::Dispatch);
+    let head = h.ledger_head();
+    let _ = answer(&mut h, &order, auth_lost(&b.account_id));
+    assert_eq!(h.ledger_head(), head + 2, "two commits");
+    assert_auth_lost_row(&h, head + 2);
+    assert_auth_lost(&h, &b.account_id);
+    assert_eq!(account(&h, &a.account_id)["state"], json!("connected"));
+    let row = provider(&h, &a.account_id);
+    assert_eq!(row.auth_lost, None);
+    assert!(row.token_ref.is_some(), "A keeps its token");
+    h.verify();
+}

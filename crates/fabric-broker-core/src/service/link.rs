@@ -8,7 +8,7 @@
 //! file, the one place of the guard of R8-46: with any attachment but Google the job is
 //! dropped and nothing of it is kept. After a restart no sign-in is under way.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fabric_desktop_contracts::owner::{Account, AccountState, Change};
 use fabric_desktop_contracts::scalar::Id;
@@ -61,8 +61,9 @@ pub(crate) const CONNECT_WATCHDOG_MS: i64 = 455_000;
 pub(in crate::service) struct Link {
     /// The latest `Connect` sent whose outcome has not arrived (D.8.1 item 4).
     sign_in: Option<FlowName>,
-    /// The unlinks in flight, by account, by their ids (R8-44).
-    unlinks: HashMap<Id, BTreeSet<u64>>,
+    /// The unlinks in flight, by account, by their ids, each with whether it asked to revoke
+    /// (R8-44, R8-63).
+    unlinks: HashMap<Id, BTreeMap<u64, bool>>,
     /// The id of the last unlink of this run; ids start at 1.
     next_unlink_id: u64,
     /// The `Connect` held for an account while an unlink of it is in flight (D.8.1 item 4).
@@ -70,8 +71,9 @@ pub(in crate::service) struct Link {
     /// The sign-in watchdogs: by account, the watched generation and its deadline on the core
     /// clock (D.8.6, R8-45).
     watchdogs: HashMap<Id, (u64, i64)>,
-    /// The accounts owed a `Forget`: a stale `Connected` outcome came while a newer `Connect` of
-    /// the account was sent and its outcome not applied (R8-44, R8-55).
+    /// The accounts owed a `Forget`: a `Connected` outcome of another generation came while a
+    /// `Connect` of the account was sent and its outcome not applied, or a `Connected` came while
+    /// a `Connect` of the account was held (R8-44, R8-55, R8-63).
     forget_owed: HashSet<Id>,
 }
 
@@ -92,9 +94,9 @@ impl Link {
     }
 
     /// The unlink `order` leaves (D.8.3 step 5): it takes the next id of the run, the account
-    /// joins the unlinks in flight, a `Connect` held for it is dropped, `sign_in` is cleared when
-    /// it names the account, its watchdog ends, and no `Forget` is owed for it any more: the
-    /// unlink forgets the token.
+    /// joins the unlinks in flight with the id and whether the order asks to revoke, a `Connect`
+    /// held for it is dropped, `sign_in` is cleared when it names the account, its watchdog ends,
+    /// and no `Forget` is owed for it any more: the unlink forgets the token.
     fn unlink(&mut self, mut order: UnlinkOrder) -> UnlinkOrder {
         self.next_unlink_id += 1;
         order.unlink_id = self.next_unlink_id;
@@ -102,7 +104,7 @@ impl Link {
         self.unlinks
             .entry(account_id.clone())
             .or_default()
-            .insert(order.unlink_id);
+            .insert(order.unlink_id, order.revoke);
         self.held.remove(account_id);
         if self
             .sign_in
@@ -116,12 +118,10 @@ impl Link {
         order
     }
 
-    /// The answer of the unlink `unlink_id` of `account_id`: true when it was in flight, and it
-    /// is no longer.
-    fn unlinked(&mut self, unlink_id: u64, account_id: &Id) -> bool {
-        let Some(ids) = self.unlinks.get_mut(account_id) else {
-            return false;
-        };
+    /// The answer of the unlink `unlink_id` of `account_id`: when it was in flight, whether it
+    /// asked to revoke, and it is no longer in flight; `None` when it was not in flight.
+    fn unlinked(&mut self, unlink_id: u64, account_id: &Id) -> Option<bool> {
+        let ids = self.unlinks.get_mut(account_id)?;
         let was = ids.remove(&unlink_id);
         if ids.is_empty() {
             self.unlinks.remove(account_id);
@@ -244,8 +244,8 @@ fn subject_shape(subject: &str) -> bool {
 enum Settled {
     /// Not applied, and nothing is owed.
     Ignored,
-    /// A stale `Connected` came while a newer `Connect` of the account was sent and its outcome
-    /// is not applied: a `Forget` is owed.
+    /// A `Connected` of another generation came while a `Connect` of the account was sent and
+    /// its outcome is not applied: a `Forget` is owed.
     Owed,
     /// Applied as a passing `Connected`.
     Connected,
@@ -253,19 +253,19 @@ enum Settled {
     Failed,
 }
 
-/// The `provider.connect` commit of `outcome` (D.8.2, R8-41, R8-54, R8-55). Applied only when
-/// the account exists, has a provider account at the outcome's generation, and is
+/// The `provider.connect` commit of `outcome` (D.8.2, R8-41, R8-54, R8-55, R8-63). Applied only
+/// when the account exists, has a provider account at the outcome's generation, and is
 /// `awaiting_consent`; otherwise nothing is written. A `Connected` that is not applied, decided
 /// from the store: for a `connected` account nothing follows, since its stored token is the one
-/// its record names; for an account `awaiting_consent` at a newer generation a `Forget` is owed,
-/// since a newer `Connect` was sent and its outcome is not applied, and a `Forget` sent now could
-/// delete the token that outcome stores; for an unknown account or any other state `Forget`
-/// follows. An applied
-/// outcome writes, in this order: the one raise of the revocation epoch, the provider account
-/// with its notice when the owner's entry changed, and the account with its notice last. A
-/// passing `Connected` then asks for the account's list and makes its changes in doubt due; any
-/// other applied outcome is followed by `Forget` when the account had a token before, the
-/// outcome was `Connected`, or a `Forget` is owed (`owed`).
+/// its record names; for an account `awaiting_consent` at another generation, below or above the
+/// outcome's, a `Forget` is owed, since a `Connect` of the account was sent and its outcome is
+/// not applied, and a `Forget` sent now could delete the token that outcome stores; for an
+/// unknown account or any other state `Forget` follows. An applied outcome writes, in this
+/// order: the one raise of the revocation epoch, the provider account with its notice when the
+/// owner's entry changed, and the account with its notice last. A passing `Connected` then asks
+/// for the account's list and makes its changes in doubt due; any other applied outcome is
+/// followed by `Forget` when the account had a token before, the outcome was `Connected`, or a
+/// `Forget` is owed (`owed`).
 fn connect_commit(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -294,7 +294,7 @@ fn connect_commit(
             }
             (Some(account), Some(provider))
                 if account.state == AccountState::AwaitingConsent
-                    && provider.connect_generation > outcome.generation =>
+                    && provider.connect_generation != outcome.generation =>
             {
                 (None, Stale::Owe)
             }
@@ -511,16 +511,24 @@ impl Core {
         }
     }
 
-    /// The outcome of a sign-in (D.8.2, R8-41, R8-54, R8-55), in one `provider.connect` commit
-    /// by the broker. Without Google attached it is dropped, and nothing is read, written or
-    /// kept. `sign_in` is cleared when it names the outcome's flow. A stale `Connected` for an
-    /// account `awaiting_consent` at a newer generation leaves a `Forget` owed; a
-    /// passing `Connected` clears the owed mark, and any other applied outcome hands out the
-    /// owed `Forget` and clears the mark. An applied outcome of the watched generation ends the
-    /// account's watchdog.
+    /// The outcome of a sign-in (D.8.2, R8-41, R8-54, R8-55, R8-63), in one `provider.connect`
+    /// commit by the broker. Without Google attached it is dropped, and nothing is read, written
+    /// or kept. While a `Connect` of the outcome's account is held behind an unlink, that
+    /// `Connect` was never sent, so the outcome is dropped unread and nothing is written; when it
+    /// was `Connected`, a `Forget` is owed for the account. Otherwise `sign_in` is cleared when it
+    /// names the outcome's flow. A `Connected` for an account `awaiting_consent` at another
+    /// generation leaves a `Forget` owed; a passing `Connected` clears the owed mark, and any
+    /// other applied outcome hands out the owed `Forget` and clears the mark. An applied outcome
+    /// of the watched generation ends the account's watchdog.
     pub(crate) fn connected(&mut self, outcome: ConnectOutcome) -> Result<(), StoreFault> {
         // The account link acts only with Google attached (R8-46): nothing is read or written.
         if !self.google_attached() {
+            return Ok(());
+        }
+        if self.link.held.contains_key(&outcome.account_id) {
+            if matches!(outcome.result, ConnectResult::Connected { .. }) {
+                self.link.forget_owed.insert(outcome.account_id);
+            }
             return Ok(());
         }
         self.link.arrived(&flow_of(&outcome));
@@ -548,15 +556,16 @@ impl Core {
         Ok(())
     }
 
-    /// The answer of an unlink (D.8.3 step 5, R8-44). Without Google attached it is dropped, and
-    /// nothing is read, written or kept. An answer whose id is not in flight for its account is
-    /// ignored. Otherwise the id leaves; a revocation's outcome is recorded in one
-    /// `provider.revoke` commit by the broker, which puts the provider account with `revoked` or
-    /// `not_confirmed` and its notice only while its `revocation` is `pending`. No outcome writes
-    /// nothing. Then, when no unlink of the account is left in flight, a `Connect` held for it
-    /// leaves, with the `Supersede` it needs, while its generation is still the account's and
-    /// the account is still `awaiting_consent`; otherwise it is dropped with its watchdog (D.8.1
-    /// item 4). That drop is a guard: every commit that raises the generation or ends
+    /// The answer of an unlink (D.8.3 step 5, R8-44, R8-63). Without Google attached it is
+    /// dropped, and nothing is read, written or kept. An answer whose id is not in flight for its
+    /// account is ignored. Otherwise the id leaves. Only the answer of an unlink that asked to
+    /// revoke records a revocation's outcome, in one `provider.revoke` commit by the broker, which
+    /// puts the provider account with `revoked` or `not_confirmed` and its notice only while its
+    /// `revocation` is `pending`; the answer of an unlink that did not ask writes nothing, so it
+    /// never records a revocation that nobody attempted. No outcome writes nothing. Then, when
+    /// no unlink of the account is left in flight, a `Connect` held for it leaves, with the
+    /// `Supersede` it needs, while its generation is still the account's and the account is
+    /// still `awaiting_consent`; otherwise it is dropped with its watchdog (D.8.1 item 4). That drop is a guard: every commit that raises the generation or ends
     /// `awaiting_consent` while a `Connect` is held either hands out a newer `Connect`, which
     /// replaces the held one, or an `Unlink`, which drops it earlier.
     pub(crate) fn unlinked(
@@ -569,10 +578,10 @@ impl Core {
         if !self.google_attached() {
             return Ok(());
         }
-        if !self.link.unlinked(unlink_id, account_id) {
+        let Some(asked) = self.link.unlinked(unlink_id, account_id) else {
             return Ok(());
-        }
-        if let Some(outcome) = outcome {
+        };
+        if let Some(outcome) = outcome.filter(|_| asked) {
             let meta = self.meta("provider.revoke", Actor::broker(), None, None);
             self.commit(meta, |tx, _| revoke_commit(tx, account_id, &outcome))?;
         }
@@ -993,6 +1002,8 @@ mod tests {
     /// D.8.3 step 5, R8-44, R8-52: unlinks are numbered from 1 in the run; an unlink drops the
     /// `Connect` held for its account, clears `sign_in` when it names the account, ends its
     /// watchdog and its owed `Forget`; an answer leaves only its own id, and only for its account.
+    /// It sets a state of the link's memory that the broker never makes: a held `Connect` with no
+    /// unlink in flight.
     #[test]
     fn an_unlink_is_numbered_and_clears_what_its_account_held() {
         let mut link = Link::default();
@@ -1006,10 +1017,14 @@ mod tests {
         assert_eq!((first.unlink_id, second.unlink_id), (1, 2));
         assert!(link.sign_in.is_none());
         assert!(link.held.is_empty() && link.watchdogs.is_empty() && link.forget_owed.is_empty());
-        assert!(!link.unlinked(2, &a), "another account's id");
-        assert!(!link.unlinked(7, &a), "an unknown id");
-        assert!(link.unlinked(1, &a));
-        assert!(!link.unlinked(1, &a), "twice");
+        assert_eq!(link.unlinked(2, &a), None, "another account's id");
+        assert_eq!(link.unlinked(7, &a), None, "an unknown id");
+        assert_eq!(
+            link.unlinked(1, &a),
+            Some(false),
+            "it did not ask to revoke"
+        );
+        assert_eq!(link.unlinked(1, &a), None, "twice");
         assert!(!link.unlinks.contains_key(&a));
     }
 

@@ -214,12 +214,11 @@ fn recover(
 
 /// Recovery of accounts (D.8.4; R8-40, R8-42, R8-58): every account that has a provider account
 /// and is `awaiting_consent` takes the state in `state_before_connect` when its provider account
-/// has a subject and that state is not `awaiting_consent`, and becomes `cancelled` otherwise. Its provider account is put
-/// with `state_before_connect` cleared, and when it becomes `cancelled` also `missing_scope`,
-/// `last_connect_problem`, the token's name and end and the scopes, with its notice when the
-/// owner's entry changed; the account is
-/// put with revision plus one and its notice. The revocation epoch rises once, first, when any
-/// account changes.
+/// has a subject and that state is not `awaiting_consent`, and becomes `cancelled` otherwise.
+/// Its provider account is put with `state_before_connect` cleared, and when it becomes
+/// `cancelled` also `missing_scope`, `last_connect_problem`, the token's name and end and the
+/// scopes, with its notice when the owner's entry changed; the account is put with revision
+/// plus one and its notice. The revocation epoch rises once, first, when any account changes.
 fn recover_accounts(tx: &mut WriteTx<'_>) -> Result<(), StoreFault> {
     let mut changes = Vec::new();
     for row in tx.read().provider_accounts()? {
