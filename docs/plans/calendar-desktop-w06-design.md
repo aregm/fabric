@@ -16,9 +16,9 @@ rule theory; the screens session owns the page. Sections 7.1 to 7.4 are requests
 default of section 11.2 is the owner's to change.
 
 Date 2026-11-17. Status: Proposed. Three independent readers critiqued the first draft before anything was built
-(section 12). Phase 2 of the bridge is section 14 (2026-12-06); two independent readers critiqued it (14.8). A
-correction to the bridge's reader after phase 2 is 14.9 (2026-12-08). Gate `CD-G2c` is not closed by this
-document or by phase 1.
+(section 12). Phase 2 of the bridge is section 14 (2026-12-06); two independent readers critiqued it (14.8). Two
+corrections to the bridge's reader after phase 2 are 14.9 and 14.10 (2026-12-08). Gate `CD-G2c` is not closed by
+this document or by phase 1.
 
 Abbreviations (paths relative to the repository root):
 
@@ -194,7 +194,9 @@ cancel count too (14.1 B5, B11). `Bridge` does no I/O, so its tests run without 
 Connecting and the handshake run on the loop with a 5 s limit in total. A local socket answers at once; the limit
 bounds the worst case. The key store does not: it is opened on its own thread, never while the handshake's 5 s run
 (phase 2: 14.1 B9, B11). A read in those 5 s whose timeout cannot be set, because the peer has closed, still gives
-what the peer wrote and then the end (14.9, B15).
+what the peer wrote and then the end (14.9, B15). After an approved handshake the socket's reader has no deadline.
+It then waits in slices of one second, because on macOS a read that waits without a timeout can miss the end of
+the stream (14.10, B16).
 
 End of input on stdin ends the process with exit 0 (MCP stdio "Shutdown"). The socket closes with it, and the
 broker ends the session (W04 5.5).
@@ -219,6 +221,7 @@ broker ends the session (W04 5.5).
 | Connect and handshake | 5 s | A tool error, `broker_not_running` |
 | One write to the broker | 5 s | The connection is dropped: a frame may be half written |
 | The answer to one call | 30 s | That call alone is a tool error (3.7); the connection stays |
+| One wait of the socket's reader after the handshake (14.10, B16) | 1 s | The read is made again; nothing is dropped and nothing is said |
 | The wait of one call for the connection (phase 2: 14.1 B11) | 20 s | That call is answered `KeyWait` (14.3); the wait for the key goes on |
 | A refusal by the owner remembered (phase 2: 14.1 B10) | 60 s | Calls in that time are answered `KeyRefused` with no connect and no read |
 | Cancels that wait for their answer (phase 2: 14.1 B5) | 16 | No cancel is sent for that call |
@@ -974,6 +977,7 @@ directory. Phase 2 has one exception: k06 opens the Keychain, is `#[ignore]`, an
 | k03 | `broker/key` | a key file is made 0600 in a 0700 directory and read back; a link, a file others can read and a loose directory are refused; two makers at once end with one key; an error never repeats the file's content |
 | s01 | `broker/socket` | the path from `HOME`; no `HOME` is a refusal |
 | s02 | `broker/socket` | a directory not 0700, a socket not 0600, a link in place of the socket and a plain file in its place are refused |
+| s03 to s08 | `broker/socket` | added after phase 2: the reader's deadline and a peer that has closed (14.9), the reads without a deadline (14.10) |
 | c01 | `config_text` | the three texts for a path with a space, a double quote, a single quote, `$`, a backtick and a backslash parse back to the same path, the shell line included |
 | c02 | `config_text` | a text holds the path and the id and nothing else; the debug extras appear only when given; a path with a line feed, a tab or a direction mark is refused; a release build refuses a path outside the two application folders |
 | a01 | `cli` | a wrong command line is exit 64; a release build refuses `--socket` and `--key-dir`; the ids `..`, `a/b`, `.hidden` and the empty one are refused before any file is touched. Phase 2: the lines that refused `--socket` alone move to the accepted forms (14.5) |
@@ -1452,9 +1456,12 @@ Left as they are, with the reason:
 - `write_before`: a write whose timeout cannot be armed fails. The peer has closed, so the write would fail as
   well, and the caller drops the connection either way.
 - `clear_deadline` after `approved`: if the peer has closed by then, the connect ends as `broker_not_running`,
-  which is what the first read of the connection would have said.
+  which is what the first read of the connection would have said. Changed by 14.10: `clear_deadline` no longer
+  touches the socket. The connect is then `approved`, the waiting call's write fails, and the call is answered
+  `broker_not_running`.
 - The nonblocking mode belongs to the socket, and the writer's handle shares it. The handshake writes and reads on
-  one thread, and on this path the peer has closed, so no write is disturbed.
+  one thread, and on this path the peer has closed, so no write is disturbed. Since 14.10 the rule also holds for
+  the reads after the handshake, where the loop writes on another thread; 14.10 says why that is safe.
 
 Tests added (unit, `src/broker/socket.rs`):
 
@@ -1471,13 +1478,163 @@ What this does not check:
 - That the socket waits again after that read. The standard library has no call that reads the mode, and a
   socket whose peer has closed never waits, so the line that sets the mode back is read, not run.
 - The sentence of B15 on a read that would have to wait. No socket is known that refuses the option while its
-  peer is open, so those two lines are read, not run.
+  peer is open, so those two lines are read, not run. (14.10 found such a socket: one whose own side has shut
+  down both halves. A read gives the end there too, so the two lines are still read, not run.)
 - Any Mac but this one, and Linux. CI runs s03 and s04 on its systems; the table above was measured here only.
 - A peer of another user. Every peer was this user.
 - The real broker, which has no listener yet, and the race itself in a live handshake.
 
 For the broker's reader (P2D C.9.4), told to the lead on 2026-12-08: the same rule wherever it arms a deadline;
 and the user id read alone, not through an interface that reads the process id with it.
+
+### 14.10 After phase 2: an end of the stream that a waiting read can miss (2026-12-08)
+
+A second correction after pull request 61. It changes `src/broker/socket.rs`, one comment in `src/main.rs`, and
+this document.
+
+**The lead's measurement.** The lead found it while the listener of P2D step P6c was built: a unit test of the
+listener failed about once in a hundred runs. The lead measured it on one Mac (Darwin 27.0.0, arm64) with three
+programs that use the standard library alone (the lead's note of 2026-12-08, `lead-eof-measurement.md`). A pair of
+unix stream sockets; one thread writes five small frames and ends the stream; another thread reads to the end.
+
+| How the writer ends the stream | The reader | Rounds | Rounds in which the reader missed the end |
+|---|---|---|---|
+| one `shutdown` of both halves, descriptor kept open | no timeout | 25,689; 25,288; 39,656 | 4 in each run; the reader did not wake |
+| the read half, then the write half, kept open | no timeout | 16,763 | 4; did not wake |
+| the write half, then both; the write half, then the read half; kept open | no timeout | 60,000 each | 0 |
+| the write half alone, kept open; a close; both halves and then a close | no timeout | 40,000 each | 0 |
+| one `shutdown` of both halves, kept open | a read timeout | 20,000; 20,000; 40,000; 40,000 | 3; 1; 0; 0; the reader woke only at its timeout |
+| the write half alone, kept open; a close; both halves and then a close | a read timeout | 80,000 each | 0 |
+
+The runs with 4 stopped at the fourth miss, and "did not wake" means within the probe's wait of some seconds. In
+every such round the end was there: a read that does not wait, made through a clone, gave 0 bytes at once. A
+`shutdown` of the reader's own socket then returned an error and did not wake it. The figures 3 and 1 are from the
+lead's note; the output of that program is not beside it. In 13 of the rounds with a close and a timeout the
+timeout could not be set (14.9) and that probe made no read.
+
+**This session's measurement.** The same Mac, the same shape, a probe of this session with the bridge's own
+reader (`LineReader` over `BufReader` over `TimedReader`, no deadline). First the reader as it was, with no
+timeout once the handshake is approved:
+
+| How the writer ends the stream | Rounds | Rounds in which the bridge's reader did not wake until the peer's close |
+|---|---|---|
+| one `shutdown` of both halves, descriptor kept open | 40,000 | 2 |
+| the write half, then both, kept open | 40,000 | 2 |
+
+The four rounds were alike. The probe waited 3 s for the reader. The reader had read all five lines. A read that
+does not wait, through a clone, gave 0 bytes. A `shutdown` of the reader's own socket returned `ENOTCONN` and did
+not wake it. The peer's close woke it. Then the reader with B16 below, which arms a timeout of one second before
+every read and reads again:
+
+| How the writer ends the stream | Rounds | Rounds that saw the end only when the second had passed | Did not wake |
+|---|---|---|---|
+| one `shutdown` of both halves, kept open | 440,000 | 0 | 0 |
+| the write half, then both, kept open | 400,000 | 14 | 0 |
+| the write half alone, kept open | 400,000 | 10 | 0 |
+| the write half, then the read half, kept open | 200,000 | 1 | 0 |
+| the read half, then the write half, kept open | 200,000 | 0 | 0 |
+| a close | 200,000 | 0 | 0 |
+| both halves, then a close | 200,000 | 0 | 0 |
+
+Each of those 25 rounds saw the end between 1.0007 s and 1.0011 s after it was made. Every other round saw it in
+less than 0.3 s, the probe's threshold; in the runs with no such round the longest was 6.4 ms.
+
+Last, what a socket answers in each state, with a small program in Python, three rounds, the same each time:
+
+| The state of the stream | Setting the read or the write timeout | A read that does not wait | A write |
+|---|---|---|---|
+| the peer is open | succeeds | would wait | accepted |
+| the peer has shut down the write half, or both halves, in either way; descriptor kept open | succeeds | the end | accepted |
+| the peer has closed | fails, `EINVAL` | the end | fails, `EPIPE` |
+| the bridge's side has shut down both halves; the peer is open | fails, `EINVAL` | the end | fails, `EPIPE` |
+| the bridge's side has shut down the write half; the peer is open | succeeds | would wait | fails, `EPIPE` |
+
+**What the measurements say together.**
+
+- A read that waits can miss an end that was made by `shutdown` while the peer's descriptor stays open. No order
+  of shutdowns is safe. One `shutdown` of both halves was missed by the lead's reader, with and without a
+  timeout, and by this session's reader without one. The write half first, then both, was missed by this
+  session's reader, with and without a timeout. The lead's reader did not miss it without a timeout and was not
+  run on it with one. The write half alone was missed by this session's reader with a timeout (10 of 400,000)
+  and not by the lead's, with or without one (0 of 120,000). Which order is missed changes with what the reader
+  does before it waits.
+- No round missed an end that was made by closing the descriptor: 400,000 rounds here, all with a timeout, and
+  about 240,000 of the lead's, with and without one.
+- A read with a timeout that is made again got the end in every round, at the timeout at the latest.
+- A write to a stream that the peer has shut down, descriptor kept open, is accepted. The writer learns nothing
+  from it.
+
+**What it meant for the bridge.**
+
+- Since phase 2 the socket's reader had no timeout once the handshake was approved: `clear_deadline` set none. A
+  bridge that waits for the broker's next frame could miss the broker's end. For as long as the broker then kept
+  its descriptor open, the bridge would take the connection for a live one: a call that was already sent, and
+  every call written after it, would wait its 30 s and be answered "did not answer within 30 seconds" (2.5), where
+  `broker_not_running` at once is right, and where the bridge would have connected again for the later ones.
+- The bridge ends a stream with one `shutdown` of both halves in three places. At the first connection (14.2 step
+  4) and after `pending` the descriptor closes at once, and no such ending was missed. In `Net::close`
+  (`main.rs`) the reader thread's handle keeps the descriptor open until that thread ends. A broker that waits in
+  a read could miss that end until then.
+- No run of the bridge showed either. The broker, as the lead builds it (ruling R6-75), reads with a timeout of
+  at most one second and closes its descriptor soon after it ends a stream. So the exposure was small. The
+  decision below makes the bridge independent of how its peer ends a stream.
+
+| # | Decision | Reason |
+|---|---|---|
+| B16 | With no deadline a read waits in slices of one second (`IDLE_READ_SLICE`). The timeout is armed before every read, and a read whose slice has passed is made again. A slice that passes is not an error and does not reach the line reader. `clear_deadline` no longer touches the socket and cannot fail. B15 holds for these reads too | A read that missed the end wakes within a second, and the next read gives the end: 25 of 2,040,000 rounds needed it, and none stayed asleep. No read of the socket then waits without a timeout armed, in the handshake or after it. The line reader would lose a line it had read in part if a read failed, so the waiting is repeated below it. One second is the broker's value (R6-75); a bridge that waits makes two system calls a second |
+
+What changes with it:
+
+- `clear_deadline` after `approved` (14.9 said a failure there ends the connect as `broker_not_running`). When the
+  peer has closed by then, the connect is now `approved`. The call that waited for the connection is sent at
+  once, its write fails, and the loop drops the connection. The call is answered `broker_not_running` as before,
+  now with the message "The connection to Fabric Calendar ended." where it had "Fabric Calendar is not running.",
+  and the log line is the one of a write that did not finish. The end that the reader then reads belongs to a
+  connection that is no longer the current one, and the loop skips it.
+- The read without waiting of B15 can now run in the reader thread while the loop writes on the same socket, and
+  the nonblocking mode is the socket's. The timeout is refused in two states (the table above): the peer has
+  closed, or the bridge itself has shut down both halves, which is `Net::close`. In both a write fails whatever
+  the mode, and after `Net::close` the loop no longer holds the writer's handle.
+- `Net::close` gains from it too. The bridge's own reader thread ends once its read has returned, within about a
+  second of the shutdown whether or not that shutdown woke it, and it has handed what it read to the loop. It
+  then drops the last handle, and that close is what a broker that missed the shutdown wakes at.
+
+Left as it is, with the reason:
+
+- The three places still end a stream with one `shutdown` of both halves. The lead's note proposes the write half
+  first, then both, and a first form of this change did that. This session's measurement took it back: with the
+  reader that has a timeout, that order was missed, as were the write half alone and the write half then the read
+  half, and one `shutdown` of both halves was not. What protects a reader is its own timeout. No close was seen
+  missed.
+- The tests' stand-in broker ends its streams with one `shutdown` of both halves and keeps its handles until the
+  test ends. With B16 the bridge does not depend on that.
+
+Tests added (unit, `src/broker/socket.rs`):
+
+| Id | Shows |
+|---|---|
+| s05 | once the deadline is cleared, a read still has a timeout armed on the socket: the slice |
+| s06 | a peer that is silent for several slices, writes half a line, is silent again and writes the rest: the read gives the whole line, and a slice that passes is never an error |
+| s07 | a `shutdown` of both halves from the bridge's side, as `Net::close` makes it, ends the bridge's own waiting read; the peer, which reads with a timeout and reads again, reads the end |
+| s08 | a peer writes one line and closes; a reader without a deadline gives the line and then the end, although no timeout can be armed on that socket (B15 for these reads) |
+
+s05 was seen to fail without B16. s06 needs what B16 adds. s07 and s08 were run only with it; they state what
+the reader owes.
+
+What this does not check:
+
+- A missed end cannot be made on purpose, so no test in the repository holds it. The probes are not in the
+  repository; their sources and outputs are in the sessions' shared notes (`cd-w06-eof-probe/`).
+- One Mac and one system version. Linux was not measured.
+- Why the system does this. Nothing here rests on a reading of its source.
+- Whether the bridge's own `shutdown` can fail to wake its own waiting read in an ordinary close. Only the case
+  after a missed end was measured. With B16 that read wakes within a second either way.
+- The reader of stdin. It reads a pipe, not a socket, and was not measured.
+- The real broker and a real client.
+
+For the broker's listener (P2D C.9.4, ruling R6-75), told to the lead on 2026-12-08: its reader's timeout is what
+protects it; the order of its shutdowns does not, and a test that reads to the end without a timeout after any
+`shutdown` can still fail.
 
 ---------------------------------------------------------------------------------------------------------------------
 
