@@ -125,6 +125,38 @@ pub(crate) fn owner_takes_reads_of_account(
     Ok(())
 }
 
+/// Every change of `account_id` in doubt, in `outcome_unknown` or `reconciling`, is due
+/// `RECONCILE_FIRST_READ_DELAY_MS` after this commit (D.7.2): the commit that makes the account
+/// `connected` again calls it.
+pub(crate) fn reads_due_of_account(
+    tx: &mut WriteTx<'_>,
+    cx: &Cx<'_>,
+    account_id: &Id,
+) -> Result<(), StoreFault> {
+    let in_doubt: Vec<Id> = tx
+        .read()
+        .open_effects()?
+        .into_iter()
+        .filter(|open| &open.effect.account_id == account_id)
+        .map(|open| open.effect.request_id)
+        .collect();
+    for request_id in in_doubt {
+        let record = record_of(tx, &request_id)?;
+        if !matches!(
+            record.row.request.status.state(),
+            RequestState::OutcomeUnknown | RequestState::Reconciling
+        ) {
+            continue;
+        }
+        tx.apply(Mutation::RequestScheduled {
+            request_id,
+            due_at_ms: Some(cx.now_ms.saturating_add(RECONCILE_FIRST_READ_DELAY_MS)),
+            reproofs: record.reproofs,
+        })?;
+    }
+    Ok(())
+}
+
 /// The open effect of the change of `request_id`, in doubt: the effect and the event it targets
 /// (the reserved id of a create, the named event of every other tool).
 fn open_effect(tx: &WriteTx<'_>, request_id: &Id) -> Result<OpenEffect, StoreFault> {

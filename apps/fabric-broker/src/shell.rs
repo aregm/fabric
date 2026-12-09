@@ -637,7 +637,9 @@ pub struct Shell<W: Write> {
     /// The raw wall clock time of the last turn's start, from which the next look for a lost
     /// worker is due while a job is out (PW 2.2).
     last_turn_ms: u64,
-    /// The stderr line of each provider order dropped with no provider attached, in order.
+    /// The stderr line of each job dropped by `route`, in order: a provider order with no
+    /// provider attached, and a job of the account link, which no worker of this binary carries
+    /// out.
     #[cfg(all(test, debug_assertions))]
     dropped: Vec<&'static str>,
     /// Where the listener binds, until the first route that sees the store ready takes it.
@@ -1038,7 +1040,9 @@ impl<W: Write> Shell<W> {
     /// directory, then starts the Isabelle worker. Hands `Prove` and `ProveSystem` jobs to the
     /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
-    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. Then binds the agent
+    /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. The account link's jobs
+    /// (`Connect`, `Supersede`, `Forget`, `Unlink`) have no worker in this binary: each prints
+    /// its fixed line and is dropped, with no input for the core (R8-53). Then binds the agent
     /// channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
@@ -1061,12 +1065,19 @@ impl<W: Write> Shell<W> {
         for job in jobs {
             let order = match ProviderOrder::of(job) {
                 Ok(order) => order,
-                Err(ProverJob::Agent(job)) => {
+                Err(NotAnOrder::Prover(ProverJob::Agent(job))) => {
                     self.prove(*job);
                     continue;
                 }
-                Err(ProverJob::System(job)) => {
+                Err(NotAnOrder::Prover(ProverJob::System(job))) => {
                     self.prove_system(*job);
+                    continue;
+                }
+                // Nothing answers it, and no input is made up for the core (R8-53).
+                Err(NotAnOrder::NoWorker(line)) => {
+                    eprintln!("{line}");
+                    #[cfg(all(test, debug_assertions))]
+                    self.dropped.push(line);
                     continue;
                 }
             };
@@ -1565,18 +1576,39 @@ enum ProviderOrder {
     List(ListOrder),
 }
 
+/// A job of the core that is not the provider's order.
+enum NotAnOrder {
+    /// A proof job or a system proof job, for the prover.
+    Prover(ProverJob),
+    /// A job no worker of this binary carries out, with its fixed stderr line.
+    NoWorker(&'static str),
+}
+
 impl ProviderOrder {
     /// The provider's order `job` carries; a proof job or a system proof job comes back as a
-    /// job for the prover.
-    fn of(job: Job) -> Result<ProviderOrder, ProverJob> {
+    /// job for the prover, and a job of the account link, which no worker of this binary
+    /// carries out, as its fixed stderr line (R8-53).
+    fn of(job: Job) -> Result<ProviderOrder, NotAnOrder> {
         match job {
-            Job::Prove(job) => Err(ProverJob::Agent(Box::new(job))),
-            Job::ProveSystem(job) => Err(ProverJob::System(Box::new(job))),
+            Job::Prove(job) => Err(NotAnOrder::Prover(ProverJob::Agent(Box::new(job)))),
+            Job::ProveSystem(job) => Err(NotAnOrder::Prover(ProverJob::System(Box::new(job)))),
             Job::Dispatch(order) => Ok(ProviderOrder::Dispatch(order)),
             Job::Observe(order) => Ok(ProviderOrder::Observe(order)),
             Job::Read(order) => Ok(ProviderOrder::Read(order)),
             Job::Reconcile(order) => Ok(ProviderOrder::Reconcile(order)),
             Job::List(order) => Ok(ProviderOrder::List(order)),
+            Job::Connect(_) => Err(NotAnOrder::NoWorker(
+                "fabric-broker: a sign-in came with no account link attached; it is not carried out",
+            )),
+            Job::Supersede(_) => Err(NotAnOrder::NoWorker(
+                "fabric-broker: a supersede came with no account link attached; it is not carried out",
+            )),
+            Job::Forget(_) => Err(NotAnOrder::NoWorker(
+                "fabric-broker: a forget came with no account link attached; it is not carried out",
+            )),
+            Job::Unlink(_) => Err(NotAnOrder::NoWorker(
+                "fabric-broker: an unlink came with no account link attached; it is not carried out",
+            )),
         }
     }
 
@@ -4872,6 +4904,62 @@ mod tests {
                 "fabric-broker: a reconcile order came with no provider attached; it is not carried out",
                 "fabric-broker: a list order came with no provider attached; it is not carried out",
                 "fabric-broker: a dispatch came with no provider attached; it is not carried out",
+            ]
+        );
+        assert!(shell.stop(&events));
+    }
+
+    /// R8-53, R8-46: no worker of this binary carries out a job of the account link. Each of
+    /// `Connect`, `Supersede`, `Forget` and `Unlink` is dropped with its own fixed stderr line,
+    /// in order: nothing reaches a worker or the events channel, and no input is made for the
+    /// core.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn each_link_job_is_dropped_with_its_line() {
+        use fabric_broker_core::ports::{ConnectOrder, FlowName, UnlinkOrder};
+
+        let dir = TempDir::new("link-jobs");
+        let config = config(&dir.data(), false, None);
+        let plan = plan_of(&config, 0);
+        let (broker, _) = start(&config, &plan);
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        let account_id =
+            fabric_desktop_contracts::scalar::Id::new("acct-g").expect("an account id");
+        let jobs = vec![
+            Job::Connect(ConnectOrder {
+                account_id: account_id.clone(),
+                generation: 1,
+                subject: None,
+                known_subjects: Vec::new(),
+            }),
+            Job::Supersede(FlowName {
+                account_id: account_id.clone(),
+                generation: 1,
+            }),
+            Job::Forget(account_id.clone()),
+            Job::Unlink(UnlinkOrder {
+                unlink_id: 1,
+                account_id,
+                revoke: true,
+                supersede: Some(1),
+            }),
+        ];
+        shell.route(&broker, jobs);
+        assert!(
+            events.try_recv().is_err(),
+            "a dropped link job was answered"
+        );
+        assert!(shell.pending_results.is_empty());
+        assert!(shell.pending_system_results.is_empty());
+        assert!(shell.handed.is_empty());
+        assert_eq!(
+            shell.dropped,
+            [
+                "fabric-broker: a sign-in came with no account link attached; it is not carried out",
+                "fabric-broker: a supersede came with no account link attached; it is not carried out",
+                "fabric-broker: a forget came with no account link attached; it is not carried out",
+                "fabric-broker: an unlink came with no account link attached; it is not carried out",
             ]
         );
         assert!(shell.stop(&events));

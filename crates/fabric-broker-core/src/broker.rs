@@ -231,6 +231,26 @@ pub enum Input {
     Reconciled(ReconcileDone, Option<EventView>),
     /// A provider worker's answer to a list order.
     Listed(ListDone),
+    /// The sign-in worker's outcome of a sign-in.
+    Connected(ConnectOutcome),
+    /// The unlink worker's answer to a supersede: `ended` is true when it ended a sign-in that
+    /// was running.
+    Superseded {
+        /// The sign-in the supersede named.
+        flow: FlowName,
+        /// Whether it ended a running sign-in.
+        ended: bool,
+    },
+    /// The unlink worker's answer to an unlink: `outcome` is the revocation attempt's, `None`
+    /// when none was asked.
+    Unlinked {
+        /// The id of the unlink, as its order carried it.
+        unlink_id: u64,
+        /// The account.
+        account_id: fabric_desktop_contracts::scalar::Id,
+        /// How the revocation attempt ended.
+        outcome: Option<RevokeOutcome>,
+    },
 }
 
 /// Work for a worker thread.
@@ -250,6 +270,14 @@ pub enum Job {
     Reconcile(ReconcileOrder),
     /// A list of one account's calendars for the provider worker.
     List(ListOrder),
+    /// A sign-in for the sign-in worker.
+    Connect(ConnectOrder),
+    /// The end of a sign-in, for the unlink worker.
+    Supersede(FlowName),
+    /// Forgets the account's stored token, for the sign-in worker.
+    Forget(fabric_desktop_contracts::scalar::Id),
+    /// The unlink of an account, for the unlink worker.
+    Unlink(UnlinkOrder),
 }
 
 /// What one call to the broker produced.
@@ -369,16 +397,64 @@ fn step_ready(
         Input::OwnerOversized => out.owner.push(owner.oversized()),
         Input::Agent(input) => core.agent(input)?,
         Input::ProofDone(done) => core.proof_done(done)?,
-        Input::Attempt(done, view) => core.attempt_done(done, view)?,
+        Input::Attempt(done, view) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Dispatch,
+            );
+            core.attempt_done(done, view)?;
+            core.account_signal(signal)?;
+        }
         Input::ProverHealth(status) => core.set_prover_health(status)?,
         Input::AgentChannel(state) => core.set_agent_channel(state)?,
         Input::SystemProofDone(done) => core.system_proof_done(done)?,
-        Input::Observed(done) => core.observed(done)?,
-        Input::Reconciled(done, view) => core.reconciled(done, view)?,
-        Input::ReadDone(done) => core.read_done(done)?,
-        Input::Listed(done) => core.listed(done)?,
+        Input::Observed(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Observe,
+            );
+            core.observed(done)?;
+            core.account_signal(signal)?;
+        }
+        Input::Reconciled(done, view) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Reconcile,
+            );
+            core.reconciled(done, view)?;
+            core.account_signal(signal)?;
+        }
+        Input::ReadDone(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::Read,
+            );
+            core.read_done(done)?;
+            core.account_signal(signal)?;
+        }
+        Input::Listed(done) => {
+            let signal = core.note_signal(
+                done.account_signal.as_ref(),
+                done.order_id,
+                crate::service::link::Answered::List,
+            );
+            core.listed(done)?;
+            core.account_signal(signal)?;
+        }
         // A tick brings no input: the pumps before and after it do the due work.
         Input::Tick => {}
+        Input::Connected(outcome) => core.connected(outcome)?,
+        // The core keeps nothing for a superseded flow and does nothing with this input.
+        Input::Superseded { .. } => {}
+        Input::Unlinked {
+            unlink_id,
+            account_id,
+            outcome,
+        } => core.unlinked(unlink_id, &account_id, outcome)?,
     }
     drain(core, owner, out);
     core.pump()?;
@@ -567,6 +643,9 @@ impl Broker {
                     prover.health = status;
                 }
             }
+            // No sign-in or unlink runs while the store cannot be used: their answers are
+            // dropped.
+            Input::Connected(_) | Input::Superseded { .. } | Input::Unlinked { .. } => {}
         }
         Ok(())
     }
@@ -580,7 +659,8 @@ impl Broker {
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
     /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
-    /// deadlines, held answers' deadlines, and the list proofs' and list orders' watchdogs.
+    /// deadlines, held answers' deadlines, the list proofs' and list orders' watchdogs, the times
+    /// of the wanted lists that are still ahead, and the sign-in watchdogs.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {

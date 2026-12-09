@@ -19,6 +19,7 @@ use fabric_storage::StoreFault;
 use crate::ports::ConfigurationTexts;
 use crate::service::core::Core;
 
+pub(crate) mod accounts;
 pub(crate) mod agents;
 pub(crate) mod calendars;
 pub(crate) mod commands;
@@ -159,7 +160,13 @@ impl OwnerChannel {
                     )),
                 }
             }
-            // Not stored: the method exists but this build cannot run it (5.3, CCR-1).
+            // A stored command only in a run that attached Google (R8-56).
+            OwnerCall::ConnectGoogle(_) if core.google_attached() => {
+                let (notices, answer) = dedup::command(core, request)?;
+                out.extend(self.publish(notices));
+                out.push(answer);
+            }
+            // Not stored: a run without Google does not run it (5.3, CCR-1, R8-56).
             OwnerCall::ConnectGoogle(_) => out.push(frames::refuse(
                 &frame_id,
                 OwnerMethod::ConnectGoogle,

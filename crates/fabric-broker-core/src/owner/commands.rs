@@ -14,12 +14,18 @@ use fabric_desktop_contracts::owner::{
 };
 use fabric_desktop_contracts::scalar::{Count, Id, List, PositiveCount};
 use fabric_desktop_contracts::{Decision, RequestState, approval_digest};
-use fabric_storage::{Counter, Mutation, PurgeCause, StoreFault, TxError, WriteTx};
+use fabric_storage::{
+    Counter, Mutation, ProviderAccountRow, PurgeCause, RevocationState, StoreFault, TxError,
+    WriteTx,
+};
 
 use super::frames::invalid_params;
 use super::views::{OWNER_STATE_BUDGET_BYTES, owner_state_bytes, resolution_reason_of};
+use crate::broker::Job;
+use crate::ports::UnlinkOrder;
 use crate::service::durations;
 use crate::service::grants::{create_grant, end_grant, end_grants_of_account};
+use crate::service::lists::put_provider_account;
 use crate::service::purge::purge_held;
 use crate::service::reconcile::owner_takes_reads_of_account;
 use crate::service::reducer::{Event, next};
@@ -291,12 +297,33 @@ pub(crate) fn revoke_grant(
     })
 }
 
-/// `disconnect_google` (6.1, D.8.3 steps 1 to 3): the account's live grants end
-/// `account_disconnected`, its pending requests go stale, its changes in doubt wait for the
-/// owner with the cause `account_disconnected` and their work in memory ends after the commit,
-/// its held results are purged `account_disconnected` (a grant that purge ends is one of the
-/// ended grants), then the account is disconnected; the account notice is the last.
-/// `revoke_provider_token` revokes nothing: the broker holds no provider token.
+/// The revocation a disconnect stores over `stored`, when the command asks to revoke (`asked`)
+/// or not. A disconnect never undoes a revocation: `pending` when it asks and none was asked
+/// before (null or `not_requested`); `not_requested` when it does not ask and the stored one is
+/// null; otherwise the stored one stays. A `pending` stays `pending`, and `revoked` and
+/// `not_confirmed` stay: the token is gone and nothing can be asked of Google again.
+fn revocation_after(stored: Option<RevocationState>, asked: bool) -> RevocationState {
+    match (stored, asked) {
+        (None | Some(RevocationState::NotRequested), true) => RevocationState::Pending,
+        (None, false) => RevocationState::NotRequested,
+        (Some(stored), _) => stored,
+    }
+}
+
+/// `disconnect_google` (6.1, D.8.3): the account's live grants end `account_disconnected`, its
+/// pending requests go stale, its changes in doubt wait for the owner with the cause
+/// `account_disconnected` and their work in memory ends after the commit, its held results are
+/// purged `account_disconnected` (a grant that purge ends is one of the ended grants), then the
+/// account is disconnected; the account notice is the last.
+///
+/// An account that has a provider account (R8-43): before the account, its provider account is
+/// put with revision and `connect_generation` plus one, the revocation of `revocation_after`,
+/// and the list problem, the missing scope, the token's name and end, the state before a
+/// sign-in and the scopes cleared, with its notice. After the commit its calendar list ends,
+/// and `Unlink` leaves with the generation before this commit to supersede, and with the
+/// revocation attempt exactly when the stored revocation is `pending` after the commit, so an
+/// unlink behind an unanswered one makes the attempt again (D.8.3 step 5). The practice account
+/// has no provider account: nothing is revoked or unlinked for it.
 pub(crate) fn disconnect_google(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,
@@ -318,12 +345,41 @@ pub(crate) fn disconnect_google(
         // The account's state changes, so the revocation epoch rises even with no grant ended.
         epochs::raise(tx, Counter::RevocationEpoch)?;
     }
+    let provider = tx.read().provider_account(&p.account_id)?;
+    let mut revoke = false;
+    if let Some(stored) = &provider {
+        let revocation = revocation_after(stored.revocation, p.revoke_provider_token);
+        revoke = revocation == RevocationState::Pending;
+        let after = ProviderAccountRow {
+            revision: stored.revision + 1,
+            revocation: Some(revocation),
+            connect_generation: stored.connect_generation + 1,
+            last_list_problem: None,
+            missing_scope: None,
+            token_ref: None,
+            // The token's end goes with the token's name (R8-54).
+            refresh_token_ends_at_ms: None,
+            state_before_connect: None,
+            granted_scopes: Vec::new(),
+            ..stored.clone()
+        };
+        put_provider_account(tx, Some(stored), after)?;
+    }
     account.state = AccountState::Disconnected;
     account.revision = next_revision(account.revision.get())?;
     tx.apply(Mutation::AccountPut {
         account: account.clone(),
     })?;
     let sequence = tx.notify(Change::Account(account.clone()))?;
+    if let Some(stored) = provider {
+        cx.after.drop_list(p.account_id.clone());
+        cx.after.job(Job::Unlink(UnlinkOrder {
+            unlink_id: 0,
+            account_id: p.account_id.clone(),
+            revoke,
+            supersede: Some(stored.connect_generation),
+        }));
+    }
     Ok(DisconnectGoogleResult {
         commit_sequence: sequence,
         account,

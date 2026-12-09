@@ -834,6 +834,33 @@ pub struct ConnectOutcome {
     pub result: ConnectResult,
 }
 
+/// A sign-in named by the core's numbers: the account and that account's `connect_generation`
+/// when its `Connect` was sent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FlowName {
+    /// The account.
+    pub account_id: Id,
+    /// The account's connect generation when the sign-in was sent.
+    pub generation: u64,
+}
+
+/// One job on the unlink worker, in this order on one thread: when `supersede` is set,
+/// supersede every `Connect` of the account at that generation or older (running or queued);
+/// drop the cached access token; when `revoke`, the one revocation attempt with the token still
+/// in the store; then forget (DD18). `unlink_id` is unique in the run, and the answer carries it
+/// back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlinkOrder {
+    /// The id of this unlink in the run, echoed by its answer.
+    pub unlink_id: u64,
+    /// The account.
+    pub account_id: Id,
+    /// Whether the one revocation attempt is made.
+    pub revoke: bool,
+    /// The generation at or below which every `Connect` of the account is superseded first.
+    pub supersede: Option<u64>,
+}
+
 /// How a sign-in ended.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConnectResult {
