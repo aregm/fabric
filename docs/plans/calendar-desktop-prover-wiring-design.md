@@ -910,6 +910,13 @@ result, and the read ends `reconciled`; a refusal, or an answer that does not fi
 `Stopped` (the order's `still_allowed` went false), a transient failure and a failed authority check go through BD8.
 The sentence of the amendment above, "The core still makes no read or list order", now holds for a list order only.
 
+Amendment (2026-12-08, step P7b, first pull request; approved by the owner with the merge of its pull request). The
+core now also makes a list order, under an accepted Isabelle system proof of `SystemAction::ListCalendars` that serves
+no request, and acts on its answer, but only in a run with a Google provider attached and only for an account that
+has a provider account and is `connected` (phase 2 design, D.9.1 and D.9.2; rulings R8-6, R8-16 to R8-18). No binary
+attaches Google before the third pull request of step P7b, so the practice provider still never gets a list order,
+and the sentence of the amendment above still holds for every run of a binary.
+
 ### 4.4 Observation hook (X6)
 
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Removed in

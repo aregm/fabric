@@ -303,7 +303,7 @@ pub(crate) fn widest_agent(view: &AgentView) -> Result<Agent, StoreFault> {
 }
 
 /// The largest revision a contract record carries: 2^53 - 1.
-const WIDEST_REVISION: u64 = (1 << 53) - 1;
+pub(crate) const WIDEST_REVISION: u64 = (1 << 53) - 1;
 
 /// Makes the account's pending requests stale.
 pub(crate) fn stale_pending_of_account(

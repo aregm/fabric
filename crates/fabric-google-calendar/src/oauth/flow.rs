@@ -191,42 +191,75 @@ impl fmt::Display for BrowserNotOpened {
 impl std::error::Error for BrowserNotOpened {}
 
 /// Opens the authorization address in the system browser (3.2.1, PD7). On macOS the broker
-/// uses `SystemBrowser` (`/usr/bin/open`); tests use `RecordingBrowser`, which exists only in
-/// a debug build (PD2).
+/// uses `SystemBrowser` (`/usr/bin/open`, for the link's authorization address only); tests
+/// use `RecordingBrowser`, which exists only in a debug build (PD2).
 pub trait BrowserOpener {
     /// Opens `address`. An implementation must not log or keep it longer than it needs to.
     fn open(&mut self, address: &Secret) -> Result<(), BrowserNotOpened>;
 }
 
-/// The system browser of macOS (3.2.1, PD7): `/usr/bin/open` with the address as its one
-/// argument, no shell, stdin, stdout and stderr null (`open` names the address on stderr when
-/// it fails), waited for. A failure to start it or a non-zero exit is [`BrowserNotOpened`].
-/// The address is a secret (PD27): it is neither logged nor kept.
+/// The system browser of macOS (3.2.1, PD7). It is made with the endpoint set of the link
+/// (`parts.transport.endpoints()` of the `LinkParts` the link is built over) and starts
+/// `/usr/bin/open` only for an address that is that set's authorization endpoint followed by
+/// `?`; any other address starts no process and is [`BrowserNotOpened`]. Made with a set that
+/// is not the link's, every sign-in ends `Cancelled(BrowserNotOpened)` and nothing is opened.
+/// `/usr/bin/open` gets the address as its one argument, no shell, stdin, stdout and stderr
+/// null (`open` names the address on stderr when it fails), and is waited for. A failure to
+/// start it or a non-zero exit is [`BrowserNotOpened`]. The address is a secret (PD27): it is
+/// neither logged nor kept.
 #[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemBrowser;
+#[derive(Clone, Copy, Debug)]
+pub struct SystemBrowser {
+    /// The one endpoint this browser opens: the authorization endpoint of the link's set.
+    authorization: crate::endpoints::Endpoint,
+}
+
+#[cfg(target_os = "macos")]
+impl SystemBrowser {
+    /// The system browser for the endpoint set `endpoints`, which must be the link's
+    /// (`parts.transport.endpoints()`): it opens only that set's authorization address.
+    #[must_use]
+    pub const fn new(endpoints: &crate::endpoints::Endpoints) -> SystemBrowser {
+        SystemBrowser {
+            authorization: endpoints.authorization(),
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 impl BrowserOpener for SystemBrowser {
     fn open(&mut self, address: &Secret) -> Result<(), BrowserNotOpened> {
-        match open_command(address.expose()).status() {
+        let Some(mut command) = open_command(&self.authorization, address.expose()) else {
+            return Err(BrowserNotOpened);
+        };
+        match command.status() {
             Ok(status) if status.success() => Ok(()),
             _ => Err(BrowserNotOpened),
         }
     }
 }
 
-/// The command [`SystemBrowser`] runs for `address`.
+/// The command [`SystemBrowser`] runs for `address`: `/usr/bin/open` with `address` as its one
+/// argument and the three streams null. `None` unless `address` is the text of
+/// `authorization.address()` followed by `?`, compared exactly (no case folding, no trimming,
+/// no parsing); for any other address there is no command.
 #[cfg(target_os = "macos")]
-fn open_command(address: &str) -> std::process::Command {
+fn open_command(
+    authorization: &crate::endpoints::Endpoint,
+    address: &str,
+) -> Option<std::process::Command> {
     use std::process::{Command, Stdio};
+    let rest = address.strip_prefix(authorization.address().as_str())?;
+    if !rest.starts_with('?') {
+        return None;
+    }
     let mut command = Command::new("/usr/bin/open");
     command
         .arg(address)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    command
+    Some(command)
 }
 
 /// A test double that opens nothing: it keeps each address for the test to take, or refuses
@@ -898,14 +931,112 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn the_system_browser_runs_open_with_the_address_as_its_one_argument() {
+        use crate::endpoints::Endpoints;
         let address = "https://accounts.google.com/o/oauth2/v2/auth?state=a b;c";
-        let command = open_command(address);
+        let command =
+            open_command(&Endpoints::google().authorization(), address).expect("a command");
         assert_eq!(command.get_program(), "/usr/bin/open");
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, vec![address]);
         assert_eq!(command.get_envs().count(), 0);
         assert_eq!(command.get_current_dir(), None);
-        assert_eq!(format!("{SystemBrowser:?}"), "SystemBrowser");
+        let text = format!("{:?}", SystemBrowser::new(&Endpoints::google()));
+        assert!(
+            !text.contains("accounts.google.com") && !text.contains("http"),
+            "{text}"
+        );
+    }
+
+    /// The command is built and never run here.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_system_browser_has_no_command_for_any_other_address() {
+        use crate::endpoints::Endpoints;
+        let authorization = Endpoints::google().authorization();
+        let addresses = [
+            "",
+            "https://example.com/",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://accounts.google.com/o/oauth2/v2/authx?a=b",
+            "https://accounts.google.com/o/oauth2/v2/auth/?a=b",
+            "https://accounts.google.com/o/oauth2/v2/auth#a=b",
+            "https://accounts.google.com.example.org/o/oauth2/v2/auth?a=b",
+            "https://accounts.google.com:443/o/oauth2/v2/auth?a=b",
+            "http://accounts.google.com/o/oauth2/v2/auth?a=b",
+            "HTTPS://accounts.google.com/o/oauth2/v2/auth?a=b",
+            " https://accounts.google.com/o/oauth2/v2/auth?a=b",
+            "-a",
+            "-a Calculator",
+            "/Applications/Calculator.app",
+            "file:///etc/hosts",
+            "http://127.0.0.1:8080/o/oauth2/v2/auth?a=b",
+        ];
+        for address in addresses {
+            assert!(
+                open_command(&authorization, address).is_none(),
+                "a command for {address:?}"
+            );
+        }
+    }
+
+    /// The command is built and never run here.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_system_browser_has_a_command_for_the_address_a_sign_in_builds() {
+        use crate::endpoints::Endpoints;
+        let endpoints = Endpoints::google();
+        let state = Secret::from("state");
+        let nonce = Secret::from("nonce");
+        for purpose in [
+            AddressPurpose::NewAccount,
+            AddressPurpose::Reconnect {
+                subject: "1234567890",
+            },
+        ] {
+            let address = url::authorization_address(
+                &endpoints,
+                "client-id",
+                &url::redirect_uri(49200),
+                "challenge",
+                &state,
+                &nonce,
+                purpose,
+            );
+            let command =
+                open_command(&endpoints.authorization(), address.expose()).expect("a command");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, vec![address.expose()]);
+        }
+    }
+
+    /// The command is built and never run here.
+    #[test]
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    fn the_system_browser_opens_only_its_own_sets_address() {
+        use crate::endpoints::Endpoints;
+        let state = Secret::from("state");
+        let nonce = Secret::from("nonce");
+        let address_of = |endpoints: &Endpoints| {
+            url::authorization_address(
+                endpoints,
+                "client-id",
+                &url::redirect_uri(49200),
+                "challenge",
+                &state,
+                &nonce,
+                AddressPurpose::NewAccount,
+            )
+        };
+        let google = Endpoints::google();
+        let loopback = Endpoints::loopback(49152);
+        let google_address = address_of(&google);
+        let loopback_address = address_of(&loopback);
+        let command =
+            open_command(&loopback.authorization(), loopback_address.expose()).expect("a command");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, vec![loopback_address.expose()]);
+        assert!(open_command(&loopback.authorization(), google_address.expose()).is_none());
+        assert!(open_command(&google.authorization(), loopback_address.expose()).is_none());
     }
 
     #[test]
