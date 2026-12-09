@@ -6,8 +6,12 @@
 //! peer's user id with this process's effective user id, never reading the peer's process id
 //! (R6-33), and keeps at most [`MAX_AGENT_CONNECTIONS`] connections open and at most
 //! [`MAX_HANDSHAKES`] in a handshake. A reader gives its connection [`HANDSHAKE_MS`] in all from
-//! the accept until the connection is proven. A writer gives each frame
-//! [`AGENT_WRITE_TIMEOUT_MS`] in all, and holds a bounded queue.
+//! the accept until the connection is proven, and never waits in one read longer than
+//! [`READ_POLL_MS`]. A writer gives each frame [`AGENT_WRITE_TIMEOUT_MS`] in all, and holds a
+//! bounded queue. Every stream the listener ends is shut down write half first, then in both
+//! directions. A peer that waits in a blocking read with no timeout sees the end once the last
+//! descriptor of the stream is closed: each thread of the listener lets go of the stream when
+//! its own work ends, and the caller drops the connection's [`AgentWriter`] at its closing.
 //!
 //! The listener tells its caller what happens through [`AgentEvent`]s, sent on a channel the
 //! caller passes, and through the counts in [`Counters`]. Only the caller lowers the counts of
@@ -65,6 +69,11 @@ pub const WRITER_QUEUE_FRAMES: usize = MAX_HELD_PER_CONNECTION + 16;
 /// The most bytes a connection's writer queue holds.
 pub const WRITER_QUEUE_BYTES: usize = 4 * MAX_FRAME_BYTES;
 
+/// The longest a reader waits in one read, in milliseconds. On macOS a read that waits with no
+/// timeout can miss the end of a stream whose peer shut down both directions and kept its
+/// descriptor, and wait for ever; a read that ends at this timeout reads again and finds the end.
+pub const READ_POLL_MS: u64 = 1_000;
+
 /// How long a writer has to write one frame, in all. Once its connection is closed, the frames
 /// still queued get this time in all.
 pub const AGENT_WRITE_TIMEOUT_MS: u64 = 5_000;
@@ -104,7 +113,9 @@ pub enum AgentEvent {
         connection: ConnectionId,
     },
     /// The connection ended: the peer closed it, its handshake deadline passed, its writer shut
-    /// it down, or reading failed. The stream is shut down in both directions.
+    /// it down, or reading failed. The stream is shut down write half first, then in both
+    /// directions. The caller drops the connection's [`AgentWriter`] at this event; once its
+    /// writer thread and its reader thread end, the listener holds no descriptor of the stream.
     Closed {
         /// The connection.
         connection: ConnectionId,
@@ -332,6 +343,22 @@ fn handshake_time() -> Duration {
 /// How long a writer has for one frame.
 fn write_time() -> Duration {
     Duration::from_millis(AGENT_WRITE_TIMEOUT_MS)
+}
+
+/// The longest a reader waits in one read.
+fn poll_time() -> Duration {
+    Duration::from_millis(READ_POLL_MS)
+}
+
+/// Ends a stream: shuts down its write half, then both directions, and ignores the errors, as a
+/// stream whose peer has gone gives them. The shutdown ends a write of this process that waits,
+/// and a peer that reads with a timeout or without waiting finds the end at its next read. The
+/// order of the halves does not make a peer that already waits in a blocking read with no
+/// timeout see the end: on macOS such a peer can miss it while a descriptor of the stream stays
+/// open. The close of the last descriptor gives that peer the end.
+fn end_stream(stream: &UnixStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// `instant` plus `time`, or `instant` itself when that cannot be told: a deadline that has
@@ -649,10 +676,12 @@ impl Drop for AcceptEnded<'_> {
     }
 }
 
-/// Shuts a refused stream down in both directions before it is dropped, so its peer sees the
-/// end even when the descriptor leaked into a child process (R6-60).
+/// Ends a refused stream ([`end_stream`]) before it is dropped, so a peer that reads with a
+/// timeout or without waiting reads the end even when the descriptor leaked into a child process
+/// (R6-60). The accept thread then drops its only descriptor of the stream, which gives the end
+/// to a peer already waiting in a blocking read, unless that descriptor leaked.
 fn refuse(stream: &UnixStream) {
-    let _ = stream.shutdown(Shutdown::Both);
+    end_stream(stream);
 }
 
 /// The accept thread (C.9.2). For each stream, in this order: refused with no count while the
@@ -778,7 +807,6 @@ impl<E: From<AgentEvent>> Reader<E> {
             stream: Arc::clone(&self.stream),
             deadline: self.deadline,
             flags: Arc::clone(&flags),
-            armed: false,
         };
         let mut lines = LineReader::new(BufReader::new(deadline), MAX_FRAME_BYTES);
         loop {
@@ -808,8 +836,8 @@ impl<E: From<AgentEvent>> Reader<E> {
     }
 }
 
-/// Announces a reader's end when it is dropped, on a return or in a panic: it shuts the stream
-/// down in both directions, announces the opening if it was not, and then the closing. The
+/// Announces a reader's end when it is dropped, on a return or in a panic: it ends the stream
+/// ([`end_stream`]), announces the opening if it was not, and then the closing. The
 /// caller's conversion from [`AgentEvent`] must not panic: a panic in it here, during a panic,
 /// would abort the process.
 struct Announce<E: From<AgentEvent>> {
@@ -821,7 +849,7 @@ struct Announce<E: From<AgentEvent>> {
 
 impl<E: From<AgentEvent>> Drop for Announce<E> {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        end_stream(&self.stream);
         if !self.opened {
             let _ = self.events.send(E::from(AgentEvent::Opened {
                 connection: self.connection,
@@ -834,61 +862,62 @@ impl<E: From<AgentEvent>> Drop for Announce<E> {
     }
 }
 
-/// A connection's stream as its reader reads it (C.9.4, R6-58): until the connection is proven,
-/// every read ends by the deadline taken at the accept, a total for all reads. Once proven, no
-/// deadline applies.
+/// A connection's stream as its reader reads it (C.9.4, R6-58, R6-75): until the connection is
+/// proven, every read ends by the deadline taken at the accept, a total for all reads. Once
+/// proven, no deadline applies. In both phases no read waits longer than [`READ_POLL_MS`].
 ///
-/// A deadline that has passed is a timeout at once and is never armed. A read that waited its
-/// time ("would block" or "timed out") looks at the deadline again. When arming the deadline
-/// fails with "invalid argument", which the system gives once the peer has closed, the stream
-/// is read once without waiting, so what the peer wrote before it closed is still read and an
-/// open peer is never read with no deadline.
+/// A deadline that has passed is a timeout at once and is never armed. Before the proof each
+/// read waits the smaller of what is left of the deadline and the poll; after the proof, the
+/// poll. A read that waited its time ("would block" or "timed out") reads again: before the
+/// proof it first looks at the deadline, which alone gives the timeout. When setting the
+/// timeout fails with "invalid argument", which the system gives once the peer has closed, the
+/// stream is read once without waiting, so what the peer wrote before it closed is still read
+/// and an open peer is never read with no timeout. If that read would wait, it is a timeout
+/// before the proof; after it, the reader sleeps one poll and reads again.
 struct Deadline {
     stream: Arc<UnixStream>,
     deadline: Instant,
     flags: Arc<Flags>,
-    armed: bool,
 }
 
 impl Deadline {
-    /// One read with the stream set not to wait, then set back. "Would block" is a timeout.
+    /// One read with the stream set not to wait, then set back.
     fn read_without_waiting(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.set_nonblocking(true)?;
         let read = (&*self.stream).read(buf);
         self.stream.set_nonblocking(false)?;
-        match read {
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(deadline_passed()),
-            read => read,
-        }
+        read
     }
 }
 
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.flags.proven() {
-                if self.armed && self.stream.set_read_timeout(None).is_ok() {
-                    self.armed = false;
+            let proven = self.flags.proven();
+            let wait = if proven {
+                poll_time()
+            } else {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(deadline_passed());
                 }
-                match (&*self.stream).read(buf) {
-                    Err(e) if waited(&e) => continue,
+                left.min(poll_time())
+            };
+            match self.stream.set_read_timeout(Some(wait)) {
+                Ok(()) => match (&*self.stream).read(buf) {
+                    Err(e) if waited(&e) => {}
                     read => return read,
-                }
-            }
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(deadline_passed());
-            }
-            match self.stream.set_read_timeout(Some(left)) {
-                Ok(()) => {
-                    self.armed = true;
-                    match (&*self.stream).read(buf) {
-                        Err(e) if waited(&e) => {}
+                },
+                Err(e) if e.raw_os_error() == Some(EINVAL) => {
+                    match self.read_without_waiting(buf) {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            if !proven {
+                                return Err(deadline_passed());
+                            }
+                            thread::sleep(wait);
+                        }
                         read => return read,
                     }
-                }
-                Err(e) if e.raw_os_error() == Some(EINVAL) => {
-                    return self.read_without_waiting(buf);
                 }
                 Err(e) => return Err(e),
             }
@@ -924,9 +953,9 @@ pub struct NotQueued;
 /// The queue holds at most [`WRITER_QUEUE_FRAMES`] frames and [`WRITER_QUEUE_BYTES`] bytes,
 /// and one close beyond them. The thread writes each frame within [`AGENT_WRITE_TIMEOUT_MS`] in
 /// all; once the connection is closed, the frames still queued get that time in all. Then, or
-/// when a write fails, as it does once the peer has closed, it shuts the stream down in both
-/// directions and ends. Dropping the handle closes the connection as [`AgentWriter::close`]
-/// does.
+/// when a write fails, as it does once the peer has closed, it shuts the stream down write half
+/// first, then in both directions, and ends. Dropping the handle closes the connection as
+/// [`AgentWriter::close`] does.
 #[derive(Debug)]
 pub struct AgentWriter {
     sender: Option<SyncSender<WriterMsg>>,
@@ -985,7 +1014,8 @@ impl AgentWriter {
         Ok(())
     }
 
-    /// The connection is proven: its reader has no deadline from now on.
+    /// The connection is proven: its reader has no deadline from now on, and still waits at
+    /// most [`READ_POLL_MS`] in one read.
     pub fn prove(&self) {
         self.flags.proven.store(true, Ordering::SeqCst);
     }
@@ -1004,16 +1034,16 @@ impl AgentWriter {
         if let Some(sender) = self.sender.take()
             && sender.try_send(WriterMsg::Close).is_err()
         {
-            let _ = self.stream.shutdown(Shutdown::Both);
+            end_stream(&self.stream);
         }
     }
 
-    /// Shuts the connection down in both directions now; what is queued is not written. The
-    /// reader counts no timeout from now on.
+    /// Ends the connection now, write half first, then both directions; what is queued is not
+    /// written. The reader counts no timeout from now on.
     pub fn shutdown(&mut self) {
         self.flags.closing.store(true, Ordering::SeqCst);
         self.sender = None;
-        let _ = self.stream.shutdown(Shutdown::Both);
+        end_stream(&self.stream);
     }
 
     /// Whether frames can still be queued: neither [`AgentWriter::close`] nor
@@ -1060,7 +1090,7 @@ fn write_frames(stream: &Arc<UnixStream>, receiver: &Receiver<WriterMsg>, queue:
             break;
         }
     }
-    let _ = stream.shutdown(Shutdown::Both);
+    end_stream(stream);
 }
 
 /// Writes all of `bytes` before `deadline`: the write deadline watcher shuts the stream down
@@ -1142,7 +1172,7 @@ impl WriteDeadlines {
                 .collect();
             for id in due {
                 if let Some((_, stream)) = watched.streams.remove(&id) {
-                    let _ = stream.shutdown(Shutdown::Both);
+                    end_stream(&stream);
                 }
             }
             let next = watched
@@ -2018,6 +2048,149 @@ mod tests {
         assert!(lines_of(&lines).is_empty(), "{:?}", lines_of(&lines));
     }
 
+    /// A reader on one end of a pair, run in a thread of its own: its events, its counts and
+    /// its stream, which the test shares.
+    struct Spawned {
+        events: Receiver<AgentEvent>,
+        shared: Arc<Shared>,
+        stream: Arc<UnixStream>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Spawned {
+        fn start(ours: UnixStream, deadline: Instant) -> Spawned {
+            let shared = Arc::new(Shared::new(own_euid()));
+            let stream = Arc::new(ours);
+            let (sender, events) = mpsc::sync_channel(16);
+            let reader = Reader {
+                stream: Arc::clone(&stream),
+                connection: ConnectionId(FIRST_LISTENER_CONNECTION),
+                deadline,
+                events: sender,
+                shared: Arc::clone(&shared),
+            };
+            let thread = thread::Builder::new()
+                .name("test-reader".to_owned())
+                .spawn(move || reader.run())
+                .expect("a reader thread");
+            Spawned {
+                events,
+                shared,
+                stream,
+                thread,
+            }
+        }
+
+        /// The stream's own read timeout, as the reader last set it.
+        fn read_timeout(&self) -> Option<Duration> {
+            self.stream.read_timeout().expect("the read timeout")
+        }
+
+        /// Waits for the next event, which must be the line `line`.
+        fn line(&self, line: &[u8]) {
+            match next(&self.events, watchdog(handshake_time())) {
+                AgentEvent::Line { line: read, .. } => assert_eq!(read, line),
+                other => panic!("expected a line, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_read_waits_at_most_the_poll_before_and_after_the_proof() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        let began = Instant::now();
+        let deadline = after(began, handshake_time());
+        let spawned = Spawned::start(ours, deadline);
+        let (_connection, writer) = opened(&spawned.events);
+        theirs.write_all(b"{\"n\":0}\n").expect("a line");
+        spawned.line(b"{\"n\":0}");
+        let before = spawned.read_timeout().expect("a timeout before the proof");
+        assert!(
+            before <= poll_time().min(deadline.duration_since(began)),
+            "{before:?} before the proof"
+        );
+        writer.prove();
+        // The read that returns this line may have begun before the proof; the next one began
+        // after it.
+        theirs.write_all(b"{\"n\":1}\n").expect("a line");
+        spawned.line(b"{\"n\":1}");
+        theirs.write_all(b"{\"n\":2}\n").expect("a line");
+        spawned.line(b"{\"n\":2}");
+        let proven = spawned.read_timeout().expect("a timeout after the proof");
+        assert!(proven <= poll_time(), "{proven:?} after the proof");
+        hang_up(theirs);
+        assert!(matches!(
+            next(&spawned.events, watchdog(poll_time())),
+            AgentEvent::Closed { .. }
+        ));
+        spawned.thread.join().expect("the reader ends");
+        assert!(spawned.shared.counters.take_refusals().is_empty());
+        drop(writer);
+    }
+
+    #[test]
+    fn a_deadline_shorter_than_the_poll_bounds_the_read_and_is_counted_once() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        let time = poll_time() / 4;
+        let began = Instant::now();
+        let spawned = Spawned::start(ours, after(began, time));
+        let (connection, writer) = opened(&spawned.events);
+        theirs.write_all(b"{}\n").expect("a line");
+        spawned.line(b"{}");
+        let left = spawned.read_timeout().expect("a timeout before the proof");
+        assert!(left <= time, "{left:?} with {time:?} in all");
+        assert_eq!(closed(&spawned.events, watchdog(time)), connection);
+        let elapsed = began.elapsed();
+        assert!(elapsed >= time, "closed after {elapsed:?}");
+        spawned.thread.join().expect("the reader ends");
+        assert_eq!(
+            spawned.shared.counters.take_refusals(),
+            [(HandshakeFailure::TimedOut, 1)]
+        );
+        drop(writer);
+        drop(theirs);
+    }
+
+    /// A stress run of the end that a waiting read can miss on macOS: in each round the peer of
+    /// a proven connection writes a frame, shuts its socket down in both directions and keeps
+    /// its descriptor. The reader's closing must come within two polls. It prints how many
+    /// rounds took longer than 100 ms: those are the ends a read missed and the poll caught.
+    #[test]
+    #[ignore = "a stress run; the lead runs it by name"]
+    fn a_peer_that_shuts_down_both_directions_and_keeps_its_descriptor_is_closed_in_time() {
+        const ROUNDS: u32 = 30_000;
+        let within = 2 * poll_time();
+        let mut late = 0_u32;
+        let mut longest = Duration::ZERO;
+        for _ in 0..ROUNDS {
+            let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+            let spawned = Spawned::start(ours, after(Instant::now(), handshake_time()));
+            let (connection, writer) = opened(&spawned.events);
+            writer.prove();
+            theirs.write_all(b"{}\n").expect("a frame");
+            let _ = theirs.shutdown(Shutdown::Both);
+            let shut = Instant::now();
+            assert!(matches!(
+                next(&spawned.events, within),
+                AgentEvent::Line { .. }
+            ));
+            assert_eq!(closed(&spawned.events, within), connection);
+            let took = shut.elapsed();
+            assert!(took <= within, "closed {took:?} after the shutdown");
+            longest = longest.max(took);
+            if took > Duration::from_millis(100) {
+                late += 1;
+            }
+            spawned.thread.join().expect("the reader ends");
+            drop(writer);
+            drop(theirs);
+        }
+        println!(
+            "{late} of {ROUNDS} rounds needed longer than 100 ms to close; the longest took \
+             {longest:?}"
+        );
+    }
+
     // --- The writer ---
 
     /// A writer on one end of a pair, and the other end.
@@ -2165,5 +2338,180 @@ mod tests {
         drop(theirs);
         writer.send("{}\n".to_owned()).expect("queued");
         wait_finished(&writer, watchdog(write_time()));
+    }
+
+    // --- The end of a stream, as a peer that waits in a read sees it ---
+    //
+    // In each test below a peer waits in a blocking read with no timeout from before anything
+    // is written. The listener ends the stream one of its ways, the test does what the shell
+    // does at the closing, and the peer must then read the end. On macOS a shutdown alone can
+    // leave such a peer waiting while a descriptor of the stream stays open; the end arrives
+    // once the listener has let go of the stream and its last descriptor is closed.
+
+    /// How many times each way of ending a stream is tried.
+    const END_ROUNDS: usize = 20;
+
+    /// A peer that reads its stream to the end with blocking reads and no timeout, in a thread
+    /// of its own.
+    struct WaitingPeer(Receiver<io::Result<Vec<u8>>>);
+
+    impl WaitingPeer {
+        fn start(stream: UnixStream) -> WaitingPeer {
+            assert_eq!(
+                stream.read_timeout().expect("the read timeout"),
+                None,
+                "the peer waits with no timeout"
+            );
+            let (done, ended) = mpsc::channel();
+            thread::Builder::new()
+                .name("test-peer".to_owned())
+                .spawn(move || {
+                    let mut stream = stream;
+                    let mut bytes = Vec::new();
+                    let read = stream.read_to_end(&mut bytes).map(|_| bytes);
+                    let _ = done.send(read);
+                })
+                .expect("a peer thread");
+            WaitingPeer(ended)
+        }
+
+        /// The bytes read once the peer saw the end, within `within`. A peer that missed the end
+        /// is never woken and its thread is left behind: the test fails through the channel's
+        /// timeout and never joins it.
+        fn end_within(&self, within: Duration) -> Vec<u8> {
+            match self.0.recv_timeout(within) {
+                Ok(read) => read.expect("the end, not an error"),
+                Err(_) => panic!("the peer waited in its read for {within:?} and saw no end"),
+            }
+        }
+    }
+
+    /// An ended stream is ended at once for its peer and for itself: the peer reads the end
+    /// without waiting, and a write on the ended stream fails. Both orders of the shutdown give
+    /// this, so it does not show the order.
+    #[test]
+    fn an_ended_stream_reads_the_end_at_once_and_takes_no_write() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        end_stream(&ours);
+        theirs.set_nonblocking(true).expect("no waiting");
+        let mut buf = [0; 16];
+        assert_eq!(theirs.read(&mut buf).expect("the end"), 0);
+        assert!(
+            (&ours).write_all(b"{}\n").is_err(),
+            "an ended stream takes no write"
+        );
+    }
+
+    /// Gives a peer just started the time to wait in its read.
+    fn let_the_peer_wait() {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    /// A refused stream: the accept thread ends it and drops its only descriptor, so the end
+    /// arrives with nothing more from the test. The refusal can come before the peer begins
+    /// its read; then the peer reads the end at once.
+    #[test]
+    fn a_waiting_peer_sees_the_end_once_the_listener_lets_go_of_a_refused_stream() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        listener.stop_accepting();
+        for _ in 0..END_ROUNDS {
+            let peer = WaitingPeer::start(connect(&listener));
+            assert!(peer.end_within(watchdog(handshake_time())).is_empty());
+        }
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    /// A close lets the queued frames out and the writer thread ends the stream and lets go of
+    /// it. As the shell does at the closing, the test waits for the writer thread to end and
+    /// drops the writer, whose descriptor is then the last: the peer reads the frames and the
+    /// end.
+    #[test]
+    fn a_waiting_peer_sees_the_end_once_the_listener_lets_go_after_a_close() {
+        for _ in 0..END_ROUNDS {
+            let (mut writer, theirs) = writer_pair();
+            let peer = WaitingPeer::start(theirs);
+            let_the_peer_wait();
+            for n in 0..3 {
+                writer.send(format!("{{\"n\":{n}}}\n")).expect("queued");
+            }
+            writer.close();
+            wait_finished(&writer, watchdog(write_time()));
+            assert_eq!(Arc::strong_count(&writer.stream), 1, "the thread let go");
+            drop(writer);
+            assert_eq!(
+                String::from_utf8(peer.end_within(watchdog(write_time()))).expect("text"),
+                "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n"
+            );
+        }
+    }
+
+    /// A writer's shutdown ends the stream with no frame, and its thread ends and lets go of
+    /// it. As the shell does at the closing, the test waits for the thread and drops the
+    /// writer: the peer reads the end.
+    #[test]
+    fn a_waiting_peer_sees_the_end_once_the_listener_lets_go_after_a_shutdown() {
+        for _ in 0..END_ROUNDS {
+            let (mut writer, theirs) = writer_pair();
+            let peer = WaitingPeer::start(theirs);
+            let_the_peer_wait();
+            writer.shutdown();
+            wait_finished(&writer, watchdog(write_time()));
+            assert_eq!(Arc::strong_count(&writer.stream), 1, "the thread let go");
+            drop(writer);
+            assert!(peer.end_within(watchdog(write_time())).is_empty());
+        }
+    }
+
+    /// The write deadline's watcher ends a stream whose deadline passes and lets go of it.
+    /// Here no frame is being written, so the peer waits in its read when the watcher ends the
+    /// stream. The test's own descriptor stands for those of the writer thread and the writer,
+    /// which the closing lets go of: once the watcher has let go, the test drops it, and the
+    /// peer reads the end.
+    #[test]
+    fn a_waiting_peer_sees_the_end_once_the_listener_lets_go_after_the_write_deadline() {
+        let deadlines = write_deadlines().expect("the watcher");
+        for _ in 0..END_ROUNDS {
+            let (ours, theirs) = UnixStream::pair().expect("a pair");
+            let ours = Arc::new(ours);
+            let peer = WaitingPeer::start(theirs);
+            let_the_peer_wait();
+            let watched = deadlines.watch(&ours, after(Instant::now(), Duration::from_millis(10)));
+            wait_until(watchdog(write_time()), "the watcher lets go", || {
+                Arc::strong_count(&ours) == 1
+            });
+            assert!((&*ours).write_all(b"{}\n").is_err(), "the watcher ended it");
+            drop(watched);
+            drop(ours);
+            assert!(peer.end_within(watchdog(write_time())).is_empty());
+        }
+    }
+
+    /// The reader's end at its deadline: the reader ends the stream, lets go of it and
+    /// announces the closing. As the shell does at the closing, the test drops the
+    /// connection's writer, taken from the opening, and its own descriptor; the writer thread
+    /// then ends and lets go, and the peer reads the end.
+    #[test]
+    fn a_waiting_peer_sees_the_end_once_the_listener_lets_go_after_the_reader_ends() {
+        for _ in 0..END_ROUNDS {
+            let (ours, theirs) = UnixStream::pair().expect("a pair");
+            let peer = WaitingPeer::start(theirs);
+            let_the_peer_wait();
+            let spawned = Spawned::start(ours, after(Instant::now(), Duration::from_millis(10)));
+            let (connection, writer) = opened(&spawned.events);
+            assert_eq!(
+                closed(&spawned.events, watchdog(handshake_time())),
+                connection
+            );
+            spawned.thread.join().expect("the reader ends");
+            assert_eq!(
+                spawned.shared.counters.take_refusals(),
+                [(HandshakeFailure::TimedOut, 1)]
+            );
+            drop(spawned.stream);
+            drop(writer);
+            assert!(peer.end_within(watchdog(write_time())).is_empty());
+        }
     }
 }

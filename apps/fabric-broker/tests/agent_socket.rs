@@ -8,11 +8,13 @@
 //! example the broker inside a packaged app) and otherwise the binary Cargo built. Every start
 //! removes each inherited variable whose name starts with `FABRIC_BROKER_`.
 //!
-//! The rows of C.14.2 here: bt01 to bt13, the second half of bt15, bt17, and bt19 (a connection
-//! closed before its first frame). bt14 and the first half of bt15 are unit tests of the shell
-//! with a real listener and a prover that holds jobs (`src/shell.rs`); bt16 is a unit test of
-//! the listener (`src/listener.rs`); bt18 is CI's Windows build, which compiles neither the
-//! listener nor `nix`. One test, marked ignored, runs the real debug bridge against the broker.
+//! The rows of C.14.2 here: bt01 to bt13, the second half of bt15, bt17, bt19 (a connection
+//! closed before its first frame), and bt20 (the end of a connection the broker closes reaches
+//! a client that waits in a blocking read with no timeout). bt14 and the first half of bt15
+//! are unit tests of the shell with a real listener and a prover that holds jobs
+//! (`src/shell.rs`); bt16 is a unit test of the listener (`src/listener.rs`); bt18 is CI's
+//! Windows build, which compiles neither the listener nor `nix`. One test, marked ignored,
+//! runs the real debug bridge against the broker.
 //!
 //! The client is built from the bridge library's own frames and the fixed seeds of
 //! [`key`]: it never calls the bridge's connect, which changes the working directory of the
@@ -35,7 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fabric_broker::listener::{SUN_PATH_MAX, path_fits};
+use fabric_broker::listener::{READ_POLL_MS, SUN_PATH_MAX, path_fits};
 use fabric_broker::shell::{BRIDGE_EXECUTABLE, BRIDGE_KEY_DIR, agent_socket};
 use fabric_broker_core::{HANDSHAKE_MS, MAX_HANDSHAKES, MAX_HELD_PER_CONNECTION, format_timestamp};
 use fabric_desktop_contracts::error::ErrorCode;
@@ -542,7 +544,8 @@ enum Got {
 struct Agent {
     stream: UnixStream,
     read: Vec<u8>,
-    /// When the connection was made: its handshake's time runs from no earlier.
+    /// An instant taken before the connect began: the listener took the handshake's deadline
+    /// at the accept, which is no earlier, so the handshake's time runs from no earlier.
     connected: Instant,
 }
 
@@ -551,17 +554,19 @@ impl Agent {
         Agent::try_connect(socket).expect("a connection")
     }
 
-    /// A connection by the absolute path, made under [`SPAWN`].
+    /// A connection by the absolute path, made under [`SPAWN`]. Its instant is taken before
+    /// the connect, so it is no later than the accept that starts the handshake's time.
     fn try_connect(socket: &Path) -> io::Result<Agent> {
-        let stream = {
+        let (stream, connected) = {
             let _spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-            UnixStream::connect(socket)?
+            let connected = Instant::now();
+            (UnixStream::connect(socket)?, connected)
         };
         stream.set_nonblocking(true)?;
         Ok(Agent {
             stream,
             read: Vec::new(),
-            connected: Instant::now(),
+            connected,
         })
     }
 
@@ -1562,6 +1567,105 @@ fn bt19_a_connection_closed_before_its_first_frame_is_closed_quietly() {
     };
     broker.notice(|n| of_agent(n) && n["change"]["agent"]["session"].is_object());
     broker.notice(|n| of_agent(n) && n["change"]["agent"]["session"].is_null());
+    let (status, _, stderr) = broker.finish();
+    assert!(status.success(), "{status:?}");
+    assert_eq!(stderr, "");
+}
+
+/// One round of bt20: a connection whose second handle is read to the end by a thread that
+/// waits in a blocking read with no timeout from before the call is sent. The call comes
+/// before a hello, so the handshake answers it `not_permitted` and closes the connection. The
+/// time from just before the call to the end the thread read, or `None` when the connection
+/// was refused at the accept, before the call.
+fn waiting_round(socket: &Path, n: usize) -> Option<Duration> {
+    let (stream, reading) = {
+        let _spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream = UnixStream::connect(socket).expect("a connection");
+        let reading = stream.try_clone().expect("a second handle");
+        (stream, reading)
+    };
+    assert_eq!(
+        reading.read_timeout().expect("the read timeout"),
+        None,
+        "the client waits with no timeout"
+    );
+    let (started, running) = mpsc::channel();
+    let (done, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reading = reading;
+        let mut bytes = Vec::new();
+        let _ = started.send(());
+        let read = reading.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = done.send((Instant::now(), read));
+    });
+    running
+        .recv_timeout(WATCHDOG)
+        .expect("the reading thread runs");
+    // The thread is waiting in its read when the call is sent.
+    thread::sleep(Duration::from_millis(5));
+    let asked = Instant::now();
+    let sent = (&stream).write_all(status_call(&format!("early-{n}")).as_bytes());
+    // A thread that missed the end is left behind: the round fails through the channel's
+    // timeout and never joins it.
+    let Ok((at, read)) = ended.recv_timeout(WATCHDOG) else {
+        panic!("round {n}: the client waited in its read for {WATCHDOG:?} and saw no end");
+    };
+    drop(stream);
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(_) if sent.is_err() => return None,
+        Err(e) => panic!("round {n}: the read failed: {e}"),
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    let line = bytes.strip_suffix(b"\n").expect("one whole line");
+    assert!(!line.contains(&b'\n'), "round {n}: one answer");
+    let answer = value(line);
+    assert_eq!(answer["error"]["code"], json!("not_permitted"), "{answer}");
+    Some(at.saturating_duration_since(asked))
+}
+
+/// bt20 (C.9.4, C.9.6, R6-75, R6-78): the end of a connection the broker closes reaches a
+/// client that waits for it in a blocking read with no timeout. In each of one hundred rounds
+/// a call before the hello is answered and its connection closed, and a thread that has waited
+/// in its read since before the call reads the answer and then the end within twice
+/// `READ_POLL_MS` plus [`HANDSHAKE_MARGIN`]. It prints how many rounds took longer than 100 ms.
+#[test]
+fn bt20_a_client_that_waits_in_a_blocking_read_sees_the_end_of_a_closed_connection() {
+    const ROUNDS: usize = 100;
+    let _serial = serial();
+    let scratch = Scratch::new();
+    let broker = Broker::on(&scratch.data());
+    let socket = scratch.socket();
+    let bound = 2 * Duration::from_millis(READ_POLL_MS) + HANDSHAKE_MARGIN;
+    let mut late = 0;
+    let mut longest = Duration::ZERO;
+    for n in 0..ROUNDS {
+        let began = Instant::now();
+        let took = loop {
+            assert!(
+                began.elapsed() < WATCHDOG,
+                "round {n}: no connection was admitted"
+            );
+            if let Some(took) = waiting_round(&socket, n) {
+                break took;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            took <= bound,
+            "round {n}: the end came {took:?} after the call, over {bound:?}"
+        );
+        longest = longest.max(took);
+        if took > Duration::from_millis(100) {
+            late += 1;
+        }
+    }
+    println!(
+        "bt20: {late} of {ROUNDS} rounds took longer than 100 ms to read the end; the longest \
+         took {longest:?}"
+    );
     let (status, _, stderr) = broker.finish();
     assert!(status.success(), "{status:?}");
     assert_eq!(stderr, "");

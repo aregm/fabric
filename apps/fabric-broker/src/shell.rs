@@ -1184,8 +1184,8 @@ impl<W: Write> Shell<W> {
     /// One turn: `notice`; on unix the listener's pending state and its refusals; then
     /// `pending_health` if any (to the broker and the agent); each pending result; the input
     /// (health also to the agent), the agent's replies; the agent's tick. On unix an agent
-    /// line whose connection those earlier steps closed is fed as a tick instead. Each step's output is
-    /// settled ([`Shell::settle`]).
+    /// line whose connection those earlier steps closed is fed as a tick instead. Each step's
+    /// output is settled ([`Shell::settle`]).
     ///
     /// Once the worker is lost, a status still queued from it is dropped and fed as a tick, so it
     /// cannot replace `failed` (PW 2.2).
@@ -2125,10 +2125,10 @@ mod tests {
     /// PW sh04 (PW 2.2): an Isabelle worker lost inside a check, past that check's deadline. Its
     /// loss is noticed once, at the start of a turn: the status to feed becomes `failed`, the job
     /// whose result is that turn's input leaves the handed jobs first, and the other jobs handed to
-    /// it without a result are answered with `NOT_RUNNING`. One turn feeds them, answers the owner line it was
-    /// given, and leaves no due time in the past, because the overrun poll still runs; its status,
-    /// and a `ready` the worker queued before its loss, do not replace `failed`. Later jobs are
-    /// answered at once, and a second loss sets nothing.
+    /// it without a result are answered with `NOT_RUNNING`. One turn feeds them, answers the owner
+    /// line it was given, and leaves no due time in the past, because the overrun poll still runs;
+    /// its status, and a `ready` the worker queued before its loss, do not replace `failed`. Later
+    /// jobs are answered at once, and a second loss sets nothing.
     #[cfg(debug_assertions)]
     #[test]
     fn a_lost_worker_feeds_unavailable_once() {
@@ -4888,8 +4888,8 @@ mod tests {
         /// bt09 in the shell, C.9.5, C.9.6: an agent the owner added and approved proves its
         /// key over a real socket. The connection is bound, leaves its handshake once, and its
         /// reader's deadline is lifted: past the handshake's time from an instant after its
-        /// accept, a call is still answered. When the peer closes, its disconnect is fed once and the counts
-        /// return to zero.
+        /// accept, a call is still answered. When the peer closes, its disconnect is fed once and
+        /// the counts return to zero.
         #[test]
         fn a_full_handshake_over_a_real_socket_binds_the_connection_and_lifts_its_deadline() {
             let scratch = Scratch::new();
@@ -5098,7 +5098,9 @@ mod tests {
         /// no entry, and neither does a connection the core never heard from. The refusal is
         /// fed at the start of a turn, once, and opens the core's audit window of the
         /// handshake, whose end becomes the broker's next due time. A refusal counted before
-        /// the quit is fed by the quit.
+        /// the quit is fed by the quit: of the three refused before it, the first two are
+        /// counted when the quit begins, so at most one is left after it, while a quit that fed
+        /// nothing would leave two or three.
         #[test]
         fn refusals_at_the_accept_feed_no_disconnect_and_are_drained_once() {
             let scratch = Scratch::new();
@@ -5142,8 +5144,9 @@ mod tests {
                 silent.push(run.connect(&scratch.socket()));
             }
             refused_client(&scratch.socket());
-            // The accept thread takes one stream at a time: a second refusal seen by its
-            // client means the first one's count has landed.
+            // The accept thread takes one stream at a time: a refusal seen by its client means
+            // the count of the one before it has landed.
+            refused_client(&scratch.socket());
             refused_client(&scratch.socket());
             let now = run.now();
             run.shell.quit(&mut run.broker, now).unwrap();
