@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::frames::{refuse, result_frame};
 use crate::broker::{MAX_BEFORE_VIEW_BYTES, MAX_DETAIL_VIEWS_BYTES};
 use crate::service::core::Core;
+use crate::service::lists::ACCOUNT_RESERVE_BYTES;
 use crate::service::results::release_record;
 use crate::service::sessions::{agent_of, widest_agent};
 use crate::service::{Activity, invariant, timestamp};
@@ -42,11 +43,13 @@ pub(crate) const MAX_DETAIL_RELEASES: usize = 20;
 /// The audit kind of a full-detail read.
 pub(crate) const FULL_DETAILS_AUDIT: &str = "request_details_full";
 /// The most bytes the owner's own records may take in a snapshot, in canonical form: the
-/// recipient sets, the profiles, the live grants and the agents, each agent at its widest form
-/// (README section 1, plan 9.1). One recipient set of the schema's maximum (2000 addresses of
-/// 320 bytes and 50 domains of 253) fits; what is left of the 1,048,576-byte frame bound holds
-/// the open requests (at most 100), the accounts, the health and the preferences. The profiles
-/// notice is part of it.
+/// recipient sets, the profiles, the live grants, the agents, each agent at its widest form,
+/// and `ACCOUNT_RESERVE_BYTES` for each account that has a provider account (README section 1,
+/// plan 9.1, D.11, R8-9). One recipient set of the schema's maximum (2000 addresses of 320
+/// bytes and 50 domains of 253) fits beside the practice account, which has no provider account
+/// and counts nothing; what is left of the 1,048,576-byte frame bound holds the open requests
+/// (at most 100), the practice account, the health and the preferences. The profiles notice is
+/// part of it.
 pub(crate) const OWNER_STATE_BUDGET_BYTES: usize = 720 * 1024;
 
 /// `get_snapshot`: the whole state the page shows, in one read.
@@ -153,16 +156,20 @@ fn revocation(state: Option<RevocationState>) -> Revocation {
 
 /// The bytes the owner's own records take in a snapshot (see [`OWNER_STATE_BUDGET_BYTES`]).
 /// Each agent counts at its widest form ([`widest_agent`]), since its record grows without an
-/// owner command.
+/// owner command. Each account that has a provider account counts at `ACCOUNT_RESERVE_BYTES`,
+/// the bound of its record and its provider account entry, a disconnected one and one that never
+/// connected too (D.11, R8-9); an account with none, the practice account, counts nothing.
 pub(crate) fn owner_state_bytes(r: &ReadTx<'_>) -> Result<usize, StoreFault> {
     let mut agents = 0;
     for view in r.agent_views()? {
         agents += encoded_len(&widest_agent(&view)?)?;
     }
+    let accounts = r.provider_accounts()?.len() * ACCOUNT_RESERVE_BYTES;
     Ok(encoded_len(&r.recipient_sets()?)?
         + encoded_len(&r.profiles()?)?
         + encoded_len(&r.live_grants()?)?
-        + agents)
+        + agents
+        + accounts)
 }
 
 /// The length of a value's canonical form.
