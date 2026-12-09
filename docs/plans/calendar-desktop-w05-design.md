@@ -187,7 +187,7 @@ Phase 2 adds (18.8):
   `AccountLink`; `QuitMark`; `token_ref(account)`.
 - `Deadline`, the bound of an order: Unix milliseconds on the transport's clock, or a monotonic instant.
 - `CalendarListing`, the answer of `list_calendars`; `translate::access_text`.
-- On macOS: `KeychainTokenStore::with_service(service)` and `SystemBrowser`.
+- On macOS: `KeychainTokenStore::with_service(service)` and `SystemBrowser::new(endpoints)` (3.2.1).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -243,7 +243,14 @@ as a failed identity check.
 | `login_hint` | the stored subject, only when reconnecting a known account (G-DOC: an address or a `sub`; the subject keeps the address out of the URL) |
 
 The address is opened with `BrowserOpener::open`. `SystemBrowser` (macOS) runs `/usr/bin/open` with that one
-argument and refuses any address that does not start with the authorization endpoint of its `Endpoints`. If the
+argument and refuses any address that does not start with the authorization endpoint of its `Endpoints`. As
+built: `SystemBrowser::new(endpoints)` is the only way to make one, and it is given the endpoint set of the link.
+It starts `/usr/bin/open` only for an address that is the text of that set's authorization endpoint followed by
+`?`. The text is compared as it is: no letter is folded and nothing is parsed. For any other address it starts no
+process, and the flow ends `Cancelled(BrowserNotOpened)`. A browser made with a set that is not the link's
+therefore opens nothing, and every sign-in ends that way. (The check was built on 2026-12-08. Until then it stood in this
+text and not in the code; the step P7b session's reading found that. Nothing was wrong meanwhile: one function
+builds the address and one place hands it to the opener.) If the
 browser cannot be started the flow ends `Cancelled(BrowserNotOpened)`. Sign-in never happens in the app's webview
 (PLAN 10.1). The address, with state, nonce and challenge, is an argument of a process and so visible to other
 programs of the same user while `open` runs (RK12, LV10); the verifier never leaves the broker's memory.
@@ -608,6 +615,12 @@ A listing that names one Google id twice, on one page or on two, fails as a whol
 the wrong shape does (RK27; added 2026-12-08). The ids are compared as Google wrote them, before an entry is
 translated, so an entry that would be left out counts too. No further page is read. Nothing is kept from one
 listing to the next, and the same id in the listings of two accounts is not a repeat.
+
+When the entry left out is the account's primary calendar, the core gets a list with no primary (RK28; added
+2026-12-08). The core fails such a list as a whole and changes no calendar (ruling R8-27 of the lead's phase 2
+design, step P7b; read in pull request 83 before it was merged). The adapter does not fail the listing itself:
+its own failure of a listing is recorded as `unreachable`, and the core's `rejected` says more. By Google's
+pages a real account always lists exactly one primary calendar (RK28 names the pages).
 
 The core turns the list into the account's calendars, issues ids (section 8), keeps `selected` and `agent_drafts`
 as the owner set them, and treats a lost entry or a lower role as a reduction of authority (CO7).
@@ -1090,7 +1103,8 @@ as members of a record.
 - `missing_scope` is one Google scope name, or null. It is stored and not worked out from `granted_scopes`: a
   partial grant stores no token, so the stored scopes cannot say what was missing (this session's answer to the
   lead's question W5-7, 2026-12-06). The link gives one label for each missing scope (18.8); the core is to store
-  the first of them as Google's name, in step P7b. The store does not check the text.
+  the first of them as Google's name, in the second pull request of step P7b, the account link in the core
+  (the lead's rulings R8-1 and R8-42). The store does not check the text.
 - The store refuses a put that changes or removes a stored subject, and a `token_ref` that is not exactly
   `refresh-token-v1.` followed by the account id (section 4). A subject that another account holds is refused by
   the index. So ST1's "one record per subject, for good" is now the store's rule too.
@@ -1237,7 +1251,7 @@ of its own account.
 | Id | Proves |
 |---|---|
 | g01 | A full sign-in against FAKE ends `Connected`, with the subject, the verified address, the five scopes, and the refresh token in the token store |
-| g02 | The authorization address has exactly the parameters of 3.2.1; the challenge is the SHA-256 of the verifier; verifier, state and nonce differ per flow and are 43 characters |
+| g02 | The authorization address has exactly the parameters of 3.2.1; the challenge is the SHA-256 of the verifier; verifier, state and nonce differ per flow and are 43 characters. Unit, macOS: `SystemBrowser` builds its command for that address and for no other (3.2.1; 15.9) |
 | g03 | Denied consent is `ConsentDenied`; nothing is stored; no token request is made |
 | g04 | A missing calendar scope, and a missing address scope, are `PartialGrant`; nothing is stored; no revocation is asked |
 | g05 | A scope beyond the five is `UnexpectedScope`; nothing stored; no revocation is asked |
@@ -1336,7 +1350,7 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV7 | A real invitation reaches the owner's mailbox for `all`, and what `externalOnly` and `none` do; an answer with the whole attendee list is accepted from an attendee, changes only the own entry and tells the organizer (FA6) |
 | LV8 | Real recurring events as occurrences, with the offset of the zone asked for; a real all-day event; free/busy over several calendars and how long a window may be (FA8, FA12) |
 | LV9 | The Keychain item, on the debug service `ai.paracels.fabric.calendar.google.debug`: created, read after a restart, deleted at disconnect; not synchronized; the prompt after a rebuild. After the disconnect no item of the debug service remains, and none appeared under the product's service |
-| LV10 | `/usr/bin/open` from the broker as the host starts it; the loopback redirect in Safari and in Chrome; what another user's `ps` shows of the address |
+| LV10 | `/usr/bin/open` from the broker as the host starts it, which also shows that the real address passes `SystemBrowser`'s check (3.2.1); the loopback redirect in Safari and in Chrome; what another user's `ps` shows of the address |
 | LV11 | Real rate-limit answers, if they can be provoked safely (FA10) |
 | LV12 | The five scopes are enough for every call of section 6 and none is unused: the calendar list with `calendar.calendarlist.readonly`, free/busy with `calendar.freebusy` (it does not accept `calendar.events`), every events call with `calendar.events`. This is the scope freeze of PLAN 10.2 |
 | LV13 | The entry marked `self`: on the primary calendar it is the account (FA15); on a calendar another account shared it is that other account, and Fabric refuses to answer that person's invitation |
@@ -1345,6 +1359,7 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV16 | The bytes of one event with 1 000 and with 2 000 attendees as Google returns it, and whether `prettyPrint=false` makes the answer smaller (the evidence limit of 18.7 point 3) |
 | LV17 | An all-day event next to the window in a calendar at `Pacific/Kiritimati` and in one at `Pacific/Pago_Pago`: what Google returns for the window, against the widening of 18.7 point 4 |
 | LV18 | Which members of an event Google rewrites on an insert or a PATCH (a description stored as HTML, trailing white space, another spelling of a zone): each one found becomes a named entry of the comparison's list, with a test against FAKE (18.7 point 2; FA7) |
+| LV19 | The calendar list of each test account is applied: the account shows its calendars with no list problem, and its own main calendar is among them. That shows Google gave exactly one primary entry, with a time zone and an id the adapter keeps (6.2, RK28). A refresh then shows the same calendars, not new ones: Google wrote each id as the same text again (section 8) |
 
 **How the live run is set up and cleaned up** (the lead's rulings of 2026-11-30: decisions ED13 and ED14 and rows
 LK5 to LK12 of I.13 of its phase 2 design; requests W5-19 and W5-20). RUNBOOK gains these steps before the run.
@@ -1482,6 +1497,30 @@ asked for; the same id in the listings of two accounts is listed in both. In `te
 answers such a listing as a failed read that may pass, with no entry and no signal. FAKE did not change. No
 existing test changed.
 
+### 15.9 Results after the browser's address check was built
+
+macOS, Apple silicon, 2026-12-08, debug profile, on a branch from `main` at `45af330`:
+
+- `sh scripts/verify.sh`: passed. 1901 tests passed, 0 failed, 50 ignored in the workspace.
+- The adapter alone: 334 passed, 0 failed, 1 ignored (the Keychain round trip). That is the 331 of 15.8 and three
+  new tests.
+- Clippy with warnings as errors and the docs, on a scratch copy of the two crates with the platform switches set
+  as on Linux and then as on Windows: no warning. The new code is compiled only on macOS.
+- With the whole check taken out, the two tests of a refused address fail and the two tests of an accepted
+  address pass. With only the `?` taken out, the test of the other addresses fails at the address with no query.
+- Not run: Linux and Windows builds; `/usr/bin/open` and a real browser, by any session; anything against the
+  real Google.
+
+The tests (3.2.1), all unit tests in `oauth/flow.rs`, macOS only. Each builds a command and looks at it; none
+runs one, also not with the check taken out. Changed: the test of the command calls the new function, and its
+last line now checks that the browser's `Debug` text names no address. New: sixteen other addresses get no
+command, among them the endpoint with no query, a longer path, another host, another scheme, another port, a
+leading space, an option, a file path and a `file:` address; the address a sign-in builds gets its command, for a
+new account and for a reconnect; and, in a debug build, a browser of the loopback set opens only the loopback
+address and a browser of Google's set does not open it. `SystemBrowser::open` itself has no test, since a test of
+it would start `/usr/bin/open`: it is four lines around the tested function, and LV10 is its first real run. No
+test in `tests/` changed, and FAKE did not change.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 16. Integration (phase 2), in order
@@ -1508,7 +1547,11 @@ above are not in it.
 The pull request of phase 2 of the crate holds GC's half of step 3: the dependency on the core, the two
 implementations of the port, `KeychainTokenStore` with its ignored test and `SystemBrowser` (18.8). Nothing in it
 attaches Google to the broker. Steps 4 and 5 are the lead's (its step P7b, with FAKE as a dev-dependency of
-`apps/fabric-broker`); step 6 is done in the lead's step P4; step 7 follows.
+`apps/fabric-broker`); step 6 is done in the lead's step P4; step 7 follows. Step P7b is cut in three pull
+requests (the lead's ruling R8-1 of 2026-12-08): the calendars in the core, the account link in the core, and
+the binary. The first two are step 4, with tests that answer the core's orders by hand: the core's tests cannot
+use the adapter, which depends on the core (ruling R8-37). The third is step 5, and the first that runs the core
+with the adapter, against FAKE.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1577,7 +1620,19 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   (6.2), so the port's list never names an id twice. What stays: the core is told the list was not reachable,
   which is the label of every answer of the wrong shape; and a core that does not rely on the adapter here needs
   its own check first, as it has for a subject (the lead's phase 2 design, D.8.2). That check is proposed to the
-  lead and is not this document's to build.
+  lead and is not this document's to build. (The lead's step P7b builds it: ruling R8-27, pull request 83.)
+- RK28 An account whose primary calendar the adapter leaves out (6.2; added 2026-12-08). The core fails a list
+  with no primary entry, or with several, as a whole (ruling R8-27 of the lead's phase 2 design). So such an
+  account connects and then never lists: no calendar can be selected, and a problem stands beside the account.
+  That fails closed. By Google's pages it should not happen: the primary calendar is made with the account and
+  cannot be deleted while the account exists, the owner of a calendar cannot remove it from their own calendar
+  list, the list is asked with `showHidden=true`, and `primary` marks the calendar of the signed-in user, so at
+  most one entry has it (`developers.google.com/workspace/calendar/api/concepts/events-calendars` and the
+  reference pages of `calendarList`, read 2026-12-08). The adapter leaves the primary out in three cases, none
+  expected and none seen: Google gives it no `timeZone` (the reference marks that member optional) or one that
+  is not of the contract's zone shape; its id is not an id of 5.3, for example an address with letters outside
+  ASCII; its role is none of the five. LV19 checks the first two on real accounts. Not known from any page: what
+  Google answers when the primary is removed from the list through the API.
 - RK26 A token whose delete the Keychain refuses or fails stays stored (18.8). Nothing of this run uses it,
   and the core's unlink at the next start deletes again; until then the Keychain holds a sign-in of an account
   the owner disconnected. The port's `unlink` and `forget` cannot say so.
@@ -1586,8 +1641,8 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   the provider's thread meanwhile. A rotated refresh token was already written under that lock, so the wait is
   not new; an order that waited past its bound starts nothing.
 - RK24 No session has run `KeychainTokenStore` or `SystemBrowser`: no session may touch the Keychain or open a
-  browser. Their logic that needs neither is tested (the status mapping, the item's name, the command). The
-  owner's ignored round-trip test and LV9 and LV10 are their first real runs.
+  browser. Their logic that needs neither is tested (the status mapping, the item's name, the command and which
+  addresses get one). The owner's ignored round-trip test and LV9 and LV10 are their first real runs.
 - RK23 Every supersede waits while a flow writes the token store. With the Keychain store of phase 2 a write
   may wait for the person, and a quit that supersedes then waits too. The lead takes this on in the core: no
   supersede runs on the broker's main loop; each is a job of the worker that runs unlink; at quit the shell
@@ -1873,7 +1928,7 @@ returned.
   owner should see what can be shown.
 - The adapter does not measure the view. The core does, and a test of the adapter checks the core's three
   conditions with the bound written as a number, because the bound is not in `ports` (2.1). A test through the
-  real core belongs to the lead's step P7b.
+  real core belongs to the third pull request of the lead's step P7b, the binary (ruling R8-1).
 
 **`GoogleLink`.** `GoogleLink::handles` gives two handles, one for the sign-in worker (it has the browser) and
 one for the unlink worker. They share the token store, the access cache, one `Flow` and a registry of the core's
@@ -1944,10 +1999,12 @@ functions of `security-framework` for a generic password (read, write or replace
 since no session may touch the Keychain (LV9, and the one ignored test). `SystemBrowser` runs `/usr/bin/open`
 with the address as its one argument, without a shell and with no output of its own; while `open` runs, the
 address is in its argument list (RK12; LV10 looks at it). The address holds the state, the nonce and the
-challenge, never the verifier.
+challenge, never the verifier. Since 2026-12-08 it is made with the link's endpoint set and starts nothing for an
+address that is not that set's authorization endpoint followed by `?` (3.2.1, 15.9).
 
-**Not in phase 2 of the crate.** Attaching Google to the broker, its workers and its configuration (the lead's
-step P7b); FAKE as a dev-dependency of the broker binary; the steps of 15.3 in RUNBOOK; the live run.
+**Not in phase 2 of the crate.** Attaching Google to the broker, its workers and its configuration (the third
+pull request of the lead's step P7b); FAKE as a dev-dependency of the broker binary; the steps of 15.3 in
+RUNBOOK; the live run.
 
 ---------------------------------------------------------------------------------------------------------------------
 
