@@ -399,11 +399,48 @@ fn hello_reports_the_broker_the_build_and_the_limits() {
     assert_eq!(answer["broker"]["name"], json!("fabric-broker"));
     assert_eq!(answer["broker"]["build"], json!(BUILD));
     assert_eq!(answer["schema_version"], json!(3));
-    assert_eq!(answer["capabilities"], json!([]));
+    assert_eq!(answer["capabilities"], json!(["practice_calendar"]));
     assert_eq!(
         answer["limits"],
         serde_json::to_value(Limits::CD_G0).unwrap()
     );
+}
+
+/// e27 (rulings R6-16, R6-27): `hello` lists the capability `practice_calendar` exactly when
+/// the practice provider is attached, both on a ready store and while another opener holds the
+/// store at the start, so that no core runs. The name is the one in the contract's fixture of
+/// a practice `hello`.
+#[test]
+fn hello_lists_the_practice_calendar_exactly_with_the_practice_provider() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/desktop/v1/fixtures/messages/",
+            "accept-owner-response-hello-practice.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let practice = fixture["value"]["result"]["capabilities"].clone();
+    assert_eq!(practice.as_array().map(Vec::len), Some(1), "{fixture}");
+    let mut no_provider = testing::isabelle();
+    no_provider.provider = None;
+    let params = hello_params(fabric_desktop_contracts::SCHEMA_VERSION);
+    for (attachments, expected) in [(testing::isabelle(), practice), (no_provider, json!([]))] {
+        let label = format!("{:?}", attachments.provider);
+        let mut run = Run::new(attachments);
+        assert!(run.broker.as_ref().expect("a broker").store_ready());
+        let answer = run.ok("hello", params.clone());
+        assert_eq!(answer["capabilities"], expected, "ready, {label}");
+
+        run.broker = None;
+        let held = (testing::opener(&run.dir))(i64::try_from(run.now).unwrap()).unwrap();
+        run.start();
+        assert!(!run.broker.as_ref().expect("a broker").store_ready());
+        let answer = run.ok("hello", params.clone());
+        assert_eq!(answer["capabilities"], expected, "store held, {label}");
+        held.close().unwrap();
+    }
 }
 
 #[test]
