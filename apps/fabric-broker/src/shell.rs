@@ -948,15 +948,22 @@ impl<W: Write> Shell<W> {
     /// feeds it.
     #[cfg(unix)]
     fn accept_end(&mut self) {
-        if !self.accept_ended
+        if self.accept_end_unfed() {
+            self.accept_ended = true;
+            self.pending_channel = Some(Err(AgentChannelProblem::BindFailed));
+        }
+    }
+
+    /// Whether a listener exists whose accept thread ended and whose end the shell has not
+    /// taken. While it holds, the next turn is due at once (R6-89), whether or not the
+    /// accept thread's event arrived.
+    #[cfg(unix)]
+    fn accept_end_unfed(&self) -> bool {
+        !self.accept_ended
             && self
                 .listener
                 .as_ref()
                 .is_some_and(AgentListener::accept_ended)
-        {
-            self.accept_ended = true;
-            self.pending_channel = Some(Err(AgentChannelProblem::BindFailed));
-        }
     }
 
     /// The refusals the listener counted since the last feed, as one `Refused` for each cause
@@ -1250,14 +1257,15 @@ impl<W: Write> Shell<W> {
         self.settle(broker, output, now_ms)
     }
 
-    /// `Some(0)` while a status, a result or the listener's state is pending; else the earliest
-    /// of the broker's, the agent's and the prover's due times, and, while a job is out with an
-    /// Isabelle worker not known to be lost, the last turn's time plus [`LOSS_LOOK_MS`]
-    /// (PW 2.2). All are raw wall clock times, as [`next_event`] reads them.
+    /// `Some(0)` while a status, a result or the listener's state is pending, or while the
+    /// listener's accept thread has ended and the shell has not fed that end (R6-89); else the
+    /// earliest of the broker's, the agent's and the prover's due times, and, while a job is
+    /// out with an Isabelle worker not known to be lost, the last turn's time plus
+    /// [`LOSS_LOOK_MS`] (PW 2.2). All are raw wall clock times, as [`next_event`] reads them.
     #[must_use]
     pub fn next_due_ms(&self, broker: &Broker) -> Option<u64> {
         #[cfg(unix)]
-        if self.pending_channel.is_some() {
+        if self.pending_channel.is_some() || self.accept_end_unfed() {
             return Some(0);
         }
         if self.pending_health.is_some()
@@ -5512,14 +5520,97 @@ mod tests {
             assert!(run.stop());
         }
 
-        /// R6-84, R6-78 (c): the stop drops the connections' entries right after the agent
-        /// channel's steps (`end_agent_channel`), so a peer that waits in a blocking read with
-        /// no timeout from before the stop sees the end then: within the reader's poll and a
-        /// margin, before the rule checker's stop, which the test runs only after. The test runs
-        /// `end_agent_channel` by itself; that `Shell::stop` calls it before the rule checker's
-        /// stop is kept by reading `Shell::stop`, not by this test.
+        /// R6-89: the accept thread's end makes a turn due by itself, also when its event is
+        /// lost. Two clients connect and hang up before any line; the test takes their four
+        /// events, two openings and two closings, and queues them again, so the main channel is
+        /// full when the guard is dropped and the guard's event is lost. Those events give no
+        /// input (the core was never told of either connection), so none of them makes a turn;
+        /// once they are taken, the next due time is zero, and the next turn, a tick as main
+        /// makes it, sends the health notice with `bind_failed`, once. The guard is dropped by
+        /// the test; the accept thread drops it only when it panics.
         #[test]
-        fn a_waiting_peer_sees_the_end_after_the_agent_steps_of_the_stop() {
+        fn the_end_of_the_accept_thread_makes_a_turn_due_when_its_event_is_lost() {
+            let scratch = Scratch::new();
+            let mut run = Run::begin(&scratch, ProverChoice::None, true);
+            run.pump();
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert_eq!(snapshot["health"]["agent_channel"], json!("listening"));
+            run.owner("subscribe", json!({"cursor": snapshot["cursor"].clone()}));
+            run.shell.stdout_mut().clear();
+
+            for _ in 0..2 {
+                Client::connect(&scratch.socket()).hang_up();
+            }
+            let taken: Vec<Event> = (0..QUEUED_EVENTS)
+                .map(|_| run.events.recv_timeout(WATCHDOG).expect("a reader's event"))
+                .collect();
+            let openings = taken
+                .iter()
+                .filter(|e| matches!(e, Event::Agent(AgentEvent::Opened { .. })))
+                .count();
+            let closings = taken
+                .iter()
+                .filter(|e| matches!(e, Event::Agent(AgentEvent::Closed { .. })))
+                .count();
+            assert_eq!((openings, closings), (2, 2));
+            for event in taken {
+                assert!(
+                    run.shell.events.try_send(event).is_ok(),
+                    "a place in the channel"
+                );
+            }
+
+            let listener = run.shell.listener.as_ref().expect("a listener");
+            drop(crate::listener::AcceptEnded::of(
+                listener,
+                &run.shell.events,
+            ));
+            assert!(listener.accept_ended());
+            for _ in 0..QUEUED_EVENTS {
+                let event = run.events.try_recv().expect("a queued event");
+                assert!(
+                    matches!(
+                        event,
+                        Event::Agent(AgentEvent::Opened { .. } | AgentEvent::Closed { .. })
+                    ),
+                    "only openings and closings were queued"
+                );
+                assert!(run.shell.input(&run.broker, event).is_none(), "no input");
+            }
+            assert!(
+                matches!(run.events.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "the guard's event was lost"
+            );
+            assert!(run.shell.pending_channel.is_none());
+            assert_eq!(run.counts(), (0, 0));
+
+            let due = run.shell.next_due_ms(&run.broker);
+            assert_eq!(due, Some(0));
+            assert!(next_event(&run.events, due).is_none(), "the turn is due");
+            let now = run.now();
+            run.shell.turn(&mut run.broker, Input::Tick, now).unwrap();
+            let not_listening = (json!("not_listening"), json!("bind_failed"));
+            assert_eq!(
+                channel_notices(&mut run),
+                std::slice::from_ref(&not_listening)
+            );
+            assert_ne!(run.shell.next_due_ms(&run.broker), Some(0));
+
+            for _ in 0..3 {
+                run.pump();
+            }
+            assert_eq!(channel_notices(&mut run), [not_listening]);
+            assert!(run.stop());
+        }
+
+        /// R6-84, R6-78 (c): once the agent channel's steps of the stop (`end_agent_channel`)
+        /// are done and the connections' entries are dropped, a peer that waits in a blocking
+        /// read with no timeout from before sees the end, within the reader's poll and a
+        /// margin. The test runs `end_agent_channel` by itself, before the rest of the stop;
+        /// that `Shell::stop` calls it before the rule checker's stop is met by reading
+        /// `Shell::stop`, not by this test.
+        #[test]
+        fn a_waiting_peer_sees_the_end_once_the_agent_steps_are_done_and_the_entries_dropped() {
             let scratch = Scratch::new();
             let mut run = Run::begin(&scratch, ProverChoice::None, true);
             run.pump();

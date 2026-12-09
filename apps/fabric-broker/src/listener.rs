@@ -125,8 +125,9 @@ pub enum AgentEvent {
     },
     /// The accept thread ended, which only a panic makes it do: nothing is accepted from now
     /// on, and [`AgentListener::accept_ended`] holds. It is sent without waiting, so it is
-    /// missing when the caller's channel was full; a full channel means the caller is about to
-    /// look again.
+    /// missing when the caller's channel was full. It wakes a caller that waits with nothing
+    /// due; a caller that must not miss the end also looks at
+    /// [`AgentListener::accept_ended`] before it waits.
     AcceptEnded,
 }
 
@@ -740,8 +741,9 @@ impl AgentListener {
 
 /// Raises the accept thread's end when it leaves its loop, which only a panic does, and then
 /// tells the caller with one [`AgentEvent::AcceptEnded`] (R6-80). The event is sent with
-/// `try_send`, so the thread never waits on the channel (CD17): when the channel is full, the
-/// caller has events to take and looks at the raised end at its next turn.
+/// `try_send`, so the thread never waits on the channel (CD17), and it is lost when the
+/// channel is full. The raised end is what the caller relies on: it looks at
+/// [`AgentListener::accept_ended`] before it waits (R6-89).
 pub(crate) struct AcceptEnded<'a, E: From<AgentEvent>> {
     shared: &'a Shared,
     events: &'a SyncSender<E>,
@@ -895,23 +897,32 @@ impl<E: From<AgentEvent>> Reader<E> {
     /// ends. Once the caller closes the connection, the lines and oversized lines still read
     /// are not sent (R6-83): the reader goes on reading to the end, so the writer's queued
     /// frames still leave, and the closing is announced as before. Its end is announced by
-    /// [`Announce`], also when this panics.
+    /// [`Announce`], also when this panics, and only once every other holder of the stream this
+    /// thread has is dropped (R6-90): [`Reader::read`] takes the reader by value, so the
+    /// reader's own holder and the timed reader's are dropped when it returns or unwinds,
+    /// before the guard, which this frame holds, is dropped.
     fn run(self) {
         let mut announce = Announce {
             connection: self.connection,
             events: self.events.clone(),
-            stream: Arc::clone(&self.stream),
+            stream: Some(Arc::clone(&self.stream)),
             opened: false,
         };
+        self.read(&mut announce.opened);
+    }
+
+    /// The work of [`Reader::run`] up to the end of the connection. `opened` is set before the
+    /// opening is sent.
+    fn read(self, opened: &mut bool) {
         let flags = Arc::new(Flags::default());
         let writer = AgentWriter::start(Arc::clone(&self.stream), Arc::clone(&flags));
         let has_writer = writer.is_some();
-        let opened = E::from(AgentEvent::Opened {
+        let opening = E::from(AgentEvent::Opened {
             connection: self.connection,
             writer,
         });
-        announce.opened = true;
-        if self.events.send(opened).is_err() || !has_writer {
+        *opened = true;
+        if self.events.send(opening).is_err() || !has_writer {
             return;
         }
         let deadline = Deadline {
@@ -950,20 +961,24 @@ impl<E: From<AgentEvent>> Reader<E> {
     }
 }
 
-/// Announces a reader's end when it is dropped, on a return or in a panic: it ends the stream
-/// ([`end_stream`]), announces the opening if it was not, and then the closing. The
-/// caller's conversion from [`AgentEvent`] must not panic: a panic in it here, during a panic,
-/// would abort the process.
+/// Announces a reader's end when it is dropped, on a return or in a panic, in this order: it
+/// ends the stream ([`end_stream`]) and drops its holder of it, the last one the reader's
+/// thread has, so the reader never holds the stream while it waits for room on the channel
+/// (R6-90); then it announces the opening if it was not, and then the closing. The caller's
+/// conversion from [`AgentEvent`] must not panic: a panic in it here, during a panic, would
+/// abort the process.
 struct Announce<E: From<AgentEvent>> {
     connection: ConnectionId,
     events: SyncSender<E>,
-    stream: Arc<UnixStream>,
+    stream: Option<Arc<UnixStream>>,
     opened: bool,
 }
 
 impl<E: From<AgentEvent>> Drop for Announce<E> {
     fn drop(&mut self) {
-        end_stream(&self.stream);
+        if let Some(stream) = self.stream.take() {
+            end_stream(&stream);
+        }
         if !self.opened {
             let _ = self.events.send(E::from(AgentEvent::Opened {
                 connection: self.connection,
@@ -1258,7 +1273,8 @@ fn spawn_watcher(watcher: Arc<WriteDeadlines>) -> io::Result<()> {
 /// The watcher kept in `slot`, or, when there is none, a new one whose thread `spawn` starts,
 /// all under the slot's lock, so at most one watcher runs. A watcher is kept only when its
 /// thread started. The first start that fails writes [`WATCHER_FAILED`] on `errors`, once for
-/// the slot.
+/// the slot: that is decided under the lock, and the line is written after the lock is
+/// released, so a slow error output holds no other writer (R6-91).
 fn watcher_in(
     slot: &Mutex<WatcherSlot>,
     spawn: impl FnOnce(Arc<WriteDeadlines>) -> io::Result<()>,
@@ -1270,8 +1286,10 @@ fn watcher_in(
     }
     let watcher = Arc::new(WriteDeadlines::default());
     if spawn(Arc::clone(&watcher)).is_err() {
-        if !slot.reported {
-            slot.reported = true;
+        let report = !slot.reported;
+        slot.reported = true;
+        drop(slot);
+        if report {
             errors(WATCHER_FAILED);
         }
         return None;
@@ -2417,7 +2435,7 @@ mod tests {
     /// its descriptor. The reader's closing must come within two polls. It prints how many
     /// rounds took longer than 100 ms: those are the ends a read missed and the poll caught.
     #[test]
-    #[ignore = "a stress run; the lead runs it by name"]
+    #[ignore = "a stress run; run it by name"]
     fn a_peer_that_shuts_down_both_directions_and_keeps_its_descriptor_is_closed_in_time() {
         const ROUNDS: u32 = 30_000;
         let within = 2 * poll_time();
@@ -2788,6 +2806,57 @@ mod tests {
         }
     }
 
+    /// R6-90: a reader whose closing nobody takes lets go of the stream before it waits to
+    /// send it. The reader's channel has one place; the test takes the opening, with the
+    /// connection's writer, and fills that place, and nobody takes an event after that. The
+    /// writer's shutdown ends the stream the listener's way; as the shell does at the closing,
+    /// the test waits for the writer thread to end and drops the writer. The reader then
+    /// reads the end and waits to send its closing, holding no descriptor of the stream: the
+    /// stream is closed and the peer reads the end while the reader still waits.
+    #[test]
+    fn a_waiting_peer_sees_the_end_while_the_reader_waits_to_announce_its_closing() {
+        for _ in 0..END_ROUNDS {
+            let (ours, theirs) = UnixStream::pair().expect("a pair");
+            let peer = WaitingPeer::start(theirs);
+            let_the_peer_wait();
+            let stream = Arc::new(ours);
+            let held = Arc::downgrade(&stream);
+            let (sender, events) = mpsc::sync_channel(1);
+            let filler = sender.clone();
+            let reader = Reader {
+                stream,
+                connection: ConnectionId(FIRST_LISTENER_CONNECTION),
+                deadline: after(Instant::now(), handshake_time()),
+                events: sender,
+                shared: Arc::new(Shared::new(own_euid())),
+            };
+            let thread = thread::Builder::new()
+                .name("test-reader".to_owned())
+                .spawn(move || reader.run())
+                .expect("a reader thread");
+            let (connection, mut writer) = opened(&events);
+            filler
+                .try_send(AgentEvent::Oversized { connection })
+                .expect("the channel's one place");
+
+            writer.shutdown();
+            wait_finished(&writer, watchdog(write_time()));
+            drop(writer);
+            assert!(peer.end_within(watchdog(handshake_time())).is_empty());
+            wait_until(watchdog(write_time()), "the stream is closed", || {
+                held.strong_count() == 0
+            });
+            assert!(!thread.is_finished(), "the reader still waits to send");
+
+            assert!(matches!(
+                next(&events, watchdog(write_time())),
+                AgentEvent::Oversized { .. }
+            ));
+            assert_eq!(closed(&events, watchdog(write_time())), connection);
+            thread.join().expect("the reader ends");
+        }
+    }
+
     // --- The review's seams (R6-80, R6-82, R6-83, R6-86) ---
 
     /// R6-80: the accept thread's guard raises the end and then sends one event, never
@@ -2875,6 +2944,23 @@ mod tests {
         let kept = watcher_in(&slot, |_| panic!("no second start"), note).expect("the watcher");
         assert!(Arc::ptr_eq(&started, &kept));
         assert_eq!(lines.lock().expect("the lines").len(), 1);
+    }
+
+    /// R6-91: the line of a watcher that did not start is written after the slot's lock is
+    /// released, so a slow error output holds no other writer.
+    #[test]
+    fn a_watcher_s_failure_line_is_written_outside_the_slot_s_lock() {
+        let slot = Mutex::new(WatcherSlot {
+            watcher: None,
+            reported: false,
+        });
+        let free = AtomicBool::new(false);
+        let note = |_: &str| free.store(slot.try_lock().is_ok(), Ordering::SeqCst);
+        assert!(watcher_in(&slot, |_| Err(io::Error::other("no thread")), note).is_none());
+        assert!(
+            free.load(Ordering::SeqCst),
+            "the lock was held while the line was written"
+        );
     }
 
     /// R6-83: once the caller closes a connection, the lines its reader still reads are not
