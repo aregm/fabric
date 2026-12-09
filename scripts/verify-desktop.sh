@@ -224,9 +224,9 @@ sources() {
     sh "$RUN" cargo clippy --release --locked -p fabric-broker --all-targets -- -D warnings
     sh "$RUN" cargo test --release --locked -p fabric-broker --lib
     sh "$RUN" cargo test --release --locked -p fabric-broker-core --lib
-    # The release bridge must compile, and its library tests run in release (the release half of
-    # its test a01 runs only there). They open no Keychain: the only test that does, k06, is
-    # ignored, and the ignored tests are never run here.
+    # The release bridge must compile, and its library tests run in release: this shows that they
+    # compile and pass in the release profile. They open no Keychain: the only test that does,
+    # k06, is ignored, and the ignored tests are never run here.
     sh "$RUN" cargo check --release --locked -p fabric-mcp-bridge
     sh "$RUN" cargo test --release --locked -p fabric-mcp-bridge --lib
     sh "$RUN" cargo fmt --manifest-path "$HOST_MANIFEST" -- --check
@@ -311,13 +311,21 @@ packaged() {
     # debug text, which names the bridge's own path with links resolved; WORK is a physical path,
     # so that path is the copy's.
     [ -f "$BRIDGE" ] && [ -x "$BRIDGE" ] || die "the bundle has no executable fabric-mcp-bridge beside fabric-broker."
-    bridge_version=$("$BRIDGE" --version) || die "the bundle's fabric-mcp-bridge did not answer --version."
+    bridge_version=$("$BRIDGE" --version </dev/null) || die "the bundle's fabric-mcp-bridge did not answer --version."
     case "$bridge_version" in
         "fabric-mcp-bridge "[0-9]*.[0-9]*.[0-9]*) ;;
         *) die "the bundle's fabric-mcp-bridge answered --version with: $bridge_version" ;;
     esac
-    bridge_config=$("$BRIDGE" config --client claude-desktop --enrollment agent-1) \
-        || die "the bundle's fabric-mcp-bridge did not print its configuration text."
+    bridge_config=$("$BRIDGE" config --client claude-desktop --enrollment agent-1 </dev/null) \
+        || die "the bundle's fabric-mcp-bridge did not print its configuration text, for example because it is a release bridge outside /Applications."
+    # A debug bundle holds a debug bridge: only a debug bridge begins its configuration text with
+    # this line, TEST_LINE in apps/fabric-mcp-bridge/src/config_text.rs.
+    bridge_test_line="Test configuration from a debug build of fabric-mcp-bridge; it is not for an installed Fabric Calendar."
+    newline='
+'
+    bridge_first_line=${bridge_config%%"$newline"*}
+    [ "$bridge_first_line" = "$bridge_test_line" ] \
+        || die "the bundle's fabric-mcp-bridge is not a debug build, so this debug bundle holds a release bridge; the first line of its configuration text is: $bridge_first_line"
     case "$bridge_config" in
         *"\"command\": \"$BRIDGE\""*) ;;
         *) die "the bundle's fabric-mcp-bridge does not name its own path $BRIDGE in its configuration text: $bridge_config" ;;

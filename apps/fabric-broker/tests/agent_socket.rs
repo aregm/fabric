@@ -41,15 +41,17 @@ use fabric_broker::listener::{READ_POLL_MS, SUN_PATH_MAX, path_fits};
 use fabric_broker::shell::{BRIDGE_EXECUTABLE, BRIDGE_KEY_DIR, agent_socket};
 use fabric_broker_core::{HANDSHAKE_MS, MAX_HANDSHAKES, MAX_HELD_PER_CONNECTION, format_timestamp};
 use fabric_desktop_contracts::error::ErrorCode;
-use fabric_desktop_contracts::scalar::{Id, Nonce};
+use fabric_desktop_contracts::scalar::{Id, Nonce, PairingCode};
 use fabric_desktop_contracts::{Entry, Limits, SCHEMA_VERSION, canonical, decode};
 use fabric_desktop_relay::QUIT_DRAIN;
+use fabric_mcp_bridge::bridge::ANSWER_LIMIT_MS;
 use fabric_mcp_bridge::broker::handshake::{
     HelloAnswer, ProveAnswer, hello_line, prove_line, read_hello_answer, read_prove_answer,
     signature,
 };
 use fabric_mcp_bridge::broker::key::AgentKey;
 use fabric_mcp_bridge::config_text::{Client, DebugPaths, PathRule, TEST_LINE, config_text};
+use fabric_mcp_bridge::mcp::render::{self, PRACTICE};
 use serde_json::{Value, json};
 
 /// The bound of every wait for something that is due promptly; it only catches a hang.
@@ -1704,26 +1706,56 @@ fn rpc(stdin: &mut ChildStdin, message: &Value) {
         .expect("the bridge reads stdin");
 }
 
-/// The bridge's response with `id`; notifications before it are skipped.
-fn rpc_response(lines: &Receiver<Vec<u8>>, id: u64) -> Value {
-    let deadline = Instant::now() + WATCHDOG;
+/// How long the real-bridge test waits for each answer of the bridge. It is longer than the
+/// bridge's own 30 s for an answer, so a call that stalls shows the answer the bridge gives at
+/// its limit.
+const BRIDGE_ANSWER_WAIT: Duration = Duration::from_secs(40);
+const _: () = assert!(BRIDGE_ANSWER_WAIT.as_secs() * 1000 > ANSWER_LIMIT_MS);
+
+/// The bridge's response with `id`, or the error of the wait when none came within `wait`;
+/// notifications before it are skipped.
+fn rpc_response(
+    lines: &Receiver<Vec<u8>>,
+    id: u64,
+    wait: Duration,
+) -> Result<Value, RecvTimeoutError> {
+    let deadline = Instant::now() + wait;
     loop {
-        let line = lines
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|e| panic!("no response {id} from the bridge: {e}"));
+        let line = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
         let message = value(&line);
         if message["id"] == json!(id) {
-            return message;
+            return Ok(message);
         }
     }
+}
+
+/// A thread that reads the child's error output to its end into a buffer the test can show at
+/// any time, so the child never blocks on a full pipe and the test never blocks on a read.
+fn collect(mut from: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&collected);
+    thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => into
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&buffer[..n]),
+            }
+        }
+    });
+    collected
 }
 
 /// The real debug bridge against the broker (R6-67): the bridge named by the variable
 /// `FABRIC_BRIDGE_UNDER_TEST`, started with `--socket` and `--key-dir` in the scratch
 /// directory and a home there, so it never opens the Keychain. Its first tool call answers
 /// with the pairing code the owner sees; after the owner approves, its next call reaches the
-/// broker, which has no rule prover, and is answered `prover_unavailable`. Marked ignored: it
-/// needs the built bridge, and `scripts/verify-desktop.sh` runs it by name with that bridge.
+/// broker, which has no rule prover, and is answered `prover_unavailable`. Each failure shows
+/// what the bridge wrote to its error output so far. Marked ignored: it needs the built bridge,
+/// and `scripts/verify-desktop.sh` runs it by name with that bridge.
 #[test]
 #[ignore = "needs the bridge in FABRIC_BRIDGE_UNDER_TEST; scripts/verify-desktop.sh runs it by name"]
 fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
@@ -1751,13 +1783,17 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
         .env("HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = Reaped({
         let _spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
         command.spawn().expect("the bridge starts")
     });
     let mut stdin = child.0.stdin.take().expect("piped stdin");
     let stdout = child.0.stdout.take().expect("piped stdout");
+    let stderr = collect(child.0.stderr.take().expect("piped stderr"));
+    let bridge_stderr = || {
+        String::from_utf8_lossy(&stderr.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    };
     let (sender, lines) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).split(b'\n') {
@@ -1767,6 +1803,15 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
             }
         }
     });
+    // Each answer is waited for 40 s, longer than the bridge's own 30 s for an answer.
+    let response = |id: u64| {
+        rpc_response(&lines, id, BRIDGE_ANSWER_WAIT).unwrap_or_else(|e| {
+            panic!(
+                "no response {id} from the bridge: {e}; its error output: {}",
+                bridge_stderr()
+            )
+        })
+    };
 
     rpc(
         &mut stdin,
@@ -1774,8 +1819,12 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
             "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": {"name": "fabric-broker-socket-test", "version": "0"}}}),
     );
-    let initialized = rpc_response(&lines, 1);
-    assert!(initialized.get("result").is_some(), "{initialized}");
+    let initialized = response(1);
+    assert!(
+        initialized.get("result").is_some(),
+        "{initialized}; the bridge's error output: {}",
+        bridge_stderr()
+    );
     rpc(
         &mut stdin,
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -1785,21 +1834,121 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
                "params": {"name": "fabric_calendar_list", "arguments": {}}})
     };
     rpc(&mut stdin, &call(2));
-    let pending = rpc_response(&lines, 2).to_string();
+    let pending = response(2);
     let view = broker.agent(&agent);
     let code = view["pairing_code"].as_str().expect("a pairing code");
-    assert!(pending.contains(code), "{code} is not in {pending}");
+    // The first answer is the bridge's tool result for an agent that waits for the owner's
+    // approval: an error whose first block says so with the pairing code the owner sees, and
+    // has no practice sentence.
+    let waiting = render::pending(&PairingCode::new(code).expect("the broker's pairing code"));
+    assert_eq!(
+        pending["result"]["isError"],
+        json!(true),
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    let first_block = pending["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{pending} has no first text block; the bridge's error output: {}",
+                bridge_stderr()
+            )
+        });
+    assert!(
+        !first_block.contains(PRACTICE),
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    assert_eq!(
+        pending["result"]["content"],
+        waiting.content(),
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    // The same answer in the bridge's own words, quoted from `pending` in
+    // apps/fabric-mcp-bridge/src/mcp/render.rs, so a change of that wording fails here.
+    let waits = format!(
+        "This agent waits for the owner's approval in Fabric Calendar, Agents. Its code is {code}."
+    );
+    assert!(
+        first_block.contains(&waits),
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    let waiting_block = pending["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{pending} has no second text block; the bridge's error output: {}",
+                bridge_stderr()
+            )
+        });
+    let waiting_error: Value = serde_json::from_str(waiting_block).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {pending}; the bridge's error output: {}",
+            bridge_stderr()
+        )
+    });
+    assert_eq!(
+        waiting_error["error"]["code"],
+        json!("not_permitted"),
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
     broker.result(
         "approve_agent",
         json!({"agent_id": agent.as_str(), "expected_revision": view["revision"],
                "pairing_code": code}),
     );
     rpc(&mut stdin, &call(3));
-    let answered = rpc_response(&lines, 3).to_string();
-    assert!(answered.contains("prover_unavailable"), "{answered}");
+    let answered = response(3);
+    // The second answer is a tool error whose second block, the contract's agent error, has the
+    // code `prover_unavailable`.
+    assert_eq!(
+        answered["result"]["isError"],
+        json!(true),
+        "{answered}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    let error_block = answered["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{answered} has no second text block; the bridge's error output: {}",
+                bridge_stderr()
+            )
+        });
+    let error: Value = serde_json::from_str(error_block).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {answered}; the bridge's error output: {}",
+            bridge_stderr()
+        )
+    });
+    assert_eq!(
+        error["error"]["code"],
+        json!("prover_unavailable"),
+        "{answered}; the bridge's error output: {}",
+        bridge_stderr()
+    );
     drop(stdin);
-    let status = wait_with_bound(&mut child.0, WATCHDOG);
-    assert!(status.success(), "{status:?}");
+    let deadline = Instant::now() + WATCHDOG;
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("the bridge can be waited for") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the bridge did not exit at the end of its input; its error output: {}",
+            bridge_stderr()
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        status.success(),
+        "{status:?}; the bridge's error output: {}",
+        bridge_stderr()
+    );
     let (status, _, _) = broker.finish();
     assert!(status.success(), "{status:?}");
 }

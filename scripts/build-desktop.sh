@@ -109,7 +109,7 @@ for executable in fabric-desktop fabric-broker fabric-mcp-bridge; do
     [ "$architectures" = "arm64" ] || die "$executable is built for '$architectures', not for arm64 only."
 done
 # The broker names the bridge beside it in the configuration text, so the bundled one must run.
-bridge_version=$("$APP/Contents/MacOS/fabric-mcp-bridge" --version) \
+bridge_version=$("$APP/Contents/MacOS/fabric-mcp-bridge" --version </dev/null) \
     || die "the bundled fabric-mcp-bridge did not answer --version."
 case "$bridge_version" in
     "fabric-mcp-bridge "[0-9]*.[0-9]*.[0-9]*) ;;
