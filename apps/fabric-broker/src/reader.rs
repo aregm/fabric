@@ -1,5 +1,6 @@
-//! A bounded line reader for stdin: lines end with U+000A, and a line longer than the bound
-//! is reported once and skipped without being held in memory (README section 1).
+//! A bounded line reader for stdin and for the agent channel's connections: lines end with
+//! U+000A, and a line longer than the bound is reported once and skipped without being held in
+//! memory (README section 1).
 
 use std::io::{self, BufRead, ErrorKind};
 

@@ -1,0 +1,2150 @@
+//! The agent channel's listener (C.9), compiled for unix only: the socket `run/agent.sock`
+//! under the data directory and its checks at bind, the thread that accepts connections, and
+//! one reader and one writer thread for each connection.
+//!
+//! Every stream is checked before any of its bytes are read. The accept thread compares the
+//! peer's user id with this process's effective user id, never reading the peer's process id
+//! (R6-33), and keeps at most [`MAX_AGENT_CONNECTIONS`] connections open and at most
+//! [`MAX_HANDSHAKES`] in a handshake. A reader gives its connection [`HANDSHAKE_MS`] in all from
+//! the accept until the connection is proven. A writer gives each frame
+//! [`AGENT_WRITE_TIMEOUT_MS`] in all, and holds a bounded queue.
+//!
+//! The listener tells its caller what happens through [`AgentEvent`]s, sent on a channel the
+//! caller passes, and through the counts in [`Counters`]. Only the caller lowers the counts of
+//! open connections and of connections in a handshake (CD17), except that the accept thread
+//! undoes its own increment when it cannot start a reader. Nothing it learns of a connection is
+//! written to the error output (R6-65): the output gets one fixed line when the bind has a
+//! problem, and one line each time the accept loop starts or stops failing.
+
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, Metadata, Permissions};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use fabric_broker_core::ports::{ConnectionId, HandshakeFailure};
+use fabric_broker_core::{HANDSHAKE_MS, MAX_HANDSHAKES, MAX_HELD_PER_CONNECTION};
+use fabric_desktop_contracts::common::MAX_FRAME_BYTES;
+use fabric_desktop_contracts::owner::AgentChannelProblem;
+
+use crate::reader::{Line, LineReader};
+use crate::shell::agent_socket;
+
+/// The most agent connections open at once (OP9).
+pub const MAX_AGENT_CONNECTIONS: usize = 32;
+
+/// The first connection id the listener gives. The ids below it belong to the built-in agent of
+/// a debug build, which keeps `ConnectionId(1)` (CD24).
+pub const FIRST_LISTENER_CONNECTION: u64 = 1 << 32;
+
+/// How long the accept thread sleeps after an accept error, such as too many open files.
+pub const ACCEPT_RETRY_MS: u64 = 100;
+
+/// The longest socket path in bytes that the system binds: one less than the size of
+/// `sun_path`, which is 108 bytes on Linux.
+#[cfg(target_os = "linux")]
+pub const SUN_PATH_MAX: usize = 107;
+
+/// The longest socket path in bytes that the system binds: one less than the size of
+/// `sun_path`, which is 104 bytes on macOS and the BSDs.
+#[cfg(not(target_os = "linux"))]
+pub const SUN_PATH_MAX: usize = 103;
+
+/// The most frames a connection's writer queue holds: the answers a connection may have held
+/// and what its handshake needs. Its channel holds one more, so a close always fits.
+pub const WRITER_QUEUE_FRAMES: usize = MAX_HELD_PER_CONNECTION + 16;
+
+/// The most bytes a connection's writer queue holds.
+pub const WRITER_QUEUE_BYTES: usize = 4 * MAX_FRAME_BYTES;
+
+/// How long a writer has to write one frame, in all. Once its connection is closed, the frames
+/// still queued get this time in all.
+pub const AGENT_WRITE_TIMEOUT_MS: u64 = 5_000;
+
+/// Where the listener writes its few lines for the person: the line, without a line feed.
+pub type ErrorOutput = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The process's standard error output, each line under the broker's name.
+#[must_use]
+pub fn standard_error() -> ErrorOutput {
+    Arc::new(|line: &str| eprintln!("fabric-broker: {line}"))
+}
+
+/// What the listener's threads tell the caller about one connection, in this order: one
+/// opening, then lines and oversized lines, then one closing. Every connection that was
+/// accepted gets its opening and its closing, also when its reader panics.
+#[derive(Debug)]
+pub enum AgentEvent {
+    /// The connection was accepted. `writer` is `None` when its writer thread could not be
+    /// started; the closing then follows at once.
+    Opened {
+        /// The connection.
+        connection: ConnectionId,
+        /// The connection's writer.
+        writer: Option<AgentWriter>,
+    },
+    /// One line, without its line feed, of at most `MAX_FRAME_BYTES`.
+    Line {
+        /// The connection.
+        connection: ConnectionId,
+        /// The line's bytes.
+        line: Vec<u8>,
+    },
+    /// A line longer than `MAX_FRAME_BYTES`; the rest of it was skipped.
+    Oversized {
+        /// The connection.
+        connection: ConnectionId,
+    },
+    /// The connection ended: the peer closed it, its handshake deadline passed, its writer shut
+    /// it down, or reading failed. The stream is shut down in both directions.
+    Closed {
+        /// The connection.
+        connection: ConnectionId,
+    },
+}
+
+/// A problem that keeps the socket from being bound, with the path it concerns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindProblem {
+    /// Which of the six problems.
+    pub problem: AgentChannelProblem,
+    /// The path whose check failed.
+    pub path: PathBuf,
+}
+
+impl BindProblem {
+    /// The one fixed line that says the agent channel is not listening, and names the
+    /// problem, its check and its path.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!("the agent channel is not listening {}", self.detail())
+    }
+
+    /// The problem's name, its check and its path: `(name): check: path`.
+    fn detail(&self) -> String {
+        format!(
+            "({}): {}: {}",
+            problem_name(self.problem),
+            problem_text(self.problem),
+            self.path.display()
+        )
+    }
+}
+
+/// The problem's name in `health.agent_channel_problem`.
+fn problem_name(problem: AgentChannelProblem) -> &'static str {
+    match problem {
+        AgentChannelProblem::PathTooLong => "path_too_long",
+        AgentChannelProblem::RunDirUnsafe => "run_dir_unsafe",
+        AgentChannelProblem::RunDirOwner => "run_dir_owner",
+        AgentChannelProblem::StaleNotSocket => "stale_not_socket",
+        AgentChannelProblem::SocketMode => "socket_mode",
+        AgentChannelProblem::BindFailed => "bind_failed",
+    }
+}
+
+/// What the check that failed found.
+fn problem_text(problem: AgentChannelProblem) -> &'static str {
+    match problem {
+        AgentChannelProblem::PathTooLong => "the socket's path is longer than the system binds",
+        AgentChannelProblem::RunDirUnsafe => {
+            "the directory is a link or not a directory, or its mode is not 0700"
+        }
+        AgentChannelProblem::RunDirOwner => "the directory belongs to another user",
+        AgentChannelProblem::StaleNotSocket => {
+            "the file at the socket's path is not a socket of this user, so it was left"
+        }
+        AgentChannelProblem::SocketMode => "the bound socket is not a 0600 socket of this user",
+        AgentChannelProblem::BindFailed => "the socket could not be made, bound or served",
+    }
+}
+
+/// Whether a socket path of this length can be bound.
+#[must_use]
+pub fn path_fits(path: &Path) -> bool {
+    path.as_os_str().as_bytes().len() <= SUN_PATH_MAX
+}
+
+/// The user id of the peer of `stream`, read with `getpeereid`. The peer's process id is never
+/// read (R6-33).
+///
+/// # Errors
+///
+/// The system's error when the id cannot be read.
+#[cfg(target_os = "macos")]
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    nix::unistd::getpeereid(stream)
+        .map(|(uid, _)| uid.as_raw())
+        .map_err(io::Error::from)
+}
+
+/// The user id of the peer of `stream`, read from `SO_PEERCRED`. Of the credentials only the
+/// user id is used (R6-33).
+///
+/// # Errors
+///
+/// The system's error when the id cannot be read.
+#[cfg(target_os = "linux")]
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+        .map(|credentials| credentials.uid())
+        .map_err(io::Error::from)
+}
+
+/// The user id of the peer of `stream`: this system has no call the listener uses for it, so
+/// every peer is refused as a peer of another user (R6-66).
+///
+/// # Errors
+///
+/// Always.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let _ = stream;
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "the peer's user id cannot be read on this system",
+    ))
+}
+
+/// This process's effective user id.
+#[must_use]
+pub fn own_euid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+/// The counts the listener keeps for its caller.
+///
+/// The accept thread raises the open connections and the connections in a handshake for each
+/// connection it accepts; the caller lowers them ([`Counters::left_handshake`],
+/// [`Counters::closed`]). The refusals are counted by the accept thread and the readers and
+/// taken by the caller ([`Counters::take_refusals`]).
+#[derive(Debug, Default)]
+pub struct Counters {
+    open: AtomicUsize,
+    in_handshake: AtomicUsize,
+    peer_user: AtomicU64,
+    too_many: AtomicU64,
+    timed_out: AtomicU64,
+}
+
+impl Counters {
+    /// The connections open.
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    /// The connections in a handshake.
+    #[must_use]
+    pub fn in_handshake(&self) -> usize {
+        self.in_handshake.load(Ordering::SeqCst)
+    }
+
+    /// A connection left its handshake. The caller calls it once for a connection, and never
+    /// for one it already counted as closed in a handshake.
+    pub fn left_handshake(&self) {
+        lower(&self.in_handshake);
+    }
+
+    /// A connection closed; `in_handshake` says whether it was still in its handshake. The
+    /// caller calls it once for a connection, at its closing.
+    pub fn closed(&self, in_handshake: bool) {
+        lower(&self.open);
+        if in_handshake {
+            lower(&self.in_handshake);
+        }
+    }
+
+    /// The refusals counted since the last call, by cause, each at most `u32::MAX`, and only
+    /// the causes with a count; the counts start again from zero.
+    #[must_use]
+    pub fn take_refusals(&self) -> Vec<(HandshakeFailure, u32)> {
+        [
+            (HandshakeFailure::PeerUser, &self.peer_user),
+            (HandshakeFailure::TooMany, &self.too_many),
+            (HandshakeFailure::TimedOut, &self.timed_out),
+        ]
+        .into_iter()
+        .filter_map(|(cause, count)| {
+            let count = count.swap(0, Ordering::SeqCst);
+            (count > 0).then(|| (cause, u32::try_from(count).unwrap_or(u32::MAX)))
+        })
+        .collect()
+    }
+
+    /// Counts one refusal at accept: a peer of another user, or one connection too many.
+    fn refused(&self, cause: HandshakeFailure) {
+        let count = if cause == HandshakeFailure::PeerUser {
+            &self.peer_user
+        } else {
+            &self.too_many
+        };
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A connection was accepted: it is open and in its handshake.
+    fn entered(&self) {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        self.in_handshake.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Lowers a count by one; a count at zero stays at zero.
+fn lower(count: &AtomicUsize) {
+    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+}
+
+/// Whether the accept thread takes a stream (C.9.2), in this order: the peer's user id must be
+/// read and equal `euid`, otherwise the peer counts as another user's; then the open
+/// connections and the connections in a handshake must each be below their cap.
+///
+/// # Errors
+///
+/// The cause the refusal is counted under: `PeerUser` or `TooMany`.
+pub fn admission(
+    peer: &io::Result<u32>,
+    euid: u32,
+    open: usize,
+    in_handshake: usize,
+) -> Result<(), HandshakeFailure> {
+    if !matches!(peer, Ok(uid) if *uid == euid) {
+        return Err(HandshakeFailure::PeerUser);
+    }
+    if open >= MAX_AGENT_CONNECTIONS || in_handshake >= MAX_HANDSHAKES {
+        return Err(HandshakeFailure::TooMany);
+    }
+    Ok(())
+}
+
+/// How long a connection has from its accept until it is proven.
+fn handshake_time() -> Duration {
+    Duration::from_millis(u64::try_from(HANDSHAKE_MS).unwrap_or(0))
+}
+
+/// How long a writer has for one frame.
+fn write_time() -> Duration {
+    Duration::from_millis(AGENT_WRITE_TIMEOUT_MS)
+}
+
+/// `instant` plus `time`, or `instant` itself when that cannot be told: a deadline that has
+/// passed.
+fn after(instant: Instant, time: Duration) -> Instant {
+    instant.checked_add(time).unwrap_or(instant)
+}
+
+/// A read or a write that waited its time and moved nothing.
+fn waited(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// The error of a deadline that has passed.
+fn deadline_passed() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, "the deadline passed")
+}
+
+/// The system's code for an invalid argument: setting a socket's timeout gives it once the peer
+/// has closed (R6-36).
+const EINVAL: i32 = nix::errno::Errno::EINVAL as i32;
+
+/// A socket that was bound and passed every check, with no thread accepting on it.
+#[derive(Debug)]
+pub struct BoundSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl BoundSocket {
+    /// The socket's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Binds the agent socket under `data_dir` (C.9.1 steps 1 to 4, R6-25, R6-66):
+///
+/// 1. The path's length must fit the system's limit.
+/// 2. `run/` is created with mode 0700 when absent and checked again after it is made, and
+///    removed again when that check fails. An existing `run/` must be a directory, not a link,
+///    with mode 0700 under the mask 07777 and owned by `euid`.
+/// 3. A socket owned by `euid` at the path was left by an earlier run and is removed; anything
+///    else there is left as it is.
+/// 4. The socket is bound, its mode set to 0600, and it is checked again: a socket of `euid`
+///    with mode 0600 under the mask 07777. Then `run/` must still be the directory checked in
+///    step 2, with the same device and inode, and still pass its check.
+///
+/// No mode is widened and no link is followed: a link at `run/` or at the socket's path fails
+/// its check.
+///
+/// # Errors
+///
+/// The first check that fails, as one of the six problems, with the path it concerns.
+pub fn bind(data_dir: &Path, euid: u32) -> Result<BoundSocket, BindProblem> {
+    let path = agent_socket(data_dir);
+    let problem = |problem, at: &Path| BindProblem {
+        problem,
+        path: at.to_path_buf(),
+    };
+    if !path_fits(&path) {
+        return Err(problem(AgentChannelProblem::PathTooLong, &path));
+    }
+    let Some(run) = path.parent() else {
+        return Err(problem(AgentChannelProblem::BindFailed, &path));
+    };
+    let first = private_dir(run, euid)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == euid => {
+            fs::remove_file(&path).map_err(|_| problem(AgentChannelProblem::BindFailed, &path))?;
+        }
+        Ok(_) => return Err(problem(AgentChannelProblem::StaleNotSocket, &path)),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(problem(AgentChannelProblem::BindFailed, &path)),
+    }
+    let listener =
+        UnixListener::bind(&path).map_err(|_| problem(AgentChannelProblem::BindFailed, &path))?;
+    // The mode is set by path, which would follow a link, so the file is looked at first.
+    if !matches!(fs::symlink_metadata(&path), Ok(meta) if own_socket(&meta, euid)) {
+        return Err(problem(AgentChannelProblem::SocketMode, &path));
+    }
+    if fs::set_permissions(&path, Permissions::from_mode(0o600)).is_err() {
+        remove_own_socket(&path, euid);
+        return Err(problem(AgentChannelProblem::BindFailed, &path));
+    }
+    let checked = fs::symlink_metadata(&path).is_ok_and(|meta| {
+        socket_is_private(meta.file_type().is_socket(), meta.mode(), meta.uid(), euid)
+    });
+    if !checked {
+        remove_own_socket(&path, euid);
+        return Err(problem(AgentChannelProblem::SocketMode, &path));
+    }
+    // The bind and the checks above reach the socket through `run/` by its path. `run/` is
+    // looked at again: when it is no longer the directory checked first, the socket is not
+    // used, and its file is left, since the path no longer names it.
+    let same_run = fs::symlink_metadata(run).is_ok_and(|now| {
+        now.dev() == first.dev() && now.ino() == first.ino() && dir_problem(&now, euid).is_none()
+    });
+    if !same_run {
+        return Err(problem(AgentChannelProblem::RunDirUnsafe, run));
+    }
+    Ok(BoundSocket { listener, path })
+}
+
+/// Makes `dir` with mode 0700 when it is absent, or checks it when it is there (C.9.1 steps 2
+/// and 5). A directory this call made and then found wrong is removed again, if it is empty;
+/// no mode is changed (R6-66). Returns the directory's metadata, read without following a link.
+///
+/// # Errors
+///
+/// `RunDirUnsafe`, `RunDirOwner`, or `BindFailed` when the directory cannot be made or read.
+pub fn private_dir(dir: &Path, euid: u32) -> Result<Metadata, BindProblem> {
+    let problem = |problem| BindProblem {
+        problem,
+        path: dir.to_path_buf(),
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => match dir_problem(&meta, euid) {
+            None => Ok(meta),
+            Some(p) => Err(problem(p)),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if DirBuilder::new().mode(0o700).create(dir).is_err() {
+                return Err(problem(AgentChannelProblem::BindFailed));
+            }
+            let checked = match fs::symlink_metadata(dir) {
+                Ok(meta) => dir_problem(&meta, euid).map_or(Ok(meta), Err),
+                Err(_) => Err(AgentChannelProblem::BindFailed),
+            };
+            checked.map_err(|p| {
+                let _ = fs::remove_dir(dir);
+                problem(p)
+            })
+        }
+        Err(_) => Err(problem(AgentChannelProblem::BindFailed)),
+    }
+}
+
+/// What is wrong with a directory that must be private to `euid`, read without following a
+/// link.
+fn dir_problem(meta: &Metadata, euid: u32) -> Option<AgentChannelProblem> {
+    private_dir_problem(meta.file_type().is_dir(), meta.mode(), meta.uid(), euid)
+}
+
+/// What is wrong with a directory entry that must be a directory of `euid` with mode 0700
+/// under the mask 07777: `RunDirUnsafe` for anything but such a directory's type and mode, then
+/// `RunDirOwner` for another owner.
+#[must_use]
+pub fn private_dir_problem(
+    is_dir: bool,
+    mode: u32,
+    uid: u32,
+    euid: u32,
+) -> Option<AgentChannelProblem> {
+    if !is_dir || mode & 0o7777 != 0o700 {
+        Some(AgentChannelProblem::RunDirUnsafe)
+    } else if uid != euid {
+        Some(AgentChannelProblem::RunDirOwner)
+    } else {
+        None
+    }
+}
+
+/// Whether a directory entry is a socket of `euid` with mode 0600 under the mask 07777.
+#[must_use]
+pub fn socket_is_private(is_socket: bool, mode: u32, uid: u32, euid: u32) -> bool {
+    is_socket && mode & 0o7777 == 0o600 && uid == euid
+}
+
+/// Whether an entry, read without following a link, is a socket owned by `euid`.
+fn own_socket(meta: &Metadata, euid: u32) -> bool {
+    meta.file_type().is_socket() && meta.uid() == euid
+}
+
+/// Removes the entry at `path` when it is a socket owned by `euid`; anything else is left.
+/// Whether it removed one.
+fn remove_own_socket(path: &Path, euid: u32) -> bool {
+    matches!(fs::symlink_metadata(path), Ok(meta) if own_socket(&meta, euid))
+        && fs::remove_file(path).is_ok()
+}
+
+/// Binds the agent socket under `data_dir` for this process's user, checks the bridge's key
+/// directory `key_dir` when one is given, and starts the accept thread (C.9.1). A problem with
+/// the key directory is one line on `errors`; the listener still starts. A problem that keeps
+/// the listener from starting is one line on `errors` too.
+///
+/// # Errors
+///
+/// The problem that keeps the listener from starting.
+pub fn listen<E>(
+    data_dir: &Path,
+    key_dir: Option<&Path>,
+    events: SyncSender<E>,
+    errors: &ErrorOutput,
+) -> Result<AgentListener, AgentChannelProblem>
+where
+    E: From<AgentEvent> + Send + 'static,
+{
+    let euid = own_euid();
+    let started = bind(data_dir, euid).and_then(|bound| {
+        if let Some(dir) = key_dir
+            && let Err(problem) = private_dir(dir, euid)
+        {
+            errors(&format!(
+                "the bridge's key directory cannot be used {}; the agent channel listens",
+                problem.detail()
+            ));
+        }
+        start(bound, euid, events, Arc::clone(errors))
+    });
+    started.map_err(|problem| {
+        errors(&problem.line());
+        problem.problem
+    })
+}
+
+/// Starts the accept thread on a bound socket (C.9.1 step 6). A peer is taken only when its
+/// user id is `euid`.
+///
+/// # Errors
+///
+/// `BindFailed` when the thread cannot be started; the socket file is then removed.
+pub fn start<E>(
+    bound: BoundSocket,
+    euid: u32,
+    events: SyncSender<E>,
+    errors: ErrorOutput,
+) -> Result<AgentListener, BindProblem>
+where
+    E: From<AgentEvent> + Send + 'static,
+{
+    let BoundSocket { listener, path } = bound;
+    let shared = Arc::new(Shared::new(euid));
+    let accepting = Arc::clone(&shared);
+    let spawned = thread::Builder::new()
+        .name("agent-accept".to_owned())
+        .spawn(move || accept_loop(&listener, &accepting, &events, &errors));
+    if spawned.is_err() {
+        remove_own_socket(&path, euid);
+        return Err(BindProblem {
+            problem: AgentChannelProblem::BindFailed,
+            path,
+        });
+    }
+    Ok(AgentListener { shared, path })
+}
+
+/// What the accept thread, the readers and the caller share.
+#[derive(Debug)]
+struct Shared {
+    euid: u32,
+    counters: Counters,
+    next: AtomicU64,
+    stopping: AtomicBool,
+    accept_ended: AtomicBool,
+}
+
+impl Shared {
+    fn new(euid: u32) -> Self {
+        Shared {
+            euid,
+            counters: Counters::default(),
+            next: AtomicU64::new(FIRST_LISTENER_CONNECTION),
+            stopping: AtomicBool::new(false),
+            accept_ended: AtomicBool::new(false),
+        }
+    }
+}
+
+/// A listener whose accept thread runs. The thread waits in `accept` for the life of the
+/// process; [`AgentListener::stop_accepting`] makes it refuse every later stream.
+#[derive(Debug)]
+pub struct AgentListener {
+    shared: Arc<Shared>,
+    path: PathBuf,
+}
+
+impl AgentListener {
+    /// The socket's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The listener's counts.
+    #[must_use]
+    pub fn counters(&self) -> &Counters {
+        &self.shared.counters
+    }
+
+    /// From now on every stream accepted is shut down and dropped, with no count and no event.
+    pub fn stop_accepting(&self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the accept thread ended; it ends only by a panic, and then nothing is accepted.
+    #[must_use]
+    pub fn accept_ended(&self) -> bool {
+        self.shared.accept_ended.load(Ordering::SeqCst)
+    }
+
+    /// Removes the socket file when it is still a socket of this user. Whether it removed it.
+    pub fn remove_socket(&self) -> bool {
+        remove_own_socket(&self.path, self.shared.euid)
+    }
+}
+
+/// Raises the accept thread's end when it leaves its loop, which only a panic does.
+struct AcceptEnded<'a>(&'a Shared);
+
+impl Drop for AcceptEnded<'_> {
+    fn drop(&mut self) {
+        self.0.accept_ended.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Shuts a refused stream down in both directions before it is dropped, so its peer sees the
+/// end even when the descriptor leaked into a child process (R6-60).
+fn refuse(stream: &UnixStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// The accept thread (C.9.2). For each stream, in this order: refused with no count while the
+/// listener stops; refused and counted unless [`admission`] takes it; otherwise counted as
+/// open and in a handshake, given the next id, and handed to a new reader with its deadline,
+/// taken here at the accept.
+fn accept_loop<E>(
+    listener: &UnixListener,
+    shared: &Arc<Shared>,
+    events: &SyncSender<E>,
+    errors: &ErrorOutput,
+) where
+    E: From<AgentEvent> + Send + 'static,
+{
+    let _ended = AcceptEnded(shared);
+    let mut failing = false;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => {
+                if failing {
+                    failing = false;
+                    errors("the agent channel accepts connections again");
+                }
+                Arc::new(stream)
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if !failing {
+                    failing = true;
+                    errors(&format!(
+                        "the agent channel could not accept a connection, and tries again \
+                         every {ACCEPT_RETRY_MS} ms: {e}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(ACCEPT_RETRY_MS));
+                continue;
+            }
+        };
+        let deadline = after(Instant::now(), handshake_time());
+        if shared.stopping.load(Ordering::SeqCst) {
+            refuse(&stream);
+            continue;
+        }
+        let counters = &shared.counters;
+        if let Err(cause) = admission(
+            &peer_uid(&stream),
+            shared.euid,
+            counters.open(),
+            counters.in_handshake(),
+        ) {
+            refuse(&stream);
+            counters.refused(cause);
+            continue;
+        }
+        counters.entered();
+        let connection = ConnectionId(shared.next.fetch_add(1, Ordering::SeqCst));
+        let reader = Reader {
+            stream: Arc::clone(&stream),
+            connection,
+            deadline,
+            events: events.clone(),
+            shared: Arc::clone(shared),
+        };
+        let spawned = thread::Builder::new()
+            .name("agent-reader".to_owned())
+            .spawn(move || reader.run());
+        if spawned.is_err() {
+            counters.closed(true);
+            refuse(&stream);
+        }
+    }
+}
+
+/// Whether a connection was proven, and whether the caller closes it. Its reader counts a
+/// timeout only when neither is set (R6-64).
+#[derive(Debug, Default)]
+struct Flags {
+    proven: AtomicBool,
+    closing: AtomicBool,
+}
+
+impl Flags {
+    fn proven(&self) -> bool {
+        self.proven.load(Ordering::SeqCst)
+    }
+
+    fn counts_timeout(&self) -> bool {
+        !self.proven() && !self.closing.load(Ordering::SeqCst)
+    }
+}
+
+/// One connection's reader thread (C.9.4).
+struct Reader<E: From<AgentEvent>> {
+    stream: Arc<UnixStream>,
+    connection: ConnectionId,
+    deadline: Instant,
+    events: SyncSender<E>,
+    shared: Arc<Shared>,
+}
+
+impl<E: From<AgentEvent>> Reader<E> {
+    /// Starts the writer, announces the connection, and sends each line until the connection
+    /// ends. Its end is announced by [`Announce`], also when this panics.
+    fn run(self) {
+        let mut announce = Announce {
+            connection: self.connection,
+            events: self.events.clone(),
+            stream: Arc::clone(&self.stream),
+            opened: false,
+        };
+        let flags = Arc::new(Flags::default());
+        let writer = AgentWriter::start(Arc::clone(&self.stream), Arc::clone(&flags));
+        let has_writer = writer.is_some();
+        let opened = E::from(AgentEvent::Opened {
+            connection: self.connection,
+            writer,
+        });
+        announce.opened = true;
+        if self.events.send(opened).is_err() || !has_writer {
+            return;
+        }
+        let deadline = Deadline {
+            stream: Arc::clone(&self.stream),
+            deadline: self.deadline,
+            flags: Arc::clone(&flags),
+            armed: false,
+        };
+        let mut lines = LineReader::new(BufReader::new(deadline), MAX_FRAME_BYTES);
+        loop {
+            let event = match lines.next_line() {
+                Ok(Line::Frame(line)) => AgentEvent::Line {
+                    connection: self.connection,
+                    line,
+                },
+                Ok(Line::Oversized) => AgentEvent::Oversized {
+                    connection: self.connection,
+                },
+                Ok(Line::End | Line::Unterminated(_)) => return,
+                Err(e) => {
+                    if waited(&e) && flags.counts_timeout() {
+                        self.shared
+                            .counters
+                            .timed_out
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
+                    return;
+                }
+            };
+            if self.events.send(E::from(event)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Announces a reader's end when it is dropped, on a return or in a panic: it shuts the stream
+/// down in both directions, announces the opening if it was not, and then the closing. The
+/// caller's conversion from [`AgentEvent`] must not panic: a panic in it here, during a panic,
+/// would abort the process.
+struct Announce<E: From<AgentEvent>> {
+    connection: ConnectionId,
+    events: SyncSender<E>,
+    stream: Arc<UnixStream>,
+    opened: bool,
+}
+
+impl<E: From<AgentEvent>> Drop for Announce<E> {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if !self.opened {
+            let _ = self.events.send(E::from(AgentEvent::Opened {
+                connection: self.connection,
+                writer: None,
+            }));
+        }
+        let _ = self.events.send(E::from(AgentEvent::Closed {
+            connection: self.connection,
+        }));
+    }
+}
+
+/// A connection's stream as its reader reads it (C.9.4, R6-58): until the connection is proven,
+/// every read ends by the deadline taken at the accept, a total for all reads. Once proven, no
+/// deadline applies.
+///
+/// A deadline that has passed is a timeout at once and is never armed. A read that waited its
+/// time ("would block" or "timed out") looks at the deadline again. When arming the deadline
+/// fails with "invalid argument", which the system gives once the peer has closed, the stream
+/// is read once without waiting, so what the peer wrote before it closed is still read and an
+/// open peer is never read with no deadline.
+struct Deadline {
+    stream: Arc<UnixStream>,
+    deadline: Instant,
+    flags: Arc<Flags>,
+    armed: bool,
+}
+
+impl Deadline {
+    /// One read with the stream set not to wait, then set back. "Would block" is a timeout.
+    fn read_without_waiting(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let read = (&*self.stream).read(buf);
+        self.stream.set_nonblocking(false)?;
+        match read {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(deadline_passed()),
+            read => read,
+        }
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.flags.proven() {
+                if self.armed && self.stream.set_read_timeout(None).is_ok() {
+                    self.armed = false;
+                }
+                match (&*self.stream).read(buf) {
+                    Err(e) if waited(&e) => continue,
+                    read => return read,
+                }
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(deadline_passed());
+            }
+            match self.stream.set_read_timeout(Some(left)) {
+                Ok(()) => {
+                    self.armed = true;
+                    match (&*self.stream).read(buf) {
+                        Err(e) if waited(&e) => {}
+                        read => return read,
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(EINVAL) => {
+                    return self.read_without_waiting(buf);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// What a writer thread is given.
+#[derive(Debug)]
+enum WriterMsg {
+    /// One frame, its line feed included.
+    Frame(String),
+    /// Shut the connection down once the frames before it are written.
+    Close,
+}
+
+/// What a writer queue holds, and when its connection was closed.
+#[derive(Debug, Default)]
+struct Queue {
+    frames: AtomicUsize,
+    bytes: AtomicUsize,
+    closed_at: OnceLock<Instant>,
+}
+
+/// A frame the writer did not take: its queue is full by frames or by bytes, or its connection
+/// is closed or its writer gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotQueued;
+
+/// The handle of one connection's writer thread (C.9.6, R6-62). Only `try_send` and `shutdown`
+/// reach the peer from the caller's side, so the caller never waits on a peer.
+///
+/// The queue holds at most [`WRITER_QUEUE_FRAMES`] frames and [`WRITER_QUEUE_BYTES`] bytes,
+/// and one close beyond them. The thread writes each frame within [`AGENT_WRITE_TIMEOUT_MS`] in
+/// all; once the connection is closed, the frames still queued get that time in all. Then, or
+/// when a write fails, as it does once the peer has closed, it shuts the stream down in both
+/// directions and ends. Dropping the handle closes the connection as [`AgentWriter::close`]
+/// does.
+#[derive(Debug)]
+pub struct AgentWriter {
+    sender: Option<SyncSender<WriterMsg>>,
+    queue: Arc<Queue>,
+    stream: Arc<UnixStream>,
+    flags: Arc<Flags>,
+    thread: JoinHandle<()>,
+}
+
+impl AgentWriter {
+    /// Starts the writer thread on `stream`. `None` when the thread cannot be started.
+    fn start(stream: Arc<UnixStream>, flags: Arc<Flags>) -> Option<AgentWriter> {
+        let (sender, receiver) = writer_channel();
+        let queue = Arc::new(Queue::default());
+        let thread = thread::Builder::new()
+            .name("agent-writer".to_owned())
+            .spawn({
+                let stream = Arc::clone(&stream);
+                let queue = Arc::clone(&queue);
+                move || write_frames(&stream, &receiver, &queue)
+            })
+            .ok()?;
+        Some(AgentWriter {
+            sender: Some(sender),
+            queue,
+            stream,
+            flags,
+            thread,
+        })
+    }
+
+    /// Queues one frame, its line feed included.
+    ///
+    /// # Errors
+    ///
+    /// [`NotQueued`] when the queue is full by frames or by bytes, or the connection is closed
+    /// or its writer gone. The caller then shuts the connection down.
+    pub fn send(&self, line: String) -> Result<(), NotQueued> {
+        let Some(sender) = &self.sender else {
+            return Err(NotQueued);
+        };
+        let len = line.len();
+        let bytes = self.queue.bytes.load(Ordering::SeqCst);
+        if self.queue.frames.load(Ordering::SeqCst) >= WRITER_QUEUE_FRAMES
+            || bytes.saturating_add(len) > WRITER_QUEUE_BYTES
+        {
+            return Err(NotQueued);
+        }
+        self.queue.frames.fetch_add(1, Ordering::SeqCst);
+        self.queue.bytes.fetch_add(len, Ordering::SeqCst);
+        if sender.try_send(WriterMsg::Frame(line)).is_err() {
+            lower(&self.queue.frames);
+            self.queue.bytes.fetch_sub(len, Ordering::SeqCst);
+            return Err(NotQueued);
+        }
+        Ok(())
+    }
+
+    /// The connection is proven: its reader has no deadline from now on.
+    pub fn prove(&self) {
+        self.flags.proven.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the connection was proven.
+    #[must_use]
+    pub fn is_proven(&self) -> bool {
+        self.flags.proven()
+    }
+
+    /// Closes the connection once the frames queued before are written, within the writer's
+    /// time from now. A second call does nothing. The reader counts no timeout from now on.
+    pub fn close(&mut self) {
+        self.flags.closing.store(true, Ordering::SeqCst);
+        let _ = self.queue.closed_at.set(Instant::now());
+        if let Some(sender) = self.sender.take()
+            && sender.try_send(WriterMsg::Close).is_err()
+        {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Shuts the connection down in both directions now; what is queued is not written. The
+    /// reader counts no timeout from now on.
+    pub fn shutdown(&mut self) {
+        self.flags.closing.store(true, Ordering::SeqCst);
+        self.sender = None;
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Whether frames can still be queued: neither [`AgentWriter::close`] nor
+    /// [`AgentWriter::shutdown`] was called.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.sender.is_some()
+    }
+
+    /// Whether the writer thread ended.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+}
+
+impl Drop for AgentWriter {
+    /// Closes the connection as [`AgentWriter::close`] does, unless it was closed or shut down.
+    fn drop(&mut self) {
+        if self.sender.is_some() {
+            self.close();
+        }
+    }
+}
+
+/// A writer's channel: the frames its queue holds, and one close beyond them.
+fn writer_channel() -> (SyncSender<WriterMsg>, Receiver<WriterMsg>) {
+    mpsc::sync_channel(WRITER_QUEUE_FRAMES + 1)
+}
+
+/// The writer thread: writes each frame within its deadline, then shuts the stream down once
+/// it is told to close, a write fails, or the caller dropped its handle.
+fn write_frames(stream: &Arc<UnixStream>, receiver: &Receiver<WriterMsg>, queue: &Queue) {
+    let time = write_time();
+    while let Ok(WriterMsg::Frame(line)) = receiver.recv() {
+        let mut deadline = after(Instant::now(), time);
+        if let Some(closed) = queue.closed_at.get() {
+            deadline = deadline.min(after(*closed, time));
+        }
+        let written = write_before(stream, line.as_bytes(), deadline);
+        lower(&queue.frames);
+        queue.bytes.fetch_sub(line.len(), Ordering::SeqCst);
+        if written.is_err() {
+            break;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Writes all of `bytes` before `deadline`: the write deadline watcher shuts the stream down
+/// when the deadline passes, which ends a write that still waits. A socket's own write timeout
+/// would be no bound here: the system starts it again each time the peer reads a little, so a
+/// peer that reads slowly could keep a frame, and its connection, without end. A deadline that
+/// has passed ends the frame before anything is written.
+fn write_before(stream: &Arc<UnixStream>, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    if deadline <= Instant::now() {
+        return Err(deadline_passed());
+    }
+    let watched = write_deadlines()
+        .ok_or_else(|| io::Error::other("the write deadline watcher could not be started"))?
+        .watch(stream, deadline);
+    let written = (&**stream).write_all(bytes);
+    drop(watched);
+    written
+}
+
+/// The one thread that shuts down every stream whose frame is still being written at its
+/// deadline. `None` when it cannot be started; then no frame is written.
+fn write_deadlines() -> Option<&'static WriteDeadlines> {
+    static WATCHER: OnceLock<Option<Arc<WriteDeadlines>>> = OnceLock::new();
+    WATCHER
+        .get_or_init(|| {
+            let watcher = Arc::new(WriteDeadlines::default());
+            let running = Arc::clone(&watcher);
+            thread::Builder::new()
+                .name("agent-write-deadlines".to_owned())
+                .spawn(move || running.run())
+                .ok()
+                .map(|_| watcher)
+        })
+        .as_deref()
+}
+
+/// The streams whose frames are being written, each with its deadline.
+#[derive(Debug, Default)]
+struct WriteDeadlines {
+    watched: Mutex<Watched>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Watched {
+    next: u64,
+    streams: BTreeMap<u64, (Instant, Arc<UnixStream>)>,
+}
+
+impl WriteDeadlines {
+    fn lock(&self) -> MutexGuard<'_, Watched> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Watches `stream` until the returned guard is dropped.
+    fn watch(&self, stream: &Arc<UnixStream>, deadline: Instant) -> WatchedWrite<'_> {
+        let mut watched = self.lock();
+        let id = watched.next;
+        watched.next = watched.next.wrapping_add(1);
+        watched.streams.insert(id, (deadline, Arc::clone(stream)));
+        drop(watched);
+        self.changed.notify_one();
+        WatchedWrite {
+            deadlines: self,
+            id,
+        }
+    }
+
+    /// Shuts down each stream at its deadline, for the life of the process.
+    fn run(&self) {
+        let mut watched = self.lock();
+        loop {
+            let now = Instant::now();
+            let due: Vec<u64> = watched
+                .streams
+                .iter()
+                .filter(|(_, (deadline, _))| *deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                if let Some((_, stream)) = watched.streams.remove(&id) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+            let next = watched
+                .streams
+                .values()
+                .map(|(deadline, _)| *deadline)
+                .min();
+            watched = match next {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    self.changed
+                        .wait_timeout(watched, wait)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(watched)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+/// A frame being written: dropping it ends the watch.
+struct WatchedWrite<'a> {
+    deadlines: &'a WriteDeadlines,
+    id: u64,
+}
+
+impl Drop for WatchedWrite<'_> {
+    fn drop(&mut self) {
+        self.deadlines.lock().streams.remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// The design's bound for a deadline: the deadline plus one second (bt07).
+    fn watchdog(time: Duration) -> Duration {
+        time + Duration::from_secs(1)
+    }
+
+    /// A short scratch data directory with mode 0700 under the system's temporary directory,
+    /// removed when dropped. Its socket path is asserted to fit.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Scratch {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fbl-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("a scratch directory");
+            let socket = agent_socket(&dir);
+            assert!(
+                path_fits(&socket),
+                "the scratch socket path {} is {} bytes, over {SUN_PATH_MAX}",
+                socket.display(),
+                socket.as_os_str().len()
+            );
+            Scratch(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn run(&self) -> PathBuf {
+            self.0.join("run")
+        }
+
+        fn socket(&self) -> PathBuf {
+            agent_socket(&self.0)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An error output that keeps its lines.
+    fn captured() -> (ErrorOutput, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let output: ErrorOutput = Arc::new(move |line: &str| {
+            kept.lock().expect("the lines").push(line.to_owned());
+        });
+        (output, lines)
+    }
+
+    fn lines_of(lines: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        lines.lock().expect("the lines").clone()
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).expect("metadata").mode() & 0o7777
+    }
+
+    fn make_dir(path: &Path, mode: u32) {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("a directory");
+        fs::set_permissions(path, Permissions::from_mode(mode)).expect("its mode");
+        assert_eq!(mode_of(path), mode, "the system kept the mode {mode:o}");
+    }
+
+    /// A listener on a fresh scratch directory, its events and its error output.
+    fn listening(
+        scratch: &Scratch,
+    ) -> (AgentListener, Receiver<AgentEvent>, Arc<Mutex<Vec<String>>>) {
+        let (sender, events) = mpsc::sync_channel(64);
+        let (output, lines) = captured();
+        let listener = listen(scratch.path(), None, sender, &output).expect("listening");
+        (listener, events, lines)
+    }
+
+    fn refusal_of(scratch: &Scratch, key_dir: Option<&Path>) -> (AgentChannelProblem, Vec<String>) {
+        let (sender, _events) = mpsc::sync_channel::<AgentEvent>(4);
+        let (output, lines) = captured();
+        let problem = listen(scratch.path(), key_dir, sender, &output).expect_err("a problem");
+        (problem, lines_of(&lines))
+    }
+
+    fn next(events: &Receiver<AgentEvent>, within: Duration) -> AgentEvent {
+        events.recv_timeout(within).expect("an event in time")
+    }
+
+    /// The next event, which must open a connection with a writer.
+    fn opened(events: &Receiver<AgentEvent>) -> (ConnectionId, AgentWriter) {
+        match next(events, watchdog(handshake_time())) {
+            AgentEvent::Opened {
+                connection,
+                writer: Some(writer),
+            } => (connection, writer),
+            other => panic!("expected an opening with a writer, got {other:?}"),
+        }
+    }
+
+    fn closed(events: &Receiver<AgentEvent>, within: Duration) -> ConnectionId {
+        match next(events, within) {
+            AgentEvent::Closed { connection } => connection,
+            other => panic!("expected a closing, got {other:?}"),
+        }
+    }
+
+    fn connect(listener: &AgentListener) -> UnixStream {
+        UnixStream::connect(listener.path()).expect("a connection")
+    }
+
+    /// Ends a test client: shut down first, so a descriptor that leaked into a child process
+    /// of another test cannot keep the end from the listener.
+    fn hang_up(stream: UnixStream) {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Reads until the end, within the watchdog; the bytes read.
+    fn read_to_end_within(stream: &mut UnixStream, within: Duration) -> Vec<u8> {
+        stream.set_read_timeout(Some(within)).expect("a timeout");
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).expect("the end in time");
+        bytes
+    }
+
+    /// Waits until `done` holds, within the watchdog.
+    fn wait_until(within: Duration, what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < within, "{what} within {within:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // --- The bind ---
+
+    #[test]
+    fn the_length_check_takes_the_limit_and_refuses_one_byte_more() {
+        let at_limit = PathBuf::from(format!("/{}", "a".repeat(SUN_PATH_MAX - 1)));
+        assert_eq!(at_limit.as_os_str().len(), SUN_PATH_MAX);
+        assert!(path_fits(&at_limit));
+        let over = PathBuf::from(format!("/{}", "a".repeat(SUN_PATH_MAX)));
+        assert!(!path_fits(&over));
+    }
+
+    #[test]
+    fn a_path_too_long_is_refused_before_anything_is_made() {
+        let scratch = Scratch::new();
+        let len = scratch.path().as_os_str().len();
+        // data_dir/name/run/agent.sock is one byte over the limit.
+        let name = "d".repeat(SUN_PATH_MAX + 1 - len - "/".len() - "/run/agent.sock".len());
+        let data = scratch.path().join(name);
+        make_dir(&data, 0o700);
+        assert_eq!(agent_socket(&data).as_os_str().len(), SUN_PATH_MAX + 1);
+        let (sender, _events) = mpsc::sync_channel::<AgentEvent>(4);
+        let (output, lines) = captured();
+        let problem = listen(&data, None, sender, &output).expect_err("too long");
+        assert_eq!(problem, AgentChannelProblem::PathTooLong);
+        assert!(!data.join("run").exists(), "nothing is made");
+        let lines = lines_of(&lines);
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        assert!(lines[0].contains("path_too_long"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_run_directory_with_a_group_or_other_bit_is_refused_and_left() {
+        for mode in [0o750, 0o705, 0o710, 0o701, 0o777] {
+            let scratch = Scratch::new();
+            make_dir(&scratch.run(), mode);
+            let (problem, lines) = refusal_of(&scratch, None);
+            assert_eq!(problem, AgentChannelProblem::RunDirUnsafe, "mode {mode:o}");
+            assert_eq!(mode_of(&scratch.run()), mode, "the mode is not changed");
+            assert!(!scratch.socket().exists());
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("run_dir_unsafe"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_directory_with_the_setgid_or_sticky_bit_is_refused_and_left() {
+        for mode in [0o2700, 0o1700] {
+            let scratch = Scratch::new();
+            make_dir(&scratch.run(), mode);
+            let (problem, _) = refusal_of(&scratch, None);
+            assert_eq!(problem, AgentChannelProblem::RunDirUnsafe, "mode {mode:o}");
+            assert_eq!(mode_of(&scratch.run()), mode, "the mode is not changed");
+            assert!(!scratch.socket().exists());
+        }
+    }
+
+    #[test]
+    fn a_link_at_the_run_directory_is_refused_and_not_followed() {
+        let scratch = Scratch::new();
+        let elsewhere = scratch.path().join("elsewhere");
+        make_dir(&elsewhere, 0o700);
+        symlink(&elsewhere, scratch.run()).expect("a link");
+        let (problem, _) = refusal_of(&scratch, None);
+        assert_eq!(problem, AgentChannelProblem::RunDirUnsafe);
+        assert!(
+            fs::symlink_metadata(scratch.run())
+                .expect("the link")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !elsewhere.join("agent.sock").exists(),
+            "nothing is bound there"
+        );
+        assert_eq!(mode_of(&elsewhere), 0o700);
+    }
+
+    #[test]
+    fn a_run_directory_of_another_user_is_refused() {
+        // Another user's directory needs root to make, so the check is given another user id
+        // than the directory's owner.
+        let scratch = Scratch::new();
+        make_dir(&scratch.run(), 0o700);
+        let problem = bind(scratch.path(), own_euid().wrapping_add(1)).expect_err("refused");
+        assert_eq!(problem.problem, AgentChannelProblem::RunDirOwner);
+        assert_eq!(problem.path, scratch.run());
+        assert!(scratch.run().is_dir(), "an existing directory stays");
+    }
+
+    #[test]
+    fn a_run_directory_this_run_made_and_found_wrong_is_removed_again() {
+        // The check after the directory is made is given another user id, the one wrong state
+        // a test can reach without root or another umask.
+        let scratch = Scratch::new();
+        let problem = bind(scratch.path(), own_euid().wrapping_add(1)).expect_err("refused");
+        assert_eq!(problem.problem, AgentChannelProblem::RunDirOwner);
+        assert!(!scratch.run().exists(), "the directory made is removed");
+    }
+
+    #[test]
+    fn a_run_directory_that_cannot_be_made_is_a_bind_failure() {
+        let scratch = Scratch::new();
+        let missing = scratch.path().join("missing");
+        let problem = bind(&missing, own_euid()).expect_err("refused");
+        assert_eq!(problem.problem, AgentChannelProblem::BindFailed);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_regular_file_at_the_socket_path_is_left_in_place() {
+        let scratch = Scratch::new();
+        make_dir(&scratch.run(), 0o700);
+        fs::write(scratch.socket(), b"keep").expect("a file");
+        let (problem, lines) = refusal_of(&scratch, None);
+        assert_eq!(problem, AgentChannelProblem::StaleNotSocket);
+        assert_eq!(fs::read(scratch.socket()).expect("the file"), b"keep");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("stale_not_socket"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_link_at_the_socket_path_is_left_in_place() {
+        let scratch = Scratch::new();
+        make_dir(&scratch.run(), 0o700);
+        let target = scratch.path().join("target");
+        fs::write(&target, b"keep").expect("a file");
+        fs::set_permissions(&target, Permissions::from_mode(0o400)).expect("its mode");
+        symlink(&target, scratch.socket()).expect("a link");
+        let (problem, _) = refusal_of(&scratch, None);
+        assert_eq!(problem, AgentChannelProblem::StaleNotSocket);
+        assert!(
+            fs::symlink_metadata(scratch.socket())
+                .expect("the link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(mode_of(&target), 0o400, "the target's mode is not changed");
+    }
+
+    #[test]
+    fn a_stale_socket_of_this_user_is_removed_and_bound_again() {
+        let scratch = Scratch::new();
+        make_dir(&scratch.run(), 0o700);
+        drop(UnixListener::bind(scratch.socket()).expect("a stale socket"));
+        assert!(
+            fs::symlink_metadata(scratch.socket())
+                .expect("the stale socket")
+                .file_type()
+                .is_socket()
+        );
+        let (listener, events, lines) = listening(&scratch);
+        let client = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        assert_eq!(connection, ConnectionId(FIRST_LISTENER_CONNECTION));
+        hang_up(client);
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn after_a_bind_the_directory_and_the_socket_have_the_designs_modes() {
+        let scratch = Scratch::new();
+        let (listener, _events, lines) = listening(&scratch);
+        let run = fs::symlink_metadata(scratch.run()).expect("run");
+        assert!(run.file_type().is_dir());
+        assert_eq!(run.mode() & 0o7777, 0o700);
+        assert_eq!(run.uid(), own_euid());
+        let socket = fs::symlink_metadata(scratch.socket()).expect("the socket");
+        assert!(socket.file_type().is_socket());
+        assert_eq!(socket.mode() & 0o7777, 0o600);
+        assert_eq!(socket.uid(), own_euid());
+        assert_eq!(listener.path(), scratch.socket());
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn the_checks_of_a_directory_and_of_a_socket() {
+        let me = 501;
+        assert_eq!(private_dir_problem(true, 0o40700, me, me), None);
+        assert_eq!(
+            private_dir_problem(false, 0o700, me, me),
+            Some(AgentChannelProblem::RunDirUnsafe)
+        );
+        for mode in [0o755, 0o770, 0o701, 0o1700, 0o2700, 0o4700, 0o600] {
+            assert_eq!(
+                private_dir_problem(true, mode, me, me),
+                Some(AgentChannelProblem::RunDirUnsafe),
+                "mode {mode:o}"
+            );
+        }
+        assert_eq!(
+            private_dir_problem(true, 0o700, me + 1, me),
+            Some(AgentChannelProblem::RunDirOwner)
+        );
+        assert!(socket_is_private(true, 0o140_600, me, me));
+        assert!(!socket_is_private(false, 0o600, me, me));
+        assert!(!socket_is_private(true, 0o644, me, me));
+        assert!(!socket_is_private(true, 0o1600, me, me));
+        assert!(!socket_is_private(true, 0o600, me + 1, me));
+    }
+
+    #[test]
+    fn each_problem_is_named_as_health_names_it() {
+        for problem in [
+            AgentChannelProblem::PathTooLong,
+            AgentChannelProblem::RunDirUnsafe,
+            AgentChannelProblem::RunDirOwner,
+            AgentChannelProblem::StaleNotSocket,
+            AgentChannelProblem::SocketMode,
+            AgentChannelProblem::BindFailed,
+        ] {
+            let health = serde_json::to_value(problem).expect("a name");
+            assert_eq!(Some(problem_name(problem)), health.as_str(), "{problem:?}");
+        }
+    }
+
+    #[test]
+    fn the_key_directory_is_made_private_when_absent() {
+        let scratch = Scratch::new();
+        let keys = scratch.path().join("bridge-keys");
+        let (sender, _events) = mpsc::sync_channel::<AgentEvent>(4);
+        let (output, lines) = captured();
+        let _listener = listen(scratch.path(), Some(&keys), sender, &output).expect("listening");
+        let meta = fs::symlink_metadata(&keys).expect("the key directory");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_key_directory_that_fails_its_check_is_one_line_and_the_listener_starts() {
+        let scratch = Scratch::new();
+        let keys = scratch.path().join("bridge-keys");
+        make_dir(&keys, 0o755);
+        let (sender, events) = mpsc::sync_channel::<AgentEvent>(4);
+        let (output, lines) = captured();
+        let listener = listen(scratch.path(), Some(&keys), sender, &output).expect("listening");
+        assert_eq!(mode_of(&keys), 0o755, "the mode is not changed");
+        let lines = lines_of(&lines);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("run_dir_unsafe"), "{lines:?}");
+        assert!(lines[0].contains("the agent channel listens"), "{lines:?}");
+        assert!(!lines[0].contains("not listening"), "{lines:?}");
+        let client = connect(&listener);
+        let _opened = opened(&events);
+        hang_up(client);
+    }
+
+    #[test]
+    fn the_socket_is_removed_only_while_it_is_a_socket_of_this_user() {
+        let scratch = Scratch::new();
+        let (listener, _events, _lines) = listening(&scratch);
+        assert!(listener.remove_socket());
+        assert!(!scratch.socket().exists());
+        fs::write(scratch.socket(), b"keep").expect("a file");
+        assert!(!listener.remove_socket());
+        assert_eq!(fs::read(scratch.socket()).expect("the file"), b"keep");
+    }
+
+    // --- The peer's user id and the accept ---
+
+    #[test]
+    fn bt16_the_peer_of_a_socket_pair_is_this_process_user() {
+        let (one, other) = UnixStream::pair().expect("a pair");
+        assert_eq!(peer_uid(&one).expect("the peer's user id"), own_euid());
+        assert_eq!(peer_uid(&other).expect("the peer's user id"), own_euid());
+    }
+
+    #[test]
+    fn admission_checks_the_user_first_then_the_caps() {
+        let me = own_euid();
+        let unreadable = Err(io::Error::from(ErrorKind::NotConnected));
+        assert_eq!(admission(&Ok(me), me, 0, 0), Ok(()));
+        assert_eq!(
+            admission(&Ok(me), me, MAX_AGENT_CONNECTIONS - 1, MAX_HANDSHAKES - 1),
+            Ok(())
+        );
+        assert_eq!(
+            admission(&Ok(me.wrapping_add(1)), me, 0, 0),
+            Err(HandshakeFailure::PeerUser)
+        );
+        assert_eq!(
+            admission(&unreadable, me, 0, 0),
+            Err(HandshakeFailure::PeerUser)
+        );
+        assert_eq!(
+            admission(&Ok(me.wrapping_add(1)), me, MAX_AGENT_CONNECTIONS, 0),
+            Err(HandshakeFailure::PeerUser),
+            "the user is checked before the caps"
+        );
+        assert_eq!(
+            admission(&Ok(me), me, MAX_AGENT_CONNECTIONS, 0),
+            Err(HandshakeFailure::TooMany)
+        );
+        assert_eq!(
+            admission(&Ok(me), me, 0, MAX_HANDSHAKES),
+            Err(HandshakeFailure::TooMany)
+        );
+    }
+
+    #[test]
+    fn a_peer_of_another_user_is_refused_counted_and_never_announced() {
+        // Another user's peer needs root, so the accept thread is started with another user id
+        // than this process's: every real peer then differs (the seam is `start`'s `euid`).
+        let scratch = Scratch::new();
+        let bound = bind(scratch.path(), own_euid()).expect("bound");
+        let (sender, events) = mpsc::sync_channel::<AgentEvent>(4);
+        let (output, lines) = captured();
+        let listener = start(bound, own_euid().wrapping_add(1), sender, output).expect("listening");
+        let mut client = connect(&listener);
+        assert!(read_to_end_within(&mut client, watchdog(handshake_time())).is_empty());
+        wait_until(watchdog(handshake_time()), "the refusal is counted", || {
+            listener.shared.counters.peer_user.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(
+            listener.counters().take_refusals(),
+            [(HandshakeFailure::PeerUser, 1)]
+        );
+        assert_eq!(listener.counters().open(), 0);
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn the_ninth_connection_in_a_handshake_is_refused_and_a_freed_place_is_reused() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let mut clients = Vec::new();
+        let mut writers = Vec::new();
+        for n in 0..MAX_HANDSHAKES {
+            clients.push(connect(&listener));
+            let (connection, writer) = opened(&events);
+            assert_eq!(
+                connection,
+                ConnectionId(FIRST_LISTENER_CONNECTION + u64::try_from(n).expect("small"))
+            );
+            // No deadline may end a place while the test runs.
+            writer.prove();
+            writers.push((connection, writer));
+        }
+        assert_eq!(listener.counters().in_handshake(), MAX_HANDSHAKES);
+        let mut ninth = connect(&listener);
+        assert!(read_to_end_within(&mut ninth, watchdog(handshake_time())).is_empty());
+        wait_until(watchdog(handshake_time()), "the refusal is counted", || {
+            listener.shared.counters.too_many.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(listener.counters().open(), MAX_HANDSHAKES);
+        assert_eq!(
+            listener.counters().take_refusals(),
+            [(HandshakeFailure::TooMany, 1)]
+        );
+        // One place is freed the way the caller frees it: at the closing.
+        hang_up(clients.remove(0));
+        assert_eq!(closed(&events, watchdog(handshake_time())), writers[0].0);
+        listener.counters().closed(true);
+        let again = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        assert_eq!(
+            connection,
+            // A refused stream takes no id.
+            ConnectionId(FIRST_LISTENER_CONNECTION + u64::try_from(MAX_HANDSHAKES).expect("small"))
+        );
+        assert_eq!(listener.counters().in_handshake(), MAX_HANDSHAKES);
+        assert!(listener.counters().take_refusals().is_empty());
+        hang_up(again);
+        for client in clients {
+            hang_up(client);
+        }
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_stopping_listener_refuses_with_no_count_and_no_event() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        listener.stop_accepting();
+        let mut client = connect(&listener);
+        assert!(read_to_end_within(&mut client, watchdog(handshake_time())).is_empty());
+        assert!(listener.counters().take_refusals().is_empty());
+        assert_eq!(listener.counters().open(), 0);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    // --- The reader and its deadline ---
+
+    #[test]
+    fn a_silent_peer_is_closed_at_the_deadline() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let start = Instant::now();
+        let mut client = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= handshake_time(), "closed after {elapsed:?}");
+        assert!(
+            elapsed <= watchdog(handshake_time()),
+            "closed after {elapsed:?}"
+        );
+        assert!(read_to_end_within(&mut client, Duration::from_secs(1)).is_empty());
+        assert_eq!(
+            listener.counters().take_refusals(),
+            [(HandshakeFailure::TimedOut, 1)]
+        );
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_drips_a_byte_a_second_is_closed_at_the_same_total() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let start = Instant::now();
+        let client = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        let dripping = client.try_clone().expect("a clone");
+        let drip = thread::spawn(move || {
+            let mut dripping = dripping;
+            for _ in 0..10 {
+                if dripping.write_all(b"x").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= handshake_time(), "closed after {elapsed:?}");
+        assert!(
+            elapsed <= watchdog(handshake_time()),
+            "closed after {elapsed:?}"
+        );
+        assert_eq!(
+            listener.counters().take_refusals(),
+            [(HandshakeFailure::TimedOut, 1)]
+        );
+        hang_up(client);
+        drip.join().expect("the drip ends");
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    /// Runs a reader on one end of a pair, in this thread, until it ends.
+    fn read_pair(ours: UnixStream, deadline: Instant) -> (Vec<AgentEvent>, Arc<Shared>) {
+        let shared = Arc::new(Shared::new(own_euid()));
+        let (sender, events) = mpsc::sync_channel(16);
+        Reader {
+            stream: Arc::new(ours),
+            connection: ConnectionId(FIRST_LISTENER_CONNECTION),
+            deadline,
+            events: sender,
+            shared: Arc::clone(&shared),
+        }
+        .run();
+        (events.try_iter().collect(), shared)
+    }
+
+    #[test]
+    fn a_line_written_before_the_peer_closed_is_still_read() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        theirs.write_all(b"{\"a\":1}\n").expect("a line");
+        drop(theirs);
+        let (events, shared) = read_pair(ours, after(Instant::now(), handshake_time()));
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            AgentEvent::Opened {
+                writer: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            matches!(&events[1], AgentEvent::Line { line, .. } if line == b"{\"a\":1}"),
+            "{events:?}"
+        );
+        assert!(matches!(&events[2], AgentEvent::Closed { .. }));
+        assert!(shared.counters.take_refusals().is_empty());
+    }
+
+    #[test]
+    fn a_deadline_that_passed_is_a_timeout_at_once() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a pair");
+        theirs.write_all(b"{}\n").expect("a line");
+        let start = Instant::now();
+        let (events, shared) = read_pair(ours, Instant::now());
+        assert!(start.elapsed() < handshake_time());
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(&events[0], AgentEvent::Opened { .. }));
+        assert!(matches!(&events[1], AgentEvent::Closed { .. }));
+        assert_eq!(
+            shared.counters.take_refusals(),
+            [(HandshakeFailure::TimedOut, 1)]
+        );
+        drop(theirs);
+    }
+
+    #[test]
+    fn a_peer_that_closes_at_once_ends_quietly() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let start = Instant::now();
+        hang_up(connect(&listener));
+        let (connection, _writer) = opened(&events);
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        assert!(start.elapsed() < handshake_time(), "not at the deadline");
+        assert!(listener.counters().take_refusals().is_empty());
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_proven_connection_has_no_deadline() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let mut client = connect(&listener);
+        let (connection, writer) = opened(&events);
+        writer.prove();
+        assert!(writer.is_proven());
+        assert!(matches!(
+            events.recv_timeout(watchdog(handshake_time())),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        client.write_all(b"{}\n").expect("a line");
+        assert!(matches!(
+            next(&events, watchdog(handshake_time())),
+            AgentEvent::Line { connection: c, line } if c == connection && line == b"{}"
+        ));
+        hang_up(client);
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        assert!(listener.counters().take_refusals().is_empty());
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn a_closing_connection_counts_no_timeout() {
+        let flags = Flags::default();
+        assert!(flags.counts_timeout());
+        flags.closing.store(true, Ordering::SeqCst);
+        assert!(!flags.counts_timeout());
+        let flags = Flags::default();
+        flags.proven.store(true, Ordering::SeqCst);
+        assert!(!flags.counts_timeout());
+    }
+
+    /// The caller's close is reached by setting the closing flag alone, which the broker never
+    /// does: `close` and `shutdown` set it and also end the stream, which ends the reader
+    /// before its deadline. With the flag alone the reader reaches its deadline while the
+    /// connection is being closed.
+    #[test]
+    fn a_reader_at_its_deadline_while_its_connection_closes_counts_nothing() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let start = Instant::now();
+        let client = connect(&listener);
+        let (connection, writer) = opened(&events);
+        writer.flags.closing.store(true, Ordering::SeqCst);
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= handshake_time(), "closed after {elapsed:?}");
+        assert!(listener.counters().take_refusals().is_empty());
+        hang_up(client);
+        drop(writer);
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn an_oversized_line_is_reported_and_the_next_line_read() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let client = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        let mut writing = client.try_clone().expect("a clone");
+        let write = thread::spawn(move || {
+            let mut big = vec![b'a'; MAX_FRAME_BYTES + 1];
+            big.push(b'\n');
+            writing.write_all(&big).expect("the oversized line");
+            writing.write_all(b"{}\n").expect("a line");
+        });
+        assert!(matches!(
+            next(&events, watchdog(handshake_time())),
+            AgentEvent::Oversized { connection: c } if c == connection
+        ));
+        assert!(matches!(
+            next(&events, watchdog(handshake_time())),
+            AgentEvent::Line { connection: c, line } if c == connection && line == b"{}"
+        ));
+        write.join().expect("written");
+        hang_up(client);
+        assert_eq!(closed(&events, watchdog(handshake_time())), connection);
+        assert!(listener.counters().take_refusals().is_empty());
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    /// An event type whose conversion panics on a line: the reader then panics while it reads.
+    #[derive(Debug)]
+    struct PanicsOnALine(AgentEvent);
+
+    impl From<AgentEvent> for PanicsOnALine {
+        fn from(event: AgentEvent) -> Self {
+            assert!(
+                !matches!(event, AgentEvent::Line { .. }),
+                "this test's reader panics at its first line"
+            );
+            PanicsOnALine(event)
+        }
+    }
+
+    #[test]
+    fn a_reader_that_panics_still_announces_its_end_and_the_counts_return_to_zero() {
+        let scratch = Scratch::new();
+        let (sender, events) = mpsc::sync_channel::<PanicsOnALine>(8);
+        let (output, lines) = captured();
+        let listener = listen(scratch.path(), None, sender, &output).expect("listening");
+        let mut client = connect(&listener);
+        let within = watchdog(handshake_time());
+        let PanicsOnALine(AgentEvent::Opened {
+            connection,
+            writer: Some(_writer),
+        }) = events.recv_timeout(within).expect("the opening")
+        else {
+            panic!("expected an opening with a writer");
+        };
+        assert_eq!(listener.counters().open(), 1);
+        assert_eq!(listener.counters().in_handshake(), 1);
+        client.write_all(b"{}\n").expect("a line");
+        let PanicsOnALine(AgentEvent::Closed { connection: ended }) =
+            events.recv_timeout(within).expect("the closing")
+        else {
+            panic!("expected the closing");
+        };
+        assert_eq!(ended, connection);
+        assert!(
+            read_to_end_within(&mut client, within).is_empty(),
+            "shut down"
+        );
+        // The caller lowers the counts at the closing.
+        listener.counters().closed(true);
+        assert_eq!(listener.counters().open(), 0);
+        assert_eq!(listener.counters().in_handshake(), 0);
+        assert!(listener.counters().take_refusals().is_empty());
+        assert!(lines_of(&lines).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_written_to_the_error_output_for_a_malformed_peer() {
+        let scratch = Scratch::new();
+        let (listener, events, lines) = listening(&scratch);
+        let client = connect(&listener);
+        let (connection, _writer) = opened(&events);
+        let mut writing = client.try_clone().expect("a clone");
+        let write = thread::spawn(move || {
+            writing
+                .write_all(b"\x00\xffnot json\n{\"unterminated\"")
+                .expect("bytes");
+            let mut big = vec![b'b'; MAX_FRAME_BYTES + 2];
+            big.push(b'\n');
+            writing.write_all(&big).expect("an oversized line");
+            writing.write_all(b"\xff\xfe").expect("an unterminated end");
+            let _ = writing.shutdown(Shutdown::Write);
+        });
+        loop {
+            match next(&events, watchdog(handshake_time())) {
+                AgentEvent::Closed { connection: c } => {
+                    assert_eq!(c, connection);
+                    break;
+                }
+                AgentEvent::Line { .. } | AgentEvent::Oversized { .. } => {}
+                AgentEvent::Opened { .. } => panic!("a second opening"),
+            }
+        }
+        write.join().expect("written");
+        hang_up(client);
+        assert!(lines_of(&lines).is_empty(), "{:?}", lines_of(&lines));
+    }
+
+    // --- The writer ---
+
+    /// A writer on one end of a pair, and the other end.
+    fn writer_pair() -> (AgentWriter, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().expect("a pair");
+        let writer = AgentWriter::start(Arc::new(ours), Arc::new(Flags::default()))
+            .expect("a writer thread");
+        (writer, theirs)
+    }
+
+    /// One frame of `MAX_FRAME_BYTES` with its line feed, larger than any socket buffer.
+    fn big_frame() -> String {
+        let mut line = "a".repeat(MAX_FRAME_BYTES - 1);
+        line.push('\n');
+        line
+    }
+
+    fn wait_finished(writer: &AgentWriter, within: Duration) {
+        wait_until(within, "the writer ends", || writer.is_finished());
+    }
+
+    #[test]
+    fn frames_leave_in_order_and_a_close_lets_the_queued_frames_out_first() {
+        let (mut writer, mut theirs) = writer_pair();
+        for n in 0..5 {
+            writer.send(format!("{{\"n\":{n}}}\n")).expect("queued");
+        }
+        writer.close();
+        assert!(!writer.is_open());
+        assert_eq!(writer.send("{}\n".to_owned()), Err(NotQueued));
+        let read = read_to_end_within(&mut theirs, watchdog(write_time()));
+        assert_eq!(
+            String::from_utf8(read).expect("text"),
+            "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n"
+        );
+        wait_finished(&writer, watchdog(write_time()));
+    }
+
+    #[test]
+    fn a_full_queue_refuses_a_frame_and_still_takes_the_close() {
+        let (mut writer, mut theirs) = writer_pair();
+        // The first frame fills the socket and waits, unread, inside the writer.
+        writer.send(big_frame()).expect("queued");
+        for _ in 1..WRITER_QUEUE_FRAMES {
+            writer.send("{}\n".to_owned()).expect("queued");
+        }
+        assert_eq!(writer.send("{}\n".to_owned()), Err(NotQueued));
+        writer.close();
+        // Only a queued close lets every frame out; a shutdown in its place would cut them.
+        let read = read_to_end_within(&mut theirs, watchdog(write_time()));
+        let mut expected = big_frame();
+        expected.push_str(&"{}\n".repeat(WRITER_QUEUE_FRAMES - 1));
+        assert_eq!(read.len(), expected.len());
+        assert!(read == expected.as_bytes(), "the frames in order");
+        wait_finished(&writer, watchdog(write_time()));
+    }
+
+    #[test]
+    fn a_writer_channel_holds_a_full_queue_and_one_close() {
+        let (sender, _receiver) = writer_channel();
+        for _ in 0..WRITER_QUEUE_FRAMES {
+            sender
+                .try_send(WriterMsg::Frame("{}\n".to_owned()))
+                .expect("a frame fits");
+        }
+        sender.try_send(WriterMsg::Close).expect("the close fits");
+        assert!(sender.try_send(WriterMsg::Close).is_err(), "no more fits");
+    }
+
+    #[test]
+    fn dropping_a_writer_closes_its_connection() {
+        let (writer, mut theirs) = writer_pair();
+        let flags = Arc::clone(&writer.flags);
+        let queue = Arc::clone(&writer.queue);
+        for n in 0..3 {
+            writer.send(format!("{{\"n\":{n}}}\n")).expect("queued");
+        }
+        drop(writer);
+        assert!(!flags.counts_timeout(), "the reader counts no timeout");
+        assert!(
+            queue.closed_at.get().is_some(),
+            "the queued frames share one time"
+        );
+        let read = read_to_end_within(&mut theirs, watchdog(write_time()));
+        assert_eq!(
+            String::from_utf8(read).expect("text"),
+            "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n"
+        );
+    }
+
+    #[test]
+    fn a_queue_full_by_bytes_refuses_a_frame() {
+        let (mut writer, theirs) = writer_pair();
+        for _ in 0..WRITER_QUEUE_BYTES / MAX_FRAME_BYTES {
+            writer.send(big_frame()).expect("queued");
+        }
+        assert_eq!(writer.send("{}\n".to_owned()), Err(NotQueued));
+        writer.shutdown();
+        wait_finished(&writer, watchdog(write_time()));
+        drop(theirs);
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_is_closed_at_the_write_deadline() {
+        let (mut writer, mut theirs) = writer_pair();
+        let start = Instant::now();
+        writer.send(big_frame()).expect("queued");
+        writer.send("{}\n".to_owned()).expect("queued");
+        writer.close();
+        wait_finished(&writer, watchdog(write_time()));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= write_time(), "ended after {elapsed:?}");
+        let read = read_to_end_within(&mut theirs, watchdog(write_time()));
+        assert!(read.len() < MAX_FRAME_BYTES, "the frame was cut off");
+    }
+
+    #[test]
+    fn a_peer_that_reads_slowly_is_closed_at_the_deadline_of_the_frame() {
+        let (writer, theirs) = writer_pair();
+        let slow = thread::spawn(move || {
+            let mut theirs = theirs;
+            let mut buf = [0; 1024];
+            loop {
+                match theirs.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+        let start = Instant::now();
+        writer.send(big_frame()).expect("queued");
+        wait_finished(&writer, watchdog(write_time()));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= write_time(), "ended after {elapsed:?}");
+        slow.join().expect("the reader ends");
+    }
+
+    #[test]
+    fn a_writer_whose_peer_closed_ends() {
+        let (writer, theirs) = writer_pair();
+        drop(theirs);
+        writer.send("{}\n".to_owned()).expect("queued");
+        wait_finished(&writer, watchdog(write_time()));
+    }
+}

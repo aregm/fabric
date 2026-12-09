@@ -238,8 +238,8 @@ pub const BRIDGE_EXECUTABLE: &str = "fabric-mcp-bridge";
 #[cfg(debug_assertions)]
 pub const BRIDGE_KEY_DIR: &str = "bridge-keys";
 
-/// The agent socket under the data directory (C.9.1 step 1).
-#[cfg(debug_assertions)]
+/// The agent socket under the data directory (C.9.1 step 1), in every build: the listener binds
+/// it, and a debug build's configuration text names it.
 #[must_use]
 pub fn agent_socket(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("agent.sock")

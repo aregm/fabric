@@ -21,7 +21,9 @@
 //! out on practice data held in memory. Nothing else an agent asks is carried out.
 //!
 //! - [`config`]: the eight variables the broker reads, and its exit codes.
-//! - [`reader`]: the bounded line reader for stdin.
+//! - `listener` (unix): the agent channel's socket, its checks, and the threads that accept,
+//!   read and write its connections. Nothing in the shell calls it.
+//! - [`reader`]: the bounded line reader for stdin and for the agent channel's connections.
 //! - [`prover`]: the Isabelle prover adapter, pinned to the rule theory the broker was built
 //!   with.
 //! - `practice` (debug builds): the in-memory practice calendar.
@@ -39,6 +41,8 @@
 //! package decisions L1 to L7.
 
 pub mod config;
+#[cfg(unix)]
+pub mod listener;
 #[cfg(debug_assertions)]
 pub mod practice;
 pub mod prover;

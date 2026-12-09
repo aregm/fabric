@@ -13,6 +13,9 @@ fabric-mcp-bridge = { path = "../fabric-mcp-bridge" }
 fabric-storage = { path = "../../crates/fabric-storage" }
 serde_json = "1"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["socket", "user"] }
+
 [dev-dependencies]
 fabric-desktop-relay = { path = "../fabric-desktop/relay" }
 
