@@ -286,7 +286,7 @@ pub(crate) fn start_system_proof(
 
 /// How a matched system proof result is handled (B.11.3, R5-11, R5-36).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
+pub(in crate::service) enum Verdict {
     /// No report: nothing is recorded; undecided with the cause the prover stated.
     NoReport,
     /// A report bound to another digest, handled as no report: nothing is recorded; undecided
@@ -306,14 +306,14 @@ enum Verdict {
 
 impl Verdict {
     /// True when the result's report is recorded.
-    fn recorded(self) -> bool {
+    pub(in crate::service) fn recorded(self) -> bool {
         !matches!(self, Verdict::NoReport | Verdict::Unbound)
     }
 }
 
 /// Judges a matched result in one read (R5-11): the report and its digest first, then the
 /// prover's kind, the outcome and the fence, which names no event revision.
-fn judge_system(
+pub(in crate::service) fn judge_system(
     r: &ReadTx<'_>,
     job: &SystemInFlight,
     done: &SystemProofDone,
@@ -375,7 +375,7 @@ fn account_of(action: &SystemAction) -> &Id {
 }
 
 /// Files the report of a system proof in `system_proofs`, with the job's digest.
-fn record_system_proof(
+pub(in crate::service) fn record_system_proof(
     tx: &mut WriteTx<'_>,
     cx: &Cx<'_>,
     job: &SystemInFlight,
@@ -459,11 +459,14 @@ impl Core {
     /// starts a new system proof through the gate, at most `MAX_REPROOFS` times per request
     /// and kind in this run; every other result is handled as a system proof that does not
     /// permit, with the cause of [`refusal_cause`]. A reconcile goes on as `reconcile_proved`
-    /// says.
+    /// says, and a list's proof, which serves no request, as `list_proved` says.
     pub(crate) fn system_proof_done(&mut self, done: SystemProofDone) -> Result<(), StoreFault> {
         let Some(job) = self.system_in_flight.remove(&done.job_id) else {
             return Ok(());
         };
+        if job.serves.is_none() && matches!(job.action, SystemAction::ListCalendars { .. }) {
+            return self.list_proved(&job, &done);
+        }
         let (Some(request_id), Some(expects)) = (job.serves.clone(), job.expects) else {
             return Ok(());
         };

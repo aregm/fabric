@@ -22,6 +22,7 @@ pub(crate) mod grants;
 pub(crate) mod handshake;
 pub(crate) mod held;
 pub(crate) mod limits;
+pub(crate) mod lists;
 pub(crate) mod observe;
 pub(crate) mod pipeline;
 pub(crate) mod provider;
@@ -98,6 +99,9 @@ pub(crate) struct AfterCommit {
     /// True when the commit purged a held result: `Core::write` then checkpoints the store's
     /// WAL once the commit returned, so no older WAL frame keeps the deleted payload (AD13).
     pub(crate) purged: bool,
+    /// The accounts whose calendar list this commit asks for: each is marked as wanted once
+    /// the commit is made (R8-15).
+    pub(crate) lists: Vec<Id>,
 }
 
 impl AfterCommit {
@@ -117,6 +121,11 @@ impl AfterCommit {
     /// Ends the work in memory of `request_id` once the commit is made.
     pub(crate) fn end(&mut self, request_id: Id) {
         self.ended.push(request_id);
+    }
+
+    /// Asks for the calendar list of `account_id` once the commit is made.
+    pub(crate) fn list(&mut self, account_id: Id) {
+        self.lists.push(account_id);
     }
 }
 

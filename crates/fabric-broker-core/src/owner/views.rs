@@ -166,7 +166,7 @@ pub(crate) fn owner_state_bytes(r: &ReadTx<'_>) -> Result<usize, StoreFault> {
 }
 
 /// The length of a value's canonical form.
-fn encoded_len<T: serde::Serialize>(value: &T) -> Result<usize, StoreFault> {
+pub(crate) fn encoded_len<T: serde::Serialize>(value: &T) -> Result<usize, StoreFault> {
     serde_json::to_value(value)
         .map(|value| canonical(&value).len())
         .map_err(|_| invariant("a record serializes"))

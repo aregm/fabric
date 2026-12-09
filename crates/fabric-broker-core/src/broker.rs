@@ -207,7 +207,7 @@ pub enum Input {
     /// A provider worker's answer to a reconcile order, with the provider's view of the event
     /// it found for a create whose content differs from the approval.
     Reconciled(ReconcileDone, Option<EventView>),
-    /// A provider worker's answer to a list order; the core ignores it.
+    /// A provider worker's answer to a list order.
     Listed(ListDone),
 }
 
@@ -353,8 +353,9 @@ fn step_ready(
         Input::Observed(done) => core.observed(done)?,
         Input::Reconciled(done, view) => core.reconciled(done, view)?,
         Input::ReadDone(done) => core.read_done(done)?,
-        // The core does not read the answers of list orders: they change nothing.
-        Input::Listed(_) | Input::Tick => {}
+        Input::Listed(done) => core.listed(done)?,
+        // A tick brings no input: the pumps before and after it do the due work.
+        Input::Tick => {}
     }
     drain(core, owner, out);
     core.pump()?;
@@ -552,7 +553,7 @@ impl Broker {
 
     /// Earliest of the store's due requests and held results' purge times, live sessions' idle
     /// deadlines, proof watchdogs, the `busy` and `handshake_failed` windows, the challenges'
-    /// deadlines and held answers' deadlines.
+    /// deadlines, held answers' deadlines, and the list proofs' and list orders' watchdogs.
     #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         if self.halted.is_some() || self.stopped {

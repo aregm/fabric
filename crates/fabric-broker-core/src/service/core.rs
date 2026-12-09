@@ -26,6 +26,7 @@ use crate::service::clock::Clock;
 use crate::service::handshake::Challenge;
 use crate::service::held::Held;
 use crate::service::limits::{BusyWindows, HandshakeWindows};
+use crate::service::lists::Lists;
 use crate::service::purge::purge_held;
 use crate::service::requests::calendars_of;
 use crate::service::{Activity, AfterCommit, Cx, Handed};
@@ -198,6 +199,8 @@ pub(crate) struct Core {
     pub(in crate::service) next_order_id: u64,
     /// The provider orders handed out and not answered, by order id (B.13, D.5).
     pub(in crate::service) orders: BTreeMap<u64, OrderInFlight>,
+    /// The calendar lists wanted and in flight (R8-14).
+    pub(in crate::service) lists: Lists,
     /// The bound connections: each carries a session of its agent.
     pub(in crate::service) connections: HashMap<ConnectionId, Connection>,
     /// The connections that sent `agent_hello` and wait to prove it, at most `MAX_HANDSHAKES`.
@@ -262,6 +265,7 @@ impl Core {
             next_job_id: 0,
             next_order_id: 0,
             orders: BTreeMap::new(),
+            lists: Lists::default(),
             connections: HashMap::new(),
             handshakes: HashMap::new(),
             closing: HashSet::new(),
@@ -387,8 +391,9 @@ impl Core {
     }
 
     /// What the store's due requests and held results to purge, the live sessions' idle
-    /// deadlines, the open `busy` and `handshake_failed` windows, the challenges' deadlines and
-    /// the held answers' deadlines next need, on the raw wall clock; `None` when nothing waits.
+    /// deadlines, the open `busy` and `handshake_failed` windows, the challenges' deadlines, the
+    /// held answers' deadlines, the list proofs' deadlines and the list orders' watchdogs next
+    /// need, on the raw wall clock; `None` when nothing waits.
     pub(crate) fn next_due_raw_ms(&self) -> Option<u64> {
         let (stored, purge) = self
             .store
@@ -402,6 +407,7 @@ impl Core {
             self.handshake_windows.next_end_ms(),
             self.handshakes.values().map(|c| c.deadline_ms).min(),
             self.held.next_deadline_ms(),
+            self.lists.next_due_ms(&self.system_in_flight),
         ]
         .into_iter()
         .flatten()
@@ -474,14 +480,16 @@ impl Core {
         }
     }
 
-    /// Applies what a commit changed in memory: sessions, then the connections they leave
-    /// without a session, whose held answers are dropped with no reply, then the work of the
-    /// ended requests, then the released results, kept for the held answers of this step, then,
-    /// when the commit raised an epoch, `false` into the flag of every read order in flight,
-    /// then the jobs, each proof and system proof numbered and kept in flight,
-    /// and each dispatch, observe, reconcile and read numbered and kept in flight with the state
-    /// its commit handed over. The first observe of a need starts its tries. A read order this
-    /// commit hands out keeps its flag: its authority was read in this commit.
+    /// Applies what a commit changed in memory: first the asks for calendar lists, which mark
+    /// their accounts as wanted, then sessions, then the connections they leave without a
+    /// session, whose held answers are dropped with no reply, then the work of the ended
+    /// requests, then the released results, kept for the held answers of this step, then, when
+    /// the commit raised an epoch, `false` into the flag of every read order in flight, then the
+    /// jobs, each proof and system proof numbered and kept in flight, each dispatch, observe,
+    /// reconcile and read numbered and kept in flight with the state its commit handed over, and
+    /// each list order numbered and kept in the lists' state. The first observe of a need starts
+    /// its tries. A read order this commit hands out keeps its flag: its authority was read in
+    /// this commit.
     fn after_commit(&mut self, after: AfterCommit) {
         // A request that falls due needs no wake list: the pump, which runs after every input
         // (5.1), finds it by its due time in the store.
@@ -493,7 +501,11 @@ impl Core {
             epoch_raised,
             // `Core::write` checkpoints after a purge once this returned.
             purged: _,
+            lists,
         } = after;
+        for account_id in lists {
+            self.lists.want(account_id);
+        }
         for change in sessions {
             self.activity.apply(change);
         }
@@ -668,9 +680,11 @@ impl Core {
                     }
                     self.outbox.jobs.push(Job::Read(order));
                 }
-                // No code makes this kind of order; one leaves as it is, unnumbered.
-                job @ Job::List(_) => {
-                    self.outbox.jobs.push(job);
+                Job::List(mut order) => {
+                    self.next_order_id += 1;
+                    order.order_id = self.next_order_id;
+                    self.lists.sent(&order);
+                    self.outbox.jobs.push(Job::List(order));
                 }
             }
         }
@@ -710,6 +724,7 @@ impl Core {
         self.close_late_challenges();
         self.flush_windows()?;
         self.purge_due_results()?;
+        self.lists_due()?;
         for _ in 0..PUMP_STEPS {
             let now = self.now;
             let due = self.store.read(|r| r.due_requests(now, 1))?;
