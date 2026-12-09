@@ -390,6 +390,7 @@ impl Live {
             work_dir: config.data_dir.join("prover"),
             practice: Some(calendar.clone()),
             agent: Some(SyntheticAgent::practice(calendar, true)),
+            listener: None,
         };
         Live::begin(dir, &config, plan)
     }
