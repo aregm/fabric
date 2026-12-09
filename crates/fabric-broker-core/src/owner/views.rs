@@ -9,13 +9,15 @@ use fabric_desktop_contracts::common::{OwnerResolutionReason, ToolName, Undecide
 use fabric_desktop_contracts::error::OwnerFault;
 use fabric_desktop_contracts::owner::{
     self, GetProofParams, GetRequestDetailsParams, OwnerMethod, OwnerResult, PrivateDetails,
-    Redaction, RequestDetails, Snapshot, SystemActionKind, SystemProofReport,
+    ProviderAccount, Redaction, RequestDetails, Revocation, Snapshot, SystemActionKind,
+    SystemProofReport,
 };
-use fabric_desktop_contracts::scalar::{Count, Id, List};
+use fabric_desktop_contracts::scalar::{Count, Id, Label, List};
 use fabric_desktop_contracts::{Frame, RequestState, canonical};
 use fabric_storage::{
-    Actor, AuditEntry, Notification, ObservationPurpose, ProverKind, ReadTx, ResolutionCause,
-    StoreFault, SystemAction, SystemProofRow, UndecidedCause,
+    Actor, AuditEntry, ConnectProblem, ListProblem, Notification, ObservationPurpose, ProverKind,
+    ProviderAccountRow, ReadTx, ResolutionCause, RevocationState, StoreFault, SystemAction,
+    SystemProofRow, UndecidedCause,
 };
 use serde_json::{Value, json};
 
@@ -65,6 +67,10 @@ fn read_snapshot(
     for view in r.agent_views()? {
         agents.push(agent_of(r, activity, view)?);
     }
+    let mut provider_accounts = Vec::new();
+    for row in r.provider_accounts()? {
+        provider_accounts.push(provider_account_view(&row)?);
+    }
     let requests = r
         .open_requests()?
         .into_iter()
@@ -76,14 +82,73 @@ fn read_snapshot(
         health,
         profiles: r.profiles()?,
         accounts: any_list(r.accounts()?)?,
-        // The broker keeps nothing of an account's connection beyond its state.
-        provider_accounts: any_list(Vec::new())?,
+        // One entry for each stored provider account, in account id order (R8-12).
+        provider_accounts: any_list(provider_accounts)?,
         agents: any_list(agents)?,
         recipient_sets: any_list(r.recipient_sets()?)?,
         preferences: r.preferences()?,
         requests: any_list(requests)?,
         grants: any_list(r.live_grants()?)?,
     })
+}
+
+/// The page's view of a stored provider account (D.8.7, R8-12). The problems are the stored
+/// ones; a stored `None` revocation is `not_requested`. A stored `missing_scope` that is not a
+/// label is an invariant fault.
+pub(crate) fn provider_account_view(
+    row: &ProviderAccountRow,
+) -> Result<ProviderAccount, StoreFault> {
+    let missing_scope = row
+        .missing_scope
+        .as_ref()
+        .map(|scope| Label::new(scope.as_str()))
+        .transpose()
+        .map_err(|_| invariant("a provider account's missing scope is a label"))?;
+    Ok(ProviderAccount {
+        account_id: row.account_id.clone(),
+        last_connect_problem: row.last_connect_problem.map(connect_problem),
+        last_list_problem: row.last_list_problem.map(list_problem),
+        missing_scope,
+        refresh_token_ends_at: row.refresh_token_ends_at_ms.map(timestamp),
+        revocation: revocation(row.revocation),
+    })
+}
+
+/// The contract's connect problem of a stored one.
+fn connect_problem(problem: ConnectProblem) -> owner::ConnectProblem {
+    match problem {
+        ConnectProblem::TimedOut => owner::ConnectProblem::TimedOut,
+        ConnectProblem::Superseded => owner::ConnectProblem::Superseded,
+        ConnectProblem::BrowserNotOpened => owner::ConnectProblem::BrowserNotOpened,
+        ConnectProblem::GoogleError => owner::ConnectProblem::GoogleError,
+        ConnectProblem::ClientRejected => owner::ConnectProblem::ClientRejected,
+        ConnectProblem::Network => owner::ConnectProblem::Network,
+        ConnectProblem::IdentityCheckFailed => owner::ConnectProblem::IdentityCheckFailed,
+        ConnectProblem::UnexpectedScope => owner::ConnectProblem::UnexpectedScope,
+        ConnectProblem::NoRefreshToken => owner::ConnectProblem::NoRefreshToken,
+        ConnectProblem::TokenStore => owner::ConnectProblem::TokenStore,
+        ConnectProblem::AlreadyAnAccount => owner::ConnectProblem::AlreadyAnAccount,
+    }
+}
+
+/// The contract's list problem of a stored one.
+fn list_problem(problem: ListProblem) -> owner::ListProblem {
+    match problem {
+        ListProblem::TooManyCalendars => owner::ListProblem::TooManyCalendars,
+        ListProblem::TooLarge => owner::ListProblem::TooLarge,
+        ListProblem::Rejected => owner::ListProblem::Rejected,
+        ListProblem::Unreachable => owner::ListProblem::Unreachable,
+    }
+}
+
+/// The contract's revocation of a stored one. A row that stores none is `not_requested`.
+fn revocation(state: Option<RevocationState>) -> Revocation {
+    match state {
+        None | Some(RevocationState::NotRequested) => Revocation::NotRequested,
+        Some(RevocationState::Pending) => Revocation::Pending,
+        Some(RevocationState::Revoked) => Revocation::Revoked,
+        Some(RevocationState::NotConfirmed) => Revocation::NotConfirmed,
+    }
 }
 
 /// The bytes the owner's own records take in a snapshot (see [`OWNER_STATE_BUDGET_BYTES`]).
@@ -464,6 +529,31 @@ pub(crate) fn proof(core: &Core, frame_id: Id, p: &GetProofParams) -> Result<Fra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R8-12: every stored connect problem, list problem and revocation maps to the contract
+    /// value of the same text, and a row that stores no revocation is `not_requested`.
+    #[test]
+    fn each_stored_provider_value_maps_to_the_contract_value_of_its_text() {
+        for stored in ConnectProblem::ALL {
+            assert_eq!(
+                serde_json::to_value(connect_problem(stored)).unwrap(),
+                serde_json::to_value(stored).unwrap()
+            );
+        }
+        for stored in ListProblem::ALL {
+            assert_eq!(
+                serde_json::to_value(list_problem(stored)).unwrap(),
+                serde_json::to_value(stored).unwrap()
+            );
+        }
+        for stored in RevocationState::ALL {
+            assert_eq!(
+                serde_json::to_value(revocation(Some(stored))).unwrap(),
+                serde_json::to_value(stored).unwrap()
+            );
+        }
+        assert_eq!(revocation(None), Revocation::NotRequested);
+    }
 
     /// c35. 5.7: every stored cause maps to its contract value, one row per cause.
     #[test]
