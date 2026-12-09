@@ -216,12 +216,16 @@ impl Plan {
     /// The plan of a configuration (the table below); the practice calendar with
     /// `Faults::default()`; the listener of [`listener_plan`]. Main's only way to make one.
     ///
-    /// | Configuration | Prover | Provider |
-    /// |---|---|---|
-    /// | no Isabelle, no synthetic agent | none | none |
-    /// | no Isabelle, synthetic agent (debug) | the synthetic classifier | none |
-    /// | Isabelle, no synthetic agent | Isabelle | none |
-    /// | Isabelle and the synthetic agent (debug): practice | Isabelle | the practice calendar |
+    /// | Configuration | Prover | Provider | Script |
+    /// |---|---|---|---|
+    /// | 1: no Isabelle, no synthetic agent | none | none | none |
+    /// | 2: no Isabelle, the test key and the synthetic agent (debug) | the synthetic classifier | none | the synthetic agent |
+    /// | 3: Isabelle, a Keychain key source | Isabelle | none | none |
+    /// | 4: Isabelle and the test key (debug): practice | Isabelle | the practice calendar | none |
+    /// | 5: Isabelle, the test key and the synthetic agent (debug): practice | Isabelle | the practice calendar | the synthetic agent on the practice calendar |
+    ///
+    /// Isabelle is the three paths or an installed Isabelle that was found. A run is a practice
+    /// run when [`Config::practice`] says so; its build label ends ` practice` ([`build_label`]).
     #[must_use]
     pub fn of(config: &Config, now_ms: u64) -> Plan {
         let prover = match &config.isabelle {
@@ -485,17 +489,21 @@ fn unnamed_opener(_config: &Config) -> Opener {
     })
 }
 
-/// The build named in `hello`: ` synthetic` or ` synthetic practice` after `CD-W04`.
+/// The build named in `hello`, after `CD-W04`: ` synthetic` when the synthetic agent runs, then
+/// ` practice` in a practice run (debug builds), so ` synthetic practice` with both and
+/// ` practice` for a practice run without the synthetic agent.
 #[must_use]
 pub fn build_label(config: &Config) -> String {
-    let suffix = if config.practice() {
-        " synthetic practice"
-    } else if config.synthetic_agent {
+    let synthetic = if config.synthetic_agent {
         " synthetic"
     } else {
         ""
     };
-    format!("{} CD-W04{suffix}", env!("CARGO_PKG_VERSION"))
+    #[cfg(debug_assertions)]
+    let practice = if config.practice() { " practice" } else { "" };
+    #[cfg(not(debug_assertions))]
+    let practice = "";
+    format!("{} CD-W04{synthetic}{practice}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Waits for the next event, or until `due`; `None` when the wait ended at `due`. With no due
@@ -1741,8 +1749,11 @@ mod tests {
         }
     }
 
-    /// PW sh01: each configuration attaches what the table of `Plan::of` says. Only plans are built
-    /// here; no store is opened and no worker starts.
+    /// e05 (rewrites PW sh01): each configuration attaches what the table of `Plan::of` says,
+    /// rows 1 to 5 of E.1.2: the prover, the provider, the script and the build label. Row 4
+    /// (the test key and Isabelle, no synthetic agent) attaches the practice calendar and no
+    /// script; rows 4 and 5 differ in their labels. Row 3 needs a Keychain key source, which
+    /// only macOS has. Only plans are built here; no store is opened and no worker starts.
     #[cfg(any(debug_assertions, target_os = "macos"))]
     #[test]
     fn the_plan_of_each_configuration_is_the_table_of_plan_of() {
@@ -1750,6 +1761,7 @@ mod tests {
         let isabelle = Some(nowhere(&dir.0));
         let version = env!("CARGO_PKG_VERSION");
 
+        // Row 1.
         let bare = config(&dir.data(), false, None);
         let plan = Plan::of(&bare, 0);
         assert!(matches!(plan.prover, ProverChoice::None));
@@ -1758,23 +1770,43 @@ mod tests {
         assert_eq!(attachments.provider, None);
         assert_eq!(build_label(&bare), format!("{version} CD-W04"));
 
-        let proved = config(&dir.data(), false, isabelle.clone());
-        let plan = Plan::of(&proved, 0);
-        match &plan.prover {
-            ProverChoice::Isabelle(options) => {
-                assert_eq!(options.gate.work_dir, dir.data().join("prover"));
-                assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+        // Row 3: in a release build `config` has the Keychain; in a debug build both Keychain
+        // values are given by hand.
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(debug_assertions)]
+            let sources = [KeySource::Keychain, KeySource::KeychainDebug];
+            #[cfg(not(debug_assertions))]
+            let sources = [KeySource::Keychain];
+            for source in sources {
+                let proved = Config {
+                    key_source: source,
+                    ..config(&dir.data(), false, isabelle.clone())
+                };
+                let plan = Plan::of(&proved, 0);
+                match &plan.prover {
+                    ProverChoice::Isabelle(options) => {
+                        assert_eq!(options.gate.work_dir, dir.data().join("prover"));
+                        assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+                    }
+                    _ => panic!("not Isabelle with {source:?}"),
+                }
+                #[cfg(debug_assertions)]
+                assert!(
+                    plan.practice.is_none() && plan.agent.is_none(),
+                    "{source:?}"
+                );
+                let attachments = plan.attachments();
+                assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
+                assert_eq!(IsabelleProver::identity().health, ProverStatus::Starting);
+                assert_eq!(attachments.provider, None, "{source:?}");
+                assert_eq!(build_label(&proved), format!("{version} CD-W04"));
             }
-            _ => panic!("not Isabelle"),
         }
-        let attachments = plan.attachments();
-        assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
-        assert_eq!(IsabelleProver::identity().health, ProverStatus::Starting);
-        assert_eq!(attachments.provider, None);
-        assert_eq!(build_label(&proved), format!("{version} CD-W04"));
 
         #[cfg(debug_assertions)]
         {
+            // Row 2.
             let synthetic = config(&dir.data(), true, None);
             let plan = Plan::of(&synthetic, 0);
             assert!(matches!(plan.prover, ProverChoice::Classifier));
@@ -1795,8 +1827,27 @@ mod tests {
                 format!("{version} CD-W04 synthetic")
             );
 
-            let practice = config(&dir.data(), true, isabelle);
+            // Row 4: the test key and Isabelle, no synthetic agent.
+            let practice = config(&dir.data(), false, isabelle.clone());
+            assert_eq!(practice.key_source, KeySource::Test);
             let plan = Plan::of(&practice, 0);
+            match &plan.prover {
+                ProverChoice::Isabelle(options) => {
+                    assert_eq!(options.gate.work_dir, dir.data().join("prover"));
+                    assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+                }
+                _ => panic!("not Isabelle"),
+            }
+            assert!(plan.practice.is_some());
+            assert!(plan.agent.is_none(), "row 4 has no script");
+            let attachments = plan.attachments();
+            assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
+            assert_eq!(attachments.provider, Some(ProviderKind::Practice));
+            assert_eq!(build_label(&practice), format!("{version} CD-W04 practice"));
+
+            // Row 5: the same with the synthetic agent.
+            let both = config(&dir.data(), true, isabelle);
+            let plan = Plan::of(&both, 0);
             assert!(matches!(plan.prover, ProverChoice::Isabelle(_)));
             assert!(plan.practice.is_some());
             assert!(plan.agent.is_some());
@@ -1804,10 +1855,46 @@ mod tests {
             assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
             assert_eq!(attachments.provider, Some(ProviderKind::Practice));
             assert_eq!(
-                build_label(&practice),
+                build_label(&both),
                 format!("{version} CD-W04 synthetic practice")
             );
         }
+        assert!(!dir.data().exists(), "a plan made the data directory");
+    }
+
+    /// e03 and e02's guards in this crate (R6-110): in a release build on macOS a configuration
+    /// with the Keychain, the synthetic agent and Isabelle, which the rules never build, has a
+    /// build label with no `practice` and attaches no provider. Its prover is matched over every
+    /// kind a release build has, and its plan is rebuilt by a literal with no practice member:
+    /// both stop compiling when a debug-only kind or member reaches a release build. Only a
+    /// plan is built; nothing opens a store.
+    #[cfg(all(not(debug_assertions), target_os = "macos"))]
+    #[test]
+    fn a_release_label_never_says_practice() {
+        let dir = TempDir::new("release-label");
+        let by_hand = Config {
+            key_source: KeySource::Keychain,
+            ..config(&dir.data(), true, Some(nowhere(&dir.0)))
+        };
+        let label = build_label(&by_hand);
+        assert!(!label.contains("practice"), "{label}");
+        let plan = Plan::of(&by_hand, 0);
+        assert_eq!(plan.attachments().provider, None);
+        let Plan {
+            prover,
+            work_dir,
+            listener,
+        } = plan;
+        match &prover {
+            ProverChoice::None => panic!("Isabelle is configured"),
+            ProverChoice::Isabelle(_) => {}
+        }
+        let rebuilt = Plan {
+            prover,
+            work_dir,
+            listener,
+        };
+        assert_eq!(rebuilt.attachments().provider, None);
         assert!(!dir.data().exists(), "a plan made the data directory");
     }
 
@@ -3732,29 +3819,41 @@ mod tests {
         assert_eq!(account.calendars[0].name.as_str(), PRACTICE_CALENDAR_NAME);
     }
 
-    /// e08 (E.1.12): a practice run with no synthetic agent, subscribed and with the prover
-    /// `Ready` (attached by hand), turned for 10 s of injected time: the shell seeds the
-    /// practice account, and nothing proposes. No request notice is written, the snapshot holds
-    /// no request, and the practice calendar is asked nothing. The broker's attachments are
-    /// made by hand and its build label is that of `config`; the label is not under test here.
+    /// e08 (E.1.12): a practice run with no synthetic agent, row 4 of `Plan::of`, subscribed and
+    /// with the prover `Ready`, turned for 10 s of injected time: the shell seeds the practice
+    /// account, and nothing proposes. No request notice is written, the snapshot holds no
+    /// request, and the practice calendar is asked nothing. The plan and the build label are
+    /// row 4's; only the prover is replaced by hand: the plan starts no Isabelle worker, and the
+    /// broker is told the Isabelle prover is `Ready`.
     #[cfg(debug_assertions)]
     #[test]
     fn e08_a_practice_run_without_the_synthetic_agent_proposes_nothing() {
-        use crate::practice::{Faults, PracticeCalendar};
         use fabric_broker_core::ports::ProverIdentity;
         use serde_json::json;
 
         let dir = TempDir::new("e08");
-        let config = config(&dir.data(), false, None);
-        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
-        let plan = hand_plan(&config, Some(calendar.clone()), None);
+        let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
+        assert_eq!(
+            build_label(&config),
+            format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))
+        );
+        let plan = Plan {
+            prover: ProverChoice::None,
+            ..plan_of(&config, now_ms())
+        };
+        assert!(plan.agent.is_none());
+        let calendar = plan
+            .practice
+            .clone()
+            .expect("row 4 has the practice calendar");
         let attachments = Attachments {
             prover: Some(ProverIdentity {
                 kind: ProverKind::Isabelle,
                 health: ProverStatus::Ready,
             }),
-            provider: Some(ProviderKind::Practice),
+            ..plan.attachments()
         };
+        assert_eq!(attachments.provider, Some(ProviderKind::Practice));
         let t0 = now_ms();
         let (mut broker, started) = Broker::start(
             opener(&config),
@@ -3899,12 +3998,11 @@ mod tests {
     /// approved for one request and permitted, is carried out by the real practice provider
     /// and ends `reconciled`; the practice calendar holds the event as Fabric's, made by that
     /// request. It runs on a fixed clock; the practice account is seeded first, as the shell
-    /// seeds it. The broker's attachments are made by hand and its build label is that of
-    /// `config`; the label is not under test here.
+    /// seeds it. The configuration is row 4's, and so are the practice calendar, the provider's
+    /// kind and the build label; only the prover's health is set by hand to `Ready`.
     #[cfg(debug_assertions)]
     #[test]
     fn e10_an_agent_the_owner_approved_creates_on_the_practice_calendar() {
-        use crate::practice::{Faults, PracticeCalendar};
         use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
         use fabric_broker_core::ports::{AgentInput, ConnectionId, ProverIdentity};
         use fabric_mcp_bridge::broker::handshake::{
@@ -3971,15 +4069,22 @@ mod tests {
         }
 
         let dir = TempDir::new("e10");
-        let config = config(&dir.data(), false, None);
+        let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
+        assert_eq!(
+            build_label(&config),
+            format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))
+        );
+        let t0 = now_ms();
+        let plan = plan_of(&config, t0);
+        assert!(plan.agent.is_none());
         let attachments = Attachments {
             prover: Some(ProverIdentity {
                 kind: ProverKind::Isabelle,
                 health: ProverStatus::Ready,
             }),
-            provider: Some(ProviderKind::Practice),
+            ..plan.attachments()
         };
-        let t0 = now_ms();
+        assert_eq!(attachments.provider, Some(ProviderKind::Practice));
         let (broker, _) = Broker::start(
             opener(&config),
             fabric_broker_core::Settings::cd_w04(build_label(&config)),
@@ -3993,7 +4098,7 @@ mod tests {
             now: t0,
             owner_ids: 0,
         };
-        let calendar = PracticeCalendar::new(t0, Faults::default());
+        let calendar = plan.practice.expect("row 4 has the practice calendar");
         let mut provider = calendar.provider();
         run.now += 1;
         let seeded = run.broker.seed(&crate::practice::seed(), run.now);

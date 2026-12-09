@@ -19,10 +19,13 @@
 //! from a process of the same user, within the caps on connections and on handshakes, and is
 //! closed when it does not prove an approved agent's key within the handshake's time. Other
 //! systems have no listener, so no agent program can connect there.
-//! A debug build started with the test key, a scratch data directory and
-//! `FABRIC_BROKER_SYNTHETIC_AGENT=1` runs a synthetic agent so a person can see requests; with
-//! Isabelle too, it runs the practice calendar, so a request the prover proves allowed is carried
-//! out on practice data held in memory. Nothing else an agent asks is carried out.
+//! A debug build started with the test key and a scratch data directory can run a synthetic
+//! agent (`FABRIC_BROKER_SYNTHETIC_AGENT=1`) so a person can see requests. With Isabelle too, with
+//! or without the synthetic agent, it is a practice run: it seeds the practice account and runs
+//! the practice calendar, so a request the prover proves allowed, from the synthetic agent or from
+//! an agent program the owner approved, is carried out on practice data held in memory. A
+//! practice run says so in its build label, in one stderr line, in `hello`'s capabilities, in
+//! the calendar's name and in the agent's proof answer. Nothing else an agent asks is carried out.
 //!
 //! - [`config`]: the eight variables the broker reads, and its exit codes.
 //! - `listener` (unix): the agent channel's socket, its checks, and the threads that accept,

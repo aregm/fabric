@@ -16,13 +16,15 @@
 #
 # Without a flag it checks that scripts/install-isabelle.sh and scripts/setup-demo.sh pin the same
 # Isabelle archive (version, URL, size and SHA-256), installs the pinned npm development packages,
-# typechecks the TypeScript, runs
-# its tests, builds the webview files, and on macOS builds the debug broker and the debug MCP bridge
-# (apps/fabric-mcp-bridge) and stages both for the host's build, runs the broker's ignored test
-# with the real debug bridge (the_real_debug_bridge_enrolls_and_reaches_the_broker: the test key,
-# --key-dir and a scratch home, so no Keychain), compiles and lints the release broker (it is not
-# run), compiles the release bridge, runs the broker's, the authority core's and the bridge's
-# library tests in release (never the ignored ones), and formats, lints and tests the Tauri host.
+# typechecks the TypeScript, runs its tests, builds the webview files, and on macOS builds the
+# debug broker and the debug MCP bridge (apps/fabric-mcp-bridge) and stages both for the host's
+# build, runs the broker's two ignored tests with the real debug bridge
+# (the_real_debug_bridge_enrolls_and_reaches_the_broker with no rule prover, and
+# the_real_debug_bridge_is_told_practice_in_a_practice_run in a practice run with a stand-in
+# Isabelle; the test key, --key-dir and a scratch home, so no Keychain), compiles and lints the
+# release broker (it is not run), compiles the release bridge, runs the broker's, the authority
+# core's and the bridge's library tests in release (never the ignored ones), and formats, lints
+# and tests the Tauri host.
 # The host's tests start the debug broker with the test key in temporary directories.
 #
 # With --packaged it copies the bundle to a directory whose path contains spaces, checks that the
@@ -31,9 +33,12 @@
 # --version, and names the copy's own path in its configuration text, and, from there:
 #   1. runs the broker's process tests and the relay round trip against the broker inside the
 #      bundle; each test starts it with the test key in a temporary directory, and one of them
-#      kills it and checks that its store survives; then runs the broker's ignored test with the
-#      real debug bridge against the bundle's broker and the bundle's bridge (the test key,
-#      --key-dir and a scratch home, so no Keychain);
+#      kills it and checks that its store survives, and one starts a practice run with a stand-in
+#      Isabelle; then runs the broker's two ignored tests with the real debug bridge against the
+#      bundle's broker and the bundle's bridge (the_real_debug_bridge_enrolls_and_reaches_the_broker
+#      with no rule prover, and the_real_debug_bridge_is_told_practice_in_a_practice_run in a
+#      practice run with a stand-in Isabelle; the test key, --key-dir and a scratch home, so no
+#      Keychain);
 #   2. starts the application with a scratch data directory, the test key and the synthetic agent,
 #      and reads the host's trace: the webview's hello, snapshot and subscribe are answered, a
 #      request notice arrives, and the notice sequences rise by one (echo and progress);
@@ -133,13 +138,16 @@ archive_pin() {
     grep -E '^(ISABELLE_VERSION|ARCHIVE_BYTES|ARCHIVE_SHA256|ARCHIVE_URL)=' "$1" || true
 }
 
-# The broker's ignored test that runs a real debug bridge against the broker. The first argument
-# is the bridge; the second, when given, is the broker under test, and otherwise the test starts
-# the broker Cargo builds, whatever the caller's environment names. Output to a file and no pipe:
-# `set -e` does not see a failure inside a pipe. In the packaged mode the file is in WORK, which
-# the mode's trap removes; the sources mode has no other trap, so it sets one for this file and
-# clears it after. The count must be exactly one, so a name that matches no test cannot pass.
+# The broker's two ignored tests that run a real debug bridge against the broker: one with no
+# rule prover, and one in a practice run with a stand-in Isabelle that cannot start. The first
+# argument is the bridge; the second, when given, is the broker under test, and otherwise the
+# tests start the broker Cargo builds, whatever the caller's environment names. Output to a file
+# and no pipe: `set -e` does not see a failure inside a pipe. In the packaged mode the file is in
+# WORK, which the mode's trap removes; the sources mode has no other trap, so it sets one for
+# this file and clears it after. The count must be exactly two, so a name that matches no test
+# cannot pass.
 REAL_BRIDGE_TEST=the_real_debug_bridge_enrolls_and_reaches_the_broker
+REAL_BRIDGE_PRACTICE_TEST=the_real_debug_bridge_is_told_practice_in_a_practice_run
 
 real_bridge_test() {
     if [ "$mode" = packaged ]; then
@@ -159,15 +167,15 @@ real_bridge_test() {
             unset FABRIC_BROKER_UNDER_TEST
         fi
         FABRIC_BRIDGE_UNDER_TEST=$1 sh "$RUN" cargo test --locked -p fabric-broker --test agent_socket -- \
-            --ignored --exact "$REAL_BRIDGE_TEST"
+            --ignored --exact "$REAL_BRIDGE_TEST" "$REAL_BRIDGE_PRACTICE_TEST"
     ) >"$log" 2>&1 || status=$?
     cat "$log"
     passed=0
-    grep -q 'test result: ok. 1 passed' "$log" || passed=$?
+    grep -q 'test result: ok. 2 passed' "$log" || passed=$?
     rm -f "$log"
     [ "$mode" = packaged ] || trap - EXIT INT TERM
-    [ "$status" -eq 0 ] || die "the test $REAL_BRIDGE_TEST failed with the bridge $1."
-    [ "$passed" -eq 0 ] || die "the test $REAL_BRIDGE_TEST did not run exactly once."
+    [ "$status" -eq 0 ] || die "the tests $REAL_BRIDGE_TEST and $REAL_BRIDGE_PRACTICE_TEST failed with the bridge $1."
+    [ "$passed" -eq 0 ] || die "the tests $REAL_BRIDGE_TEST and $REAL_BRIDGE_PRACTICE_TEST did not run exactly once each."
 }
 
 sources() {
@@ -210,8 +218,9 @@ sources() {
         cp "$ROOT/target/debug/$executable" "$DESKTOP/src-tauri/binaries/$executable-$TARGET_TRIPLE"
     done
     # The real debug bridge against the debug broker, through the agent channel's socket. The
-    # test starts the broker with the test key and the bridge with --socket, --key-dir and a
-    # scratch home, so nothing reaches the Keychain.
+    # tests start the broker with the test key, once with no rule prover and once in a practice
+    # run with a stand-in Isabelle, and the bridge with --socket, --key-dir and a scratch home,
+    # so nothing reaches the Keychain.
     real_bridge_test "$ROOT/target/debug/fabric-mcp-bridge"
     # The release broker, which drops the test key and the synthetic agent, must compile too, and
     # its configuration must refuse them. The library tests parse variables, build plans and run

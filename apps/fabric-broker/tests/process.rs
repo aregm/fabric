@@ -2036,11 +2036,11 @@ impl FakeIsabelle {
         }
     }
 
-    /// The broker on `data_dir` with the test key, the synthetic agent and these paths: a
-    /// practice run whose prover cannot start.
+    /// The broker on `data_dir` with the test key, these paths, and the synthetic agent when
+    /// asked: a practice run whose prover cannot start.
     #[cfg(unix)]
-    fn command(&self, data_dir: &Path) -> Command {
-        let mut command = command(data_dir, true);
+    fn command(&self, data_dir: &Path, synthetic: bool) -> Command {
+        let mut command = command(data_dir, synthetic);
         command
             .env(ISABELLE_HOME, &self.home)
             .env(ISABELLE_USER_HOME, &self.user)
@@ -2079,7 +2079,7 @@ impl Broker {
 fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_nothing() {
     let dir = TempDir::new();
     let fake = FakeIsabelle::new(&dir.0.join("fake"));
-    let mut broker = Broker::spawn_from(fake.command(&dir.data()), true);
+    let mut broker = Broker::spawn_from(fake.command(&dir.data(), true), true);
     let OwnerResult::Hello(hello) = broker.result(&hello(3)) else {
         panic!()
     };
@@ -2115,6 +2115,54 @@ fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_noth
     assert!(!dir.data().join("prover").exists());
 }
 
+/// R6-106, beside e05 and e17: row 4 of E.1.2 in the built executable. A broker with the test
+/// key and the stand-in Isabelle and without the synthetic agent is a practice run, and says so:
+/// `hello` names the build `<version> CD-W04 practice` and the capability `practice_calendar`;
+/// stderr holds the practice line exactly once and no line of a run without a rule prover; and
+/// the snapshot holds the practice account with the practice calendar's name and no agent. The
+/// stand-in cannot start, so nothing is proved.
+#[cfg(unix)]
+#[test]
+fn a_practice_run_without_the_synthetic_agent_says_so_everywhere() {
+    const PRACTICE_LINE: &str = "fabric-broker: practice run: approved changes go to a practice calendar in memory; nothing real changes";
+    let dir = TempDir::new();
+    let fake = FakeIsabelle::new(&dir.0.join("fake"));
+    let mut broker = Broker::spawn_from(fake.command(&dir.data(), false), true);
+    let OwnerResult::Hello(hello) = broker.result(&hello(3)) else {
+        panic!()
+    };
+    assert_eq!(
+        hello.broker.build.as_str(),
+        format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        serde_json::to_value(&hello.capabilities).unwrap(),
+        json!(["practice_calendar"])
+    );
+    let snapshot = broker.snapshot();
+    let accounts = snapshot["accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1, "{snapshot}");
+    assert_eq!(accounts[0]["account_id"], "synthetic-account", "{snapshot}");
+    let calendars = accounts[0]["calendars"].as_array().expect("calendars");
+    assert_eq!(calendars.len(), 1, "{snapshot}");
+    assert_eq!(
+        calendars[0]["name"], "Practice calendar (test build)",
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["agents"], json!([]), "{snapshot}");
+    let stderr = broker.stderr.take().expect("stderr is read");
+    let (status, _, _) = broker.finish();
+    assert_eq!(status.code(), Some(0));
+    let stderr = stderr.join().expect("stderr was read");
+    assert_eq!(
+        stderr.lines().filter(|line| *line == PRACTICE_LINE).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("in this run"), "{stderr}");
+    assert!(!stderr.contains(&*dir.0.to_string_lossy()), "{stderr}");
+}
+
 /// PW p44: a second broker on a directory whose store the first one holds never starts a prover,
 /// so it leaves the first one's work directory alone. The marker goes into that directory only
 /// after the first prover failed, and is checked before the first one's restart wait (10 s)
@@ -2125,12 +2173,12 @@ fn an_isabelle_that_cannot_start_leaves_the_prover_unavailable_and_proposes_noth
 fn a_second_broker_on_a_locked_directory_leaves_the_first_brokers_prover_alone() {
     let dir = TempDir::new();
     let fake = FakeIsabelle::new(&dir.0.join("fake"));
-    let mut first = Broker::spawn_from(fake.command(&dir.data()), false);
+    let mut first = Broker::spawn_from(fake.command(&dir.data(), true), false);
     first.prover_becomes("unavailable", PROMPT);
     let failed = Instant::now();
     let marker = dir.data().join("prover").join("marker");
     std::fs::write(&marker, b"the first broker's").expect("the first broker's prover directory");
-    let mut second = Broker::spawn_from(fake.command(&dir.data()), false);
+    let mut second = Broker::spawn_from(fake.command(&dir.data(), true), false);
     assert!(matches!(
         second.ask(&hello(3)),
         OwnerResponse::Result { .. }
