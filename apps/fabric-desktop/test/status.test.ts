@@ -1,12 +1,13 @@
 // The attention strip's items: what needs the owner now, in a fixed order.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { Agent, Health, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import { CAPABILITY_GOOGLE_CALENDAR, CAPABILITY_PRACTICE_CALENDAR } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
-  ATTENTION_LINK, PRACTICE_CAPABILITY, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, practiceLineShown,
-  proverCauseText, proverText, storeText,
+  ATTENTION_LINK, GOOGLE_CAPABILITY, PRACTICE_CAPABILITY, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, googleAttached,
+  listing, practiceLineShown, proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
-import { connectionLines } from "../ui/src/accounts.ts";
+import { connectionLines, runOf } from "../ui/src/accounts.ts";
 import {
   ACCOUNTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, NO_WRITE_LINE, PROVER_NOT_READY_REQUESTS, PROVER_PROBLEM, PROVER_STARTING_TEXT, accessLine, fabricWrites,
   proverUnavailableText,
@@ -60,6 +61,53 @@ test("the practice line: the latest hello decides, after the broker restarts", (
   s.model.restart();
   connect(s.host, 3, snapshot(0), hello([PRACTICE_CAPABILITY]));
   assert.equal(practiceLineShown(s.model), true);
+});
+
+test("the page's capability names are the contract's", () => {
+  assert.equal(PRACTICE_CAPABILITY, CAPABILITY_PRACTICE_CALENDAR);
+  assert.equal(GOOGLE_CAPABILITY, CAPABILITY_GOOGLE_CALENDAR);
+});
+
+test("Google is attached only when the broker's hello lists google_calendar; the latest hello decides", () => {
+  const s = setup();
+  assert.equal(googleAttached(s.model), false, "before hello");
+  connect(s.host, 1, snapshot(0));
+  assert.equal(googleAttached(s.model), false, "no capability");
+  for (const [capabilities, attached] of [[[], false], [[GOOGLE_CAPABILITY], true], [[PRACTICE_CAPABILITY], false],
+    [[PRACTICE_CAPABILITY, GOOGLE_CAPABILITY], true]] as const) {
+    const t = setup();
+    connect(t.host, 1, snapshot(0), hello([...capabilities]));
+    assert.equal(googleAttached(t.model), attached, JSON.stringify(capabilities));
+  }
+  connect(s.host, 1, snapshot(0), hello([GOOGLE_CAPABILITY]));
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  s.model.restart();
+  connect(s.host, 2, snapshot(0), hello([]));
+  assert.equal(googleAttached(s.model), false, "a restart without Google");
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  s.model.restart();
+  connect(s.host, 3, snapshot(0), hello([GOOGLE_CAPABILITY]));
+  assert.equal(googleAttached(s.model), true);
+});
+
+test("whether a list of calendars can start: by the rule checker's state and cause; not known without the health of this run", () => {
+  const s = setup();
+  assert.equal(listing(s.model), null, "before the broker answers");
+  const at = (prover: Health["prover"], problem: Health["prover_problem"]) => {
+    const t = setup();
+    connect(t.host, 1, { ...snapshot(0), health: { ...snapshot(0).health, prover, prover_problem: problem } });
+    return listing(t.model);
+  };
+  assert.equal(at("ready", null), "now");
+  assert.equal(at("starting", null), "soon");
+  assert.equal(at("unavailable", "failed_will_retry"), "soon");
+  for (const problem of ["not_configured", "not_installed", "failed", "wrong_rules", null] as const) {
+    assert.equal(at("unavailable", problem), "next_start", String(problem));
+  }
+  connect(s.host, 1, snapshot(0));
+  assert.equal(listing(s.model), "now");
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  assert.equal(listing(s.model), null, "the health of a stopped broker is not this run's");
 });
 
 test("the broker not running: restart only when it is disconnected", () => {
@@ -299,7 +347,7 @@ test("the Status screen's accounts: each account's connection lines come from th
   const lines = (id: string): string[] => {
     const a = s.model.accounts.get(id);
     assert.ok(a !== undefined);
-    return connectionLines(a, s.model.providerAccounts.get(id) ?? null, s.model.zone);
+    return connectionLines(a, s.model.providerAccounts.get(id) ?? null, s.model.zone, runOf(s.model));
   };
   assert.equal(lines("acct-1").length, 2);
   assert.equal(lines("acct-2").length, 2);

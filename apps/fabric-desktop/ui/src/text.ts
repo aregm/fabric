@@ -295,6 +295,18 @@ export const REVOCATION_TEXT: Record<Revocation, string> = {
   not_confirmed: "Google did not confirm that Fabric Calendar's access to this account has ended. Fabric keeps no access itself; you can remove Fabric Calendar's access in your Google account.",
 };
 
+// The two revocations that read otherwise in a run that is not set up for Google: such a run cannot
+// ask Google, and the broker deletes its key only at its next start with Google.
+export const REVOCATION_TEXT_WITHOUT_GOOGLE: Readonly<Record<"not_requested" | "pending", string>> = {
+  not_requested: "No agent can use this account. If you disconnected it in a run that is not set up for Google, as this one is not, Fabric's key to the account stays stored on this Mac until Fabric Calendar next starts set up for Google, and is deleted then. Google was not asked to end the access on its side; you can remove Fabric Calendar's access in your Google account.",
+  pending: "You asked for Google to end Fabric Calendar's access to this account. This run of Fabric Calendar is not set up for Google, so it cannot ask: Fabric asks Google the next time it starts set up for Google. Until then Fabric's key to the account may still be stored on this Mac. No agent can use the account. You can remove Fabric Calendar's access in your Google account now.",
+};
+
+// A revocation in words, for a run set up for Google or not.
+export function revocationText(r: Revocation, google: boolean): string {
+  return !google && (r === "not_requested" || r === "pending") ? REVOCATION_TEXT_WITHOUT_GOOGLE[r] : REVOCATION_TEXT[r];
+}
+
 // The permission a sign-in left out, by Google's name of the scope; another name is shown as Google gives it.
 const SCOPE_WORDS: Readonly<Record<string, string>> = {
   "email": "your email address, which shows you which account is connected",
@@ -316,13 +328,14 @@ export function missingScopeText(name: string): string {
 
 // What the broker knows about an account's connection, for the activity line: the sentences that
 // apply, joined with a space, or that none applies. The revocation is said only while the account is
-// disconnected, as on the screen (connectionLines in accounts.ts).
-export function providerAccountText(p: ProviderAccount, disconnected: boolean): string {
+// disconnected, as on the screen (connectionLines in accounts.ts), and in the words of this run: `google`
+// says whether it is set up for Google.
+export function providerAccountText(p: ProviderAccount, disconnected: boolean, google: boolean): string {
   const parts: string[] = [];
   if (p.last_connect_problem !== null) parts.push(CONNECT_PROBLEM_TEXT[p.last_connect_problem]);
   if (p.last_list_problem !== null) parts.push(LIST_PROBLEM_TEXT[p.last_list_problem]);
   if (p.missing_scope !== null) parts.push(missingScopeText(p.missing_scope));
-  if (disconnected && p.revocation !== "not_requested") parts.push(REVOCATION_TEXT[p.revocation]);
+  if (disconnected && p.revocation !== "not_requested") parts.push(revocationText(p.revocation, google));
   return parts.length === 0 ? "No problem is recorded." : parts.join(" ");
 }
 
@@ -761,8 +774,6 @@ export const PAUSE_NOTE = "A paused agent can do nothing. Resuming does not brin
 export const NO_PROOF = "The broker has no proof report under this id.";
 // Beside every session permission and the session choice of a card.
 export const SESSION_NOTE = "A session ends when the agent's program closes or quits, when 30 minutes pass without a call, when Fabric Calendar quits or restarts, when another copy of the program connects as this agent, or when the agent is removed. Until then the permission covers every chat in that program.";
-// What every command of schema version 3 shows while the broker answers it unknown_method.
-export const UNKNOWN_METHOD = "The broker of this build does not know this command yet, so nothing was done.";
 // The Review screen's line about the Agents screen: the text before the link, the link, the text after it.
 export const AGENTS_LINK_LINE = ["Each agent, its Pause control and the permissions you gave it are under ", "Agents", "."] as const;
 export const NO_APPROVED_AGENT = "No agent is approved.";
@@ -972,14 +983,14 @@ export function agentFacts(a: Agent, zone: string): Fact[] {
   ];
 }
 
-// One line of the Activity list for a change.
-export function changeText(change: Change, names: Names): string {
+// One line of the Activity list for a change. `google` says whether this run is set up for Google.
+export function changeText(change: Change, names: Names, google: boolean): string {
   switch (change.kind) {
     case "account": return `Account ${change.account.email ?? change.account.account_id}: ${ACCOUNT_TEXT[change.account.state]}`;
     case "provider_account": {
       const p = change.provider_account;
       const disconnected = names.accounts.get(p.account_id)?.state === "disconnected";
-      return `Account ${accountName(names, p.account_id)}, its connection: ${providerAccountText(p, disconnected).replace(/\.$/, "")}`;
+      return `Account ${accountName(names, p.account_id)}, its connection: ${providerAccountText(p, disconnected, google).replace(/\.$/, "")}`;
     }
     case "agent": return `Agent ${change.agent.registered_name}${change.agent.paused ? " (paused)" : ""}`;
     case "profiles": return "Your permission profiles changed";

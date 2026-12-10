@@ -146,6 +146,27 @@ export function practiceLineShown(m: Model): boolean {
   return m.broker !== null && m.broker.capabilities.includes(PRACTICE_CAPABILITY);
 }
 
+// The broker lists this capability exactly in a run set up for Google; the page offers a sign-in
+// and the other controls that ask Google only then.
+export const GOOGLE_CAPABILITY = "google_calendar";
+
+export function googleAttached(m: Model): boolean {
+  return m.broker !== null && m.broker.capabilities.includes(GOOGLE_CAPABILITY);
+}
+
+// Whether a list of an account's calendars can start in this run. The broker lists calendars only
+// with a proof of the rule checker: "now" while it is ready; "soon" while it starts, or failed and is
+// started again, when a kept list starts by itself; "next_start" otherwise. Null while the health is not known.
+export type Listing = "now" | "soon" | "next_start";
+
+export function listing(m: Model): Listing | null {
+  const h = currentHealth(m);
+  if (h === null) return null;
+  if (h.prover === "ready") return "now";
+  if (h.prover === "starting" || h.prover_problem === "failed_will_retry") return "soon";
+  return "next_start";
+}
+
 export function storeText(m: Model): string {
   const h = currentHealth(m);
   return h === null ? NOT_KNOWN : STORE_TEXT[h.store];

@@ -11,7 +11,7 @@ import {
 } from "../ui/src/agents.ts";
 import type { AgentItem } from "../ui/src/agents.ts";
 import { SCREENS, screenFromHash } from "../ui/src/nav.ts";
-import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, LAST_CALL_NOTE, SESSION_NOTE, UNKNOWN_METHOD } from "../ui/src/text.ts";
+import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, LAST_CALL_NOTE, SESSION_NOTE } from "../ui/src/text.ts";
 import { AGENT, assertRequestsValid, connect, details, fixture, flush, request, setup, snapshot } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
@@ -130,9 +130,8 @@ test("add: each answer that is not done", async () => {
   assert.equal(agents.form.name, "Codex", "the form keeps what was typed");
   agents.add();
   host.fail("add_agent", UNKNOWN);
-  assert.equal(agents.form.note, UNKNOWN_METHOD);
-  assert.equal(UNKNOWN_METHOD, "The broker of this build does not know this command yet, so nothing was done.");
-  assert.equal(announced.at(-1), UNKNOWN_METHOD);
+  assert.equal(agents.form.note, `${ADD_REFUSED} approve_all is not a method of the owner channel.`, "the broker's message, as for any refusal");
+  assert.equal(announced.at(-1), agents.form.note);
   host.refusal = { kind: "io", detail: "broken pipe" };
   agents.add();
   const first = host.last("add_agent").id;
@@ -197,7 +196,7 @@ test("the text for a program: reading, the text, none, a refusal; each showing r
   agents.toggleConfiguration("agent-claude-code");
   agents.toggleConfiguration("agent-claude-code");
   host.fail("get_agent_configuration", UNKNOWN);
-  assert.deepEqual(view()?.state, { kind: "refused", text: UNKNOWN_METHOD });
+  assert.deepEqual(view()?.state, { kind: "refused", text: `${TEXT_REFUSED} approve_all is not a method of the owner channel.` });
   assertRequestsValid(host);
 });
 
@@ -386,7 +385,7 @@ test("approve: each answer that is not done", async () => {
   assert.equal(item(agents, PENDING).tick.checked, true, "the code was right; the tick stays");
   agents.approve(PENDING);
   host.fail("approve_agent", UNKNOWN);
-  assert.equal(agents.agentNote(PENDING), UNKNOWN_METHOD);
+  assert.equal(agents.agentNote(PENDING), "The broker did not approve Claude Code (calendar folder): approve_all is not a method of the owner channel.");
   host.refusal = { kind: "io", detail: "broken pipe" };
   agents.approve(PENDING);
   const first = host.last("approve_agent").id;
@@ -678,7 +677,7 @@ test("remove: each answer that is not done", async () => {
   agents.askRemove(id);
   agents.confirmRemove();
   host.fail("remove_agent", UNKNOWN);
-  assert.equal(agents.agentNote(id), UNKNOWN_METHOD);
+  assert.equal(agents.agentNote(id), "The broker did not remove Claude Desktop: approve_all is not a method of the owner channel.");
   host.refusal = { kind: "io", detail: "broken pipe" };
   agents.askRemove(id);
   agents.confirmRemove();

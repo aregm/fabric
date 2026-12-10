@@ -1,7 +1,7 @@
 // The frame around the screens: the header's build line, the attention strip and the Status
 // screen, and the polite live region. Everything is updated in place.
 import type { Account } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
-import { connectionLines } from "./accounts.ts";
+import { connectionLines, runOf } from "./accounts.ts";
 import type { CalendarsView } from "./calendars-view.ts";
 import { button, byId, keyed, make, setDisabled, setText, show, textLine, uid } from "./dom.ts";
 import type { Model } from "./model.ts";
@@ -264,7 +264,7 @@ export class Shell {
     if (dom === undefined) return;
     setText(dom.heading, accountTitle(a));
     setText(dom.state, `${ACCOUNT_TEXT[a.state]}.`);
-    const connection = connectionLines(a, this.model.providerAccounts.get(a.account_id) ?? null, this.model.zone);
+    const connection = connectionLines(a, this.model.providerAccounts.get(a.account_id) ?? null, this.model.zone, runOf(this.model));
     const connectionKey = JSON.stringify(connection);
     if (connectionKey !== dom.linesKey) {
       dom.linesKey = connectionKey;

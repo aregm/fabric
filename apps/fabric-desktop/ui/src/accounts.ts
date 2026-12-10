@@ -8,7 +8,9 @@
 import type { Account, AccountState, ListProblem, ProviderAccount } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { Commands } from "./commands.ts";
 import type { Model } from "./model.ts";
-import { CONNECT_PROBLEM_TEXT, LIST_PROBLEM_TEXT, REVOCATION_TEXT, accountTitle, formatInstant, missingScopeText } from "./text.ts";
+import { googleAttached, listing } from "./status.ts";
+import type { Listing } from "./status.ts";
+import { CONNECT_PROBLEM_TEXT, LIST_PROBLEM_TEXT, accountTitle, formatInstant, missingScopeText, revocationText } from "./text.ts";
 
 // ---- The lines of an account's connection ----
 
@@ -25,6 +27,8 @@ export const LIST_AGAIN = "You can list the calendars again.";
 export const LAST_LIST = "The calendars shown here are those of the last list that worked.";
 export const endsLine = (when: string): string =>
   `This connection is due to end on ${when}. After that no agent can use the account until you sign in again.`;
+export const NOT_LISTED_SOON = "Fabric has not listed this account's calendars yet. It asks Google for them only while the rule checker runs, and lists them by itself as soon as the rule checker is ready.";
+export const NOT_LISTED_NEXT_START = "Fabric has not listed this account's calendars. It asks Google for them only while the rule checker runs, and the rule checker does not run in this run. They are listed after Fabric Calendar starts again with the rule checker running.";
 
 const LIST_ADVICE: Record<ListProblem, string> = {
   too_many_calendars: LIST_NO_HELP, too_large: LIST_NO_HELP, rejected: LIST_AGAIN, unreachable: LIST_AGAIN,
@@ -37,9 +41,20 @@ export function listProblemLine(problem: ListProblem, listed: boolean): string {
   return parts.join(" ");
 }
 
+// What the lines of an account need to know about this run: whether it is set up for Google, and
+// whether a list of calendars can start in it.
+export interface Run {
+  readonly google: boolean;
+  readonly listing: Listing | null;
+}
+
+export function runOf(m: Model): Run {
+  return { google: googleAttached(m), listing: listing(m) };
+}
+
 // The lines under an account's state: what the broker knows about its connection. Empty for an
 // account that is not connected through Google. Used by the Accounts and calendars screen and the Status screen.
-export function connectionLines(a: Account, p: ProviderAccount | null, zone: string): string[] {
+export function connectionLines(a: Account, p: ProviderAccount | null, zone: string, run: Run): string[] {
   if (p === null) return [];
   const lines: string[] = [];
   switch (a.state) {
@@ -54,7 +69,7 @@ export function connectionLines(a: Account, p: ProviderAccount | null, zone: str
       if (p.last_connect_problem !== "already_an_account") lines.push(a.email === null ? MISMATCH_LINE : mismatchLine(a.email));
       break;
     case "reauthentication_required": lines.push(REAUTH_LINE); break;
-    case "disconnected": lines.push(REVOCATION_TEXT[p.revocation]); break;
+    case "disconnected": lines.push(revocationText(p.revocation, run.google)); break;
     case "connected": case "cancelled": break;
   }
   if (p.last_connect_problem !== null && a.state !== "awaiting_consent" && a.state !== "connected") {
@@ -62,18 +77,27 @@ export function connectionLines(a: Account, p: ProviderAccount | null, zone: str
   }
   if (p.last_list_problem !== null) lines.push(listProblemLine(p.last_list_problem, a.calendars.length > 0));
   if (a.state === "connected" && p.refresh_token_ends_at !== null) lines.push(endsLine(formatInstant(p.refresh_token_ends_at, zone)));
+  // Without Google the reasons of the controls say enough.
+  if (a.state === "connected" && a.calendars.length === 0 && run.google) {
+    if (run.listing === "soon") lines.push(NOT_LISTED_SOON);
+    if (run.listing === "next_start") lines.push(NOT_LISTED_NEXT_START);
+  }
   return lines;
 }
 
 // ---- The words of the controls ----
 
 export const ASKING = "Asking the broker…";
+export const NO_GOOGLE_CONNECT = "This run of Fabric Calendar is not set up for Google, so no account can be connected in it.";
+export const NO_GOOGLE = "This run of Fabric Calendar is not set up for Google.";
 export const NOT_FOUND = "The account is no longer there. The list was read again.";
 
 export const CONNECT_HEADING = "Connect a Google account";
 export const CONNECT_NOTE = "Fabric Calendar opens Google's sign-in in your browser and waits for you to finish there. This page opens nothing itself. Google asks you to give Fabric Calendar more access than any agent gets: an agent gets only what your rules and your decisions allow. Connecting an account gives no agent anything by itself: its calendars are not selected at first, and you choose below which ones agents may use.";
 export const CONNECT_BUTTON = "Connect a Google account";
 export const CONNECT_ASKED = "Fabric Calendar is opening Google's sign-in in your browser. Finish the sign-in there. The account is listed below while Fabric waits.";
+export const CONNECT_SOON = "The rule checker is not ready yet. That does not stop a sign-in, and Fabric lists the account's calendars as soon as it is ready.";
+export const CONNECT_NEXT_START = "The rule checker does not run in this run. That does not stop a sign-in, but the account's calendars are listed only after Fabric Calendar starts again with the rule checker running.";
 export const CONNECT_NOT_KNOWN = "It is not known whether the sign-in was started. Connecting again is safe: Fabric uses the same unfinished entry.";
 export const SIGN_IN_REFUSED = "The broker did not start the sign-in:";
 // connect_google and refresh_calendars name no revision, so the broker has no conflict to answer;
@@ -102,12 +126,16 @@ export const ASKED = "Asked.";
 export const refreshedText = (title: string): string => `Fabric asked Google for the calendars of ${title} again.`;
 export const REFRESH_NOT_KNOWN = "It is not known whether Fabric asked for the list. Asking again is safe.";
 export const REFRESH_REFUSED = "The broker did not ask for the list:";
+export const LIST_NOT_NEEDED = "Not needed now: Fabric lists the calendars by itself as soon as the rule checker is ready.";
+export const LIST_NEEDS_RULE_CHECKER = "Fabric asks Google for the list only while the rule checker runs.";
 
 export const DISCONNECT_BUTTON = "Disconnect";
 export const disconnectQuestion = (title: string): string => `Disconnect ${title}?`;
 export const DISCONNECT_EFFECTS = "Every permission that names this account ends, approvals that wait for it go out of date, and results Fabric still holds from it for an agent are deleted. A request of this account whose outcome Fabric is still checking is handed to you to check in the calendar. No agent can use the account until you sign in again. Nothing changes in the calendar itself.";
 export const DISCONNECT_HERE_NOTE = "On this Mac only: Fabric deletes its own key to the account. Google still lists Fabric Calendar among the apps with access to your account until you remove it there.";
 export const DISCONNECT_GOOGLE_NOTE = "With Google asked: Google ends Fabric Calendar's access to this Google account everywhere, also on another Mac where you connected it. Whether Google confirmed it is shown here afterwards.";
+export const DISCONNECT_HERE_NOTE_WITHOUT_GOOGLE = "On this Mac only: this run of Fabric Calendar is not set up for Google, so Fabric deletes its own key to the account the next time it starts set up for Google, not now. Google still lists Fabric Calendar among the apps with access to your account until you remove it there.";
+export const DISCONNECT_GOOGLE_NOTE_WITHOUT_GOOGLE = "With Google asked: this run of Fabric Calendar is not set up for Google, so Fabric asks Google to end its access to this Google account everywhere the next time it starts set up for Google, not now. Whether Google confirmed it is shown here then.";
 export const GO_BACK = "Go back";
 export const DISCONNECT_HERE = "Disconnect on this Mac only";
 export const DISCONNECT_GOOGLE = "Disconnect and ask Google to end the access";
@@ -124,6 +152,7 @@ export interface ConnectView {
   readonly button: string;
   readonly blocked: string | null; // why the button does nothing now
   readonly problem: string | null; // the problem of the last press
+  readonly warning: string | null; // what the rule checker means for a new account now
 }
 
 export interface Control {
@@ -139,7 +168,11 @@ export interface ConnectionView {
   readonly builtIn: string | null; // the line of an account without a provider account
   readonly signIn: Control & { readonly note: string };
   readonly refresh: Control & { readonly note: string; readonly result: string | null };
-  readonly disconnect: Control & { readonly question: string | null }; // the question while it is open
+  readonly disconnect: Control & {
+    readonly question: string | null; // the question while it is open
+    readonly hereNote: string; // the notes of the question's two answers, in the words of this run
+    readonly googleNote: string;
+  };
 }
 
 // Where focus goes after an action the owner started.
@@ -151,8 +184,8 @@ type Kind = "signIn" | "refresh" | "disconnect";
 
 const CONNECT_KEY = "connect";
 const key = (accountId: string): string => `google:${accountId}`;
-const OFF: Control & { readonly note: string; readonly result: null; readonly question: null } = {
-  offered: false, blocked: null, problem: null, note: "", result: null, question: null,
+const OFF: Control & { readonly note: string; readonly result: null; readonly question: null; readonly hereNote: string; readonly googleNote: string } = {
+  offered: false, blocked: null, problem: null, note: "", result: null, question: null, hereNote: "", googleNote: "",
 };
 
 export class AccountsModel {
@@ -172,10 +205,12 @@ export class AccountsModel {
 
   get connect(): ConnectView {
     const inFlight = this.commands.inFlight(CONNECT_KEY);
+    const run = runOf(this.model);
     return {
       heading: CONNECT_HEADING, note: CONNECT_NOTE, button: CONNECT_BUTTON,
-      blocked: inFlight ? ASKING : this.model.notReadyText,
+      blocked: inFlight ? ASKING : this.model.notReadyText ?? (run.google ? null : NO_GOOGLE_CONNECT),
       problem: inFlight ? null : this.commands.state(CONNECT_KEY)?.note ?? null,
+      warning: !run.google ? null : run.listing === "soon" ? CONNECT_SOON : run.listing === "next_start" ? CONNECT_NEXT_START : null,
     };
   }
 
@@ -201,7 +236,11 @@ export class AccountsModel {
       return { accountId, title, lines: [], builtIn: BUILT_IN_LINE, signIn: OFF, refresh: OFF, disconnect: OFF };
     }
     const inFlight = this.commands.inFlight(key(accountId));
+    const run = runOf(m);
     const blocked = inFlight ? ASKING : m.notReadyText;
+    // Signing in and listing ask Google, which a run without Google cannot; a disconnect is answered in every run.
+    const asksGoogle = blocked ?? (run.google ? null : NO_GOOGLE);
+    const list = asksGoogle ?? (run.listing === "soon" ? LIST_NOT_NEEDED : run.listing === "next_start" ? LIST_NEEDS_RULE_CHECKER : null);
     const note = inFlight ? null : this.commands.state(key(accountId))?.note ?? null;
     const last = this.last.get(accountId);
     const problem = (kind: Kind): string | null => (last === kind ? note : null);
@@ -210,16 +249,18 @@ export class AccountsModel {
     return {
       accountId,
       title,
-      lines: connectionLines(a, p, m.zone),
+      lines: connectionLines(a, p, m.zone, run),
       builtIn: null,
-      signIn: { offered: true, blocked, problem: problem("signIn"), note: signInNote(a.state) },
+      signIn: { offered: true, blocked: asksGoogle, problem: problem("signIn"), note: signInNote(a.state) },
       refresh: {
-        offered: a.state === "connected", blocked, problem: problem("refresh"), note: REFRESH_NOTE,
+        offered: a.state === "connected", blocked: list, problem: problem("refresh"), note: REFRESH_NOTE,
         result: !inFlight && this.asked.has(accountId) ? ASKED : null,
       },
       disconnect: {
         offered: disconnectable, blocked, problem: problem("disconnect"),
         question: disconnectable && this.confirming === accountId ? disconnectQuestion(title) : null,
+        hereNote: run.google ? DISCONNECT_HERE_NOTE : DISCONNECT_HERE_NOTE_WITHOUT_GOOGLE,
+        googleNote: run.google ? DISCONNECT_GOOGLE_NOTE : DISCONNECT_GOOGLE_NOTE_WITHOUT_GOOGLE,
       },
     };
   }
