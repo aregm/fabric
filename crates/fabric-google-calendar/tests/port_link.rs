@@ -19,8 +19,8 @@ use fabric_broker_core::ports::{
 use fabric_desktop_contracts::scalar::{Email, Id};
 use fabric_google_calendar::oauth::RecordingBrowser;
 use fabric_google_calendar::{
-    GoogleLink, LinkParts, MemoryTokenStore, Secret, SharedClock, TokenStore, TokenStoreError,
-    token_ref,
+    Clock, GoogleLink, LinkParts, ManualClock, MemoryTokenStore, QuitMark, Secret, SharedClock,
+    TokenStore, TokenStoreError, token_ref,
 };
 use fabric_google_fake::{Decision, Fault, FaultAction};
 use oauth_common::*;
@@ -223,6 +223,144 @@ fn after_the_quit_mark_a_connect_answers_superseded_without_starting() {
     assert!(rig.fake.log().is_empty());
 }
 
+/// A clock over the rig's test clock that sets the quit mark it was armed with each time it is
+/// read. The flow's start reads the link's clock once, after the sign-in's first check of the
+/// mark and before the flow opens its browser: so an armed clock sets the mark in that window.
+struct MarkingClock {
+    inner: ManualClock,
+    mark: Mutex<Option<QuitMark>>,
+}
+
+impl MarkingClock {
+    /// From now on every read sets `mark`.
+    fn arm(&self, mark: QuitMark) {
+        *self.mark.lock().expect("unpoisoned") = Some(mark);
+    }
+}
+
+impl Clock for MarkingClock {
+    fn now_ms(&self) -> u64 {
+        if let Some(mark) = self.mark.lock().expect("unpoisoned").as_ref() {
+            mark.set();
+        }
+        self.inner.now_ms()
+    }
+}
+
+/// The two handles as `handles` gives them, but the link's clock is a `MarkingClock`, not
+/// armed yet, which the test keeps. The rig's transport keeps its own clock.
+fn marking_handles(
+    rig: &Rig,
+) -> (
+    GoogleLink<CountingStore>,
+    GoogleLink<CountingStore>,
+    RecordingBrowser,
+    Arc<MarkingClock>,
+) {
+    let marking = Arc::new(MarkingClock {
+        inner: rig.clock.clone(),
+        mark: Mutex::new(None),
+    });
+    let clock: SharedClock = marking.clone();
+    let link_parts = LinkParts {
+        clock,
+        ..parts(rig, rig.store.clone())
+    };
+    let browser = RecordingBrowser::new();
+    let (sign_in, unlink) = GoogleLink::handles(link_parts, Box::new(browser.clone()));
+    (sign_in, unlink, browser, marking)
+}
+
+/// Runs `connect` of `order` on the sign-in handle on another thread while the clock sets the
+/// quit mark, and gives its outcome. Fails at once, after ending the flow through `unlink`,
+/// when the browser was given an address.
+fn connect_while_quitting(
+    sign_in: &mut GoogleLink<CountingStore>,
+    unlink: &mut GoogleLink<CountingStore>,
+    browser: &RecordingBrowser,
+    order: &ConnectOrder,
+) -> ConnectOutcome {
+    std::thread::scope(|scope| {
+        let connect = scope.spawn(|| sign_in.connect(order));
+        let mut opened = false;
+        wait_until(BOUND, || {
+            opened = opened || browser.take_address().is_some();
+            opened || connect.is_finished()
+        });
+        if opened {
+            // The rule is missing: end the flow so that the thread ends, then fail.
+            let _ = unlink.supersede(&order.account_id, order.generation);
+            let _ = connect.join();
+            panic!("the browser was opened after the quit mark was set");
+        }
+        connect.join().expect("the sign-in thread ends")
+    })
+}
+
+/// A quit mark set after a new account's flow started, before it opened its browser, ends the
+/// flow `Cancelled(Superseded)`: no browser, no request, no write (D.8.1, R8-85).
+#[test]
+fn a_quit_mark_set_after_the_flow_started_ends_it_superseded_and_opens_no_browser() {
+    let rig = Rig::new();
+    let (mut sign_in, mut unlink, browser, clock) = marking_handles(&rig);
+    clock.arm(sign_in.quit_mark());
+    let order = new_account(1, 1);
+    let outcome = connect_while_quitting(&mut sign_in, &mut unlink, &browser, &order);
+    assert_eq!(outcome, superseded(&order));
+    assert!(
+        browser.take_address().is_none(),
+        "the browser was not asked"
+    );
+    assert!(rig.fake.log().is_empty(), "nothing was sent");
+    assert_eq!(rig.store.writes(), 0);
+}
+
+/// A quit mark set after a reconnect started, before it opened its browser, ends it
+/// `Cancelled(Superseded)` and the account keeps its stored and cached tokens: a stop does not
+/// cost a connected account its sign-in (D.8.1, R8-85).
+#[test]
+fn a_quit_mark_set_after_a_reconnect_started_keeps_the_accounts_token() {
+    let rig = Rig::new();
+    let (mut sign_in, mut unlink, browser, clock) = marking_handles(&rig);
+    let first = sign_in_with(
+        &rig,
+        &mut sign_in,
+        &browser,
+        &new_account(1, 1),
+        Decision::allow(),
+    );
+    let ConnectResult::Connected { subject, .. } = first.result else {
+        panic!("connected, not {:?}", first.result);
+    };
+    let stored = rig.store.token(&account(1)).expect("the token is stored");
+    let deletes = rig.store.deletes();
+    let cached = rig
+        .cache
+        .get_valid(&account(1), rig.clock.now_ms(), 0)
+        .expect("the access token is cached");
+
+    clock.arm(sign_in.quit_mark());
+    let order = ConnectOrder {
+        account_id: account(1),
+        generation: 2,
+        subject: Some(subject),
+        known_subjects: Vec::new(),
+    };
+    let outcome = connect_while_quitting(&mut sign_in, &mut unlink, &browser, &order);
+    assert_eq!(outcome, superseded(&order));
+    assert_eq!(rig.store.token(&account(1)), Some(stored));
+    assert_eq!(rig.store.deletes(), deletes);
+    let still = rig
+        .cache
+        .get_valid(&account(1), rig.clock.now_ms(), 0)
+        .expect("the access token is still cached");
+    assert_eq!(still.expose(), cached.expose());
+    assert!(
+        browser.take_address().is_none(),
+        "the browser was not asked again"
+    );
+}
+
 #[test]
 fn the_unlink_handle_has_no_browser_and_starts_no_sign_in() {
     let rig = Rig::new();
@@ -279,6 +417,35 @@ fn an_unlink_whose_revocation_is_refused_is_not_confirmed_and_still_forgets() {
     assert_eq!(rig.fake.log().revocations().len(), 1);
     assert_eq!(rig.store.token(&account(1)), None);
     assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
+    rig.check_log();
+}
+
+/// The unlink's own bound on its one revocation attempt, 30 s (W05 3.9). This test waits 30
+/// real seconds on purpose: the bound is on the monotonic clock, which no test clock moves, and
+/// the lead asked for the adapter's own test of this bound. The fake holds the answer back 33 s,
+/// safely past the cut; dropping the fake wakes the held answer, so the test ends soon after the
+/// cut.
+#[test]
+fn an_unlink_whose_revocation_never_answers_is_cut_after_30_s_and_still_forgets() {
+    let rig = Rig::new();
+    rig.connect(1, Decision::allow());
+    let (_sign_in, mut unlink, _browser) = handles(&rig);
+    rig.fake.arm(Fault::on(
+        "POST",
+        "/revoke",
+        FaultAction::Delay(Duration::from_secs(33)),
+    ));
+    let started = std::time::Instant::now();
+    let outcome = unlink.unlink(&account(1), true);
+    let took = started.elapsed();
+    assert_eq!(outcome, Some(RevokeOutcome::NotConfirmed));
+    assert!(
+        took >= Duration::from_secs(29) && took <= Duration::from_secs(45),
+        "cut after 30 s, took {took:?}"
+    );
+    assert_eq!(rig.store.token(&account(1)), None);
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
+    assert_eq!(rig.fake.log().revocations().len(), 1, "one attempt");
     rig.check_log();
 }
 

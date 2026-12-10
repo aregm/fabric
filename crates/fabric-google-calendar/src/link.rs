@@ -18,6 +18,11 @@
 //! and [`PendingFlow::wait`](crate::oauth::PendingFlow::wait) sees it before it opens the
 //! browser (W05 3.2; phase 2 design D.2, "The link's two handles").
 //!
+//! The quit mark is read twice: under the registry's lock before a flow starts, and again when
+//! the flow asks the sign-in handle's browser to open the address. Set at either read, the
+//! sign-in answers `Cancelled(Superseded)` and opens no browser; a flow whose browser is
+//! already open the mark never ends (phase 2 design D.8.1; the lead's ruling R8-85).
+//!
 //! **The mapping (phase 2 design D.2, "How the adapter's answers map onto the port").** A
 //! sign-in's scopes are the names as asked, in the order of [`Scope::ALL`]; the token reference
 //! is [`token_ref`]; a missing scope of a partial grant has a fixed label (`address`,
@@ -40,8 +45,10 @@ use crate::client::ClientConfig;
 use crate::clock::SharedClock;
 use crate::http::Transport;
 use crate::oauth::{
-    self, BrowserOpener, CancelReason, ConnectJob, Flow, Revocation, Scope, Supersede,
+    self, BrowserNotOpened, BrowserOpener, CancelReason, ConnectJob, Flow, Revocation, Scope,
+    Supersede,
 };
+use crate::secret::Secret;
 use crate::tokens::{self, AccessCache, TokenStore, token_ref};
 
 /// How long the one revocation attempt of an unlink may take (W05 3.9).
@@ -81,8 +88,9 @@ pub struct QuitMark {
 
 impl QuitMark {
     /// Marks the link quitting: every `connect` from now on answers `Cancelled(Superseded)`
-    /// without starting. It ends no flow that is running: at quit the core supersedes that one
-    /// by its generation.
+    /// without starting, and a flow that has started but not yet opened its browser ends
+    /// `Cancelled(Superseded)` without opening it (R8-85). It ends no flow whose browser is
+    /// open: at quit the core supersedes that one by its generation.
     pub fn set(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
@@ -168,15 +176,18 @@ impl<S: TokenStore + Clone> GoogleLink<S> {
     }
 
     /// A mark the shell sets when it quits; every `connect` after it answers
-    /// `Cancelled(Superseded)`. It ends no flow that is running: at quit the core supersedes
-    /// that one by its generation (phase 2 design D.8.1).
+    /// `Cancelled(Superseded)`, and a flow that has not yet opened its browser ends so without
+    /// opening it. It ends no flow whose browser is open: at quit the core supersedes that one
+    /// by its generation (phase 2 design D.8.1; the lead's ruling R8-85).
     #[must_use]
     pub fn quit_mark(&self) -> QuitMark {
         self.quitting.clone()
     }
 
     /// The sign-in, in the order of phase 2 design D.2: the registry's checks and the start
-    /// under its lock, the wait outside it, then the registry cleared of this flow.
+    /// under its lock, the wait outside it, then the registry cleared of this flow. The flow
+    /// gets the browser through `UnlessQuitting`, which reads the quit mark again right before
+    /// the browser is opened (R8-85).
     fn sign_in(&mut self, order: &ConnectOrder) -> ConnectResult {
         let account = &order.account_id;
         let pending = {
@@ -210,18 +221,55 @@ impl<S: TokenStore + Clone> GoogleLink<S> {
             account: account.clone(),
             generation: order.generation,
         };
+        let flow = pending.supersede_handle();
         let GoogleLink {
             store,
             cache,
+            quitting,
             browser,
             ..
         } = self;
         let outcome = match browser.as_mut() {
-            Some(browser) => pending.wait(browser.as_mut(), store, cache),
+            Some(browser) => {
+                let mut browser = UnlessQuitting {
+                    browser: browser.as_mut(),
+                    quitting,
+                    flow,
+                };
+                pending.wait(&mut browser, store, cache)
+            }
             // Checked under the lock above; a handle never gains or loses its browser.
             None => oauth::ConnectOutcome::Cancelled(CancelReason::BrowserNotOpened),
         };
         connect_result(outcome, account)
+    }
+}
+
+/// The sign-in handle's browser as a flow gets it (phase 2 design D.8.1; the lead's ruling
+/// R8-85). It reads the quit mark at the moment the flow asks it to open the address. With the
+/// mark set it supersedes its own flow and opens nothing, so the flow ends
+/// `Cancelled(Superseded)`, as a `connect` that was still queued at the quit does. It
+/// supersedes before it answers `Err`: a flow that ended `Cancelled(BrowserNotOpened)` would
+/// make a reconnect forget the account's stored token, and a stop must not cost a connected
+/// account its sign-in. With the mark not set it passes the address on. What stays: the mark
+/// set in the few instructions between this read and the browser's start does not stop that
+/// start, and a flow whose browser is already open the mark never ends.
+struct UnlessQuitting<'a> {
+    /// The handle's own browser.
+    browser: &'a mut dyn BrowserOpener,
+    /// The link's quit mark.
+    quitting: &'a QuitMark,
+    /// The handle that ends the flow this browser is given to.
+    flow: Supersede,
+}
+
+impl BrowserOpener for UnlessQuitting<'_> {
+    fn open(&mut self, address: &Secret) -> Result<(), BrowserNotOpened> {
+        if self.quitting.is_set() {
+            let _ = self.flow.supersede();
+            return Err(BrowserNotOpened);
+        }
+        self.browser.open(address)
     }
 }
 
@@ -261,7 +309,9 @@ impl<S: TokenStore + Clone> fmt::Debug for GoogleLink<S> {
 impl<S: TokenStore + Clone> AccountLink for GoogleLink<S> {
     /// Answers `Cancelled(Superseded)` without starting when the link is quitting or a supersede
     /// named this account at this generation or a later one, and `Cancelled(BrowserNotOpened)`
-    /// without starting on the unlink handle; otherwise one sign-in (W05 3.2 to 3.7).
+    /// without starting on the unlink handle; otherwise one sign-in (W05 3.2 to 3.7). A sign-in
+    /// that started before the quit mark was set and has not opened its browser yet answers
+    /// `Cancelled(Superseded)` without opening it (R8-85); one whose browser is open goes on.
     fn connect(&mut self, order: &ConnectOrder) -> ConnectOutcome {
         ConnectOutcome {
             account_id: order.account_id.clone(),

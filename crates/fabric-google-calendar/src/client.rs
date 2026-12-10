@@ -1,9 +1,9 @@
 //! The OAuth client and Google's client file (3.1).
 //!
-//! The file Google's console gives for a Desktop app client is a JSON object whose member
-//! `installed` holds `client_id` and `client_secret`. Both are required; every other member,
-//! `redirect_uris` among them, is ignored and never used. A failure names the path and a fixed
-//! label, and nothing of the file's content (3.1, PD27).
+//! The file Google's console gives for a Desktop app client, read only when it is a regular
+//! file (3.1), is a JSON object whose member `installed` holds `client_id` and `client_secret`.
+//! Both are required; every other member, `redirect_uris` among them, is ignored and never used.
+//! A failure names the path and a fixed label, and nothing of the file's content (3.1, PD27).
 
 use std::fmt;
 use std::io::Read;
@@ -43,12 +43,28 @@ impl ClientConfig {
     }
 
     /// Reads Google's client file at `path` (3.1). Where the broker gets the path is CO10.
+    ///
+    /// Only a regular file is read; anything else is `ClientFileProblem::Unreadable` (3.1). The
+    /// broker reads this file at its start, before its store opens: a FIFO would block that start
+    /// until someone writes to it, and a device such as `/dev/null` may never end. The path is
+    /// checked before the open, and the opened file again after it, so a path replaced between
+    /// the two by a directory or a device is refused as well. A symbolic link is followed: a link
+    /// to a regular file is read.
+    ///
+    /// What stays: a path replaced by a FIFO between the first check and the open still blocks.
+    /// The path is the owner's own configuration, and nothing in the product swaps it.
     pub fn from_file(path: &Path) -> Result<ClientConfig, ClientFileError> {
         let error = |problem| ClientFileError {
             path: path.to_path_buf(),
             problem,
         };
+        if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return Err(error(ClientFileProblem::Unreadable));
+        }
         let file = std::fs::File::open(path).map_err(|_| error(ClientFileProblem::Unreadable))?;
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(error(ClientFileProblem::Unreadable));
+        }
         let mut bytes = zeroize::Zeroizing::new(Vec::new());
         file.take(MAX_CLIENT_FILE + 1)
             .read_to_end(&mut bytes)
@@ -105,7 +121,7 @@ impl fmt::Debug for ClientConfig {
 /// What is wrong with a client file. A fixed label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientFileProblem {
-    /// The file could not be opened or read.
+    /// The file could not be opened or read, or is not a regular file (3.1).
     Unreadable,
     /// The file is larger than [`MAX_CLIENT_FILE`].
     TooLarge,
@@ -277,6 +293,77 @@ mod tests {
         let huge = MadeUp::new(&vec![b' '; 70_000]);
         let err = ClientConfig::from_file(&huge.path).expect_err("refused");
         assert_eq!(err.problem, ClientFileProblem::TooLarge);
+    }
+
+    #[test]
+    fn a_directory_is_unreadable_naming_the_path_and_no_content() {
+        let file = MadeUp::new(b"{}");
+        let err = ClientConfig::from_file(&file.dir).expect_err("refused");
+        assert_eq!(err.problem, ClientFileProblem::Unreadable);
+        assert_eq!(err.path, file.dir);
+        let text = format!("{err} {err:?}");
+        let name = file.dir.file_name().expect("a name").to_string_lossy();
+        assert!(text.contains(name.as_ref()), "names the path: {text}");
+        for leaked in [SECRET, ID, "madeUp", "redirect", "installed\"", "{\""] {
+            assert!(!text.contains(leaked), "leaks {leaked}: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_unreadable() {
+        let err = ClientConfig::from_file(Path::new("/dev/null")).expect_err("refused");
+        assert_eq!(err.problem, ClientFileProblem::Unreadable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_a_good_file_is_read() {
+        let file = MadeUp::new(
+            format!(r#"{{"installed":{{"client_id":"{ID}","client_secret":"{SECRET}"}}}}"#)
+                .as_bytes(),
+        );
+        let link = file.dir.join("link.json");
+        std::os::unix::fs::symlink(&file.path, &link).expect("a symbolic link");
+        let config = ClientConfig::from_file(&link).expect("read");
+        assert_eq!(config.client_id(), ID);
+        assert_eq!(config.client_secret().expose(), SECRET);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_unreadable_at_once() {
+        use std::time::Duration;
+
+        let file = MadeUp::new(b"{}");
+        let path = file.dir.join("fifo.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "mkfifo made the FIFO");
+        let (send, answer) = std::sync::mpsc::channel();
+        let read = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(ClientConfig::from_file(&path).map(|_| ()));
+            })
+        };
+        match answer.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => {
+                read.join().expect("the reading thread ends");
+                let err = result.expect_err("refused");
+                assert_eq!(err.problem, ClientFileProblem::Unreadable);
+                assert_eq!(err.path, path);
+            }
+            Err(_) => {
+                // Release the blocked open, so that a build without the rule fails, not hangs.
+                let writer = std::fs::OpenOptions::new().write(true).open(&path);
+                drop(writer);
+                let _ = read.join();
+                panic!("the client file's open waited on a FIFO for 5 s");
+            }
+        }
     }
 
     #[test]

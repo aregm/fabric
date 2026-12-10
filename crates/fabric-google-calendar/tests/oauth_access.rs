@@ -339,6 +339,33 @@ fn g15_revocation_200_and_invalid_token_are_revoked_and_anything_else_is_not_con
     rig.check_log();
 }
 
+/// The transport cuts a revocation at its deadline on the monotonic clock (3.9): an answer held
+/// back past it is not waited for, and a revocation never deletes.
+#[test]
+fn a_revocation_that_is_not_answered_by_its_monotonic_deadline_is_not_confirmed() {
+    let rig = connected();
+    let stored = rig.store.token(&account(1)).expect("stored");
+    rig.fake.arm(Fault::on(
+        "POST",
+        "/revoke",
+        FaultAction::Delay(std::time::Duration::from_secs(3)),
+    ));
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(300);
+    assert_eq!(
+        revoke(&rig.transport, &rig.store, &account(1), deadline),
+        Revocation::NotConfirmed
+    );
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "cut at the deadline, took {took:?}"
+    );
+    assert_eq!(rig.fake.log().revocations().len(), 1, "one attempt");
+    assert_eq!(rig.store.token(&account(1)), Some(stored), "still stored");
+    rig.check_log();
+}
+
 #[test]
 fn g17_token_store_failures_are_transient_when_locked_and_rejected_otherwise_and_send_nothing() {
     let rig = Rig::new();
