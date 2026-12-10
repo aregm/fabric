@@ -50,8 +50,10 @@
 // four seconds later the prover becoming unavailable with no cause named, and then, six seconds
 // apart, each cause the broker can name, the wrong rules last, the agent channel not listening with
 // a cause named (the path too long), and last without one. A health change carries the whole
-// health: with the channel's two the prover is ready again, as their fixtures say. Every frame is
-// judged by the contract's checker before it is written; a frame the checker does not accept is not
+// health: with the channel's two the prover is ready again, as their fixtures say. A later
+// subscribe, as after the page reads the snapshot again, is followed at once by every notice written
+// so far, each with its sequence, so that the page holds the same state again. Every frame is judged
+// by the contract's checker before it is written; a frame the checker does not accept is not
 // written, and one line about it goes to stderr. stdout carries frames only.
 //
 // It ignores the environment serve.ts passes for the real broker and writes nothing to disk. End
@@ -266,6 +268,8 @@ const fail = (id: string, method: string, code: "not_found" | "internal", messag
 
 let sequence: number = SNAPSHOT.cursor;
 let subscribed = false;
+// Every notice written so far, in order, with its sequence: written again after a later subscribe.
+const written: { sequence: number; change: any }[] = [];
 const timers = new Set<NodeJS.Timeout>();
 // The state of each account and which have a provider account, as announced so far: the snapshot's,
 // then the notices written. Only refresh_calendars reads them.
@@ -277,6 +281,7 @@ function later(ms: number, change: any): void {
     timers.delete(t);
     sequence += 1;
     if (write("owner_notice", { protocol: PROTOCOL, sequence, change })) {
+      written.push({ sequence, change });
       if (change.kind === "account") accountStates.set(change.account.account_id, change.account.state);
       if (change.kind === "provider_account") throughGoogle.add(change.provider_account.account_id);
     }
@@ -302,6 +307,8 @@ function handle(frame: any): void {
       if (!subscribed) {
         subscribed = true;
         startNotices();
+      } else {
+        for (const n of written) write("owner_notice", { protocol: PROTOCOL, sequence: n.sequence, change: n.change });
       }
       return;
     case "get_request_details": {
