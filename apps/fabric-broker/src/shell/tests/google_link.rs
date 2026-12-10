@@ -536,6 +536,35 @@ fn allow_at(fake: &FakeGoogle, address: &Secret) {
     assert_eq!(visit.authorization.status, 302, "the fake did not redirect");
 }
 
+/// README section 7 of the contract (R8-85): the broker reports `google_calendar` exactly when
+/// it runs with Google Calendar as its provider. A run built as `main` builds it (the adapter
+/// as the product builds it with the test key, its workers started before the store opens, and
+/// the core told of the attachments `Plan::attachments_with` gives with those workers) answers
+/// `hello` with that one name. The core's own test
+/// (`hello_lists_the_google_calendar_exactly_with_the_google_provider`) compares the name with
+/// the contract's fixture; the built binary without Google lists nothing
+/// (`hello_reports_the_limits_of_the_contract` in `tests/process.rs`).
+#[test]
+fn a_run_with_google_built_as_main_builds_it_lists_google_calendar_in_hello() {
+    let mut run = Run::on(
+        TempDir::new("google-hello"),
+        google_fake(),
+        None,
+        None,
+        Checker::OfPlan,
+        false,
+    );
+    let answer = run.owner(
+        "hello",
+        json!({
+            "client": { "name": "test", "build": "1" },
+            "schema_version": fabric_desktop_contracts::SCHEMA_VERSION
+        }),
+    );
+    assert_eq!(answer["capabilities"], json!(["google_calendar"]));
+    run.stop();
+}
+
 /// D.1 (R8-77): `connect_google` through the shell; the sign-in worker runs the adapter against
 /// the fake, the recording browser hands the address to the fake's browser, which allows; the
 /// account ends `connected` with its address, and the memory store holds its token.
@@ -726,7 +755,9 @@ fn google_config(dir: &TempDir, fake: &FakeGoogle) -> Config {
 /// `Connect` behind a `Connect`. On a channel that holds no event, while the first sign-in
 /// waits at the browser, and again once a plain `Supersede` ended it and its outcome is unread,
 /// the second sign-in has opened no browser. The `Supersede` is answered `Superseded` for that
-/// flow, with `ended` true. Once the first outcome is read, the second sign-in starts.
+/// flow, with `ended` true. Once the first outcome is read, the second sign-in starts. Its
+/// `Connect`s and `Supersede`s are built in the test and routed by hand, not handed out by the
+/// core, which knows none of these flows: a state the core never makes.
 #[test]
 fn a_sign_in_behind_a_sign_in_starts_only_after_its_outcome_is_handed_over() {
     let dir = TempDir::new("google-connect-behind");
@@ -818,7 +849,8 @@ fn a_sign_in_behind_a_sign_in_starts_only_after_its_outcome_is_handed_over() {
 /// answered once, with the order's id and account and no revocation outcome; no `Superseded`
 /// is sent for the supersede inside it, no revocation reaches the fake, and the store holds no
 /// token. The two answers come from two threads, so their order on the channel is not fixed:
-/// the test takes both, then asserts each.
+/// the test takes both, then asserts each. Its `Connect` and `Unlink` are built in the test and
+/// routed by hand, not handed out by the core: a state the core never makes.
 #[test]
 fn an_unlink_supersedes_a_waiting_sign_in_and_answers_once_without_a_revocation() {
     let browser = RecordingBrowser::new();
@@ -872,7 +904,9 @@ fn an_unlink_supersedes_a_waiting_sign_in_and_answers_once_without_a_revocation(
 }
 
 /// D.5 (R8-44): a `Forget` routed behind a `Connect` of the same account runs after that sign-in
-/// ended: the token the sign-in wrote is gone, which a `Forget` taken first would have left.
+/// ended: the token the sign-in wrote is gone, which a `Forget` taken first would have left. Its
+/// `Connect` and `Forget` are built in the test and routed by hand, not handed out by the core: a
+/// state the core never makes.
 #[test]
 fn a_forget_behind_a_sign_in_runs_after_it() {
     let browser = RecordingBrowser::new();
@@ -917,7 +951,8 @@ fn a_forget_behind_a_sign_in_runs_after_it() {
 /// D.5 (R8-44): the sign-in worker hands the outcome of a `Connect` to the main loop's channel
 /// before it takes its next job. On a channel that holds nothing, the worker waits with the
 /// outcome while nobody reads, and the `Forget` behind it has not run: the token stays. Once the
-/// outcome is read, the `Forget` runs.
+/// outcome is read, the `Forget` runs. Its `Connect`s and `Forget` are built in the test and routed
+/// by hand, not handed out by the core: a state the core never makes.
 #[test]
 fn the_sign_in_worker_hands_over_each_outcome_before_its_next_job() {
     let dir = TempDir::new("google-hand-over");
@@ -1013,7 +1048,9 @@ fn other_flow() -> FlowName {
 /// `Supersede` is never answered on the main channel, while one that is not the quit's, routed
 /// before the quit, is. The main channel is kept drained: the test read every event before the
 /// quit, and the sign-in's outcome is the one event that follows. Bound: the stop takes less
-/// than `QUIT_SUPERSEDE_WAIT_MS`; only a wait to the cap reaches it.
+/// than `QUIT_SUPERSEDE_WAIT_MS`; only a wait to the cap reaches it. The `Supersede` routed before
+/// the quit is built in the test for a flow the core does not know, not handed out by the core: a
+/// state the core never makes.
 #[test]
 fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap() {
     let (mut run, _browser, account_id) = sign_in_under_way("google-quit-free");
@@ -1067,10 +1104,14 @@ fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap(
 /// worker and nobody reads the main channel: their answers fill it and the worker blocks on the
 /// last send, so it cannot take the quit's job. The stop then waits `QUIT_SUPERSEDE_WAIT_MS`
 /// and goes on. Bounds a loaded machine meets: at least `QUIT_SUPERSEDE_WAIT_MS` (the wait ends
-/// by its cap, which begins after the stop began), and at most `QUIT_WRITE_BOUND_MS` plus 1 s,
-/// the margin of the stop's other tests. Once the test reads, the worker answers those
-/// supersedes on the main channel, then takes the quit's job, which ends the sign-in; the
-/// quit's own answer never reaches the main channel.
+/// by its cap, which begins after the stop began), and at most `QUIT_WRITE_BOUND_MS` plus 1 s:
+/// the stop's own deadline for the agent channel, which bounds the wait on unix, plus a margin
+/// for a loaded machine. So the test shows the wait from below at `QUIT_SUPERSEDE_WAIT_MS`
+/// (250 ms), and from above only at that bound, not at the cap. Once the test reads, the
+/// worker answers those supersedes on the main channel, then takes the quit's job, which ends
+/// the sign-in; the quit's own answer never reaches the main channel. The supersedes routed
+/// before the quit are built in the test for a flow the core does not know, not handed out by
+/// the core: a state the core never makes.
 #[test]
 fn quit_waits_at_most_quit_supersede_wait_ms_for_the_supersede_acknowledgement() {
     let (mut run, _browser, account_id) = sign_in_under_way("google-quit-blocked");
@@ -1135,7 +1176,8 @@ fn quit_waits_at_most_quit_supersede_wait_ms_for_the_supersede_acknowledgement()
 /// way; the queued `Connect`, of another account, which that supersede does not name, is
 /// answered `Cancelled(Superseded)` by the mark set in `Shell::quit`, without a flow. Both
 /// outcomes are read, and the browser is checked, after the quit and before the stop, which
-/// sets the mark again.
+/// sets the mark again. The queued `Connect` is built in the test and routed by hand, for an
+/// account the core does not know: a state the core never makes.
 #[test]
 fn a_connect_queued_at_the_quit_opens_no_browser() {
     let (mut run, browser, account_id) = sign_in_under_way("google-quit-mark");
@@ -1169,7 +1211,8 @@ fn a_connect_queued_at_the_quit_opens_no_browser() {
 /// sets the mark; no `Supersede` was routed, so nothing waits: the stop takes less than
 /// `QUIT_SUPERSEDE_WAIT_MS`. The sign-in under way goes on; once the person allows it, it
 /// ends, and the `Connect` queued behind it is answered `Cancelled(Superseded)` by the mark and
-/// opens no browser.
+/// opens no browser. Both `Connect`s are built in the test and routed by hand, for accounts the
+/// core does not know: a state the core never makes.
 #[test]
 fn a_stop_without_a_quit_sets_the_mark_and_waits_for_nothing() {
     let browser = RecordingBrowser::new();
@@ -1272,7 +1315,9 @@ fn without_link_workers_a_quit_routes_no_supersede_and_the_stop_does_not_wait() 
 /// deadline, before the cap; with the worker gone it ends at once (bound: less than
 /// `QUIT_SUPERSEDE_WAIT_MS` each). With the worker alive and no answer, a deadline 10 s away and
 /// no deadline (off unix) each end at the cap (bounds: at least `QUIT_SUPERSEDE_WAIT_MS`, which
-/// `recv_timeout` cannot undershoot, and less than 5 s, which a loaded machine meets).
+/// `recv_timeout` cannot undershoot, and less than 1 s, which a loaded machine meets). A cap
+/// anywhere from 250 ms to 1 s would still pass: the bounds pin it from both sides, not
+/// exactly.
 #[test]
 fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
     let cap = Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS);
@@ -1296,7 +1341,7 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
         let took = began.elapsed();
         assert!(took >= cap, "{deadline:?}: the wait took {took:?}");
         assert!(
-            took < Duration::from_secs(5),
+            took < Duration::from_secs(1),
             "{deadline:?}: the wait took {took:?}"
         );
     }
@@ -1305,6 +1350,83 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
     let began = Instant::now();
     await_quit_supersede(Some(&answered), None);
     assert!(began.elapsed() < cap, "{:?}", began.elapsed());
+}
+
+/// R8-85: a link worker whose thread ended during the run. The shell never builds such
+/// `LinkWorkers` by itself: the test puts queues whose receivers are gone in place of the
+/// workers, as after a worker's thread panicked; no worker runs. Each of `Connect`,
+/// `Supersede`, `Forget` and `Unlink`, built in the test and routed by hand (a state the core
+/// never makes), is dropped with its worker's fixed line, and nothing else changes: no event
+/// on the main channel, no pending result, nothing handed to a prover, and nothing on stdout.
+/// The test does not read stderr: the line is seen where the shell records it. The run goes
+/// on. After the quit, a `Connect` and a `Supersede` routed to those workers each write their
+/// line too. The quit's `Supersede` and its answer's sender are dropped with the failed send,
+/// so the stop's wait returns at once, as the last case of
+/// `the_wait_ends_at_the_stops_deadline_when_that_comes_first` shows for a sender dropped
+/// without an answer.
+#[test]
+fn a_job_for_a_link_worker_that_ended_is_dropped_with_its_line() {
+    let dir = TempDir::new("google-worker-ended");
+    let config = config(&dir.data(), false, None);
+    let (mut broker, _) = start_google(&config);
+    let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+    let mut shell = Shell::new(Vec::new(), plan_of(&config, 0), sender);
+    let (sign_in, _) = mpsc::channel::<SignInJob>();
+    let (unlink, _) = mpsc::channel::<UnlinkJob>();
+    shell.link = Some(LinkWorkers {
+        sign_in,
+        unlink,
+        quit: fabric_google_calendar::QuitMark::default(),
+    });
+    let account_id = Id::new("account-ended").expect("an id");
+    let sign_in_line =
+        "fabric-broker: the sign-in worker has stopped; a job sent to it is not carried out";
+    let unlink_line =
+        "fabric-broker: the unlink worker has stopped; a job sent to it is not carried out";
+    shell.route(
+        &broker,
+        vec![
+            connect_order(&account_id),
+            Job::Supersede(flow(&account_id, 1)),
+            Job::Forget(account_id.clone()),
+            Job::Unlink(UnlinkOrder {
+                unlink_id: 51,
+                account_id: account_id.clone(),
+                revoke: true,
+                supersede: Some(1),
+            }),
+        ],
+    );
+    assert_eq!(
+        shell.dropped,
+        [sign_in_line, unlink_line, sign_in_line, unlink_line]
+    );
+    assert!(events.try_recv().is_err(), "a dropped job was answered");
+    assert!(shell.pending_results.is_empty());
+    assert!(shell.pending_system_results.is_empty());
+    assert!(shell.handed.is_empty());
+    assert!(shell.stdout_mut().is_empty(), "a frame was written");
+
+    shell.quit(&mut broker, now_ms()).unwrap();
+    shell.route(
+        &broker,
+        vec![
+            connect_order(&account_id),
+            Job::Supersede(flow(&account_id, 1)),
+        ],
+    );
+    assert_eq!(
+        shell.dropped,
+        [
+            sign_in_line,
+            unlink_line,
+            sign_in_line,
+            unlink_line,
+            sign_in_line,
+            unlink_line
+        ]
+    );
+    assert!(shell.stop(&events));
 }
 
 /// One job of a step's output, as the tests compare them.
@@ -1455,7 +1577,15 @@ fn a_run_with_google_and_no_rule_checker_signs_in_and_lists_only_at_a_start_with
 /// no more than that. The budget of the owner's records counts the provider accounts
 /// (`owner_state_bytes` in the core, which the shell cannot read): the store holds no provider
 /// account of the seeded account, so it is not counted. The built-in agent itself is counted,
-/// as every agent is.
+/// as every agent is. With the plan's own prover, the synthetic classifier, the core asks no
+/// list proof for any account, so those two phases cannot see a list proof that names the
+/// seeded account. A third start on the same store, told of a rule checker that is ready,
+/// signs one Google account in through the shell: list proofs are asked for, and all of them
+/// name the Google account. The seeded account has no provider account, so the core does not
+/// want its list (the recovery at start and the connect want only accounts with a provider
+/// account), and would not keep it if it did (`lists_due` drops an account without one). So
+/// no single wrong change of the core makes this phase fail: it fails only if the core both
+/// wanted the list of an account with no provider account and dropped that check.
 #[test]
 fn the_built_in_agents_account_beside_google_is_not_listed_or_counted() {
     let mut run = Run::on(
@@ -1490,6 +1620,7 @@ fn the_built_in_agents_account_beside_google_is_not_listed_or_counted() {
         events,
         config,
         _dir,
+        fake,
         ..
     } = run;
     assert!(shell.stop(&events));
@@ -1501,6 +1632,36 @@ fn the_built_in_agents_account_beside_google_is_not_listed_or_counted() {
         .expect("the store reads");
     assert!(account.is_some(), "the seeded account is not stored");
     assert!(provider_accounts.is_empty(), "a provider account is stored");
+    drop(store);
+
+    let browser = RecordingBrowser::new();
+    let mut run = Run::on(
+        _dir,
+        fake,
+        Some(browser.clone()),
+        None,
+        Checker::Ready,
+        true,
+    );
+    let account_id = run.signed_in(&browser);
+    let mut listed = Vec::new();
+    while let Ok(job) = run.proofs.try_recv() {
+        if let ProverJob::System(job) = job
+            && let fabric_storage::SystemAction::ListCalendars { account_id } = &job.action
+        {
+            listed.push(account_id.clone());
+        }
+    }
+    assert!(!listed.is_empty(), "no list proof was asked for");
+    assert!(
+        !listed.contains(&seeded),
+        "a list proof names the seeded account"
+    );
+    assert!(
+        listed.iter().all(|listed| *listed == account_id),
+        "{listed:?}"
+    );
+    run.stop();
 }
 
 /// No proof job waiting on `proofs` is a list proof.
@@ -1523,10 +1684,10 @@ fn no_list_proof(proofs: &Receiver<ProverJob>) {
 /// account signs in, and its list is answered 401 for the access token the sign-in cached, so
 /// the adapter drops that cached token (a 401 is answered as transient, with no retry). The
 /// owner's `refresh_calendars` asks for the list again; the adapter refreshes, and the fake
-/// answers the refresh `invalid_grant`. Before the list's answer is fed to the core, the memory store holds no
-/// token: the adapter deleted it before it signalled. The answer carries `AuthLost`; the
-/// account becomes `reauthentication_required`; that step and the tick after it hand out no job
-/// of the account link: no job follows an applied `AuthLost`.
+/// answers the refresh `invalid_grant`. Before the list's answer is fed to the core, the
+/// memory store holds no token: the adapter deleted it before it signalled. The answer carries
+/// `AuthLost`; the account becomes `reauthentication_required`; that step and the tick after it
+/// hand out no job of the account link: no job follows an applied `AuthLost`.
 #[test]
 fn a_refresh_answered_invalid_grant_leaves_no_token_and_no_job_follows() {
     let browser = RecordingBrowser::new();
@@ -1631,7 +1792,8 @@ fn a_call_answered_403_insufficient_permissions_keeps_the_token_until_the_next_s
 /// itself; the fake holds the revocation for 500 ms and then closes the connection without an
 /// answer. The `Unlink` is answered `not_confirmed` with its id and account, at least 500 ms and
 /// at most 10 s after it was routed, and the token is forgotten. The adapter's own bound is not
-/// reached here: a closed connection ends the request before it.
+/// reached here: a closed connection ends the request before it. The `Unlink` is built in the test
+/// and routed by hand, of an account the core still holds connected: a state the core never makes.
 #[test]
 fn an_unlink_whose_revocation_is_closed_unanswered_answers_not_confirmed_and_forgets() {
     let browser = RecordingBrowser::new();
@@ -1683,7 +1845,8 @@ const REVOKE_BOUND: Duration = Duration::from_secs(30);
 /// it was routed and at most 50 s, which a loaded machine meets; the token is forgotten. This test
 /// waits about 30 s of wall-clock time: the bound is the adapter's constant, which the test
 /// wiring cannot shorten, and a bound shorter than the hang is what must be shown. Dropping the
-/// fake at the end wakes its held answer.
+/// fake at the end wakes its held answer. The `Unlink` is built in the test and routed by hand, of
+/// an account the core still holds connected: a state the core never makes.
 #[test]
 fn an_unlink_whose_revocation_never_answers_answers_not_confirmed_at_the_adapters_bound() {
     let browser = RecordingBrowser::new();
@@ -1736,7 +1899,8 @@ fn an_unlink_whose_revocation_never_answers_answers_not_confirmed_at_the_adapter
 /// `AuthLost`: the unlink dropped the provider's cached access token, and the store has none.
 /// The account signs in again, and its next list carries the new sign-in's access token, not
 /// the first: a provider over a cache of its own would have kept the token it refreshed. The
-/// fake saw two code exchanges and no refresh.
+/// fake saw two code exchanges and no refresh. The list order after the unlink is built in the test
+/// with a proof the core never gave, and routed by hand: a state the core never makes.
 #[test]
 fn an_unlink_drops_the_providers_access_token_so_a_new_sign_in_never_uses_it() {
     let browser = RecordingBrowser::new();
@@ -2268,7 +2432,8 @@ fn flow(account_id: &Id, generation: u64) -> FlowName {
 /// lands before the worker takes B's `Connect`, and finds nothing running (false). Once A's
 /// flow is superseded too, B's `Connect` is answered `Cancelled(Superseded)`, the browser
 /// recorded no address for it, and the fake saw no request. Whether a listener was bound for
-/// it is not observed here.
+/// it is not observed here. Its `Connect`s and `Supersede`s are built in the test and routed by
+/// hand to a shell whose core sends nothing: a state the core never makes.
 #[test]
 fn a_superseded_queued_connect_answers_cancelled_without_starting() {
     let mut bare = Bare::new("google-queued-superseded");
@@ -2307,7 +2472,8 @@ fn a_superseded_queued_connect_answers_cancelled_without_starting() {
 /// D.8.6: a supersede names its flow by account and core generation. A `Connect` of A at
 /// generation 2 waits at the browser; supersedes of (A, 1) and (B, 2) leave it running and are
 /// answered false; the supersede of (A, 2) ends it, answered true, and the sign-in ends
-/// `Cancelled(Superseded)`.
+/// `Cancelled(Superseded)`. Its `Connect` and `Supersede`s are built in the test and routed by hand
+/// to a shell whose core sends nothing: a state the core never makes.
 #[test]
 fn a_supersede_names_its_flow_by_account_and_core_generation() {
     let mut bare = Bare::new("google-supersede-names");
@@ -2362,7 +2528,9 @@ fn a_supersede_names_its_flow_by_account_and_core_generation() {
 /// answered within 1.5 s, while the supersede waits behind the revocation on the unlink worker.
 /// The unlink's answer comes first, then the supersede ends the flow, and the new sign-in
 /// opens the browser. The design names a link double whose `supersede` blocks; the run's link
-/// is the adapter's, so the block here is a job ahead of the supersede on its one worker.
+/// is the adapter's, so the block here is a job ahead of the supersede on its one worker. The
+/// `Unlink` of the busy account is built in the test and routed by hand, of an account the core
+/// does not know: a state the core never makes.
 #[test]
 fn no_supersede_runs_on_the_main_loop() {
     let browser = RecordingBrowser::new();

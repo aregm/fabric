@@ -1110,7 +1110,9 @@ impl<W: Write> Shell<W> {
     /// while the quit is under way is the quit's: it goes with a channel of its own for its
     /// answer, which the stop waits for (R8-75 as R8-82 changed it). A shell with no link
     /// workers prints each one's fixed line and drops it, with no input for the core (R8-53,
-    /// R8-74). Then binds the agent channel's listener once, when the plan names one.
+    /// R8-74); so does a link worker whose thread ended, which a quit of a run whose workers are
+    /// alive never meets, since the shell holds each queue until the stop, which takes the shell
+    /// (R8-85). Then binds the agent channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -1142,10 +1144,17 @@ impl<W: Write> Shell<W> {
                 }
                 Err(NotAnOrder::Link(job)) => {
                     match (&self.link, job) {
-                        // Each worker lives as long as the shell; a send fails only when its
-                        // thread could not be started or panicked.
+                        // The shell holds each worker's queue until the stop, which takes the
+                        // shell, so a send fails only when the worker's thread ended during the
+                        // run, and never at a quit of a run whose workers are alive. Such a job
+                        // is dropped with the worker's line; the run goes on (R8-85).
                         (Some(link), LinkJob::SignIn(job)) => {
-                            let _ = link.sign_in.send(job);
+                            if link.sign_in.send(job).is_err() {
+                                let line = SIGN_IN_STOPPED;
+                                eprintln!("{line}");
+                                #[cfg(all(test, debug_assertions))]
+                                self.dropped.push(line);
+                            }
                         }
                         (Some(link), LinkJob::Unlink(job)) => {
                             let job = match job {
@@ -1156,7 +1165,12 @@ impl<W: Write> Shell<W> {
                                 }
                                 job => job,
                             };
-                            let _ = link.unlink.send(job);
+                            if link.unlink.send(job).is_err() {
+                                let line = UNLINK_STOPPED;
+                                eprintln!("{line}");
+                                #[cfg(all(test, debug_assertions))]
+                                self.dropped.push(line);
+                            }
                         }
                         // Nothing answers it, and no input is made up for the core (R8-53).
                         (None, job) => {
@@ -1464,8 +1478,8 @@ impl<W: Write> Shell<W> {
     /// True when no Isabelle worker runs. The other workers' queues close with the shell, and
     /// each worker ends after the jobs it holds. A sign-in that waits in its listener does not
     /// end so: on a quit, the quit's `Supersede` ends it, and the mark answers each `Connect`
-    /// queued behind it without a flow. Whatever still runs when `main` returns ends with the process. `main`
-    /// closes the store after.
+    /// queued behind it without a flow. Whatever still runs when `main` returns ends with the
+    /// process. `main` closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
         if let Some(link) = &self.link {
             link.quit.set();
@@ -1928,6 +1942,16 @@ impl GoogleWorkers {
         })
     }
 }
+
+/// The stderr line of a job the sign-in worker cannot take, its thread having ended during the
+/// run: the job is not carried out (R8-85).
+const SIGN_IN_STOPPED: &str =
+    "fabric-broker: the sign-in worker has stopped; a job sent to it is not carried out";
+
+/// The stderr line of a job the unlink worker cannot take, its thread having ended during the
+/// run: the job is not carried out (R8-85).
+const UNLINK_STOPPED: &str =
+    "fabric-broker: the unlink worker has stopped; a job sent to it is not carried out";
 
 /// The account link's workers of a run with Google (R8-73).
 struct LinkWorkers {

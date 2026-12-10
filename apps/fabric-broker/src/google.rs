@@ -1,6 +1,6 @@
 //! The Google adapter of a run with Google, built once before the store opens (R8-68): the
 //! provider and the account link's two handles over one set of link parts (R8-72), the token
-//! store and the browser of the key source (R8-71, the lead's point 5 of R8-82). The shell gives
+//! store and the browser of the key source (R8-71, point 5 of R8-82). The shell gives
 //! each to its worker (`crate::shell::GoogleWorkers`).
 //!
 //! The key source decides both. With the test key (a debug build) the tokens are held in memory
@@ -23,7 +23,11 @@ use fabric_google_calendar::{
     GoogleLink, GoogleProvider, QuitMark, Secret, TokenStore, TokenStoreError,
 };
 
-use crate::config::{Config, ConfigError, KeySource};
+#[cfg(not(debug_assertions))]
+use crate::config::GOOGLE_CLIENT_FILE;
+#[cfg(any(debug_assertions, target_os = "macos"))]
+use crate::config::KeySource;
+use crate::config::{Config, ConfigError, GoogleSettings};
 
 /// The token store of the run, by its key source (R8-71). Clones share the tokens.
 #[derive(Clone)]
@@ -68,7 +72,7 @@ impl TokenStore for Tokens {
 }
 
 /// The browser of a run with the test key: it opens nothing and answers that it did not open,
-/// so a sign-in ends `browser_not_opened` at once (the lead's point 5 of R8-82).
+/// so a sign-in ends `browser_not_opened` at once (point 5 of R8-82).
 #[cfg(debug_assertions)]
 pub struct NoBrowser;
 
@@ -95,11 +99,9 @@ pub struct Google {
 
 /// The adapter of `config`, `None` when it names no Google (R8-68). Every refusal of the
 /// configuration came before. Each key source builds the adapter to its end through
-/// [`assemble::built`], with its own token store and browser (R8-71, the lead's point 5 of
-/// R8-82): the memory store and [`NoBrowser`] with the test key; the Keychain store under the
-/// service of ED14 and the system browser with a Keychain key source. A release build off macOS
-/// has no key source, so it has no arm: the match is the whole of what follows. It sends
-/// nothing.
+/// [`assemble::built`], with its own token store and browser (R8-71, point 5 of R8-82): the
+/// Keychain store under the service `token_service` names and the system browser with a
+/// Keychain key source; the memory store and [`NoBrowser`] with the test key. It sends nothing.
 ///
 /// # Errors
 ///
@@ -110,39 +112,52 @@ pub fn build(config: &Config) -> Result<Option<Google>, ConfigError> {
     let Some(settings) = &config.google else {
         return Ok(None);
     };
-    #[cfg(not(any(debug_assertions, target_os = "macos")))]
-    let _ = settings;
-    match config.key_source {
-        #[cfg(debug_assertions)]
-        KeySource::Test => assemble::built(
+    #[cfg(target_os = "macos")]
+    if let Some(service) = token_service(config.key_source) {
+        return assemble::built(
             settings,
-            KeySource::Test,
-            || Tokens::Memory(MemoryTokenStore::new()),
-            |_| Box::new(NoBrowser),
-        ),
-        #[cfg(target_os = "macos")]
-        KeySource::Keychain => assemble::built(
-            settings,
-            KeySource::Keychain,
-            || {
-                Tokens::Keychain(KeychainTokenStore::with_service(
-                    KeychainTokenStore::SERVICE,
-                ))
-            },
+            config.key_source,
+            || Tokens::Keychain(KeychainTokenStore::with_service(service)),
             |endpoints| Box::new(SystemBrowser::new(endpoints)),
-        ),
-        #[cfg(all(target_os = "macos", debug_assertions))]
-        KeySource::KeychainDebug => assemble::built(
-            settings,
-            KeySource::KeychainDebug,
-            || {
-                Tokens::Keychain(KeychainTokenStore::with_service(
-                    KeychainTokenStore::DEBUG_SERVICE,
-                ))
-            },
-            |endpoints| Box::new(SystemBrowser::new(endpoints)),
-        ),
+        );
     }
+    unnamed(settings)
+}
+
+/// The Keychain service of the Google tokens for each Keychain value of the key source (ED14):
+/// the product's service for `keychain`, the debug service for `keychain-debug`; `None` for the
+/// test key. Nothing is opened or read here.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn token_service(key_source: KeySource) -> Option<&'static str> {
+    match key_source {
+        KeySource::Keychain => Some(KeychainTokenStore::SERVICE),
+        #[cfg(debug_assertions)]
+        KeySource::KeychainDebug => Some(KeychainTokenStore::DEBUG_SERVICE),
+        #[cfg(debug_assertions)]
+        KeySource::Test => None,
+    }
+}
+
+/// The adapter of a key source without a token service, the test key, which only a debug build
+/// has: the memory store and [`NoBrowser`].
+#[cfg(debug_assertions)]
+fn unnamed(settings: &GoogleSettings) -> Result<Option<Google>, ConfigError> {
+    assemble::built(
+        settings,
+        KeySource::Test,
+        || Tokens::Memory(MemoryTokenStore::new()),
+        |_| Box::new(NoBrowser),
+    )
+}
+
+/// A release build has no key source without a token service, so this is never reached; if it
+/// were, it would refuse the run as a configuration error and build nothing.
+#[cfg(not(debug_assertions))]
+fn unnamed(_settings: &GoogleSettings) -> Result<Option<Google>, ConfigError> {
+    Err(ConfigError(format!(
+        "fabric-broker: {GOOGLE_CLIENT_FILE} is set with a key source that has no token store"
+    )))
 }
 
 /// The building of the adapter, in every build that has a key source.
@@ -284,14 +299,40 @@ pub(crate) fn build_over(
     .expect("a run with Google")
 }
 
-#[cfg(all(test, debug_assertions, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
+    #[cfg(debug_assertions)]
     use super::assemble::endpoints;
-    use crate::config::{GOOGLE_LOOPBACK_PORT, GoogleSettings, KeySource};
+    use super::token_service;
+    use crate::config::KeySource;
+    #[cfg(debug_assertions)]
+    use crate::config::{GOOGLE_LOOPBACK_PORT, GoogleSettings};
+
+    /// ED14: the Keychain service of the Google tokens for each value of the key source. The
+    /// adapter takes its token store's service from this function alone, so this pins which
+    /// service each key source gets: the product's, the debug one, or none for the test key,
+    /// whose tokens are in memory. A pure function on values: it builds no token store and
+    /// opens nothing.
+    #[test]
+    fn token_service_gives_the_service_of_each_keychain_value() {
+        assert_eq!(
+            token_service(KeySource::Keychain),
+            Some("ai.paracels.fabric.calendar.google")
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                token_service(KeySource::KeychainDebug),
+                Some("ai.paracels.fabric.calendar.google.debug")
+            );
+            assert_eq!(token_service(KeySource::Test), None);
+        }
+    }
 
     /// R8-84: a loopback port with a Keychain key source is refused by `endpoints`, which
     /// `built` calls before it makes a token store or a browser. The test calls `endpoints`
     /// alone: it builds no store, no browser and no transport, and reads no file.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_loopback_port_without_the_test_key_is_refused() {
         let settings = GoogleSettings {

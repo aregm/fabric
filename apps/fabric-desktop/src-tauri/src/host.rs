@@ -2220,6 +2220,19 @@ mod tests {
                 vec![(KEY_SOURCE, "test"), (GOOGLE_LOOPBACK_PORT, SECRET)],
                 vec![(GOOGLE_LOOPBACK_PORT.to_owned(), SECRET.to_owned())],
             ),
+            // Both names set to the empty string: passed as given, as a value that is not empty
+            // is; the broker decides.
+            (
+                vec![
+                    (KEY_SOURCE, "test"),
+                    (GOOGLE_CLIENT_FILE, ""),
+                    (GOOGLE_LOOPBACK_PORT, ""),
+                ],
+                vec![
+                    (GOOGLE_CLIENT_FILE.to_owned(), String::new()),
+                    (GOOGLE_LOOPBACK_PORT.to_owned(), String::new()),
+                ],
+            ),
             // No Google name: none is passed.
             (vec![(KEY_SOURCE, "test")], vec![]),
         ];
@@ -2286,6 +2299,8 @@ mod tests {
                 GOOGLE_CLIENT_FILE,
             ),
             (vec![(GOOGLE_LOOPBACK_PORT, SECRET)], GOOGLE_LOOPBACK_PORT),
+            // A name set to the empty string is set: refused as a value that is not empty is.
+            (vec![(GOOGLE_CLIENT_FILE, "")], GOOGLE_CLIENT_FILE),
             (
                 vec![
                     (GOOGLE_LOOPBACK_PORT, SECRET),

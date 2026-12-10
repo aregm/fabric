@@ -9,8 +9,9 @@
 //! names its own new data directory under the system's temporary directory and the public test
 //! key. No broker here opens a store with the Keychain: the only starts without
 //! `FABRIC_BROKER_KEY_SOURCE=test` are the configuration refusals, whose key source is unset,
-//! unknown, `keychain` on a platform that has no Keychain, or `keychain-debug` with the synthetic
-//! agent, which the configuration check refuses before any store opens.
+//! unknown, `keychain` on a platform that has no Keychain, `keychain-debug` with the synthetic
+//! agent, or `keychain-debug` with the loopback port, which the configuration check refuses
+//! before any store opens.
 //!
 //! Bare numbers and the test ids p01 to p08 cite the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`); "PW" numbers, such as PW p40 to PW p48,
@@ -1677,7 +1678,7 @@ fn the_test_key_with_the_client_file_and_no_port_exits_78() {
     );
 }
 
-/// R8-68, the lead's point 10 of R8-82: with the test key, the loopback port and no rule
+/// R8-68, point 10 of R8-82: with the test key, the loopback port and no rule
 /// checker, a client file that does not exist or is not a client file is refused when the
 /// adapter is built: exit 78 and one stderr line that names the variable and prints neither the
 /// path nor anything of the file, before any frame and before any store. The port is the test's
@@ -1725,6 +1726,78 @@ fn a_client_file_the_adapter_cannot_use_exits_78() {
             "something came to the loopback port"
         ),
         Ok(_) => panic!("something connected to the loopback port"),
+    }
+}
+
+/// The configuration's other Google refusals in the built binary, each with its exact line,
+/// exit 78, no value printed, before any frame and before any store: the port without the test
+/// key (macOS, with `keychain-debug` as e22 names it: `config_from` refuses it before the adapter
+/// is built or a store opens, so no key is asked for; were that refusal lost, the port's value
+/// and then the missing client file would still be refused before any key is asked for), the
+/// port without a client file, a client file that is not an absolute path, and a port that is
+/// not a number, is 0, or is out of range. Nothing of Google is reached: the client file does
+/// not exist.
+#[cfg(debug_assertions)]
+#[test]
+fn the_other_google_refusals_exit_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let client_file = dir.0.join(GOOGLE_SECRET).join("client.json");
+    let relative = std::path::Path::new(GOOGLE_SECRET).join("client.json");
+    let os = OsString::from;
+    let port_without_the_test_key = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set, which needs FABRIC_BROKER_KEY_SOURCE=test: only a run with the test key talks to the fake Google server\n";
+    let port_without_a_client_file = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set without FABRIC_BROKER_GOOGLE_CLIENT_FILE, which a run with Google needs\n";
+    let relative_client_file = "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is not an absolute path; it must name Google's client file by one\n";
+    let not_a_port =
+        "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is not a port number from 1 to 65535\n";
+    let mut cases = vec![
+        (
+            "the port without a client file",
+            os("test"),
+            vec![(GOOGLE_LOOPBACK_PORT, os("4711"))],
+            port_without_a_client_file,
+        ),
+        (
+            "a client file that is not absolute",
+            os("test"),
+            vec![
+                (GOOGLE_CLIENT_FILE, relative.into_os_string()),
+                (GOOGLE_LOOPBACK_PORT, os("4711")),
+            ],
+            relative_client_file,
+        ),
+    ];
+    for port in [GOOGLE_SECRET, "0", "65536"] {
+        cases.push((
+            "a port that is not one",
+            os("test"),
+            vec![
+                (GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned()),
+                (GOOGLE_LOOPBACK_PORT, os(port)),
+            ],
+            not_a_port,
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        cases.push((
+            "the port without the test key",
+            os("keychain-debug"),
+            vec![
+                (GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned()),
+                (GOOGLE_LOOPBACK_PORT, os(GOOGLE_SECRET)),
+            ],
+            port_without_the_test_key,
+        ));
+    }
+    for (case, key_source, google, expected) in cases {
+        let mut variables = vec![
+            (DATA_DIR, data.as_os_str().to_owned()),
+            (KEY_SOURCE, key_source),
+        ];
+        variables.extend(google);
+        let stderr = refused_at_once(&variables, &data);
+        assert_eq!(stderr, expected, "{case}");
+        assert!(!stderr.contains(GOOGLE_SECRET), "{case}: {stderr}");
     }
 }
 

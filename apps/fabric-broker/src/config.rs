@@ -407,7 +407,7 @@ fn not_a_variable(name: &OsStr) -> ConfigError {
 /// which a corrected value would not cure; a value is worth correcting only once its names are
 /// right. A client file that cannot be read or is malformed is not checked here: it is refused
 /// when the adapter is built. A Keychain key source with the client file is accepted with or
-/// without a rule prover (row 7 of E.1.2, and the run the lead ruled on, R8-82), and so is the
+/// without a rule prover (row 7 of E.1.2, and the run R8-82 rules on), and so is the
 /// test key with the client file and the port and no rule prover (row 8).
 ///
 /// # Errors
@@ -1804,6 +1804,19 @@ mod tests {
             ),
             RELATIVE_CLIENT_FILE,
         );
+        // Accepted, as recorded: a leading plus sign and a leading zero are read as 4711.
+        for port in ["+4711", "04711"] {
+            let config = config_from(vars(&with_base(
+                &dir,
+                &[(GOOGLE_CLIENT_FILE, &file), (GOOGLE_LOOPBACK_PORT, port)],
+            )))
+            .unwrap_or_else(|e| panic!("{port}: {e}"));
+            assert_eq!(
+                config.google.and_then(|google| google.loopback_port),
+                Some(4711),
+                "{port}"
+            );
+        }
     }
 
     /// The order of the refusals (`google_from`): a configuration that two of them refuse gets

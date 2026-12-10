@@ -4,18 +4,19 @@
 //! The process shell (design 10.6): it refuses arguments (exit 64) and a refused configuration
 //! (exit 78) before it reads stdin or starts a thread. A run whose configuration names Google
 //! then builds the Google adapter (`fabric_broker::google`), which reads the client file and
-//! refuses one that cannot be read or is malformed (exit 78); building its HTTP client may start
-//! a thread. Such a run then starts the Google provider's worker and the account link's sign-in
-//! and unlink workers before the store opens; a worker that cannot be started ends the start
-//! with exit 75, as a store that cannot be written does. Then it opens the store through the
-//! authority core, reads stdin as bounded lines on a thread, runs the prover and the provider
-//! on worker threads through `fabric_broker::shell`, runs due work, and writes frames to stdout
-//! one at a time. On unix, once the store is open, the shell binds the agent channel's socket
-//! in the data directory, and its connections' frames reach the core through the same loop
-//! (C.9). stdout carries frames only; diagnostics go to stderr. End of input on stdin is the
-//! order to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write
-//! to the store ends the run with exit 75. Every exit after the shell exists first stops the
-//! shell (`Shell::stop`) within its bounds, then closes the store.
+//! refuses one that cannot be read or is malformed (exit 78); building its HTTP client may start a
+//! thread. The installation's line, when there is one, is printed before the adapter is built, so a
+//! refused client file's line can come after it on stderr. Such a run then starts the Google
+//! provider's worker and the account link's sign-in and unlink workers before the store opens; a
+//! worker that cannot be started ends the start with exit 75, as a store that cannot be written
+//! does. Then it opens the store through the authority core, reads stdin as bounded lines on a
+//! thread, runs the prover and the provider on worker threads through `fabric_broker::shell`, runs
+//! due work, and writes frames to stdout one at a time. On unix, once the store is open, the shell
+//! binds the agent channel's socket in the data directory, and its connections' frames reach the
+//! core through the same loop (C.9). stdout carries frames only; diagnostics go to stderr. End of
+//! input on stdin is the order to stop (exit 0). A failed read of stdin or write of stdout is exit
+//! 74; a failed write to the store ends the run with exit 75. Every exit after the shell exists
+//! first stops the shell (`Shell::stop`) within its bounds, then closes the store.
 //!
 //! A practice run (a debug build with the test key and Isabelle and no Google,
 //! `Config::practice`) writes one fixed line on stderr before the store opens: approved changes
@@ -155,15 +156,20 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let mut shell = Shell::with_google(io::stdout().lock(), plan, google, sender.clone());
+    let mut shell = match google {
+        None => Shell::new(io::stdout().lock(), plan, sender.clone()),
+        Some(workers) => {
+            Shell::with_google(io::stdout().lock(), plan, Some(workers), sender.clone())
+        }
+    };
     let ending = Arc::new(AtomicBool::new(false));
     spawn_reader(sender, Arc::clone(&ending));
     let code = run(&mut shell, &mut broker, started, &events, &ending);
-    // After the last frames: the link's quit mark is set, the agent channel ends, with the wait
-    // for the quit's `Supersede`, when the quit routed one, between the writers' closes and the
-    // wait for them, then the Isabelle worker stops and its
-    // work directory goes. Then the store closes, so its lock covered that stop; a fault of the
-    // close is said on stderr and leaves the exit code as it is.
+    // After the last frames: the link's quit mark is set, the agent channel ends, with the wait for
+    // the quit's `Supersede`, when the quit routed one, between the writers' closes and the wait
+    // for them, then the Isabelle worker stops and its work directory goes. Then the store closes,
+    // so its lock covered that stop; a fault of the close is said on stderr and leaves the exit
+    // code as it is.
     shell.stop(&events);
     if let Err(fault) = broker.close() {
         eprintln!("fabric-broker: the store did not close cleanly: {fault}");
