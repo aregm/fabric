@@ -1803,6 +1803,7 @@ mod tests {
                 synthetic_agent: false,
                 isabelle: None,
                 installation: Installation::NotAsked,
+                google: None,
             };
             let plan = listener_plan(&config).expect("a listener on unix");
             assert_eq!(plan.data_dir, scratch.path());

@@ -397,6 +397,7 @@ impl Live {
             synthetic_agent: true,
             isabelle: Some(isabelle.clone()),
             installation: Installation::NotAsked,
+            google: None,
         };
         let mut options = ProverOptions::new(&isabelle, &config.data_dir);
         tune(&mut options);

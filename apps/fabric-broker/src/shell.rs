@@ -1778,6 +1778,7 @@ mod tests {
             synthetic_agent,
             isabelle,
             installation: crate::config::Installation::NotAsked,
+            google: None,
         }
     }
 
