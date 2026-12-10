@@ -420,6 +420,35 @@ fn an_unlink_whose_revocation_is_refused_is_not_confirmed_and_still_forgets() {
     rig.check_log();
 }
 
+/// The unlink's own bound on its one revocation attempt, 30 s (W05 3.9). This test waits 30
+/// real seconds on purpose: the bound is on the monotonic clock, which no test clock moves, and
+/// the lead asked for the adapter's own test of this bound. The fake holds the answer back 33 s,
+/// safely past the cut; dropping the fake wakes the held answer, so the test ends soon after the
+/// cut.
+#[test]
+fn an_unlink_whose_revocation_never_answers_is_cut_after_30_s_and_still_forgets() {
+    let rig = Rig::new();
+    rig.connect(1, Decision::allow());
+    let (_sign_in, mut unlink, _browser) = handles(&rig);
+    rig.fake.arm(Fault::on(
+        "POST",
+        "/revoke",
+        FaultAction::Delay(Duration::from_secs(33)),
+    ));
+    let started = std::time::Instant::now();
+    let outcome = unlink.unlink(&account(1), true);
+    let took = started.elapsed();
+    assert_eq!(outcome, Some(RevokeOutcome::NotConfirmed));
+    assert!(
+        took >= Duration::from_secs(29) && took <= Duration::from_secs(45),
+        "cut after 30 s, took {took:?}"
+    );
+    assert_eq!(rig.store.token(&account(1)), None);
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
+    assert_eq!(rig.fake.log().revocations().len(), 1, "one attempt");
+    rig.check_log();
+}
+
 #[test]
 fn an_unlink_with_no_stored_token_is_not_confirmed_and_sends_nothing() {
     let rig = Rig::new();
