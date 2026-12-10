@@ -23,6 +23,9 @@ Corrected 2026-12-08: step 12.4 said to allow a Keychain dialog at the AI client
 wrong. macOS asks nothing at that moment, and a dialog that does appear then is one to deny (the lead's ruling
 R6-11).
 
+Added 2026-12-09: step 12.5 now begins with one check, that the browser opens when you connect the first
+account, and says what to tell the session if it does not (asked by the lead).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. What you have at the end
@@ -417,9 +420,42 @@ and you can allow it.
 
 ### 12.5 The run
 
-Connect test accounts A and B on the Accounts and calendars screen, then go through the checks the session
-gives you (the rows of gate `CD-G2b` and the live checks LV1 to LV19 of the CD-W05 design, section 15). Every
-request an agent stands behind comes from the client of 12.4.
+**First, see that the browser opens.** This is the first thing the run has to show, before anything else.
+
+1. On the Accounts and calendars screen, click **Connect a Google account**. This is for test account A.
+2. Within a few seconds your default browser should come to the front on a page of Google
+   (`accounts.google.com`) that asks you to choose an account. The entry of the account in Fabric says "Waiting
+   for you to finish the sign-in in your browser".
+3. If that happens, go on: sign in as test account A.
+
+If no page of Google appears within about ten seconds, do not start the sign-in again. Tell the session, in
+words:
+
+- **What the account's entry says.** When Fabric's broker could not start the browser, it says "Fabric could
+  not open your browser for Google's sign-in, so the sign-in did not start." If it still says that it is
+  waiting, say that, and how long you waited.
+- **Whether anything appeared at all**: a browser window on another page, a dialog of macOS, a bounce in the
+  Dock. And which browser is your default.
+- **What the terminal printed** at that moment, if anything. Leave out any line that holds an address.
+
+Then run this one command in Terminal and say whether a browser page opened:
+
+```sh
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/open "https://www.google.com/"
+```
+
+Do not try to open a sign-in address by hand. Fabric makes that address for one attempt and never shows it.
+
+Why this comes first: Fabric's broker is started with a bare environment, a fixed program path and no home
+folder, and it opens the browser with macOS's `/usr/bin/open`. Nobody has yet seen `open` start a browser from
+such a process. No test may open a browser, so only this run can show it. If it does not work, no account can be
+connected, and the session has to change the build before the run can go on. The command above starts `open`
+from a bare environment in your own Terminal: it tells the session whether the bare environment alone is the
+cause.
+
+**Then the checks.** Connect test accounts A and B on the Accounts and calendars screen, then go through the
+checks the session gives you (the rows of gate `CD-G2b` and the live checks LV1 to LV19 of the CD-W05 design,
+section 15). Every request an agent stands behind comes from the client of 12.4.
 
 Tell the session what you saw at each step, in words. Do not paste a token, the content of the client file, or
 anything the Keychain shows.

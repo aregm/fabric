@@ -1355,7 +1355,7 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV7 | A real invitation reaches the owner's mailbox for `all`, and what `externalOnly` and `none` do; an answer with the whole attendee list is accepted from an attendee, changes only the own entry and tells the organizer (FA6) |
 | LV8 | Real recurring events as occurrences, with the offset of the zone asked for; a real all-day event; free/busy over several calendars and how long a window may be (FA8, FA12) |
 | LV9 | The Keychain item, on the debug service `ai.paracels.fabric.calendar.google.debug`: created, read after a restart, deleted at disconnect; not synchronized; the prompt after a rebuild. After the disconnect no item of the debug service remains, and none appeared under the product's service |
-| LV10 | `/usr/bin/open` from the broker as the host starts it, which also shows that the real address passes `SystemBrowser`'s check (3.2.1); the loopback redirect in Safari and in Chrome; what another user's `ps` shows of the address |
+| LV10 | `/usr/bin/open` from the broker as the host starts it, which also shows that the real address passes `SystemBrowser`'s check (3.2.1). The relay starts the broker with a bare environment, a fixed `PATH` and no `HOME`, and nobody has seen `open` start a browser from such a process: this is the first thing the live run shows (RUNBOOK 12.5; asked by the lead on 2026-12-09). Then the loopback redirect in Safari and in Chrome, and what another user's `ps` shows of the address |
 | LV11 | Real rate-limit answers, if they can be provoked safely (FA10) |
 | LV12 | The five scopes are enough for every call of section 6 and none is unused: the calendar list with `calendar.calendarlist.readonly`, free/busy with `calendar.freebusy` (it does not accept `calendar.events`), every events call with `calendar.events`. This is the scope freeze of PLAN 10.2 |
 | LV13 | The entry marked `self`: on the primary calendar it is the account (FA15); on a calendar another account shared it is that other account, and Fabric refuses to answer that person's invitation |
@@ -1685,7 +1685,11 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   not new; an order that waited past its bound starts nothing.
 - RK24 No session has run `KeychainTokenStore` or `SystemBrowser`: no session may touch the Keychain or open a
   browser. Their logic that needs neither is tested (the status mapping, the item's name, the command and which
-  addresses get one). The owner's ignored round-trip test and LV9 and LV10 are their first real runs.
+  addresses get one). The owner's ignored round-trip test and LV9 and LV10 are their first real runs. One thing
+  about the browser is open until then (added 2026-12-09): the broker runs with the relay's bare environment, a
+  fixed `PATH` and no `HOME`, and `/usr/bin/open` inherits it. If `open` starts no browser from there, every
+  sign-in ends `Cancelled(BrowserNotOpened)`. That fails closed and shows at the first connect of the live run;
+  the fix would then be the environment the adapter gives `open`, which today is the broker's own, unchanged.
 - RK23 Every supersede waits while a flow writes the token store. With the Keychain store of phase 2 a write
   may wait for the person, and a quit that supersedes then waits too. The lead takes this on in the core: no
   supersede runs on the broker's main loop; each is a job of the worker that runs unlink; at quit the shell
