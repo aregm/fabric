@@ -1724,14 +1724,14 @@ The agent is told that Fabric Calendar is not running while it runs in four case
 yet, it could not bind, the socket's mode is not yet set, and the broker is full or quitting (the table before).
 For a bind that failed the owner sees the reason in `health`. A full broker shows only as a count in the audit
 of failed handshakes, and a broker that is quitting shows nothing. The lead took these as its design intends
-(the description of pull request 87).
+(P2D ruling R6-95).
 
 **The end of a stream.** The broker ends a stream and closes its last descriptor soon after (P2D C.9.6, ruling
 R6-78). A child of the rule checker that was started at the instant of an accept can hold a descriptor of that
 stream for as long as it lives (P2D OPC13). With B16 the bridge reads the end within a second in both cases
 (14.10). Without B16 it would have woken at the broker's close in the first case. In the second it would have
 slept past the end for as long as that child lived, and sent every later call into a stream that accepts
-writes. P2D OPC13 relies on B16, and pull request 86 was merged before pull request 87.
+writes. P2D OPC13 relies on B16, and pull request 86 was merged before pull request 87 (P2D ruling R6-96).
 
 **The bundle (7.5).** `scripts/build-desktop.sh` builds the bridge by its package name with the broker, in one
 profile, and stages both; the bundle holds `Contents/MacOS/fabric-mcp-bridge` beside the broker. It checks the
