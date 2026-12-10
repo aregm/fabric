@@ -56,12 +56,18 @@
 // by the contract's checker before it is written; a frame the checker does not accept is not
 // written, and one line about it goes to stderr. stdout carries frames only.
 //
+// It plays a run set up for Google, so its hello lists the capability google_calendar beside the
+// fixture's (none), unless FABRIC_REPLAY_GOOGLE is "0". replay-broker-without-google.ts sets that,
+// for a run that is not set up for Google.
+//
 // It ignores the environment serve.ts passes for the real broker and writes nothing to disk. End
 // of input ends it.
 //
 //   node harness/serve.ts --broker harness/replay-broker.ts --port 4319
+//   node harness/serve.ts --broker harness/replay-broker-without-google.ts --port 4319
 import { readdirSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { CAPABILITY_GOOGLE_CALENDAR } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT, judge, loadContract } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 
 const PROTOCOL = "fabric-desktop/1";
@@ -77,7 +83,9 @@ const valuesOf = (prefix: string, except: string[] = []): any[] =>
   readdirSync(DIR).filter((f) => f.startsWith(prefix) && !except.some((e) => f.startsWith(e)) && f.endsWith(".json"))
     .map(value).filter((v) => v !== null);
 
-const HELLO = value("accept-owner-response-hello.json").result;
+const HELLO_FIXTURE = value("accept-owner-response-hello.json").result;
+const HELLO = process.env.FABRIC_REPLAY_GOOGLE === "0" ? HELLO_FIXTURE
+  : { ...HELLO_FIXTURE, capabilities: [...HELLO_FIXTURE.capabilities, CAPABILITY_GOOGLE_CALENDAR] };
 const SNAPSHOT = value("accept-owner-response-get-snapshot-rich.json").result;
 const DETAILS_PREFIX = "accept-owner-response-get-request-details-";
 // The details fixture `name`, its request id followed by `suffix`, for fixtures that share an id. A
