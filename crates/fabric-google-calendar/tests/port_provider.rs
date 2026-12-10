@@ -1159,6 +1159,110 @@ fn a_refresh_answered_invalid_grant_signals_auth_lost() {
     assert_eq!(rig.token_requests("refresh_token"), 1);
 }
 
+/// A Calendar call answered 403 `insufficientPermissions`, a read or a change, is answered
+/// `account_authentication_required` with the signal `AuthLost(GrantEnded)` and deletes
+/// nothing: the stored refresh token and the cached access token stay, the next call asks Google
+/// for no new token, and an unlink can still revoke the token (W05 6.10, RK29).
+#[test]
+fn a_403_for_a_missing_permission_signals_auth_lost_and_keeps_both_tokens() {
+    use fabric_broker_core::ports::{AccountLink, RevokeOutcome};
+    use fabric_google_calendar::oauth::RecordingBrowser;
+    use fabric_google_calendar::{GoogleLink, LinkParts, SharedClock};
+    use oauth_common::{Rig, account};
+    let rig = Rig::new();
+    rig.connect(1, fabric_google_fake::Decision::allow());
+    let stored = rig.store.token(&account(1)).expect("stored at sign-in");
+    let cached = rig
+        .cache
+        .get_valid(&account(1), rig.clock.now_ms(), 0)
+        .expect("cached at sign-in");
+    let deletes = rig.store.deletes();
+    let clock: SharedClock = Arc::new(rig.clock.clone());
+    let parts = LinkParts {
+        transport: Arc::clone(&rig.transport),
+        client: Arc::clone(&rig.client),
+        clock,
+        store: rig.store.clone(),
+        cache: rig.cache.clone(),
+    };
+    let mut provider = GoogleProvider::over(&parts);
+    let (_sign_in, mut unlink) = GoogleLink::handles(parts, Box::new(RecordingBrowser::new()));
+    let signal = Some(AccountSignal {
+        account_id: account(1),
+        kind: AccountSignalKind::AuthLost(ports::AuthLostCause::GrantEnded),
+    });
+
+    // A read.
+    rig.fake.arm(Fault::on(
+        "GET",
+        "/calendar/v3/users/me/calendarList",
+        FaultAction::error(403, "insufficientPermissions"),
+    ));
+    let done = provider.list(&list_order(&account(1)), in_time());
+    assert_eq!(
+        done.answer,
+        ListAnswer::Failed(ports::ReadFailure::Rejected {
+            code: FailureCode::AccountAuthenticationRequired
+        })
+    );
+    assert_eq!(done.account_signal, signal);
+
+    // A change.
+    let target = CalendarTarget {
+        calendar: CalendarRef {
+            account_id: account(1),
+            calendar_id: id("cal-1"),
+        },
+        provider_id: fabric_google_calendar::CalendarId::new("ann@example.com").expect("an id"),
+        time_zone: IanaZone::new(ZONE).expect("a zone"),
+        primary: true,
+    };
+    rig.fake.arm(Fault::on(
+        "POST",
+        "/calendar/v3/calendars/",
+        FaultAction::error(403, "insufficientPermissions"),
+    ));
+    let order = dispatch_order(&target, create(&target), Some(reserved(9)));
+    let done = provider.dispatch(&order, in_time());
+    let AttemptReport::Rejected { code, .. } = done.report else {
+        panic!("rejected, not {:?}", done.report);
+    };
+    assert_eq!(code, FailureCode::AccountAuthenticationRequired);
+    assert_eq!(done.account_signal, signal);
+
+    // Nothing was deleted.
+    assert_eq!(
+        rig.store.token(&account(1)).as_deref(),
+        Some(stored.as_str()),
+        "the refresh token stays"
+    );
+    assert_eq!(rig.store.deletes(), deletes, "no delete");
+    let kept = rig
+        .cache
+        .get_valid(&account(1), rig.clock.now_ms(), 0)
+        .expect("the access token stays");
+    assert_eq!(kept.expose(), cached.expose());
+    assert_eq!(rig.token_requests("refresh_token"), 0, "no refresh");
+
+    // The next call uses the kept token.
+    let done = provider.list(&list_order(&account(1)), in_time());
+    assert!(
+        matches!(done.answer, ListAnswer::Listed(_)),
+        "{:?}",
+        done.answer
+    );
+    assert_eq!(done.account_signal, None);
+    assert_eq!(rig.token_requests("refresh_token"), 0, "still no refresh");
+
+    // A disconnect can still revoke.
+    assert_eq!(
+        unlink.unlink(&account(1), true),
+        Some(RevokeOutcome::Revoked)
+    );
+    assert_eq!(rig.store.token(&account(1)), None);
+    assert!(rig.cache.get_valid(&account(1), 0, 0).is_none());
+}
+
 /// A read whose flag is false when it starts answers `Stopped` and sends nothing, not even the
 /// refresh of an access token the cache does not hold (R4-27), for both read tools.
 #[test]

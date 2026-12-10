@@ -847,7 +847,7 @@ else that is not a plain yes or a plain refusal is an unknown outcome. For a cha
 | 429, or 403 with reason `rateLimitExceeded` or `userRateLimitExceeded` | Transient, with `Retry-After` in whole seconds when present (at most 120 s) |
 | 403 with reason `quotaExceeded` | Rejected `provider_rejected` ("Google's usage limit for this calendar is reached") |
 | 403 with reason `forbiddenForNonOrganizer` | Rejected `provider_rejected` ("only the organizer can change this") |
-| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope. Nothing is deleted on this row: the stored refresh token and the cached access token stay. Only a failed refresh deletes (3.8). Google still accepts this token, so a disconnect can still revoke it; it leaves the store with a reconnect, a disconnect or the unlink of the next start (the lead's phase 2 design, D.8.3 and D.8.4). Stated 2026-12-09, after the review of the second pull request of step P7b: the row was built so and did not say it |
+| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope. Nothing is deleted on this row: the stored refresh token and the cached access token stay. Only a failed refresh deletes (3.8). Google still accepts this token, so a disconnect can still revoke it; it leaves the store with a reconnect, a disconnect or the unlink of the next start (the lead's phase 2 design, D.8.3 and D.8.4). Stated 2026-12-09, after the review of the second pull request of step P7b: the row was built so and did not say it. A test at the port pins it since that day (15.10) |
 | 403 with any other reason | Rejected `provider_rejected` ("Google refused the change for this account"), and `AccessChanged` for the account, so the core lists its calendars again |
 | 404, 409, 410, 412 | 6.6 to 6.8 |
 | any other status, a 3xx among them | Rejected `provider_rejected` |
@@ -1291,7 +1291,7 @@ of its own account.
 | g34 | Invitation: the attendee list after the change is exactly the approved one; kept attendees keep their answers; the own entry stays; a changed revision or a cut list at the read makes no PATCH |
 | g35 | Response: the whole list is sent and only the own entry differs; an occurrence is addressed by instance id and its original start is checked; without an own entry, and on a shared calendar, Rejected and no PATCH |
 | g36 | Delete: `If-Match` and `sendUpdates` as approved, then the one read of 6.8; 412, 404 and 410 are `revision_conflict` |
-| g37 | Classification, one case per row of 6.10, for a change and for a read; `Retry-After` is passed on and capped |
+| g37 | Classification, one case per row of 6.10, for a change and for a read; `Retry-After` is passed on and capped. At the port, with the real token store: a 403 `insufficientPermissions` keeps the stored token and the cached one, and an unlink still revokes (6.10, RK29; 15.10) |
 | g38 | Nothing sent (FAKE closed, deadline already past) is Transient; sent and unanswered is NoAnswer for a change and Transient for a read; every request came on its own connection |
 | g39 | A redirect is not followed; a body over its bound, a compressed body and a wrong content type are no usable answer |
 | g40 | One changing request per order: for every tool and every fault, FAKE's log holds at most one POST, PATCH or DELETE per order, and only a delete reads after it, at most once |
@@ -1355,7 +1355,7 @@ Each is run by the owner at the Mac with the accounts of RUNBOOK, in phase 2.
 | LV7 | A real invitation reaches the owner's mailbox for `all`, and what `externalOnly` and `none` do; an answer with the whole attendee list is accepted from an attendee, changes only the own entry and tells the organizer (FA6) |
 | LV8 | Real recurring events as occurrences, with the offset of the zone asked for; a real all-day event; free/busy over several calendars and how long a window may be (FA8, FA12) |
 | LV9 | The Keychain item, on the debug service `ai.paracels.fabric.calendar.google.debug`: created, read after a restart, deleted at disconnect; not synchronized; the prompt after a rebuild. After the disconnect no item of the debug service remains, and none appeared under the product's service |
-| LV10 | `/usr/bin/open` from the broker as the host starts it, which also shows that the real address passes `SystemBrowser`'s check (3.2.1); the loopback redirect in Safari and in Chrome; what another user's `ps` shows of the address |
+| LV10 | `/usr/bin/open` from the broker as the host starts it, which also shows that the real address passes `SystemBrowser`'s check (3.2.1). The relay starts the broker with a bare environment, a fixed `PATH` and no `HOME`, and nobody has seen `open` start a browser from such a process: this is the first thing the live run shows (RUNBOOK 12.5; asked by the lead on 2026-12-09). Then the loopback redirect in Safari and in Chrome, and what another user's `ps` shows of the address |
 | LV11 | Real rate-limit answers, if they can be provoked safely (FA10) |
 | LV12 | The five scopes are enough for every call of section 6 and none is unused: the calendar list with `calendar.calendarlist.readonly`, free/busy with `calendar.freebusy` (it does not accept `calendar.events`), every events call with `calendar.events`. This is the scope freeze of PLAN 10.2 |
 | LV13 | The entry marked `self`: on the primary calendar it is the account (FA15); on a calendar another account shared it is that other account, and Fabric refuses to answer that person's invitation |
@@ -1526,6 +1526,34 @@ address and a browser of Google's set does not open it. `SystemBrowser::open` it
 it would start `/usr/bin/open`: it is four lines around the tested function, and LV10 is its first real run. No
 test in `tests/` changed, and FAKE did not change.
 
+### 15.10 Results after the test of the 403 for a missing permission was added
+
+macOS, Apple silicon, 2026-12-09, debug profile, on a branch from `main` at `46c441a`. No source file of the
+adapter changes: one new test.
+
+- `sh scripts/verify.sh`: passed. 2158 tests passed, 0 failed, 54 ignored in the workspace. No other run of the
+  script was under way on the Mac.
+- Before `main` moved, on `4ebcae8` with the same adapter and the same test, the script failed once and then
+  passed. The failure was in five tests of the core's `tests/google_unlink.rs`, each with the store's answer "the
+  store key does not open the store". Those tests are the lead's; nothing of the adapter is in them. Two other
+  sessions were running the same script on this Mac at that time. That test file alone then passed three times
+  out of three, and a run of the whole script with no other run on the Mac passed. The lead is told.
+- The adapter alone: 335 passed, 0 failed, 1 ignored (the Keychain round trip). That is the 334 of 15.9 and one
+  new test.
+- Clippy with warnings as errors and the docs, on a scratch copy of the two crates with the platform switches set
+  as on Linux and then as on Windows: no warning.
+- With the cached token dropped on a 403 as on a 401, in both places, the new test fails at "the access token
+  stays".
+- Not run: Linux and Windows builds; anything against the real Google.
+
+The new test (6.10, RK29), in `tests/port_provider.rs`, with the real token store, the real cache, and the
+provider and the link built over the same parts: a list and a create, each answered 403
+`insufficientPermissions`, are answered `account_authentication_required` with the signal `AuthLost(GrantEnded)`
+for the order's account; afterwards the stored token is the same text, the store counted no delete, the cached
+access token is the same text and no refresh was asked for; the next list is listed with no refresh; and an
+unlink that revokes answers `Revoked`, after which the store and the cache hold nothing. FAKE did not change. No
+existing test changed.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 16. Integration (phase 2), in order
@@ -1657,7 +1685,11 @@ decision. Merging the pull request that carries them is the owner's acceptance.
   not new; an order that waited past its bound starts nothing.
 - RK24 No session has run `KeychainTokenStore` or `SystemBrowser`: no session may touch the Keychain or open a
   browser. Their logic that needs neither is tested (the status mapping, the item's name, the command and which
-  addresses get one). The owner's ignored round-trip test and LV9 and LV10 are their first real runs.
+  addresses get one). The owner's ignored round-trip test and LV9 and LV10 are their first real runs. One thing
+  about the browser is open until then (added 2026-12-09): the broker runs with the relay's bare environment, a
+  fixed `PATH` and no `HOME`, and `/usr/bin/open` inherits it. If `open` starts no browser from there, every
+  sign-in ends `Cancelled(BrowserNotOpened)`. That fails closed and shows at the first connect of the live run;
+  the fix would then be the environment the adapter gives `open`, which today is the broker's own, unchanged.
 - RK23 Every supersede waits while a flow writes the token store. With the Keychain store of phase 2 a write
   may wait for the person, and a quit that supersedes then waits too. The lead takes this on in the core: no
   supersede runs on the broker's main loop; each is a job of the worker that runs unlink; at quit the shell

@@ -199,12 +199,12 @@ impl Lists {
     }
 
     /// The account's list proof ended with no order for a cause that is not a verdict, and its
-    /// list starts again (R8-18, R8-49): from `now` while its re-proof count is below
-    /// `MAX_REPROOFS`, and the count rises; otherwise not before `now` plus
-    /// `LIST_MIN_INTERVAL_MS`, and the count starts again from zero. Such a cause never drops a
-    /// list for the run. The account always takes a new ask number, behind the accounts already
-    /// waiting (R8-61, R8-65): an ask of `AccessChanged` that waits for it is taken out, and the
-    /// account is wanted again from the earlier of the two times.
+    /// list is wanted again (R8-18, R8-49, R8-61, R8-65). The time is `now` while its re-proof
+    /// count is below `MAX_REPROOFS`, and the count rises; when the count is used up the time is
+    /// `now` plus `LIST_MIN_INTERVAL_MS`, and the count starts again from zero. When an ask is
+    /// already waiting for the account, the time is the earlier of that time and the waiting
+    /// ask's. The account always gets a new ask number, behind the accounts already waiting.
+    /// Such a cause never drops a list for the run.
     fn again(&mut self, account_id: &Id, now: i64) {
         self.proving.remove(account_id);
         let count = self.reproofs.get(account_id).copied().unwrap_or(0);
@@ -1287,7 +1287,8 @@ mod tests {
 
     /// R8-61, R8-65: an account wanted again after a list proof with no verdict takes a new
     /// place behind the accounts already waiting, also when an ask of `AccessChanged` made while
-    /// its proof ran was waiting for it; its time is the earlier of the two.
+    /// its proof ran was waiting for it; its time is the earlier of the two, `now` in the first
+    /// case and the waiting ask's when the re-proof count is used up.
     #[test]
     fn an_account_wanted_again_after_no_verdict_goes_behind_the_waiting_ones() {
         let a = Id::new("acct-a").unwrap();
@@ -1315,6 +1316,20 @@ mod tests {
         assert_eq!(lists.ready(70_000), Some(b.clone()), "B starts first");
         lists.wanted.remove(&b);
         assert_eq!(lists.ready(70_000), Some(a.clone()), "then A");
+
+        // The count used up: the time would be `now` plus the interval, and the waiting ask's
+        // earlier time wins.
+        lists.wanted.clear();
+        lists.proving.insert(a.clone(), 1);
+        lists.reproofs.insert(a.clone(), MAX_REPROOFS);
+        lists.want_after_change(a.clone(), 6_000);
+        let waiting = lists.wanted[&a];
+        assert_eq!(waiting.at, 5_000 + LIST_MIN_INTERVAL_MS);
+        lists.again(&a, 30_000);
+        assert!(30_000 + LIST_MIN_INTERVAL_MS > waiting.at);
+        assert_eq!(lists.wanted[&a].at, waiting.at, "the waiting ask's time");
+        assert!(lists.wanted[&a].ask > waiting.ask, "a new ask number");
+        assert!(!lists.reproofs.contains_key(&a), "the count starts again");
     }
 
     /// R8-18: `sent` clears the account's re-proof count when its order is handed out, and a

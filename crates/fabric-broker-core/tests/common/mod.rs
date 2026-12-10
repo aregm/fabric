@@ -1461,7 +1461,7 @@ pub struct Harness {
 
 impl Harness {
     /// A new data directory (a child of the temporary directory that does not exist yet) and a
-    /// broker started on it at `T0`.
+    /// broker started on it at `T0`. Panics if the store is not ready after the start.
     #[must_use]
     pub fn new(label: &str, attachments: Attachments) -> Harness {
         Harness::with_settings(label, attachments, Harness::settings())
@@ -1484,13 +1484,14 @@ impl Harness {
             transcript: Vec::new(),
         };
         let _ = h.start();
+        h.expect_store_ready();
         h
     }
 
     /// A new data directory holding the frozen store `fixture` (written by an earlier main, see
     /// `frozen_fixture`) and a broker started on it at `now`, which must be past the fixture's
     /// last commit. The start migrates the store and recovers its unfinished run. Returns the
-    /// start's output; nothing is seeded.
+    /// start's output; nothing is seeded. Panics if the store is not ready after the start.
     #[must_use]
     pub fn on_frozen(
         label: &str,
@@ -1513,6 +1514,7 @@ impl Harness {
             transcript: Vec::new(),
         };
         let output = h.start();
+        h.expect_store_ready();
         (h, output)
     }
 
@@ -1536,6 +1538,26 @@ impl Harness {
         self.broker = Some(broker);
         self.keep(&output);
         output
+    }
+
+    /// Panics unless the store of the running broker is open. The start's output says nothing
+    /// about a store that did not open, so the panic gives the broker's answer to one owner
+    /// frame, which names the reason. That frame is sent only when the store is not ready, and
+    /// it cannot reopen the store while the clock has not moved since the start.
+    pub fn expect_store_ready(&mut self) {
+        if self.broker().store_ready() {
+            return;
+        }
+        let id = "harness-store-check";
+        let output = self.handle(Input::OwnerLine(owner_line(id, "get_snapshot", json!({}))));
+        let answer = response(&output, id);
+        let said = answer["error"]["message"]
+            .as_str()
+            .unwrap_or("(no message)");
+        panic!(
+            "the store in {} is not ready after the start: {said}",
+            self.data_dir.display()
+        );
     }
 
     /// Drops the broker without `quit`: a kill after its last commit (design 7.2).
