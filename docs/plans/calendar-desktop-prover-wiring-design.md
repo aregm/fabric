@@ -1011,6 +1011,12 @@ has a provider account and is `connected` (phase 2 design, D.9.1 and D.9.2; ruli
 attaches Google before the third pull request of step P7b, so the practice provider still never gets a list order,
 and the sentence of the amendment above still holds for every run of a binary.
 
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). The
+binary attaches Google from this pull request on, exactly when its three workers were started (phase 2 design E.1.2,
+rulings R8-84 and R8-85). A run with Google and a rule checker that runs makes list orders for its connected Google
+accounts, so the sentence of the amendment above, "The core still makes no read or list order", holds for a list
+order only in a run without Google. The practice provider still never gets a list order.
+
 ### 4.4 Observation hook (X6)
 
 Amendment (2026-12-07, step P5a, first half; approved by the owner with the merge of its pull request). Removed in
