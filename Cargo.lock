@@ -486,6 +486,8 @@ dependencies = [
  "fabric-broker-policy",
  "fabric-desktop-contracts",
  "fabric-desktop-relay",
+ "fabric-google-calendar",
+ "fabric-google-fake",
  "fabric-mcp-bridge",
  "fabric-storage",
  "nix",

@@ -1677,6 +1677,57 @@ fn the_test_key_with_the_client_file_and_no_port_exits_78() {
     );
 }
 
+/// R8-68, the lead's point 10 of R8-82: with the test key, the loopback port and no rule
+/// checker, a client file that does not exist or is not a client file is refused when the
+/// adapter is built: exit 78 and one stderr line that names the variable and prints neither the
+/// path nor anything of the file, before any frame and before any store. The port is the test's
+/// own listener on the loopback address, and nothing connects to it: the adapter sends nothing
+/// when it is built, and the refusal comes before the store opens and before any worker.
+#[cfg(debug_assertions)]
+#[test]
+fn a_client_file_the_adapter_cannot_use_exits_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("a listener that does not block");
+    let port = listener.local_addr().expect("its address").port();
+    let folder = dir.0.join(GOOGLE_SECRET);
+    std::fs::create_dir_all(&folder).expect("the client file's folder");
+    let malformed = folder.join("malformed.json");
+    std::fs::write(&malformed, format!("not JSON {GOOGLE_SECRET}")).expect("a file");
+    for (client_file, problem) in [
+        (folder.join("missing.json"), "cannot be read"),
+        (malformed, "is not JSON"),
+    ] {
+        let stderr = refused_at_once(
+            &[
+                (DATA_DIR, data.as_os_str().to_owned()),
+                (KEY_SOURCE, OsString::from("test")),
+                (GOOGLE_CLIENT_FILE, client_file.into_os_string()),
+                (GOOGLE_LOOPBACK_PORT, OsString::from(port.to_string())),
+            ],
+            &data,
+        );
+        assert_eq!(
+            stderr,
+            format!(
+                "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE names a file that {problem}\n"
+            )
+        );
+        assert!(!stderr.contains(GOOGLE_SECRET), "{stderr}");
+    }
+    match listener.accept() {
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "something came to the loopback port"
+        ),
+        Ok(_) => panic!("something connected to the loopback port"),
+    }
+}
+
 /// p02: the store's lock keeps a second broker out; it stays up, answers `hello`, and answers
 /// everything else `store_unavailable`.
 #[test]

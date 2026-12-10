@@ -12,7 +12,11 @@
 //! - in a debug build, the synthetic classifier of a synthetic run without Isabelle, on a worker
 //!   thread of its own;
 //! - in a practice run (debug builds), the practice calendar's provider, on a worker thread of its
-//!   own.
+//!   own;
+//! - in a run with Google, the Google provider's worker in the same provider slot, and the
+//!   account link's sign-in worker and unlink worker, one thread each (R8-73), all over the one
+//!   adapter; main builds the adapter and starts the three workers before the store opens
+//!   ([`crate::google`], [`GoogleWorkers`], R8-84).
 //!
 //! Every worker sends its results on the main loop's bounded channel. The main thread never sends
 //! on that channel itself (it is its only receiver, so a full channel would never drain): the
@@ -43,18 +47,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::ConfigurationTexts;
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::Prover;
+use fabric_broker_core::ports::{
+    AccountLink, AttemptDone, AttemptReport, ConnectOrder, ConnectOutcome, DispatchOrder, FlowName,
+    ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone, ProofJob, ProverStatus, Provider,
+    ReadBack, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder, RevokeOutcome, SystemProofDone,
+    SystemProofJob, UnlinkOrder,
+};
 #[cfg(unix)]
 use fabric_broker_core::ports::{AgentInput, AgentReply, ConnectionId};
-use fabric_broker_core::ports::{
-    AttemptDone, AttemptReport, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder,
-    ProofDone, ProofJob, ProverStatus, Provider, ReadBack, ReadDone, ReadOrder, ReconcileDone,
-    ReconcileOrder, SystemProofDone, SystemProofJob,
-};
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::ToolName;
@@ -70,6 +74,7 @@ use fabric_storage::{OpenOptions, Store};
 #[cfg(any(target_os = "macos", debug_assertions))]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
+use crate::google::Google;
 #[cfg(unix)]
 use crate::listener::{AgentEvent, AgentListener, AgentWriter};
 use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
@@ -128,6 +133,13 @@ pub enum Event {
     Reconciled(Box<ReconcileDone>, Option<Box<EventView>>),
     /// The provider's answer to one list order.
     Listed(Box<ListDone>),
+    /// The sign-in worker's outcome of one sign-in.
+    Connected(Box<ConnectOutcome>),
+    /// The unlink worker's answer to one supersede: whether it ended a sign-in that was running.
+    Superseded(Box<FlowName>, bool),
+    /// The unlink worker's answer to one unlink: its id, the account, and the revocation
+    /// attempt's outcome when the unlink asked for one.
+    Unlinked(u64, Box<Id>, Option<RevokeOutcome>),
     /// What the agent channel's listener tells about one of its connections.
     #[cfg(unix)]
     Agent(AgentEvent),
@@ -288,6 +300,19 @@ impl Plan {
         #[cfg(not(debug_assertions))]
         let provider = None;
         Attachments { prover, provider }
+    }
+
+    /// [`Plan::attachments`] for a run with `google`: the provider is `ProviderKind::Google`
+    /// exactly when `google` holds the Google workers, already running, which
+    /// [`Shell::with_google`] then takes, so a run never attaches Google without them (R8-68,
+    /// R8-84). A run with Google has no practice calendar (`Config::practice`).
+    #[must_use]
+    pub fn attachments_with(&self, google: Option<&GoogleWorkers>) -> Attachments {
+        let mut attachments = self.attachments();
+        if google.is_some() {
+            attachments.provider = Some(ProviderKind::Google);
+        }
+        attachments
     }
 }
 
@@ -541,6 +566,13 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Read(done) => Some(Input::ReadDone(*done)),
         Event::Reconciled(done, view) => Some(Input::Reconciled(*done, view.map(|v| *v))),
         Event::Listed(done) => Some(Input::Listed(*done)),
+        Event::Connected(outcome) => Some(Input::Connected(*outcome)),
+        Event::Superseded(flow, ended) => Some(Input::Superseded { flow: *flow, ended }),
+        Event::Unlinked(unlink_id, account_id, outcome) => Some(Input::Unlinked {
+            unlink_id,
+            account_id: *account_id,
+            outcome,
+        }),
         Event::End | Event::Failed(_) => None,
         #[cfg(unix)]
         Event::Agent(_) => None,
@@ -610,6 +642,8 @@ pub struct Shell<W: Write> {
     stale_work_dir: Option<std::path::PathBuf>,
     /// The provider worker's jobs; `None` when no provider is attached.
     provider: Option<Sender<ProviderJob>>,
+    /// The account link's workers; `None` in a run without Google.
+    link: Option<LinkWorkers>,
     /// The synthetic agent.
     #[cfg(debug_assertions)]
     agent: Option<crate::synthetic::SyntheticAgent>,
@@ -638,8 +672,7 @@ pub struct Shell<W: Write> {
     /// worker is due while a job is out (PW 2.2).
     last_turn_ms: u64,
     /// The stderr line of each job dropped by `route`, in order: a provider order with no
-    /// provider attached, and a job of the account link, which no worker of this binary carries
-    /// out.
+    /// provider attached, and a job of the account link in a shell with no link workers.
     #[cfg(all(test, debug_assertions))]
     dropped: Vec<&'static str>,
     /// Where the listener binds, until the first route that sees the store ready takes it.
@@ -667,10 +700,23 @@ pub struct Shell<W: Write> {
 }
 
 impl<W: Write> Shell<W> {
-    /// Starts the classifier and provider workers now; the Isabelle worker waits for the open
-    /// store.
+    /// [`Shell::with_google`] with no Google: a run without Google.
     #[must_use]
     pub fn new(stdout: W, plan: Plan, events: SyncSender<Event>) -> Shell<W> {
+        Shell::with_google(stdout, plan, None, events)
+    }
+
+    /// Starts the classifier worker now, and the practice provider's worker in a practice run;
+    /// with `google` it takes the Google workers, which run already, as its provider worker and
+    /// its link workers. The Isabelle worker waits for the open store. `google` holds the
+    /// workers whose presence [`Plan::attachments_with`] told the core.
+    #[must_use]
+    pub fn with_google(
+        stdout: W,
+        plan: Plan,
+        google: Option<GoogleWorkers>,
+        events: SyncSender<Event>,
+    ) -> Shell<W> {
         let prover = match plan.prover {
             ProverChoice::None => ProverSlot::None,
             #[cfg(debug_assertions)]
@@ -680,13 +726,18 @@ impl<W: Write> Shell<W> {
             )),
             ProverChoice::Isabelle(options) => ProverSlot::Waiting(options),
         };
-        #[cfg(debug_assertions)]
-        let provider = plan
-            .practice
-            .as_ref()
-            .map(|calendar| spawn_provider(Box::new(calendar.provider()), events.clone()));
-        #[cfg(not(debug_assertions))]
-        let provider = None;
+        let (provider, link) = match google {
+            Some(GoogleWorkers { provider, link }) => (Some(provider), Some(link)),
+            #[cfg(debug_assertions)]
+            None => (
+                plan.practice
+                    .as_ref()
+                    .map(|calendar| spawn_provider(Box::new(calendar.provider()), events.clone())),
+                None,
+            ),
+            #[cfg(not(debug_assertions))]
+            None => (None, None),
+        };
         #[cfg(debug_assertions)]
         let practice = plan.practice.is_some();
         Shell {
@@ -695,6 +746,7 @@ impl<W: Write> Shell<W> {
             prover,
             stale_work_dir: Some(plan.work_dir),
             provider,
+            link,
             #[cfg(debug_assertions)]
             agent: plan.agent,
             #[cfg(debug_assertions)]
@@ -1041,9 +1093,10 @@ impl<W: Write> Shell<W> {
     /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
     /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. The account link's jobs
-    /// (`Connect`, `Supersede`, `Forget`, `Unlink`) have no worker in this binary: each prints
-    /// its fixed line and is dropped, with no input for the core (R8-53). Then binds the agent
-    /// channel's listener once, when the plan names one.
+    /// go to their workers in the order of `jobs` (R8-44, R8-73): `Connect` and `Forget` to the
+    /// sign-in worker, `Supersede` and `Unlink` to the unlink worker. A shell with no link
+    /// workers prints each one's fixed line and drops it, with no input for the core (R8-53,
+    /// R8-74). Then binds the agent channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -1073,11 +1126,24 @@ impl<W: Write> Shell<W> {
                     self.prove_system(*job);
                     continue;
                 }
-                // Nothing answers it, and no input is made up for the core (R8-53).
-                Err(NotAnOrder::NoWorker(line)) => {
-                    eprintln!("{line}");
-                    #[cfg(all(test, debug_assertions))]
-                    self.dropped.push(line);
+                Err(NotAnOrder::Link(job)) => {
+                    match (&self.link, job) {
+                        // Each worker lives as long as the shell; a send fails only when its
+                        // thread could not be started or panicked.
+                        (Some(link), LinkJob::SignIn(job)) => {
+                            let _ = link.sign_in.send(job);
+                        }
+                        (Some(link), LinkJob::Unlink(job)) => {
+                            let _ = link.unlink.send(job);
+                        }
+                        // Nothing answers it, and no input is made up for the core (R8-53).
+                        (None, job) => {
+                            let line = job.unattached();
+                            eprintln!("{line}");
+                            #[cfg(all(test, debug_assertions))]
+                            self.dropped.push(line);
+                        }
+                    }
                     continue;
                 }
             };
@@ -1580,14 +1646,57 @@ enum ProviderOrder {
 enum NotAnOrder {
     /// A proof job or a system proof job, for the prover.
     Prover(ProverJob),
-    /// A job no worker of this binary carries out, with its fixed stderr line.
-    NoWorker(&'static str),
+    /// A job of the account link, for its workers.
+    Link(LinkJob),
+}
+
+/// A job of the account link (R8-73).
+enum LinkJob {
+    /// For the sign-in worker.
+    SignIn(SignInJob),
+    /// For the unlink worker.
+    Unlink(UnlinkJob),
+}
+
+impl LinkJob {
+    /// The fixed stderr line for this kind of job when the shell has no link workers (R8-53).
+    fn unattached(&self) -> &'static str {
+        match self {
+            LinkJob::SignIn(SignInJob::Connect(_)) => {
+                "fabric-broker: a sign-in came with no account link attached; it is not carried out"
+            }
+            LinkJob::Unlink(UnlinkJob::Supersede(_)) => {
+                "fabric-broker: a supersede came with no account link attached; it is not carried out"
+            }
+            LinkJob::SignIn(SignInJob::Forget(_)) => {
+                "fabric-broker: a forget came with no account link attached; it is not carried out"
+            }
+            LinkJob::Unlink(UnlinkJob::Unlink(_)) => {
+                "fabric-broker: an unlink came with no account link attached; it is not carried out"
+            }
+        }
+    }
+}
+
+/// One job of the sign-in worker.
+enum SignInJob {
+    /// A sign-in, answered by its outcome.
+    Connect(ConnectOrder),
+    /// A forget of the account's tokens, which has no answer.
+    Forget(Id),
+}
+
+/// One job of the unlink worker.
+enum UnlinkJob {
+    /// A supersede of one sign-in, answered `Superseded`.
+    Supersede(FlowName),
+    /// An unlink, answered `Unlinked`.
+    Unlink(UnlinkOrder),
 }
 
 impl ProviderOrder {
     /// The provider's order `job` carries; a proof job or a system proof job comes back as a
-    /// job for the prover, and a job of the account link, which no worker of this binary
-    /// carries out, as its fixed stderr line (R8-53).
+    /// job for the prover, and a job of the account link as a job for its workers.
     fn of(job: Job) -> Result<ProviderOrder, NotAnOrder> {
         match job {
             Job::Prove(job) => Err(NotAnOrder::Prover(ProverJob::Agent(Box::new(job)))),
@@ -1597,18 +1706,16 @@ impl ProviderOrder {
             Job::Read(order) => Ok(ProviderOrder::Read(order)),
             Job::Reconcile(order) => Ok(ProviderOrder::Reconcile(order)),
             Job::List(order) => Ok(ProviderOrder::List(order)),
-            Job::Connect(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a sign-in came with no account link attached; it is not carried out",
-            )),
-            Job::Supersede(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a supersede came with no account link attached; it is not carried out",
-            )),
-            Job::Forget(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a forget came with no account link attached; it is not carried out",
-            )),
-            Job::Unlink(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: an unlink came with no account link attached; it is not carried out",
-            )),
+            Job::Connect(order) => {
+                Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Connect(order))))
+            }
+            Job::Supersede(flow) => Err(NotAnOrder::Link(LinkJob::Unlink(UnlinkJob::Supersede(
+                flow,
+            )))),
+            Job::Forget(account_id) => Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Forget(
+                account_id,
+            )))),
+            Job::Unlink(order) => Err(NotAnOrder::Link(LinkJob::Unlink(UnlinkJob::Unlink(order)))),
         }
     }
 
@@ -1643,27 +1750,29 @@ struct ProviderJob {
 }
 
 /// Runs `provider` on its own thread, the same way: jobs over an unbounded channel, results
-/// on the main loop's bounded one.
-#[cfg_attr(
-    not(debug_assertions),
-    allow(dead_code, reason = "only practice runs have a provider")
-)]
-fn spawn_provider(
-    mut provider: Box<dyn Provider>,
-    events: SyncSender<Event>,
-) -> Sender<ProviderJob> {
+/// on the main loop's bounded one. The practice provider's worker, so debug builds only.
+#[cfg(debug_assertions)]
+fn spawn_provider(provider: Box<dyn Provider>, events: SyncSender<Event>) -> Sender<ProviderJob> {
     let (jobs, received) = mpsc::channel::<ProviderJob>();
-    thread::spawn(move || {
-        for job in received {
-            if events
-                .send(carry_out(provider.as_mut(), &job.order, job.until))
-                .is_err()
-            {
-                return;
-            }
-        }
-    });
+    thread::spawn(move || provide(provider, &received, &events));
     jobs
+}
+
+/// The provider worker's loop: each job carried out in its order, its answer sent on the main
+/// loop's channel; it returns when the queue closes or the main loop is gone.
+fn provide(
+    mut provider: Box<dyn Provider>,
+    received: &Receiver<ProviderJob>,
+    events: &SyncSender<Event>,
+) {
+    for job in received {
+        if events
+            .send(carry_out(provider.as_mut(), &job.order, job.until))
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// The provider worker's work for one job: the answer of the provider's method for the kind of
@@ -1671,10 +1780,6 @@ fn spawn_provider(
 /// its view of the event in two cases only: an `Applied` that is not confirmed and returned an
 /// event, and a `Found` that does not match the approval of a create (R5-55). A confirmed
 /// `Applied` ignores a stray returned event, so it asks for no view (R5-53).
-#[cfg_attr(
-    not(debug_assertions),
-    allow(dead_code, reason = "only practice runs have a provider")
-)]
 fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant) -> Event {
     match order {
         ProviderOrder::Dispatch(order) => {
@@ -1707,6 +1812,145 @@ fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant)
         }
         ProviderOrder::List(order) => Event::Listed(Box::new(provider.list(order, until))),
     }
+}
+
+/// The three workers of a run with Google, running (R8-73, R8-84): the provider worker over the
+/// Google provider, the sign-in worker and the unlink worker. Main starts them before the store
+/// opens, and [`Plan::attachments_with`] attaches Google only with them; the shell then takes
+/// them ([`Shell::with_google`]). Each ends when its queue closes, after the job it is on.
+pub struct GoogleWorkers {
+    /// The provider worker's queue.
+    provider: Sender<ProviderJob>,
+    /// The account link's workers.
+    link: LinkWorkers,
+}
+
+impl GoogleWorkers {
+    /// Starts the three workers over `google`, whose answers go on `events`, each on a thread
+    /// of its own made by `thread::Builder`.
+    ///
+    /// # Errors
+    ///
+    /// The stderr line of the first worker whose thread could not be started. The workers
+    /// started before it end then, since their queues close; main refuses the start (R8-84).
+    pub fn start(
+        google: Google,
+        events: &SyncSender<Event>,
+    ) -> Result<GoogleWorkers, &'static str> {
+        let Google {
+            provider,
+            sign_in,
+            unlink,
+            quit,
+        } = google;
+        let provider = start_provider(Box::new(provider), events.clone()).map_err(|_| {
+            "fabric-broker: the Google provider's worker could not be started, so this run does not start"
+        })?;
+        let sign_in = start_sign_in(Box::new(sign_in), events.clone()).map_err(|_| {
+            "fabric-broker: the sign-in worker could not be started, so this run does not start"
+        })?;
+        let unlink = start_unlink(Box::new(unlink), events.clone()).map_err(
+            |_| "fabric-broker: the unlink worker could not be started, so this run does not start",
+        )?;
+        Ok(GoogleWorkers {
+            provider,
+            link: LinkWorkers {
+                sign_in,
+                unlink,
+                quit,
+            },
+        })
+    }
+}
+
+/// The account link's workers of a run with Google (R8-73).
+struct LinkWorkers {
+    /// The sign-in worker's queue.
+    sign_in: Sender<SignInJob>,
+    /// The unlink worker's queue.
+    unlink: Sender<UnlinkJob>,
+    /// The link's quit mark, taken before the sign-in handle moved to its thread (R8-72).
+    #[expect(dead_code, reason = "no path of the shell sets the quit mark yet")]
+    quit: fabric_google_calendar::QuitMark,
+}
+
+/// Starts the provider worker over `provider` on a thread of its own made by `thread::Builder`,
+/// running [`provide`]; `Err` when the thread cannot be started.
+fn start_provider(
+    provider: Box<dyn Provider>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<ProviderJob>> {
+    let (jobs, received) = mpsc::channel::<ProviderJob>();
+    thread::Builder::new()
+        .name("fabric-provider".to_owned())
+        .spawn(move || provide(provider, &received, &events))?;
+    Ok(jobs)
+}
+
+/// Starts the sign-in handle `link` on one thread with one queue (R8-44, R8-73): it takes each
+/// job in the order `route` sent it and runs it to its end; the outcome of a `Connect` goes on
+/// the main loop's channel with a blocking send before the next job is taken, and the channel
+/// and the main loop keep that order into the core. A `Forget` has no answer. `Err` when the
+/// thread cannot be started.
+fn start_sign_in(
+    mut link: Box<dyn AccountLink>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<SignInJob>> {
+    let (jobs, received) = mpsc::channel::<SignInJob>();
+    thread::Builder::new()
+        .name("fabric-sign-in".to_owned())
+        .spawn(move || {
+            for job in received {
+                match job {
+                    SignInJob::Connect(order) => {
+                        let outcome = link.connect(&order);
+                        if events.send(Event::Connected(Box::new(outcome))).is_err() {
+                            return;
+                        }
+                    }
+                    SignInJob::Forget(account_id) => link.forget(&account_id),
+                }
+            }
+        })?;
+    Ok(jobs)
+}
+
+/// Starts the unlink handle `link` on one thread (R8-73). A `Supersede` supersedes its sign-in
+/// and is answered `Superseded`. An `Unlink` supersedes first when the order names a
+/// generation, then unlinks with the order's `revoke`, and is answered `Unlinked` with the
+/// order's id and account, and the revocation's outcome only when the order asked for one; the
+/// supersede inside it has no answer of its own. Every answer is a blocking send, so an
+/// `Unlinked` is never dropped. `Err` when the thread cannot be started.
+fn start_unlink(
+    mut link: Box<dyn AccountLink>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<UnlinkJob>> {
+    let (jobs, received) = mpsc::channel::<UnlinkJob>();
+    thread::Builder::new()
+        .name("fabric-unlink".to_owned())
+        .spawn(move || {
+            for job in received {
+                let event = match job {
+                    UnlinkJob::Supersede(flow) => {
+                        let ended = link.supersede(&flow.account_id, flow.generation);
+                        Event::Superseded(Box::new(flow), ended)
+                    }
+                    UnlinkJob::Unlink(order) => {
+                        if let Some(generation) = order.supersede {
+                            let _ = link.supersede(&order.account_id, generation);
+                        }
+                        let outcome = link
+                            .unlink(&order.account_id, order.revoke)
+                            .filter(|_| order.revoke);
+                        Event::Unlinked(order.unlink_id, Box::new(order.account_id), outcome)
+                    }
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(jobs)
 }
 
 #[cfg(test)]
@@ -5207,6 +5451,10 @@ mod tests {
             assert_eq!(text_of(&elsewhere, AgentClient::ClaudeDesktop), None);
         }
     }
+
+    /// The shell with the Google adapter against the fake Google server, in process (R8-77).
+    #[cfg(debug_assertions)]
+    mod google_link;
 
     /// The agent channel through the shell (R6-47, R6-56 to R6-64, C.9.5, C.9.6, CD19). Each test
     /// sets the listener in its plan on a short scratch directory and opens the store with the

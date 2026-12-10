@@ -5,20 +5,24 @@
 //! and stdout. Its state lives in the encrypted store (`fabric-storage`) in its data directory;
 //! its decisions are the authority core's (`fabric-broker-core`). The executable composes them:
 //! it checks its configuration before anything starts, opens the store with the key its
-//! configuration names, runs the core on its main thread and the prover and the provider on
-//! worker threads, and writes frames. When its main loop ends it ends the agent channel, stops
-//! the Isabelle worker, then closes the store.
+//! configuration names, runs the core on its main thread and the prover, the provider and the
+//! account link's sign-in and unlink workers on worker threads, and writes frames. When its main
+//! loop ends it ends the agent channel, stops the Isabelle worker, then closes the store.
 //!
 //! The rule prover is Isabelle, started once the store is open when the three Isabelle variables
-//! name it, and pinned to the rule theory the broker was built with. Without a ready rule checker
-//! a call that would make a request is refused `prover_unavailable` and records nothing, and a
-//! request left open by an earlier run ends undecided. No Google account can be connected
-//! (CD-W05). The core holds the agent handshake and answers the owner's agent commands. On
-//! unix, in a debug and in a release build, the broker listens for agents on the socket
-//! `run/agent.sock` in its data directory once its store is open: a connection is accepted only
-//! from a process of the same user, within the caps on connections and on handshakes, and is
-//! closed when it does not prove an approved agent's key within the handshake's time. Other
-//! systems have no listener, so no agent program can connect there.
+//! name it, and pinned to the rule theory the broker was built with. Without a ready rule checker a
+//! call that would make a request is refused `prover_unavailable` and records nothing, and a
+//! request left open by an earlier run ends undecided. A run whose configuration names Google's
+//! client file attaches Google: the adapter is built and its three workers are started before the
+//! store opens, and the owner can connect and disconnect Google accounts; calendars are listed and
+//! changes carried out only while the rule checker runs. With the test key such a run talks only to
+//! the fake Google server on the loopback port, keeps its tokens in memory and opens no browser.
+//! The core holds the agent handshake and answers the owner's agent commands. On unix, in a debug
+//! and in a release build, the broker listens for agents on the socket `run/agent.sock` in its data
+//! directory once its store is open: a connection is accepted only from a process of the same user,
+//! within the caps on connections and on handshakes, and is closed when it does not prove an
+//! approved agent's key within the handshake's time. Other systems have no listener, so no agent
+//! program can connect there.
 //! A debug build started with the test key and a scratch data directory can run a synthetic
 //! agent (`FABRIC_BROKER_SYNTHETIC_AGENT=1`) so a person can see requests. With Isabelle too, with
 //! or without the synthetic agent, it is a practice run: it seeds the practice account and runs
@@ -29,7 +33,9 @@
 //! synthetic agent and no Isabelle keeps the name "Synthetic calendar (test build)") and in the
 //! agent's proof answer. Nothing else an agent asks is carried out.
 //!
-//! - [`config`]: the eight variables the broker reads, and its exit codes.
+//! - [`config`]: the variables the broker reads (ten in a debug build, nine in a release build,
+//!   which has no loopback port of the fake Google server), and its exit codes.
+//! - [`google`]: the Google adapter of a run with Google, its token store and its browser.
 //! - `listener` (unix): the agent channel's socket, its checks, and the threads that accept,
 //!   read and write its connections. The shell binds it.
 //! - [`reader`]: the bounded line reader for stdin and for the agent channel's connections.
@@ -50,6 +56,7 @@
 //! package decisions L1 to L7.
 
 pub mod config;
+pub mod google;
 #[cfg(unix)]
 pub mod listener;
 #[cfg(debug_assertions)]
