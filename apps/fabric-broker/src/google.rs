@@ -173,7 +173,7 @@ mod assemble {
     };
 
     use super::{Google, Tokens};
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     use crate::config::GOOGLE_LOOPBACK_PORT;
     use crate::config::{ConfigError, GOOGLE_CLIENT_FILE, GoogleSettings, KeySource};
 
