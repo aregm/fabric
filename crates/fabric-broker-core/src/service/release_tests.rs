@@ -258,31 +258,50 @@ fn a_release_core_reaches_a_session_only_through_the_handshake() {
 }
 
 /// README section 7 of the contract (R8-85): a release core lists `google_calendar` in the
-/// owner's `hello` when the Google provider is attached, as a debug core does; the name is not
-/// debug-only.
+/// owner's `hello` when the Google provider is attached, as a debug core does, both on a ready
+/// store and while another opener holds the store at the start, so that no core runs; the name
+/// is not debug-only. The name compared is the contract crate's constant.
 #[test]
 fn a_release_core_lists_google_calendar_with_the_google_provider() {
+    let google = json!([fabric_desktop_contracts::owner::CAPABILITY_GOOGLE_CALENDAR]);
+    let start = |dir: &TempDir| {
+        Broker::start(
+            testing::opener(dir),
+            Settings::cd_w04("release test".to_owned()),
+            Attachments {
+                provider: Some(ProviderKind::Google),
+                ..testing::isabelle()
+            },
+            testing::no_texts(),
+            T0,
+        )
+        .unwrap_or_else(|e| panic!("the broker does not start: {e}"))
+    };
+    let params =
+        json!({"client": {"name": "test", "build": "1"}, "schema_version": SCHEMA_VERSION});
     let dir = TempDir::new();
-    let (broker, output) = Broker::start(
-        testing::opener(&dir),
-        Settings::cd_w04("release test".to_owned()),
-        Attachments {
-            provider: Some(ProviderKind::Google),
-            ..testing::isabelle()
-        },
-        testing::no_texts(),
-        T0,
-    )
-    .unwrap_or_else(|e| panic!("the broker does not start: {e}"));
+    let (broker, output) = start(&dir);
     assert!(output.halt.is_none());
+    assert!(broker.store_ready());
     let mut run = Release {
         dir,
         broker,
         now: T0,
     };
-    let hello = run.owner(
-        "hello",
-        json!({"client": {"name": "test", "build": "1"}, "schema_version": SCHEMA_VERSION}),
-    );
-    assert_eq!(hello["capabilities"], json!(["google_calendar"]));
+    let hello = run.owner("hello", params.clone());
+    assert_eq!(hello["capabilities"], google, "ready");
+
+    let Release { dir, broker, .. } = run;
+    drop(broker);
+    let held = (testing::opener(&dir))(i64::try_from(T0).unwrap()).unwrap();
+    let (broker, _) = start(&dir);
+    assert!(!broker.store_ready());
+    let mut run = Release {
+        dir,
+        broker,
+        now: T0,
+    };
+    let hello = run.owner("hello", params);
+    assert_eq!(hello["capabilities"], google, "store held");
+    held.close().unwrap();
 }

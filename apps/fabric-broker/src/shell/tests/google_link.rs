@@ -1044,15 +1044,20 @@ fn other_flow() -> FlowName {
 
 /// The quit while a sign-in is under way and the unlink worker is free (R8-75 as R8-82 changed
 /// it): the quit routes the core's `Supersede` with a channel of its own; the stop's wait ends
-/// at its answer, well before its cap; the sign-in ends `Cancelled(Superseded)`. The quit's
-/// `Supersede` is never answered on the main channel, while one that is not the quit's, routed
-/// before the quit, is. The main channel is kept drained: the test read every event before the
-/// quit, and the sign-in's outcome is the one event that follows. Bound: the stop takes less
-/// than `QUIT_SUPERSEDE_WAIT_MS`; only a wait to the cap reaches it. The `Supersede` routed before
-/// the quit is built in the test for a flow the core does not know, not handed out by the core: a
-/// state the core never makes.
+/// at its answer (the stop's inner form says `Answered`, not a wait that ran to its cap or
+/// deadline); the sign-in ends `Cancelled(Superseded)`. The quit's `Supersede` is never
+/// answered on the main channel, while one that is not the quit's, routed before the quit, is.
+/// The main channel is kept drained: the test read every event before the quit, and the
+/// sign-in's outcome is the one event that follows. The value depends on the unlink worker
+/// answering within the cap: on a machine so loaded that the worker wakes later than that, the
+/// wait ends with no answer and the test fails with no fault in the code. Asserting the value
+/// does not remove that dependence; it no longer counts the stop's other work. The time bound,
+/// `QUIT_WRITE_BOUND_MS` plus 1 s (the stop's own deadline plus a margin for a loaded machine),
+/// only shows that the stop does not hang. The `Supersede` routed before the quit is built in
+/// the test for a flow the core does not know, not handed out by the core: a state the core
+/// never makes.
 #[test]
-fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap() {
+fn a_quit_during_a_sign_in_has_its_supersede_answered_off_the_main_channel() {
     let (mut run, _browser, account_id) = sign_in_under_way("google-quit-free");
     run.shell
         .route(&run.broker, vec![Job::Supersede(other_flow())]);
@@ -1077,10 +1082,10 @@ fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap(
         ..
     } = run;
     let began = Instant::now();
-    assert!(shell.stop(&events));
+    assert_eq!(shell.stop_waited(&events), (true, SupersedeWait::Answered));
     let took = began.elapsed();
     assert!(
-        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
         "the stop took {took:?}"
     );
     let Ok(Event::Connected(outcome)) = events.recv_timeout(ANSWER_BOUND) else {
@@ -1099,21 +1104,24 @@ fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap(
     drop(broker);
 }
 
-/// D.8.6: a blocked unlink worker costs the wait its cap and no more (R8-75 as R8-82 changed
+/// D.8.6: a blocked unlink worker ends the quit's wait with no answer (R8-75 as R8-82 changed
 /// it). Before the quit, `QUEUED_EVENTS + 1` supersedes that are not the quit's go to the unlink
 /// worker and nobody reads the main channel: their answers fill it and the worker blocks on the
-/// last send, so it cannot take the quit's job. The stop then waits `QUIT_SUPERSEDE_WAIT_MS`
-/// and goes on. Bounds a loaded machine meets: at least `QUIT_SUPERSEDE_WAIT_MS` (the wait ends
-/// by its cap, which begins after the stop began), and at most `QUIT_WRITE_BOUND_MS` plus 1 s:
-/// the stop's own deadline for the agent channel, which bounds the wait on unix, plus a margin
-/// for a loaded machine. So the test shows the wait from below at `QUIT_SUPERSEDE_WAIT_MS`
-/// (250 ms), and from above only at that bound, not at the cap. Once the test reads, the
+/// last send, so it cannot take the quit's job. The stop's inner form says `Ended`: the wait ran
+/// to the earlier of its cap and the stop's deadline, and the stop went on. Bounds a loaded
+/// machine meets: at least `QUIT_SUPERSEDE_WAIT_MS`, since either the cap ran, which begins
+/// when the wait begins, after the stop began, or the stop's deadline did, which begins when the
+/// stop begins and is longer than the cap; and at most `QUIT_WRITE_BOUND_MS` plus 1 s, which
+/// only shows that the stop does not hang. That the wait ends at its cap, from below at 250 ms
+/// and from above only at 1 s, is shown where the cap can be told from a deadline, in
+/// `the_wait_says_how_it_ended_at_its_answer_drop_cap_or_deadline`; the constant itself is
+/// pinned there at 250 ms. Once the test reads, the
 /// worker answers those supersedes on the main channel, then takes the quit's job, which ends
 /// the sign-in; the quit's own answer never reaches the main channel. The supersedes routed
 /// before the quit are built in the test for a flow the core does not know, not handed out by
 /// the core: a state the core never makes.
 #[test]
-fn quit_waits_at_most_quit_supersede_wait_ms_for_the_supersede_acknowledgement() {
+fn a_blocked_unlink_worker_ends_the_quits_wait_with_no_answer() {
     let (mut run, _browser, account_id) = sign_in_under_way("google-quit-blocked");
     run.shell.route(
         &run.broker,
@@ -1135,7 +1143,7 @@ fn quit_waits_at_most_quit_supersede_wait_ms_for_the_supersede_acknowledgement()
         ..
     } = run;
     let began = Instant::now();
-    assert!(shell.stop(&events));
+    assert_eq!(shell.stop_waited(&events), (true, SupersedeWait::Ended));
     let took = began.elapsed();
     assert!(
         took >= Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
@@ -1208,11 +1216,12 @@ fn a_connect_queued_at_the_quit_opens_no_browser() {
 }
 
 /// The mark at a stop with no quit, a fault's path (R8-82, point 2 (d)): the stop
-/// sets the mark; no `Supersede` was routed, so nothing waits: the stop takes less than
-/// `QUIT_SUPERSEDE_WAIT_MS`. The sign-in under way goes on; once the person allows it, it
-/// ends, and the `Connect` queued behind it is answered `Cancelled(Superseded)` by the mark and
-/// opens no browser. Both `Connect`s are built in the test and routed by hand, for accounts the
-/// core does not know: a state the core never makes.
+/// sets the mark; no `Supersede` was routed, so nothing waits: the stop's inner form says
+/// `NoneRouted`. The time bound, the stop's own deadline plus 1 s, only shows that the stop does
+/// not hang. The sign-in under way goes on;
+/// once the person allows it, it ends, and the `Connect` queued behind it is answered
+/// `Cancelled(Superseded)` by the mark and opens no browser. Both `Connect`s are built in the
+/// test and routed by hand, for accounts the core does not know: a state the core never makes.
 #[test]
 fn a_stop_without_a_quit_sets_the_mark_and_waits_for_nothing() {
     let browser = RecordingBrowser::new();
@@ -1244,10 +1253,13 @@ fn a_stop_without_a_quit_sets_the_mark_and_waits_for_nothing() {
         ..
     } = run;
     let began = Instant::now();
-    assert!(shell.stop(&events));
+    assert_eq!(
+        shell.stop_waited(&events),
+        (true, SupersedeWait::NoneRouted)
+    );
     let took = began.elapsed();
     assert!(
-        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
         "the stop took {took:?}"
     );
     assert_eq!(format!("{mark:?}"), "QuitMark(true)");
@@ -1281,7 +1293,9 @@ fn a_stop_without_a_quit_sets_the_mark_and_waits_for_nothing() {
 
 /// Without link workers the stop is as before (R8-75 as R8-82 changed it): the core, with
 /// Google attached, hands out the quit's `Supersede` for its sign-in, and the shell drops it
-/// with its line, so nothing waits: the stop takes less than `QUIT_SUPERSEDE_WAIT_MS`.
+/// with its line before it would give it an answer channel, so the shell holds none and nothing
+/// waits: the stop's inner form says `NoneRouted`, not `Dropped`. The time bound, the stop's own
+/// deadline plus 1 s, only shows that the stop does not hang.
 #[test]
 fn without_link_workers_a_quit_routes_no_supersede_and_the_stop_does_not_wait() {
     let dir = TempDir::new("google-quit-no-workers");
@@ -1302,33 +1316,53 @@ fn without_link_workers_a_quit_routes_no_supersede_and_the_stop_does_not_wait() 
     assert_eq!(shell.dropped, [CONNECT_DROPPED, SUPERSEDE_DROPPED]);
     assert!(shell.quit_supersede.is_none());
     let began = Instant::now();
-    assert!(shell.stop(&events));
+    assert_eq!(
+        shell.stop_waited(&events),
+        (true, SupersedeWait::NoneRouted)
+    );
     let took = began.elapsed();
     assert!(
-        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
         "the stop took {took:?}"
     );
 }
 
-/// The wait ends at the earlier of its cap and the stop's deadline (R8-82, point 2 (a)): with no
-/// answer routed it does not wait; with a deadline 20 ms away and no answer it ends at that
-/// deadline, before the cap; with the worker gone it ends at once (bound: less than
-/// `QUIT_SUPERSEDE_WAIT_MS` each). With the worker alive and no answer, a deadline 10 s away and
-/// no deadline (off unix) each end at the cap (bounds: at least `QUIT_SUPERSEDE_WAIT_MS`, which
-/// `recv_timeout` cannot undershoot, and less than 1 s, which a loaded machine meets). A cap
-/// anywhere from 250 ms to 1 s would still pass: the bounds pin it from both sides, not
-/// exactly.
+/// The wait ends at the earlier of its cap and the stop's deadline (R8-82, point 2 (a)), and
+/// says how it ended. With no answer routed it does not wait (`NoneRouted`). With the answer
+/// sent it ends at once (`Answered`). With a deadline 20 ms away and no answer it ends at that
+/// deadline, before the cap (`Ended`). With the worker gone it ends at once (`Dropped`). Each
+/// of those is bounded by less than `QUIT_SUPERSEDE_WAIT_MS`. With the worker alive and no
+/// answer, a deadline 10 s away and no deadline (off unix) each end at the cap (`Ended`;
+/// bounds: at least `QUIT_SUPERSEDE_WAIT_MS`, which `recv_timeout` cannot undershoot, and less
+/// than 1 s, which a loaded machine meets and which is long before the deadline 10 s away).
+/// So the cap is bounded from below at 250 ms and from above only at 1 s: a cap computed
+/// anywhere from 250 ms to 1 s would still pass. The constant itself is pinned at 250 ms.
 #[test]
-fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
+fn the_wait_says_how_it_ended_at_its_answer_drop_cap_or_deadline() {
+    assert_eq!(QUIT_SUPERSEDE_WAIT_MS, 250);
     let cap = Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS);
     let began = Instant::now();
-    await_quit_supersede(None, Some(after_ms(began, QUIT_WRITE_BOUND_MS)));
+    assert_eq!(
+        await_quit_supersede(None, Some(after_ms(began, QUIT_WRITE_BOUND_MS))),
+        SupersedeWait::NoneRouted
+    );
     assert!(began.elapsed() < cap, "{:?}", began.elapsed());
 
     let (answer, answered) = mpsc::channel::<()>();
+    answer.send(()).expect("the answer is sent");
+    let began = Instant::now();
+    assert_eq!(
+        await_quit_supersede(Some(&answered), Some(after_ms(began, 10_000))),
+        SupersedeWait::Answered
+    );
+    assert!(began.elapsed() < cap, "{:?}", began.elapsed());
+
     let deadline = after_ms(Instant::now(), 20);
     let began = Instant::now();
-    await_quit_supersede(Some(&answered), Some(deadline));
+    assert_eq!(
+        await_quit_supersede(Some(&answered), Some(deadline)),
+        SupersedeWait::Ended
+    );
     assert!(
         Instant::now() >= deadline,
         "the wait ended before the deadline"
@@ -1337,7 +1371,11 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
 
     for deadline in [Some(after_ms(Instant::now(), 10_000)), None] {
         let began = Instant::now();
-        await_quit_supersede(Some(&answered), deadline);
+        assert_eq!(
+            await_quit_supersede(Some(&answered), deadline),
+            SupersedeWait::Ended,
+            "{deadline:?}"
+        );
         let took = began.elapsed();
         assert!(took >= cap, "{deadline:?}: the wait took {took:?}");
         assert!(
@@ -1348,7 +1386,10 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
 
     drop(answer);
     let began = Instant::now();
-    await_quit_supersede(Some(&answered), None);
+    assert_eq!(
+        await_quit_supersede(Some(&answered), None),
+        SupersedeWait::Dropped
+    );
     assert!(began.elapsed() < cap, "{:?}", began.elapsed());
 }
 
@@ -1360,10 +1401,10 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
 /// on the main channel, no pending result, nothing handed to a prover, and nothing on stdout.
 /// The test does not read stderr: the line is seen where the shell records it. The run goes
 /// on. After the quit, a `Connect` and a `Supersede` routed to those workers each write their
-/// line too. The quit's `Supersede` and its answer's sender are dropped with the failed send,
-/// so the stop's wait returns at once, as the last case of
-/// `the_wait_ends_at_the_stops_deadline_when_that_comes_first` shows for a sender dropped
-/// without an answer.
+/// line too. The `Supersede` routed after the quit is taken as the quit's: it carries the
+/// stop's answer channel, and its answer's sender is dropped with the failed send. The stop's
+/// inner form says `Dropped`: the job was dropped without an answer, so the wait did not run
+/// to its cap or the deadline.
 #[test]
 fn a_job_for_a_link_worker_that_ended_is_dropped_with_its_line() {
     let dir = TempDir::new("google-worker-ended");
@@ -1426,7 +1467,11 @@ fn a_job_for_a_link_worker_that_ended_is_dropped_with_its_line() {
             unlink_line
         ]
     );
-    assert!(shell.stop(&events));
+    assert!(
+        shell.quit_supersede.is_some(),
+        "no Supersede was the quit's"
+    );
+    assert_eq!(shell.stop_waited(&events), (true, SupersedeWait::Dropped));
 }
 
 /// One job of a step's output, as the tests compare them.
@@ -1977,14 +2022,15 @@ fn an_unlink_drops_the_providers_access_token_so_a_new_sign_in_never_uses_it() {
 
 /// D.8.6, R8-73 (the order inside an `Unlink`): `disconnect_google` during the account's own
 /// reconnect is one `Unlink` job, with the revocation and the reconnect's generation to
-/// supersede. The fake holds the revocation's answer for 2 s; the person allows the reconnect
-/// 500 ms after the `Unlink` was routed. The reconnect ends `Cancelled(Superseded)` and never
-/// `Connected`, with no code exchange at the fake, so the supersede came before the
-/// revocation's end; a supersede after the revocation would have let the consent finish during
-/// those 2 s. The revocation is `revoked` with one request, which a forget before it would
-/// have left without a token to send. No step of those answers handed out a `Forget`, and the
-/// store is empty after, so the unlink's forget came. The drop of the cached access token is
-/// not shown here.
+/// supersede. The fake holds the revocation's answer for 2 s. The test waits until the fake's
+/// log holds the revocation's request, which the fake logs when it arrives, before it holds the
+/// answer: the unlink worker is then inside the revocation. Only then does the person allow the
+/// reconnect. The reconnect ends `Cancelled(Superseded)` and never `Connected`, with no code
+/// exchange at the fake, so the supersede came before the revocation; a supersede after the
+/// revocation would have let the consent finish during those 2 s. The revocation is `revoked`
+/// with one request, which a forget before it would have left without a token to send. No step
+/// of those answers handed out a `Forget`, and the store is empty after, so the unlink's forget
+/// came. The drop of the cached access token is not shown here.
 #[test]
 fn a_disconnect_is_one_unlink_job_supersede_then_drop_then_revoke_then_forget() {
     let browser = RecordingBrowser::new();
@@ -2009,7 +2055,14 @@ fn a_disconnect_is_one_unlink_job_supersede_then_drop_then_revoke_then_forget() 
         (&order.account_id, order.revoke, order.supersede),
         (&account_id, true, Some(2))
     );
-    thread::sleep(Duration::from_millis(500));
+    let began = Instant::now();
+    while run.fake.log().revocations().is_empty() {
+        assert!(
+            began.elapsed() < ANSWER_BOUND,
+            "the unlink worker sent no revocation within {ANSWER_BOUND:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     run.allow(&address);
     let mut reconnect = None;
     let mut unlinked = None;
@@ -2527,10 +2580,12 @@ fn a_supersede_names_its_flow_by_account_and_core_generation() {
 /// `Supersede` of that flow and a new `Connect`; its turn and a `get_snapshot` after it are
 /// answered within 1.5 s, while the supersede waits behind the revocation on the unlink worker.
 /// The unlink's answer comes first, then the supersede ends the flow, and the new sign-in
-/// opens the browser. The design names a link double whose `supersede` blocks; the run's link
-/// is the adapter's, so the block here is a job ahead of the supersede on its one worker. The
-/// `Unlink` of the busy account is built in the test and routed by hand, of an account the core
-/// does not know: a state the core never makes.
+/// opens the browser. The quit then supersedes that new sign-in, which ends
+/// `Cancelled(Superseded)`, so no sign-in or loopback listener outlives the test. The design
+/// names a link double whose `supersede` blocks; the run's link is the adapter's, so the block
+/// here is a job ahead of the supersede on its one worker. The `Unlink` of the busy account is
+/// built in the test and routed by hand, of an account the core does not know: a state the
+/// core never makes.
 #[test]
 fn no_supersede_runs_on_the_main_loop() {
     let browser = RecordingBrowser::new();
@@ -2599,6 +2654,14 @@ fn no_supersede_runs_on_the_main_loop() {
     let _ = browser
         .wait_for_address(ANSWER_BOUND)
         .expect("the new sign-in opened the browser");
+    run.shell.quit(&mut run.broker, now_ms()).unwrap();
+    let Event::Connected(done) = run.next_event() else {
+        panic!("the new sign-in's outcome is not the next event");
+    };
+    assert_eq!(
+        (done.generation, done.result),
+        (2, ConnectResult::Cancelled(ConnectProblem::Superseded))
+    );
     run.stop();
 }
 
@@ -2644,16 +2707,19 @@ const REFRESH_MARKER: &str = "1//fake-refresh-";
 /// The text every access token of the fake starts with.
 const ACCESS_MARKER: &str = "ya29.fake-access-";
 
-/// ST1 and A.7 on the owner channel: no token reaches the owner. After a sign-in, a list and a
-/// disconnect, while the fake did issue refresh and access tokens with its markers, no owner
-/// frame the shell wrote in the run and no member of the snapshot's provider account entries
-/// holds either marker. Not searched: the stored ledger, the `provider_accounts` rows as
-/// stored, the database file, its WAL and a backup, which need a reader the store does not
-/// export.
+/// ST1 and A.7 on the owner channel: no token reaches the owner. The owner subscribes after its
+/// first snapshot, so the run's changes are written as notices. After a sign-in, a list and a
+/// disconnect, while the fake did issue refresh and access tokens with its markers, at least
+/// one notice names the account, so the scan covers notices; no owner frame the shell wrote in
+/// the run, notices included, and no member of the snapshot's provider account entries holds
+/// either marker. Not searched: the stored ledger, the `provider_accounts` rows as stored, the
+/// database file, its WAL and a backup, which need a reader the store does not export.
 #[test]
 fn no_owner_frame_of_a_google_run_holds_a_token() {
     let browser = RecordingBrowser::new();
     let mut run = Run::new("google-no-token-out", Some(browser.clone()));
+    let snapshot = run.owner("get_snapshot", json!({}));
+    let _ = run.owner("subscribe", json!({ "cursor": snapshot["cursor"].clone() }));
     let account_id = run.signed_in(&browser);
     let _ = run.permit_list(&account_id);
     run.feed_until(|e| matches!(e, Event::Listed(_)));
@@ -2680,6 +2746,13 @@ fn no_owner_frame_of_a_google_run_holds_a_token() {
         frames.contains("provider_accounts"),
         "no snapshot was written"
     );
+    let notices = frames
+        .split('\n')
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.get("sequence").is_some() && v.get("change").is_some())
+        .filter(|v| v["change"].to_string().contains(account_id.as_str()))
+        .count();
+    assert!(notices > 0, "no notice names the account");
     for marker in [
         REFRESH_MARKER,
         ACCESS_MARKER,

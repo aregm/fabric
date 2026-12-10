@@ -1481,6 +1481,11 @@ impl<W: Write> Shell<W> {
     /// queued behind it without a flow. Whatever still runs when `main` returns ends with the
     /// process. `main` closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
+        self.stop_waited(events).0
+    }
+
+    /// The stop ([`Shell::stop`]), and how its wait for the quit's `Supersede` ended.
+    fn stop_waited(self, events: &Receiver<Event>) -> (bool, SupersedeWait) {
         if let Some(link) = &self.link {
             link.quit.set();
         }
@@ -1498,20 +1503,23 @@ impl<W: Write> Shell<W> {
             ..
         } = self;
         #[cfg(unix)]
+        let mut waited = SupersedeWait::NoneRouted;
+        #[cfg(unix)]
         let _ = end_agent_channel(listener.as_ref(), connections, deadline, || {
-            await_quit_supersede(quit_supersede.as_ref(), Some(deadline));
+            waited = await_quit_supersede(quit_supersede.as_ref(), Some(deadline));
         });
         #[cfg(not(unix))]
-        await_quit_supersede(quit_supersede.as_ref(), None);
+        let waited = await_quit_supersede(quit_supersede.as_ref(), None);
         drop(provider);
         drop(sender);
-        match prover {
+        let stopped = match prover {
             ProverSlot::Isabelle(prover) => {
                 let mut drain = || while events.try_recv().is_ok() {};
                 prover.stop(QUIT_BOUND, &mut drain)
             }
             _ => true,
-        }
+        };
+        (stopped, waited)
     }
 
     /// Tells the synthetic agent the prover's health.
@@ -1562,21 +1570,39 @@ fn after_ms(instant: Instant, ms: u64) -> Instant {
 }
 
 /// The stop's wait for the answer of the quit's `Supersede` (D.8.1; R8-75 as R8-82 changed
-/// it). None when `answer` is `None`: this quit routed no `Supersede` to the unlink worker, as
-/// on a fault's path or in a run without Google. Else until the answer comes, the unlink worker
-/// is gone, or the earlier of [`QUIT_SUPERSEDE_WAIT_MS`] from now and `deadline` passes: the
-/// stop's one deadline on unix, none off unix, where the cap alone bounds it. It never waits
-/// for an `Unlink` in flight. A worker that is blocked on a send to the main loop's channel
-/// when the quit comes, or busy with a job ahead of the quit's (an `Unlink` with a
-/// revocation), takes the quit's job only after; the wait then ends at its cap. That is
-/// accepted.
-fn await_quit_supersede(answer: Option<&Receiver<()>>, deadline: Option<Instant>) {
+/// it). It returns how the wait ended. `NoneRouted` at once when `answer` is `None`: this quit
+/// routed no `Supersede` to the unlink worker, as on a fault's path or in a run without Google.
+/// Else it waits until the answer comes, the unlink worker is gone, or the earlier of
+/// [`QUIT_SUPERSEDE_WAIT_MS`] from now and `deadline` passes: the stop's one deadline on unix,
+/// none off unix, where the cap alone bounds it. It never waits for an `Unlink` in flight. A
+/// worker that is blocked on a send to the main loop's channel when the quit comes, or busy
+/// with a job ahead of the quit's (an `Unlink` with a revocation), takes the quit's job only
+/// after; the wait then ends at its cap. That is accepted.
+fn await_quit_supersede(answer: Option<&Receiver<()>>, deadline: Option<Instant>) -> SupersedeWait {
     let Some(answer) = answer else {
-        return;
+        return SupersedeWait::NoneRouted;
     };
     let cap = after_ms(Instant::now(), QUIT_SUPERSEDE_WAIT_MS);
     let until = deadline.map_or(cap, |deadline| deadline.min(cap));
-    let _ = answer.recv_timeout(until.saturating_duration_since(Instant::now()));
+    match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(()) => SupersedeWait::Answered,
+        Err(RecvTimeoutError::Disconnected) => SupersedeWait::Dropped,
+        Err(RecvTimeoutError::Timeout) => SupersedeWait::Ended,
+    }
+}
+
+/// How the stop's wait for the answer of the quit's `Supersede` ended
+/// ([`await_quit_supersede`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersedeWait {
+    /// This quit routed no `Supersede`: nothing was waited for.
+    NoneRouted,
+    /// The answer came.
+    Answered,
+    /// The job was dropped without an answer: its channel is disconnected.
+    Dropped,
+    /// The earlier of the cap and the deadline passed with no answer.
+    Ended,
 }
 
 /// Ends the agent channel at a stop (R6-61, R6-72), in these steps, no wait past `deadline`,

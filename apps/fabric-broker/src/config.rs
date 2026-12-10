@@ -1884,6 +1884,18 @@ mod tests {
                 PORT_WITHOUT_THE_TEST_KEY,
             );
         }
+        // (2) before the client file's value: a Keychain key source, the port and a relative
+        // client file.
+        #[cfg(target_os = "macos")]
+        assert_refused(
+            &[
+                (DATA_DIR, &dir),
+                (KEY_SOURCE, "keychain"),
+                (GOOGLE_LOOPBACK_PORT, "4711"),
+                (GOOGLE_CLIENT_FILE, &relative),
+            ],
+            PORT_WITHOUT_THE_TEST_KEY,
+        );
         // The rules of the key source and the rule prover come before every Google rule.
         assert!(
             refused(&with_base(
