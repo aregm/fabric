@@ -160,20 +160,6 @@ pub(crate) struct Outbox {
     pub(crate) stderr: Vec<String>,
 }
 
-/// Whether a run with `attachments` serves the practice calendar: the practice provider is
-/// attached (ruling R6-16).
-#[cfg(debug_assertions)]
-fn practice_of(attachments: &Attachments) -> bool {
-    attachments.provider == Some(crate::broker::ProviderKind::Practice)
-}
-
-/// A release build has no practice provider, so its runs never serve the practice calendar
-/// (ruling R6-16).
-#[cfg(not(debug_assertions))]
-fn practice_of(_attachments: &Attachments) -> bool {
-    false
-}
-
 /// The core over an open store.
 pub(crate) struct Core {
     pub(in crate::service) store: Store,
@@ -256,7 +242,7 @@ impl Core {
             ProverStatus::Unavailable(Some(ProverProblem::NotConfigured)),
             |p| p.health,
         );
-        let practice = practice_of(&attachments);
+        let practice = attachments.practice();
         let mut core = Core {
             store,
             settings,

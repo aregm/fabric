@@ -142,6 +142,22 @@ pub struct Attachments {
     pub provider: Option<ProviderKind>,
 }
 
+impl Attachments {
+    /// Whether a run with these attachments serves the practice calendar: the practice provider
+    /// is attached (ruling R6-16). The owner's `hello` and the agent's proof answer both read it.
+    #[cfg(debug_assertions)]
+    pub(crate) fn practice(&self) -> bool {
+        self.provider == Some(ProviderKind::Practice)
+    }
+
+    /// A release build has no practice provider, so its runs never serve the practice calendar
+    /// (ruling R6-16).
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn practice(&self) -> bool {
+        false
+    }
+}
+
 /// The kind of provider a run attaches (ED8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -462,7 +478,7 @@ impl Broker {
         texts: ConfigurationTexts,
         now_ms: u64,
     ) -> Result<(Broker, Output), StartError> {
-        let mut owner = OwnerChannel::new(settings.build.clone());
+        let mut owner = OwnerChannel::new(settings.build.clone(), attachments.practice());
         let mut out = Output::default();
         let state = match Core::open(&mut opener, settings.clone(), attachments.clone(), now_ms) {
             Ok((core, opened)) => {

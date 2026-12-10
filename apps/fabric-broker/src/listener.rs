@@ -1784,6 +1784,50 @@ mod tests {
         assert!(lines_of(&lines).is_empty());
     }
 
+    /// e20, its second half (R6-109, ED13): a listener bound with the plan of a debug build's
+    /// `keychain-debug` configuration leaves `run/` and the socket in the data directory and no
+    /// `bridge-keys`, so no key file lies beside a Keychain store. The test key's plan, bound
+    /// the same way, makes `bridge-keys`. No store is opened and no Keychain is touched.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn a_listener_with_the_keychain_plan_makes_no_key_directory() {
+        use crate::config::{Config, Installation, KeySource};
+        use crate::shell::{BRIDGE_KEY_DIR, listener_plan};
+
+        // The key directory of the plan, and whether `bridge-keys` exists after the bind.
+        let bind = |key_source: KeySource| {
+            let scratch = Scratch::new();
+            let config = Config {
+                data_dir: scratch.path().to_path_buf(),
+                key_source,
+                synthetic_agent: false,
+                isabelle: None,
+                installation: Installation::NotAsked,
+            };
+            let plan = listener_plan(&config).expect("a listener on unix");
+            assert_eq!(plan.data_dir, scratch.path());
+            let (sender, _events) = mpsc::sync_channel::<AgentEvent>(4);
+            let (output, lines) = captured();
+            let listener = listen(&plan.data_dir, plan.key_dir.as_deref(), sender, &output)
+                .expect("listening");
+            assert!(lines_of(&lines).is_empty(), "{:?}", lines_of(&lines));
+            let run = fs::symlink_metadata(scratch.run()).expect("run/");
+            assert!(run.is_dir(), "{key_source:?}");
+            let socket = fs::symlink_metadata(scratch.socket()).expect("the socket");
+            assert!(socket.file_type().is_socket(), "{key_source:?}");
+            let keys = fs::symlink_metadata(scratch.path().join(BRIDGE_KEY_DIR)).is_ok();
+            drop(listener);
+            (plan.key_dir, keys)
+        };
+
+        let (key_dir, keys) = bind(KeySource::KeychainDebug);
+        assert_eq!(key_dir, None);
+        assert!(!keys, "bridge-keys beside a Keychain store");
+        let (key_dir, keys) = bind(KeySource::Test);
+        assert!(key_dir.is_some());
+        assert!(keys, "the test key's plan makes bridge-keys");
+    }
+
     #[test]
     fn a_key_directory_that_fails_its_check_is_one_line_and_the_listener_starts() {
         let scratch = Scratch::new();

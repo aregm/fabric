@@ -126,6 +126,21 @@ changed: its last cell read "With a Keychain store no provider is attached, so a
 list reads only the broker's own records, so its fresh permit under an authorizing grant is released with no
 provider (rulings R5-113 and R5-116).
 
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Rows X2,
+X5 and P4 change (phase 2 design, E.1.9). X2 now reads: no variable; on exactly when `cfg!(debug_assertions)`, the test
+key and `isabelle.is_some()` (`Config::practice`, whose body is
+`cfg!(debug_assertions) && self.key_source_is_test() && self.isabelle.is_some()`); the synthetic agent only adds its
+script. Why: practice rules P1 and P2 come from debug-only code and the test key, which the host passes only with a
+scratch directory; the synthetic agent added no guard, and a fourth variable adds refusals and no protection. `isabelle`
+is `Some` for the three paths and for an installed Isabelle that was found (ruling R6-112). The rest of E.1.9's wording
+of X2 waits for step P7b (ruling R6-103). X5 now reads: the practice account `synthetic-account` / `synthetic-calendar`,
+with the calendar named "Practice calendar (test build)", seeded by the shell in every practice run (`practice::seed`);
+one event Fabric did not make (`PracticeCalendar::new`, 4.2). The core skips an account the store already holds, so a
+scratch directory reused from a run with the synthetic agent and no Isabelle keeps the name "Synthetic calendar (test
+build)"; hence a new scratch directory per run. The clause of P4 on O1 now reads: O1 answered by the owner on 2026-11-17
+(PLAN 15.2 NOV17-PRACTICE): the practice calendar is accepted, and a real enrolled agent may use it, in debug builds
+only, with the test key and a configured Isabelle; it is evidence for the wiring only.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 1. Scope and what the owner sees
@@ -702,6 +717,23 @@ Since 2026-11-22 (10.3), "Isabelle" in this table also means an installed Isabel
 Isabelle" also an installed layout whose Isabelle is missing, another version or unreadable: that run shows
 `not_configured` and is not a practice run.
 
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). The
+table is now rows 1 to 5 of phase 2 design E.1.2, in its own columns (ruling R6-103). The old row 3, "Isabelle, no
+synthetic agent", covered the test key too; with the test key that configuration is now row 4, a practice run, so row 3
+needs a Keychain key source (`keychain`, and in a debug build `keychain-debug`), which only macOS has. Rows 4 and 5
+differ in the script and the build label. "Isabelle" still also means an installed Isabelle that the broker found
+(ruling R6-112).
+
+| Configuration | `Attachments.prover` | `Attachments.provider` | Requests |
+|---|---|---|---|
+| 1: no Isabelle, no synthetic agent | `None`: the core's status is `unavailable` with `not_configured` | `None` | refused `prover_unavailable` at entry, nothing recorded (phase 2 design, B.10); a request left open by an earlier run ends `undecided` at once, no report (W4D D14), reason `prover_unavailable` |
+| 2: no Isabelle, the test key and the synthetic agent (debug) | `SyntheticClassifier` (O5), status `unavailable` with `not_configured` | `None` | card, then `undecided` (W04), reason `prover_unavailable`; the classifier counts as ready, so a call is not refused at entry; it answers the calls of an agent the owner approved too, so each of its requests asks the owner, whatever permission the agent holds (ruling R6-115) |
+| 3: Isabelle, a Keychain key source | `{Isabelle, Starting}` | `None` | refused `prover_unavailable` at entry, nothing recorded, while the status is not `Ready` (phase 2 design, B.10); once `Ready`, proved; a fresh Permit of a change or a read ends `undecided` (no provider), and a list's fresh Permit under an authorizing grant is released and completes (phase 2 design, B.6.1) |
+| 4: Isabelle and the test key, no synthetic agent (debug): practice | `{Isabelle, Starting}` | `Practice` | refused `prover_unavailable` at entry, nothing recorded, while the status is not `Ready`; once `Ready`, the whole path for an agent the owner approved; no script |
+| 5: Isabelle, the test key and the synthetic agent (debug): practice | `{Isabelle, Starting}` | `Practice` | the whole path, for the synthetic agent's practice script and for an agent the owner approved |
+
+Rows 6 to 8 of E.1.2 come with step P7b (ruling R6-103).
+
 Contract schema version 2 added the agent error `prover_unavailable`, which the broker may send while the prover is not
 ready but need not (CR 8; CR 14 item 40). This step does not send it; whether to refuse tool calls at entry is CD-W06's
 decision. Until then each call ends `undecided` within one turn of the main loop, and its details give the reason
@@ -730,6 +762,11 @@ first turn is a tick, so on unix that health notice is committed before the firs
 snapshot of a new store has the cursor 1, with `agent_channel` `listening`, or `not_listening` with the problem when
 the bind failed. On other systems nothing binds, the health keeps `not_listening` and that snapshot has the cursor 0.
 With the store unavailable nothing binds.
+
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). The
+build label in `hello` is also `<version> CD-W04 practice`, in a practice run without the synthetic agent
+(`build_label`): ` synthetic` comes first when the synthetic agent runs, then ` practice` in a practice run, in debug
+builds only (phase 2 design, E.1.6).
 
 ### 3.4 Data directory
 
@@ -765,6 +802,15 @@ synthetic agent (W4D 3.3); the synthetic agent needs the test key (same); the ho
 D13 and D26 that makes it a debug-only exception is proposed with this step's pull request, and merging waits for the
 owner's answer (O1). It never counts as evidence for a Google gate (practice rule P7).
 
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request).
+`config.practice()` no longer needs the synthetic agent (X2). The guards now read (phase 2 design, E.1.9, without its
+clause that waits for step P7b, ruling R6-103): a release build does not compile it and refuses the test key, and its
+`Config::practice()` is false; it needs the test key, which the host passes only with `FABRIC_DESKTOP_DATA_DIR` (W4D
+D26). The synthetic agent is not one of them. A release build is also checked when it compiles (ruling R6-110): in the
+core a match over `ProviderKind` that is exhaustive only while `Practice` does not exist, and in this crate the test
+`a_release_label_never_says_practice` (macOS, release), which matches over `ProverChoice` and rebuilds the `Plan` by a
+literal with no practice member.
+
 The practice rules it keeps:
 - practice rule P1: compiled only with `debug_assertions`; a release build refuses what would start it (the synthetic
   agent, exit 78);
@@ -783,6 +829,22 @@ The practice rules it keeps:
   has no marker that tells practice records from Google outcomes (E3);
 - practice rule P6: its state lives in memory only; no plaintext file, no network;
 - practice rule P7: it never counts as evidence for a Google gate.
+
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Practice
+rules P1, P2 and P5 now read (phase 2 design, E.1.9, without its clause of P2 that waits for step P7b, ruling R6-103):
+- practice rule P1: compiled only with `debug_assertions`; a release build refuses what would start it (the test key)
+  and its `Config::practice()` is false;
+- practice rule P2: only with the test key, which the host passes only with a scratch data directory chosen by the
+  person running it; never with the Keychain store. The synthetic agent is not needed;
+- practice rule P5: it is labelled where it shows: the build label says `practice` (`synthetic practice` with the
+  script), the broker writes one fixed stderr line, "fabric-broker: practice run: approved changes go to a practice
+  calendar in memory; nothing real changes", the calendar is named "Practice calendar (test build)" on a new scratch
+  directory (a scratch directory reused from a run with the synthetic agent and no Isabelle keeps the name "Synthetic
+  calendar (test build)", X5), the broker's answer
+  to the agent's proof says `practice: true` and the bridge tells the model, and `hello` lists the capability
+  `practice_calendar` exactly in a practice run: the page shows its practice line only then once the screens session's
+  SR-11 pull request is merged; until then it shows in every build (ruling R6-101). The contract has no marker for
+  practice records (E3).
 
 ### 4.2 State
 
@@ -1118,6 +1180,13 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | c42r | `practice_is_never_on_in_release` | X2 in a release build on macOS (`verify-desktop.sh` runs the release library tests there) | - |
 | c43 | `the_refusal_lists_eight_names` (`the_refusal_lists_six_names` until 2026-11-22) | 3.1, the unknown-name refusal | - |
 
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Row c42
+changed: its test is now `practice_is_debug_test_key_and_isabelle`, the phase 2 design's e01 (E.1.12). It shows X2 as
+amended: in a debug build the test key and Isabelle make a practice run, with and without the synthetic agent, and so
+does an installed Isabelle that was found (ruling R6-112); the synthetic agent without Isabelle and the test key alone
+do not, and on macOS neither does `keychain` or `keychain-debug` with Isabelle. Row c42r's test keeps its name; its
+documentation calls it e02.
+
 `apps/fabric-broker/src/shell.rs`:
 
 | Id | Test | Shows | Plan |
@@ -1139,6 +1208,14 @@ sh06 and sh07 changed: their tests asserted that the request ended `undecided` w
 `prover_unavailable`. A call is now refused while the rule checker is not ready, and nothing is recorded (phase 2
 design, B.10; ruling R5-110). A request already open when the prover goes down still ends `undecided`: the core's
 tests and sh08 show that path.
+
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Row
+sh01's test keeps its name and is the phase 2 design's e05 (E.1.12): it checks rows 1 to 5 of the table of 3.3 as
+amended, each row's prover, provider, script and build label. Row 4 attaches the practice calendar and no script; row 3
+is checked with `keychain` and, in a debug build, `keychain-debug`, on macOS only. The other tests of `shell.rs` that
+step P6 adds for the practice run are listed in the phase 2 design's E.1.12: e03 `a_release_label_never_says_practice`
+(macOS, release), e06 to e09 (the shell's practice seed), e10 (an agent the owner approved creates on the practice
+calendar, with scripted proofs) and e14, which now seeds the practice account first.
 
 `apps/fabric-broker/src/practice.rs`:
 
@@ -1303,6 +1380,25 @@ one fresh proof, offered one grant. It cannot say how often restarts happen, bec
 once; that rate is measured against Google in step P7b (ruling R5-179). One of the three fresh proofs was over 1.5 s
 (K28).
 
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Row L26
+is added: the phase 2 design's e17 (E.1.12; rulings R6-107 and R6-113). It is the only live test that runs an agent's
+program: the built broker in row 4 of 3.3 (the test key and Isabelle, no synthetic agent) and the debug bridge that
+`FABRIC_BRIDGE_UNDER_TEST` names, which the test starts from the broker's own configuration text, with a scratch home,
+so the bridge keeps its key in the broker's key directory. Its `#[ignore]` reason also names the bridge, and it panics
+when the variable is unset (7.4).
+
+| Id | Test | Shows | Plan |
+|---|---|---|---|
+| L26 | `a_real_agent_acts_on_the_practice_calendar_through_the_real_bridge` | the build `<version> CD-W04 practice`, the capability `practice_calendar`, the practice line once on stderr, and the practice account with the practice calendar and no agent; the owner adds the agent, its first call is answered pending with the pairing code, and the owner approves it; every tool result while it is connected begins with the bridge's practice sentence; it lists the practice calendar, reads availability (approved, the result taken with `fabric_request_result`), creates an event (asked on `authority`, approved, permitted and applied, the event at revision 1), moves it and deletes it (each approved, observed under refresh proofs and applied), and is blocked on `fabric_created` for the seeded foreign event; paused, it is blocked on `agent_not_paused`, and resumed, it lists again; removed last, its next call is refused `not_permitted` without the practice sentence; each proof named is Isabelle's on the built rule theory; no Isabelle server and no `prover/` is left; it prints each step's time and asserts no step time; at the quit it holds the relay's 2 s drain for the broker's exit, as L13 does, and gives its Isabelle server the same drain: the broker exits within it and no Isabelle server is left within it (ruling R6-118) | phase 2 design E.1.8 |
+
+Since step P6's fourth pull request the five live tests that start the built broker without the synthetic agent start a
+practice run: L4's second broker, L11, L13, L20 and L21. Each such broker seeds the practice account and writes the
+practice line on stderr; none of their assertions is about the practice calendar. This document records no run of
+them as practice runs.
+
+On 2026-12-09, on the built tree, L26 passed when run by name, in 51.9 s: the prover was ready after 20.8 s, the agent
+was approved at 21.5 s, and the broker quit at 51.9 s.
+
 S5 (audit failure, a locked database) does not depend on the prover and is left to the W04 core tests (which of them
 cover it was not checked).
 
@@ -1337,6 +1433,18 @@ and in its step 1 runs the same test against the bundle's broker and bridge. `bu
 bundles it as a second external binary, and checks that it is arm64 only and answers `--version` (ruling R6-26).
 `--live-proofs` and `--installed-proofs` are unchanged. The bundle steps are shown by CI's desktop job and the
 owner's packaged check (ruling R6-70).
+
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Step 4
+now prints "[4/4] The broker's live tests, with the debug MCP bridge", builds the debug bridge
+(`cargo build --locked -p fabric-mcp-bridge`) and exports `FABRIC_BRIDGE_UNDER_TEST` as the repository's
+`target/debug/fabric-mcp-bridge` before its `cargo test`, so L26 starts the bridge that sits beside the debug broker.
+The bridge is built inside step 4, after its heading line, not before step 4 as ruling R6-107 said. A run of the live
+tests by hand needs that bridge built and the variable set, or L26 panics. The sources mode and step 1 of `--packaged`
+now run two ignored tests with the real debug bridge by name, `the_real_debug_bridge_enrolls_and_reaches_the_broker` (no
+rule prover) and `the_real_debug_bridge_is_told_practice_in_a_practice_run` (a practice run with a stand-in Isabelle
+that cannot start), and fail unless the output holds "test result: ok. 2 passed". Step 1 of `--packaged` also runs,
+among the process tests, `a_practice_run_without_the_synthetic_agent_says_so_everywhere`, a practice run with the
+stand-in Isabelle; the launches of the application still unset the three Isabelle names.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1721,7 +1829,13 @@ Each with the default the code runs on today:
 - O1 Amend W4D D13 for a debug-only practice provider (in memory; only with the synthetic agent, the test key, a scratch
   directory and Isabelle)? Default: built as designed; the amendment of W4D D13 and D26 is proposed with this step's
   pull request; the merge waits for the answer.
+  Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request).
+  Answered by the owner on 2026-11-17 (PLAN 15.2 NOV17-PRACTICE): the practice calendar is accepted, and a real enrolled
+  agent may use it, in debug builds only, with the test key and a configured Isabelle; it is evidence for the wiring
+  only (phase 2 design, E.1.9). The synthetic agent is not needed (X2).
 - O2 Accept the observation filled in by the shell until CD-W05 (X6)? Default: yes.
+  Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request).
+  Moot: the hook is removed in phase 2 (X6).
 - O3 The restart policy: 10 s, 60 s, then down until the application restarts (X8)? Default: yes.
 - O4 Does the release broker accept the Isabelle variables now, or refuse them until PLAN Q09 (X17)? Default: it accepts
   them; the host does not pass them in a release build. Since 2026-11-22 PLAN Q09 is answered for now (10.1): a release
@@ -1742,6 +1856,10 @@ For the owner of the screens (CD-W08); nothing here is built in this step:
 1. The practice line is static: it shows in every build, the product too, and the page cannot tell a practice run
    apart except by the broker's build label in the build line. A line or badge shown only in a practice run needs the
    model or the contract (E3).
+   Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request).
+   The broker's part is built; the page's part is SR-11 (ruling R6-101). `hello` lists the capability
+   `practice_calendar` exactly in a practice run, and the build label ends ` practice`: the page shows its practice line
+   only then once the screens session's SR-11 pull request is merged; until then it shows in every build.
 2. `applied` never ends in this build (no reconciliation before CD-W05): practice requests A, C and D count as in
    progress for ever, and their one-request permissions stay "In force." Nothing on the page says why.
    Amendment (2026-12-07, step P5a, second half; approved by the owner with the merge of its pull request).
@@ -1971,6 +2089,12 @@ folder) the run is a practice run (X2); without it, as in the product, requests 
 Amendment (2026-12-07, step P5b, first pull request; approved by the owner with the merge of its pull request). Without
 a provider a list's fresh permit under an authorizing grant is released all the same: a list needs no provider
 (phase 2 design, B.6.1).
+
+Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). The
+sentence above on a practice run changed. With the test key and Isabelle found, a debug run is a practice run with or
+without the synthetic agent (X2; ruling R6-112). Only a Keychain store with Isabelle found has no provider: its requests
+are proved, a fresh permit of a change or a read ends `undecided`, and a list's fresh permit under an authorizing grant
+is released (3.3, row 3).
 
 ### 10.5 The bundle's rule files
 

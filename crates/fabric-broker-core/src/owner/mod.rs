@@ -44,6 +44,9 @@ pub(crate) struct OwnerChannel {
     ring: VecDeque<OwnerNotice>,
     base: u64,
     build: String,
+    /// Whether this run serves the practice calendar, from the attachments at the start
+    /// (ruling R6-16): `hello` then lists the capability.
+    practice: bool,
 }
 
 /// True when the frame's line, without its line feed, is within the frame bound.
@@ -66,14 +69,16 @@ fn request_of(line: &[u8]) -> Result<OwnerRequest, Box<Frame>> {
 }
 
 impl OwnerChannel {
-    /// A channel with no subscription.
-    pub(crate) fn new(build: String) -> OwnerChannel {
+    /// A channel with no subscription, for a run that serves the practice calendar when
+    /// `practice` is true.
+    pub(crate) fn new(build: String, practice: bool) -> OwnerChannel {
         OwnerChannel {
             subscribed: false,
             ever_subscribed: false,
             ring: VecDeque::with_capacity(subscribe::RING_CAPACITY),
             base: 0,
             build,
+            practice,
         }
     }
 
@@ -124,6 +129,7 @@ impl OwnerChannel {
                 params,
                 &self.build,
                 core.settings().limits,
+                self.practice,
             )),
             OwnerCall::GetSnapshot(_) => out.push(views::snapshot(core, frame_id)?),
             OwnerCall::GetRequestDetails(params) => {
@@ -215,9 +221,13 @@ impl OwnerChannel {
         };
         let frame = match &request.call {
             // No core holds the settings here; the limits are the only ones this build has.
-            OwnerCall::Hello(params) => {
-                frames::hello(request.id, params, &self.build, Limits::CD_G0)
-            }
+            OwnerCall::Hello(params) => frames::hello(
+                request.id,
+                params,
+                &self.build,
+                Limits::CD_G0,
+                self.practice,
+            ),
             call => frames::store_unavailable(
                 Some(request.id.clone()),
                 frames::method_text(call.method()),

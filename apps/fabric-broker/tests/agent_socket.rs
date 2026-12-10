@@ -13,8 +13,9 @@
 //! a client that waits in a blocking read with no timeout). bt14 and the first half of bt15
 //! are unit tests of the shell with a real listener and a prover that holds jobs
 //! (`src/shell.rs`); bt16 is a unit test of the listener (`src/listener.rs`); bt18 is CI's
-//! Windows build, which compiles neither the listener nor `nix`. One test, marked ignored,
-//! runs the real debug bridge against the broker.
+//! Windows build, which compiles neither the listener nor `nix`. Two tests, marked ignored,
+//! run the real debug bridge against the broker: one with no rule prover, and one in a practice
+//! run whose stand-in Isabelle cannot start.
 //!
 //! The client is built from the bridge library's own frames and the fixed seeds of
 //! [`key`]: it never calls the bridge's connect, which changes the working directory of the
@@ -278,6 +279,16 @@ impl Broker {
     /// `program` on `data_dir` with the test key, and the synthetic agent when asked. Its
     /// stderr is read.
     fn spawn(program: &Path, data_dir: &Path, synthetic: bool) -> Broker {
+        Broker::spawn_with(program, data_dir, synthetic, &[])
+    }
+
+    /// The same with the variables `more` added.
+    fn spawn_with(
+        program: &Path,
+        data_dir: &Path,
+        synthetic: bool,
+        more: &[(&str, PathBuf)],
+    ) -> Broker {
         let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             if name
@@ -291,6 +302,9 @@ impl Broker {
         command.env(DATA_DIR, data_dir).env(KEY_SOURCE, "test");
         if synthetic {
             command.env(SYNTHETIC_AGENT, "1");
+        }
+        for (name, value) in more {
+            command.env(name, value);
         }
         command
             .stdin(Stdio::piped())
@@ -1749,16 +1763,58 @@ fn collect(mut from: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     collected
 }
 
+/// Paths laid out as the three Isabelle variables need them, under `root`: `bin/isabelle` a
+/// script that exits 1 at once, an empty user home, and the repository's rule theory. A broker
+/// given them is a practice run whose rule prover cannot start, so every call that would make a
+/// request is answered `prover_unavailable`.
+fn stand_in_isabelle(root: &Path) -> Vec<(&'static str, PathBuf)> {
+    let home = root.join("isabelle");
+    let user = root.join("user");
+    std::fs::create_dir_all(home.join("bin")).expect("the stand-in's home");
+    std::fs::create_dir_all(&user).expect("the stand-in's user home");
+    let program = home.join("bin").join("isabelle");
+    std::fs::write(&program, b"#!/bin/sh\nexit 1\n").expect("the stand-in");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("the stand-in's mode");
+    vec![
+        ("FABRIC_BROKER_ISABELLE_HOME", home),
+        ("FABRIC_BROKER_ISABELLE_USER_HOME", user),
+        (
+            "FABRIC_BROKER_RULES_DIR",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../isabelle"),
+        ),
+    ]
+}
+
 /// The real debug bridge against the broker (R6-67): the bridge named by the variable
 /// `FABRIC_BRIDGE_UNDER_TEST`, started with `--socket` and `--key-dir` in the scratch
 /// directory and a home there, so it never opens the Keychain. Its first tool call answers
 /// with the pairing code the owner sees; after the owner approves, its next call reaches the
-/// broker, which has no rule prover, and is answered `prover_unavailable`. Each failure shows
-/// what the bridge wrote to its error output so far. Marked ignored: it needs the built bridge,
-/// and `scripts/verify-desktop.sh` runs it by name with that bridge.
+/// broker, which has no rule prover, and is answered `prover_unavailable`. Neither answer has
+/// the practice sentence. Each failure shows what the bridge wrote to its error output so far.
+/// Marked ignored: it needs the built bridge, and `scripts/verify-desktop.sh` runs it by name
+/// with that bridge.
 #[test]
 #[ignore = "needs the bridge in FABRIC_BRIDGE_UNDER_TEST; scripts/verify-desktop.sh runs it by name"]
 fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
+    real_bridge(false);
+}
+
+/// The same in a practice run without the synthetic agent (R6-106, row 4 of E.1.2): the broker
+/// has the test key and the stand-in Isabelle, so its proof answers say practice and its rule
+/// prover cannot start. Both answers, the pending one and `prover_unavailable`, begin with the
+/// bridge's practice sentence, and the broker's stderr holds its practice line once. Marked
+/// ignored: it needs the built bridge, and `scripts/verify-desktop.sh` runs it by name with
+/// that bridge.
+#[test]
+#[ignore = "needs the bridge in FABRIC_BRIDGE_UNDER_TEST; scripts/verify-desktop.sh runs it by name"]
+fn the_real_debug_bridge_is_told_practice_in_a_practice_run() {
+    real_bridge(true);
+}
+
+/// The run of the two real-bridge tests: in a practice run when `practice`, otherwise with no
+/// rule prover.
+fn real_bridge(practice: bool) {
     let _serial = serial();
     let bridge = std::env::var_os("FABRIC_BRIDGE_UNDER_TEST").unwrap_or_else(|| {
         panic!("FABRIC_BRIDGE_UNDER_TEST is not set: it must name a debug fabric-mcp-bridge")
@@ -1769,7 +1825,12 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
         .mode(0o700)
         .create(&home)
         .expect("a home");
-    let mut broker = Broker::on(&scratch.data());
+    let mut broker = if practice {
+        let isabelle = stand_in_isabelle(&scratch.0.join("fake"));
+        Broker::spawn_with(&broker_path(), &scratch.data(), false, &isabelle)
+    } else {
+        Broker::on(&scratch.data())
+    };
     let agent = broker.add_agent("Real bridge", "claude_code");
 
     let mut command = Command::new(bridge);
@@ -1839,8 +1900,11 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
     let code = view["pairing_code"].as_str().expect("a pairing code");
     // The first answer is the bridge's tool result for an agent that waits for the owner's
     // approval: an error whose first block says so with the pairing code the owner sees, and
-    // has no practice sentence.
-    let waiting = render::pending(&PairingCode::new(code).expect("the broker's pairing code"));
+    // begins with the practice sentence exactly in a practice run.
+    let mut waiting = render::pending(&PairingCode::new(code).expect("the broker's pairing code"));
+    if practice {
+        waiting = waiting.practice();
+    }
     assert_eq!(
         pending["result"]["isError"],
         json!(true),
@@ -1855,8 +1919,15 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
                 bridge_stderr()
             )
         });
-    assert!(
-        !first_block.contains(PRACTICE),
+    assert_eq!(
+        first_block.starts_with(PRACTICE),
+        practice,
+        "{pending}; the bridge's error output: {}",
+        bridge_stderr()
+    );
+    assert_eq!(
+        first_block.contains(PRACTICE),
+        practice,
         "{pending}; the bridge's error output: {}",
         bridge_stderr()
     );
@@ -1911,6 +1982,20 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
         "{answered}; the bridge's error output: {}",
         bridge_stderr()
     );
+    let answered_first = answered["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{answered} has no first text block; the bridge's error output: {}",
+                bridge_stderr()
+            )
+        });
+    assert_eq!(
+        answered_first.starts_with(PRACTICE),
+        practice,
+        "{answered}; the bridge's error output: {}",
+        bridge_stderr()
+    );
     let error_block = answered["result"]["content"][1]["text"]
         .as_str()
         .unwrap_or_else(|| {
@@ -1949,6 +2034,14 @@ fn the_real_debug_bridge_enrolls_and_reaches_the_broker() {
         "{status:?}; the bridge's error output: {}",
         bridge_stderr()
     );
-    let (status, _, _) = broker.finish();
+    let (status, _, stderr) = broker.finish();
     assert!(status.success(), "{status:?}");
+    let practice_lines = stderr
+        .lines()
+        .filter(|line| {
+            *line
+                == "fabric-broker: practice run: approved changes go to a practice calendar in memory; nothing real changes"
+        })
+        .count();
+    assert_eq!(practice_lines, usize::from(practice), "{stderr}");
 }
