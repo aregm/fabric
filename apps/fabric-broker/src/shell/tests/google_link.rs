@@ -9,13 +9,17 @@
 
 use super::*;
 use crate::config::{GoogleSettings, Installation};
-use crate::google::build_with_browser;
-use fabric_broker_core::ports::{ConnectProblem, ConnectResult, ProverIdentity};
+use crate::google::{build_over, build_with_browser};
+use fabric_broker_core::ports::{
+    AccountSignal, AccountSignalKind, ConnectProblem, ConnectResult, ProverIdentity, RevokeOutcome,
+};
 use fabric_desktop_contracts::owner::ProofOutcome;
 use fabric_desktop_contracts::scalar::Email;
 use fabric_google_calendar::oauth::RecordingBrowser;
 use fabric_google_calendar::{MemoryTokenStore, Secret, TokenStore};
-use fabric_google_fake::{Account, CalendarEntry, Client, Decision, FakeGoogle};
+use fabric_google_fake::{
+    Account, CalendarEntry, Client, Decision, FakeGoogle, Fault, FaultAction,
+};
 use serde_json::{Value, json};
 
 /// Google's names of the five scopes, in the port's order.
@@ -162,8 +166,18 @@ const EMAIL: &str = "ann@example.com";
 /// How long a test waits for a worker's answer that is due soon; only a hang reaches it.
 const ANSWER_BOUND: Duration = Duration::from_secs(30);
 
+/// The rule checker the core of a [`Run`] is told of.
+#[derive(Clone, Copy)]
+enum Checker {
+    /// An Isabelle rule checker, ready ([`google_attachments`]).
+    Ready,
+    /// The prover of the run's plan, as [`Plan::attachments_with`] gives it.
+    OfPlan,
+}
+
 /// A run with Google on the fake: the shell with its real workers over the adapter, the core
-/// with [`google_attachments`], and the shell's prover slot read by the test.
+/// with Google attached and the rule checker of its [`Checker`], and the shell's prover slot
+/// read by the test.
 struct Run {
     _dir: TempDir,
     fake: FakeGoogle,
@@ -175,59 +189,113 @@ struct Run {
     store: Option<MemoryTokenStore>,
     /// The owner frames sent so far, for their ids.
     sent: u64,
+    /// The configuration, for a restart on the same store.
+    config: Config,
+    /// The jobs of the start, as [`seen`] tells them.
+    started: Vec<Seen>,
+    /// The rule checker the core was told of.
+    prover: Option<ProverIdentity>,
+}
+
+/// A fake with the test's client and one account with a primary calendar.
+fn google_fake() -> FakeGoogle {
+    let fake = FakeGoogle::start();
+    fake.add_client(Client::new(CLIENT_ID, CLIENT_SECRET));
+    fake.add_account(Account::new(SUBJECT, EMAIL));
+    fake.add_calendar(SUBJECT, CalendarEntry::new(EMAIL, "owner").primary());
+    fake
+}
+
+/// The test key's configuration with Google on `fake`, the client file of the test's client in
+/// `dir`, and the synthetic agent when `synthetic` holds; no Isabelle.
+fn fake_config(dir: &TempDir, fake: &FakeGoogle, synthetic: bool) -> Config {
+    let client_file = dir.0.join("client.json");
+    std::fs::write(
+        &client_file,
+        serde_json::to_vec(&json!({
+            "installed": {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}
+        }))
+        .expect("a JSON value serializes"),
+    )
+    .expect("the client file is written");
+    Config {
+        data_dir: dir.data(),
+        key_source: KeySource::Test,
+        synthetic_agent: synthetic,
+        isabelle: None,
+        installation: Installation::NotAsked,
+        google: Some(GoogleSettings {
+            client_file,
+            loopback_port: Some(fake.port()),
+        }),
+    }
 }
 
 impl Run {
-    /// A run whose fake has the test's client and one account with a primary calendar, and
-    /// whose browser is `browser`, or the product's browser of the test key with `None`.
+    /// A run on [`google_fake`] whose browser is `browser`, or the product's browser of the test
+    /// key with `None`, and whose core is told of an Isabelle rule checker, ready.
     fn new(label: &str, browser: Option<RecordingBrowser>) -> Run {
-        let dir = TempDir::new(label);
-        let fake = FakeGoogle::start();
-        fake.add_client(Client::new(CLIENT_ID, CLIENT_SECRET));
-        fake.add_account(Account::new(SUBJECT, EMAIL));
-        fake.add_calendar(SUBJECT, CalendarEntry::new(EMAIL, "owner").primary());
-        let client_file = dir.0.join("client.json");
-        std::fs::write(
-            &client_file,
-            serde_json::to_vec(&json!({
-                "installed": {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}
-            }))
-            .expect("a JSON value serializes"),
+        Run::on(
+            TempDir::new(label),
+            google_fake(),
+            browser,
+            None,
+            Checker::Ready,
+            false,
         )
-        .expect("the client file is written");
-        let config = Config {
-            data_dir: dir.data(),
-            key_source: KeySource::Test,
-            synthetic_agent: false,
-            isabelle: None,
-            installation: Installation::NotAsked,
-            google: Some(GoogleSettings {
-                client_file,
-                loopback_port: Some(fake.port()),
-            }),
-        };
+    }
+
+    /// A run on `dir`'s store and `fake`, told of `checker`, with the synthetic agent when
+    /// `synthetic` holds. With `browser` the adapter is built over `store`, or a new memory
+    /// store, which the run holds; without it, as the product builds it with the test key.
+    fn on(
+        dir: TempDir,
+        fake: FakeGoogle,
+        browser: Option<RecordingBrowser>,
+        store: Option<MemoryTokenStore>,
+        checker: Checker,
+        synthetic: bool,
+    ) -> Run {
+        let config = fake_config(&dir, &fake, synthetic);
         let (google, store) = match browser {
             Some(browser) => {
-                let (google, store) = build_with_browser(&config, Box::new(browser));
-                (google, Some(store))
+                let store = store.unwrap_or_default();
+                (
+                    build_over(&config, Box::new(browser), store.clone()),
+                    Some(store),
+                )
             }
-            None => (
-                crate::google::build(&config)
-                    .expect("the adapter is built")
-                    .expect("a run with Google"),
-                None,
-            ),
+            None => {
+                assert!(store.is_none(), "a store goes with a test browser");
+                (
+                    crate::google::build(&config)
+                        .expect("the adapter is built")
+                        .expect("a run with Google"),
+                    None,
+                )
+            }
         };
         // As main does: the workers run before the store opens (R8-84).
         let plan = plan_of(&config, 0);
         let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
         let workers = GoogleWorkers::start(google, &sender).expect("the workers start");
-        assert_eq!(
-            plan.attachments_with(Some(&workers)).provider,
-            Some(ProviderKind::Google)
-        );
+        let of_plan = plan.attachments_with(Some(&workers));
+        assert_eq!(of_plan.provider, Some(ProviderKind::Google));
         assert_eq!(plan.attachments_with(None).provider, None);
-        let (broker, started) = start_google(&config);
+        let attachments = match checker {
+            Checker::Ready => google_attachments(),
+            Checker::OfPlan => of_plan,
+        };
+        let prover = attachments.prover.clone();
+        let (broker, started) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            Box::new(|_, _| None),
+            now_ms(),
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let start = seen(&started.jobs);
         let mut shell = Shell::with_google(Vec::new(), plan, Some(workers), sender);
         let (jobs, proofs) = mpsc::channel();
         shell.prover = ProverSlot::Classifier(jobs);
@@ -241,7 +309,37 @@ impl Run {
             proofs,
             store,
             sent: 0,
+            config,
+            started: start,
+            prover,
         }
+    }
+
+    /// A later start on the same store and fake, as [`Run::on`] makes it: this run's shell
+    /// stops, its broker is dropped and its events are let go, so its workers end once they
+    /// have nothing left to do. In this process they may still run on, as a killed broker's
+    /// would not. A memory store passed again stands for a store that outlives the process,
+    /// which with the product is the Keychain; with the test key the product's own store is
+    /// empty at every start.
+    fn restart(
+        self,
+        browser: Option<RecordingBrowser>,
+        store: Option<MemoryTokenStore>,
+        checker: Checker,
+    ) -> Run {
+        let Run {
+            _dir,
+            fake,
+            broker,
+            shell,
+            events,
+            config,
+            ..
+        } = self;
+        assert!(shell.stop(&events));
+        drop(broker);
+        drop(events);
+        Run::on(_dir, fake, browser, store, checker, config.synthetic_agent)
     }
 
     /// One owner frame; its result.
@@ -314,6 +412,109 @@ impl Run {
         self.allow(&address);
         self.feed_until(|e| matches!(e, Event::Connected(_)));
         account_id
+    }
+
+    /// Hands `input` to the core as `turn` hands it over (`broker.handle`, then `settle`), without
+    /// the rest of a turn: no pending health or results, no listener state, no agent replies and
+    /// no agent tick. The jobs that step handed out, as [`seen`] tells them.
+    fn step(&mut self, input: Input) -> Vec<Seen> {
+        let output = self.broker.handle(input, now_ms());
+        let jobs = seen(&output.jobs);
+        self.shell
+            .settle(&mut self.broker, output, now_ms())
+            .unwrap();
+        jobs
+    }
+
+    /// [`Run::step`] with the input of `event`.
+    fn step_event(&mut self, event: Event) -> Vec<Seen> {
+        let input = self.shell.input(&self.broker, event).expect("an input");
+        self.step(input)
+    }
+
+    /// One owner frame through [`Run::step`]; its result and the jobs of its step.
+    fn owner_step(&mut self, method: &str, params: Value) -> (Value, Vec<Seen>) {
+        self.sent += 1;
+        let id = format!("owner-{}", self.sent);
+        let line = fabric_desktop_contracts::canonical(&json!({
+            "protocol": "fabric-desktop/1", "id": id, "method": method, "params": params
+        }));
+        let jobs = self.step(Input::OwnerLine(line.into_bytes()));
+        let response = self
+            .shell
+            .stdout_mut()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+            .find(|v| v["id"] == json!(id))
+            .unwrap_or_else(|| panic!("no response to {method}"));
+        assert!(response.get("error").is_none(), "{response}");
+        (response["result"].clone(), jobs)
+    }
+
+    /// `disconnect_google` of `account_id` at its revision; the jobs of its step.
+    fn disconnect(&mut self, account_id: &Id, revoke: bool) -> Vec<Seen> {
+        let revision = self.entry("accounts", account_id)["revision"].clone();
+        self.owner_step(
+            "disconnect_google",
+            json!({"account_id": account_id.as_str(), "expected_revision": revision,
+                   "revoke_provider_token": revoke}),
+        )
+        .1
+    }
+
+    /// `connect_google` of the known account `account_id`; the jobs of its step.
+    fn reconnect(&mut self, account_id: &Id) -> Vec<Seen> {
+        let (answer, jobs) = self.owner_step(
+            "connect_google",
+            json!({ "account_id": account_id.as_str() }),
+        );
+        assert_eq!(answer["account"]["account_id"], json!(account_id.as_str()));
+        jobs
+    }
+
+    /// The next proof job is the list proof of `account_id`; the scripted system proof permits
+    /// it. The job.
+    fn permit_list(&mut self, account_id: &Id) -> SystemProofJob {
+        let ProverJob::System(job) = self
+            .proofs
+            .recv_timeout(ANSWER_BOUND)
+            .expect("the list's proof")
+        else {
+            panic!("not a system proof");
+        };
+        assert!(
+            matches!(
+                &job.action,
+                fabric_storage::SystemAction::ListCalendars { account_id: listed } if listed == account_id
+            ),
+            "{:?}",
+            job.action
+        );
+        self.shell
+            .turn(
+                &mut self.broker,
+                Input::SystemProofDone(system_permit(&job)),
+                now_ms(),
+            )
+            .unwrap();
+        *job
+    }
+
+    /// Feeds the workers' events until none comes for 300 ms.
+    fn drain(&mut self) {
+        while let Ok(event) = self.events.recv_timeout(Duration::from_millis(300)) {
+            self.feed(event);
+        }
+    }
+
+    /// The token the memory store holds for `account_id`, as text.
+    fn token(&self, account_id: &Id) -> Option<String> {
+        self.store
+            .as_ref()
+            .expect("the test's store")
+            .read(account_id)
+            .expect("a read")
+            .map(|token| token.expose().to_owned())
     }
 
     /// Stops the shell, as main does.
@@ -1104,4 +1305,1224 @@ fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
     let began = Instant::now();
     await_quit_supersede(Some(&answered), None);
     assert!(began.elapsed() < cap, "{:?}", began.elapsed());
+}
+
+/// One job of a step's output, as the tests compare them.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    /// A `Connect`: its account and generation.
+    Connect(Id, u64),
+    /// A `Supersede`.
+    Supersede(FlowName),
+    /// A `Forget`: its account.
+    Forget(Id),
+    /// An `Unlink`.
+    Unlink(UnlinkOrder),
+    /// A list order: its account.
+    List(Id),
+    /// A proof job, an agent's or a system's.
+    Proof,
+    /// Any other provider order.
+    Order,
+}
+
+/// The jobs `jobs` as [`Seen`] tells them, in their order.
+fn seen(jobs: &[Job]) -> Vec<Seen> {
+    jobs.iter()
+        .map(|job| match job {
+            Job::Connect(order) => Seen::Connect(order.account_id.clone(), order.generation),
+            Job::Supersede(flow) => Seen::Supersede(flow.clone()),
+            Job::Forget(account_id) => Seen::Forget(account_id.clone()),
+            Job::Unlink(order) => Seen::Unlink(order.clone()),
+            Job::List(order) => Seen::List(order.account_id.clone()),
+            Job::Prove(_) | Job::ProveSystem(_) => Seen::Proof,
+            Job::Dispatch(_) | Job::Observe(_) | Job::Read(_) | Job::Reconcile(_) => Seen::Order,
+        })
+        .collect()
+}
+
+/// Whether `jobs` holds a job of the account link: a `Connect`, a `Supersede`, a `Forget` or an
+/// `Unlink`.
+fn any_link_job(jobs: &[Seen]) -> bool {
+    jobs.iter().any(|job| {
+        matches!(
+            job,
+            Seen::Connect(..) | Seen::Supersede(_) | Seen::Forget(_) | Seen::Unlink(_)
+        )
+    })
+}
+
+/// The `Unlink`s among `jobs`.
+fn unlinks(jobs: &[Seen]) -> Vec<&UnlinkOrder> {
+    jobs.iter()
+        .filter_map(|job| match job {
+            Seen::Unlink(order) => Some(order),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fault that delays the answer of the next revocation by `ms` milliseconds. The fake
+/// revokes when the request comes; only its answer waits.
+fn late_revocation(ms: u64) -> Fault {
+    Fault::on(
+        "POST",
+        "/revoke",
+        FaultAction::Delay(Duration::from_millis(ms)),
+    )
+}
+
+/// R8-80 as R8-82 overruled it, the row of E.1.2 for Google with no rule checker: the core is
+/// told of the plan's prover, which for the test key with Google, no Isabelle and no synthetic
+/// agent is none, as `main` tells it. `connect_google` and the sign-in end `connected`; no
+/// system proof is asked for and no list starts; `refresh_calendars` is answered with success
+/// and starts nothing; the account's entry is `connected` with no calendar, and health says the
+/// prover is `unavailable` with the problem `not_configured`. A later start on the same store
+/// and the same memory token store, told of an Isabelle rule checker that is ready, asks for
+/// the account's list; the scripted system proof permits it, and the calendars are recorded.
+/// The memory store held across the restart stands for a store that outlives the process,
+/// which with the product is the Keychain; with the test key the product's own store is empty
+/// at every start. The row of E.1.2 for a Keychain key source with Google and no rule checker
+/// is the same state of the core: the key source changes only the token store and the browser,
+/// and the core never sees the key source. This test may not use that key source, since it
+/// would build the Keychain store and the system browser, which no test builds.
+#[test]
+fn a_run_with_google_and_no_rule_checker_signs_in_and_lists_only_at_a_start_with_one() {
+    let browser = RecordingBrowser::new();
+    let store = MemoryTokenStore::new();
+    let mut run = Run::on(
+        TempDir::new("google-no-checker"),
+        google_fake(),
+        Some(browser.clone()),
+        Some(store.clone()),
+        Checker::OfPlan,
+        false,
+    );
+    assert!(run.prover.is_none(), "the plan attached a prover");
+    assert!(run.started.is_empty(), "{:?}", run.started);
+    let account_id = run.signed_in(&browser);
+    let account = run.entry("accounts", &account_id);
+    assert_eq!(account["state"], json!("connected"), "{account}");
+    assert_eq!(account["calendars"], json!([]), "{account}");
+    assert!(run.proofs.try_recv().is_err(), "a proof was asked for");
+    let (_, jobs) = run.owner_step(
+        "refresh_calendars",
+        json!({ "account_id": account_id.as_str() }),
+    );
+    assert!(jobs.is_empty(), "{jobs:?}");
+    assert!(
+        run.events.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a worker answered"
+    );
+    assert!(run.proofs.try_recv().is_err(), "a proof was asked for");
+    assert!(
+        run.fake.log().calendar().is_empty(),
+        "a list reached the fake"
+    );
+    let snapshot = run.owner("get_snapshot", json!({}));
+    let health = &snapshot["health"];
+    assert_eq!(
+        (&health["prover"], &health["prover_problem"]),
+        (&json!("unavailable"), &json!("not_configured")),
+        "{health}"
+    );
+    assert_eq!(run.entry("accounts", &account_id)["calendars"], json!([]));
+    assert_eq!(store.len(), 1);
+
+    let mut run = run.restart(Some(browser), Some(store.clone()), Checker::Ready);
+    assert!(unlinks(&run.started).is_empty(), "{:?}", run.started);
+    let _ = run.permit_list(&account_id);
+    run.feed_until(|e| matches!(e, Event::Listed(_)));
+    let account = run.entry("accounts", &account_id);
+    assert_eq!(account["state"], json!("connected"), "{account}");
+    assert_eq!(
+        account["calendars"].as_array().expect("calendars").len(),
+        1,
+        "{account}"
+    );
+    assert_eq!(run.fake.log().calendar().len(), 1);
+    run.stop();
+}
+
+/// Row 8 of E.1.2 with the built-in agent (R8-82, from the critic): the test key, no rule
+/// checker, Google on the fake, and the synthetic agent, whose seed makes an account of its
+/// own, so the core is told of the synthetic classifier, as the plan of that configuration
+/// says. Once the owner subscribed and a tick ran, the seeded account is `connected` beside an
+/// attached Google, has no provider account, and is not listed: no list proof names it and no
+/// list reaches the fake. At a later start with Google, where the seeded account exists from
+/// the start, no list proof names it either. That start hands out no `Unlink` for it; since the
+/// seeded account is `connected`, a start has none for it by R8-58 anyway, so the test claims
+/// no more than that. The budget of the owner's records counts the provider accounts
+/// (`owner_state_bytes` in the core, which the shell cannot read): the store holds no provider
+/// account of the seeded account, so it is not counted. The built-in agent itself is counted,
+/// as every agent is.
+#[test]
+fn the_built_in_agents_account_beside_google_is_not_listed_or_counted() {
+    let mut run = Run::on(
+        TempDir::new("google-built-in-agent"),
+        google_fake(),
+        None,
+        None,
+        Checker::OfPlan,
+        true,
+    );
+    let seeded = Id::new(crate::synthetic::ACCOUNT_ID).expect("an id");
+    let snapshot = run.owner("get_snapshot", json!({}));
+    let cursor = snapshot["cursor"].clone();
+    let _ = run.owner("subscribe", json!({ "cursor": cursor }));
+    run.shell
+        .turn(&mut run.broker, Input::Tick, now_ms())
+        .unwrap();
+    let account = run.entry("accounts", &seeded);
+    assert_eq!(account["state"], json!("connected"), "{account}");
+    let snapshot = run.owner("get_snapshot", json!({}));
+    assert_eq!(snapshot["provider_accounts"], json!([]), "{snapshot}");
+    no_list_proof(&run.proofs);
+    assert!(run.fake.log().is_empty(), "the fake was asked");
+
+    let run = run.restart(None, None, Checker::OfPlan);
+    assert!(unlinks(&run.started).is_empty(), "{:?}", run.started);
+    no_list_proof(&run.proofs);
+    assert!(run.fake.log().is_empty(), "the fake was asked");
+    let Run {
+        broker,
+        shell,
+        events,
+        config,
+        _dir,
+        ..
+    } = run;
+    assert!(shell.stop(&events));
+    drop(broker);
+    let now = i64::try_from(now_ms()).expect("the time fits i64");
+    let store = (opener(&config))(now).expect("the store opens");
+    let (provider_accounts, account) = store
+        .read(|r| Ok((r.provider_accounts()?, r.account(&seeded)?)))
+        .expect("the store reads");
+    assert!(account.is_some(), "the seeded account is not stored");
+    assert!(provider_accounts.is_empty(), "a provider account is stored");
+}
+
+/// No proof job waiting on `proofs` is a list proof.
+fn no_list_proof(proofs: &Receiver<ProverJob>) {
+    while let Ok(job) = proofs.try_recv() {
+        if let ProverJob::System(job) = job {
+            assert!(
+                !matches!(
+                    &job.action,
+                    fabric_storage::SystemAction::ListCalendars { .. }
+                ),
+                "{:?}",
+                job.action
+            );
+        }
+    }
+}
+
+/// R8-64, R8-66 (W05 3.8): a refresh answered `invalid_grant` leaves no token. In one run the
+/// account signs in, and its list is answered 401 for the access token the sign-in cached, so
+/// the adapter drops that cached token (a 401 is answered as transient, with no retry). The
+/// owner's `refresh_calendars` asks for the list again; the adapter refreshes, and the fake
+/// answers the refresh `invalid_grant`. Before the list's answer is fed to the core, the memory store holds no
+/// token: the adapter deleted it before it signalled. The answer carries `AuthLost`; the
+/// account becomes `reauthentication_required`; that step and the tick after it hand out no job
+/// of the account link: no job follows an applied `AuthLost`.
+#[test]
+fn a_refresh_answered_invalid_grant_leaves_no_token_and_no_job_follows() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-invalid-grant", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    let store = run.store.clone().expect("the test's store");
+    assert!(run.token(&account_id).is_some());
+    let expired = run.fake.arm(Fault::on(
+        "GET",
+        "/calendar/v3/users/me/calendarList",
+        FaultAction::ExpiredAccessToken,
+    ));
+    let _ = run.permit_list(&account_id);
+    run.feed_until(|e| matches!(e, Event::Listed(_)));
+    assert_eq!(expired.fired(), 1);
+    assert!(run.token(&account_id).is_some());
+    let refused = run
+        .fake
+        .arm(Fault::token(FaultAction::invalid_grant()).grant_type("refresh_token"));
+    let _ = run.owner(
+        "refresh_calendars",
+        json!({ "account_id": account_id.as_str() }),
+    );
+    let _ = run.permit_list(&account_id);
+    let event = run.next_event();
+    let Event::Listed(done) = &event else {
+        panic!("not the list's answer");
+    };
+    assert!(
+        matches!(
+            done.account_signal,
+            Some(AccountSignal {
+                kind: AccountSignalKind::AuthLost(_),
+                ..
+            })
+        ),
+        "{:?}",
+        done.account_signal
+    );
+    assert!(
+        store.read(&account_id).expect("a read").is_none(),
+        "the token was still stored when the signal came"
+    );
+    let jobs = run.step_event(event);
+    assert!(!any_link_job(&jobs), "{jobs:?}");
+    let jobs = run.step(Input::Tick);
+    assert!(!any_link_job(&jobs), "{jobs:?}");
+    assert_eq!((expired.fired(), refused.fired()), (1, 1));
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("reauthentication_required")
+    );
+    assert!(store.is_empty());
+    run.stop();
+}
+
+/// R8-64, R8-66 (W05 6.10): a Calendar call answered 403 `insufficientPermissions` leaves the
+/// token until the next start. The account's list is
+/// answered so; the account becomes `reauthentication_required`, its step hands out no job of
+/// the account link, and the memory store still holds its token. A later start on the same
+/// store and memory token store, with Google attached, hands out an `Unlink` without a
+/// revocation for it, since it is not connected; its answer comes, the fake saw no revocation,
+/// and the store is empty. The memory store held across the restart stands for a store that
+/// outlives the process, which with the product is the Keychain; with the test key the
+/// product's own store is empty at every start.
+#[test]
+fn a_call_answered_403_insufficient_permissions_keeps_the_token_until_the_next_start() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-insufficient", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    let store = run.store.clone().expect("the test's store");
+    let refused = run.fake.arm(Fault::on(
+        "GET",
+        "/calendar/v3/users/me/calendarList",
+        FaultAction::error(403, "insufficientPermissions"),
+    ));
+    run.permit_list(&account_id);
+    let event = run.next_event();
+    assert!(matches!(event, Event::Listed(_)), "not the list's answer");
+    let jobs = run.step_event(event);
+    assert!(!any_link_job(&jobs), "{jobs:?}");
+    assert_eq!(refused.fired(), 1);
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("reauthentication_required")
+    );
+    assert!(store.read(&account_id).expect("a read").is_some());
+
+    let mut run = run.restart(Some(browser), Some(store.clone()), Checker::Ready);
+    let started = unlinks(&run.started);
+    assert_eq!(started.len(), 1, "{:?}", run.started);
+    assert_eq!(started[0].account_id, account_id);
+    assert!(!started[0].revoke);
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    assert!(run.fake.log().revocations().is_empty());
+    assert!(store.is_empty());
+    run.stop();
+}
+
+/// R8-78, R8-65 (c): the unlink worker answers with the memory token store when the
+/// revocation's connection is closed unanswered. The test routes an `Unlink` with a revocation
+/// itself; the fake holds the revocation for 500 ms and then closes the connection without an
+/// answer. The `Unlink` is answered `not_confirmed` with its id and account, at least 500 ms and
+/// at most 10 s after it was routed, and the token is forgotten. The adapter's own bound is not
+/// reached here: a closed connection ends the request before it.
+#[test]
+fn an_unlink_whose_revocation_is_closed_unanswered_answers_not_confirmed_and_forgets() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-unlink-closed", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let _ = run.fake.arm(
+        Fault::on(
+            "POST",
+            "/revoke",
+            FaultAction::Delay(Duration::from_millis(500)),
+        )
+        .and(FaultAction::CloseWithoutApplying),
+    );
+    let began = Instant::now();
+    run.shell.route(
+        &run.broker,
+        vec![Job::Unlink(UnlinkOrder {
+            unlink_id: 31,
+            account_id: account_id.clone(),
+            revoke: true,
+            supersede: None,
+        })],
+    );
+    let Event::Unlinked(unlink_id, account, outcome) = run.next_event() else {
+        panic!("not the unlink's answer");
+    };
+    let took = began.elapsed();
+    assert_eq!(
+        (unlink_id, *account, outcome),
+        (31, account_id.clone(), Some(RevokeOutcome::NotConfirmed))
+    );
+    assert!(took >= Duration::from_millis(500), "it took {took:?}");
+    assert!(took <= Duration::from_secs(10), "it took {took:?}");
+    assert!(run.token(&account_id).is_none());
+    let revocations = run.fake.log().revocations();
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations.entries()[0].answered, None);
+    run.stop();
+}
+
+/// The adapter's bound on one revocation (`REVOKE_MS` in `GoogleLink::unlink`, 30 s).
+const REVOKE_BOUND: Duration = Duration::from_secs(30);
+
+/// R8-78, R8-65 (c): the unlink worker always answers within the adapter's own bound with the
+/// memory token store. The fake accepts the revocation and neither answers nor closes the
+/// connection for 120 s. The `Unlink` with a revocation, routed by the test, is answered
+/// `not_confirmed` with its id and account when the adapter's bound passes: at least 29 s after
+/// it was routed and at most 50 s, which a loaded machine meets; the token is forgotten. This test
+/// waits about 30 s of wall-clock time: the bound is the adapter's constant, which the test
+/// wiring cannot shorten, and a bound shorter than the hang is what must be shown. Dropping the
+/// fake at the end wakes its held answer.
+#[test]
+fn an_unlink_whose_revocation_never_answers_answers_not_confirmed_at_the_adapters_bound() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-unlink-bound", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let _ = run.fake.arm(late_revocation(120_000));
+    let began = Instant::now();
+    run.shell.route(
+        &run.broker,
+        vec![Job::Unlink(UnlinkOrder {
+            unlink_id: 32,
+            account_id: account_id.clone(),
+            revoke: true,
+            supersede: None,
+        })],
+    );
+    let answer = run
+        .events
+        .recv_timeout(REVOKE_BOUND * 2)
+        .unwrap_or_else(|e| panic!("the unlink was not answered: {e}"));
+    let took = began.elapsed();
+    let Event::Unlinked(unlink_id, account, outcome) = answer else {
+        panic!("not the unlink's answer");
+    };
+    assert_eq!(
+        (unlink_id, *account, outcome),
+        (32, account_id.clone(), Some(RevokeOutcome::NotConfirmed))
+    );
+    assert!(
+        took >= REVOKE_BOUND - Duration::from_secs(1),
+        "it took {took:?}"
+    );
+    assert!(
+        took <= REVOKE_BOUND + Duration::from_secs(20),
+        "it took {took:?}"
+    );
+    assert!(run.token(&account_id).is_none());
+    let revocations = run.fake.log().revocations();
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations.entries()[0].answered, Some(200));
+    run.stop();
+}
+
+/// R8-72: one access cache for the provider and the unlink. The account signs in, and its list
+/// uses the access token the sign-in cached: the fake saw no refresh, which a provider over a
+/// cache of its own would have needed. A disconnect without a revocation unlinks the account,
+/// so that access token stays good at the fake. A list order the test then routes for the
+/// account, with the first list's proof, reaches no Calendar endpoint and is answered with
+/// `AuthLost`: the unlink dropped the provider's cached access token, and the store has none.
+/// The account signs in again, and its next list carries the new sign-in's access token, not
+/// the first: a provider over a cache of its own would have kept the token it refreshed. The
+/// fake saw two code exchanges and no refresh.
+#[test]
+fn an_unlink_drops_the_providers_access_token_so_a_new_sign_in_never_uses_it() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-one-cache", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    let proved = run.permit_list(&account_id);
+    run.feed_until(|e| matches!(e, Event::Listed(_)));
+    let _ = run.disconnect(&account_id, false);
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    assert!(run.token(&account_id).is_none());
+    run.shell.route(
+        &run.broker,
+        vec![Job::List(fabric_broker_core::ports::ListOrder {
+            order_id: 9_001,
+            account_id: account_id.clone(),
+            proof: fabric_broker_core::ports::OrderProof::System {
+                proof_id: Id::new("sysproof-of-the-test").expect("an id"),
+                action_digest: proved.action_digest.clone(),
+            },
+            deadline_ms: now_ms() + 30_000,
+        })],
+    );
+    let Event::Listed(after) = run.next_event() else {
+        panic!("not the routed list's answer");
+    };
+    assert_eq!(after.order_id, 9_001);
+    assert!(
+        matches!(
+            after.account_signal,
+            Some(AccountSignal {
+                kind: AccountSignalKind::AuthLost(_),
+                ..
+            })
+        ),
+        "{:?}",
+        after.account_signal
+    );
+    assert_eq!(
+        run.fake
+            .log()
+            .path_prefix("/calendar/v3/users/me/calendarList")
+            .len(),
+        1,
+        "the routed list reached the fake"
+    );
+    let _ = run.reconnect(&account_id);
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the sign-in opened the browser");
+    run.allow(&address);
+    run.feed_until(|e| matches!(e, Event::Connected(_)));
+    let _ = run.permit_list(&account_id);
+    run.feed_until(|e| matches!(e, Event::Listed(_)));
+    let log = run.fake.log();
+    let lists = log.path_prefix("/calendar/v3/users/me/calendarList");
+    assert_eq!(lists.len(), 2);
+    let bearer = |i: usize| {
+        lists.entries()[i]
+            .header("authorization")
+            .expect("a bearer token")
+            .to_owned()
+    };
+    assert_ne!(bearer(0), bearer(1), "the old access token was used");
+    let tokens = log.token_requests();
+    assert_eq!(tokens.len(), 2);
+    assert!(
+        tokens
+            .iter()
+            .all(|t| t.form_value("grant_type") == Some("authorization_code")),
+        "a refresh was asked for"
+    );
+    run.stop();
+}
+
+/// D.8.6, R8-73 (the order inside an `Unlink`): `disconnect_google` during the account's own
+/// reconnect is one `Unlink` job, with the revocation and the reconnect's generation to
+/// supersede. The fake holds the revocation's answer for 2 s; the person allows the reconnect
+/// 500 ms after the `Unlink` was routed. The reconnect ends `Cancelled(Superseded)` and never
+/// `Connected`, with no code exchange at the fake, so the supersede came before the
+/// revocation's end; a supersede after the revocation would have let the consent finish during
+/// those 2 s. The revocation is `revoked` with one request, which a forget before it would
+/// have left without a token to send. No step of those answers handed out a `Forget`, and the
+/// store is empty after, so the unlink's forget came. The drop of the cached access token is
+/// not shown here.
+#[test]
+fn a_disconnect_is_one_unlink_job_supersede_then_drop_then_revoke_then_forget() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-unlink-order", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let jobs = run.reconnect(&account_id);
+    assert!(
+        jobs.contains(&Seen::Connect(account_id.clone(), 2)),
+        "{jobs:?}"
+    );
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the reconnect opened the browser");
+    let _ = run.fake.arm(late_revocation(2_000));
+    let jobs = run.disconnect(&account_id, true);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let Seen::Unlink(order) = &jobs[0] else {
+        panic!("not an Unlink: {jobs:?}");
+    };
+    assert_eq!(
+        (&order.account_id, order.revoke, order.supersede),
+        (&account_id, true, Some(2))
+    );
+    thread::sleep(Duration::from_millis(500));
+    run.allow(&address);
+    let mut reconnect = None;
+    let mut unlinked = None;
+    let mut forgets = Vec::new();
+    while reconnect.is_none() || unlinked.is_none() {
+        let event = run.next_event();
+        match &event {
+            Event::Connected(done) if done.generation == 2 => {
+                reconnect = Some(done.result.clone());
+            }
+            Event::Unlinked(_, _, outcome) => unlinked = Some(outcome.clone()),
+            _ => {}
+        }
+        let jobs = run.step_event(event);
+        forgets.extend(jobs.into_iter().filter(|j| matches!(j, Seen::Forget(_))));
+    }
+    assert!(forgets.is_empty(), "the core handed out {forgets:?}");
+    assert_eq!(
+        reconnect,
+        Some(ConnectResult::Cancelled(ConnectProblem::Superseded))
+    );
+    assert_eq!(unlinked, Some(Some(RevokeOutcome::Revoked)));
+    let log = run.fake.log();
+    assert_eq!(log.revocations().len(), 1);
+    assert_eq!(
+        log.token_requests().len(),
+        1,
+        "the reconnect exchanged a code"
+    );
+    assert!(run.token(&account_id).is_none());
+    run.drain();
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("disconnected")
+    );
+    run.stop();
+}
+
+/// D.8.6: a disconnect during the account's own reconnect, the consent completed right after
+/// the disconnect. Whichever of the two answers comes first, once both and what follows them
+/// are fed the memory store holds no token and the account is `disconnected`.
+#[test]
+fn a_disconnect_during_its_own_sign_in_ends_with_no_token_and_the_account_disconnected() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-own-sign-in", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let _ = run.reconnect(&account_id);
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the reconnect opened the browser");
+    let _ = run.disconnect(&account_id, true);
+    run.allow(&address);
+    let mut answered = (false, false);
+    while answered != (true, true) {
+        let event = run.next_event();
+        match &event {
+            Event::Connected(done) if done.generation == 2 => answered.0 = true,
+            Event::Unlinked(..) => answered.1 = true,
+            _ => {}
+        }
+        run.feed(event);
+    }
+    run.drain();
+    assert!(run.token(&account_id).is_none());
+    assert!(run.store.as_ref().expect("the test's store").is_empty());
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("disconnected")
+    );
+    run.stop();
+}
+
+/// D.8.6: a disconnect after its flow wrote. The reconnect's consent completes and its token is
+/// stored; its outcome waits unread, so the core still has the account `awaiting_consent`.
+/// The disconnect is one `Unlink` that names the reconnect's generation. Once the late outcome
+/// and the unlink's answer are fed, the store holds no token and the account is
+/// `disconnected`. The test shows that outcome only: it passes when either the unlink's forget
+/// or a `Forget` the core hands out after the late outcome deletes the token.
+#[test]
+fn a_disconnect_after_its_flow_wrote_leaves_no_token() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-after-write", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let first = run.token(&account_id).expect("the first token");
+    let _ = run.reconnect(&account_id);
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the reconnect opened the browser");
+    run.allow(&address);
+    let late = loop {
+        match run.next_event() {
+            Event::Connected(done) => break done,
+            event => run.feed(event),
+        }
+    };
+    assert_eq!(late.generation, 2);
+    assert!(
+        matches!(late.result, ConnectResult::Connected { .. }),
+        "{:?}",
+        late.result
+    );
+    let written = run.token(&account_id).expect("the reconnect's token");
+    assert_ne!(written, first);
+    let jobs = run.disconnect(&account_id, false);
+    assert_eq!(unlinks(&jobs).len(), 1, "{jobs:?}");
+    assert_eq!(unlinks(&jobs)[0].supersede, Some(2));
+    run.feed(Event::Connected(late));
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    run.drain();
+    assert!(run.token(&account_id).is_none());
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("disconnected")
+    );
+    run.stop();
+}
+
+/// D.8.6, the token half (the core's half is CORE `tests/google_unlink.rs`): a reconnect
+/// queued behind an unlink of the same account keeps its new token. The disconnect's
+/// revocation is answered 1 s late, so its `Unlink` is in flight when the reconnect comes; the
+/// core holds the reconnect's `Connect`; the unlink's answer releases it; the person allows
+/// it; the account is `connected` and the store holds the new token, which the unlink's forget
+/// did not delete.
+#[test]
+fn a_reconnect_queued_behind_an_unlink_of_the_same_account_keeps_its_new_token() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-reconnect-behind", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let first = run.token(&account_id).expect("the first token");
+    let _ = run.fake.arm(late_revocation(1_000));
+    let _ = run.disconnect(&account_id, true);
+    let jobs = run.reconnect(&account_id);
+    assert!(
+        !jobs.iter().any(|j| matches!(j, Seen::Connect(..))),
+        "the Connect left before the unlink's answer: {jobs:?}"
+    );
+    let released = loop {
+        let event = run.next_event();
+        let unlinked = matches!(event, Event::Unlinked(..));
+        let jobs = run.step_event(event);
+        if unlinked {
+            break jobs;
+        }
+    };
+    assert!(
+        released
+            .iter()
+            .any(|j| matches!(j, Seen::Connect(a, _) if *a == account_id)),
+        "{released:?}"
+    );
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the reconnect opened the browser");
+    run.allow(&address);
+    run.feed_until(|e| matches!(e, Event::Connected(_)));
+    run.drain();
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("connected")
+    );
+    let kept = run.token(&account_id).expect("the new token is kept");
+    assert_ne!(kept, first);
+    run.stop();
+}
+
+/// D.8.6, D.8.4 (DD18): a quit during an unlink. The stop does not wait for the `Unlink` in
+/// flight, and its answer is never recorded. At the next start the account's revocation is
+/// still pending, so the start hands out an `Unlink` with a revocation. With a store that
+/// outlives the process, the token is still there: the revocation is sent and recorded
+/// `revoked`. That store is the test's memory store held across the restart in this process,
+/// standing for the Keychain, with none of its locks, blocked writes or dialogs; the Keychain
+/// is never built. With the memory store of a new
+/// process, which starts empty, nothing is sent and the revocation is recorded `not_confirmed`.
+/// The first run's revocation, whose answer the fake holds for 120 s, still runs in this process,
+/// as it would not in a stopped one; the restarts read the store long before it could end, and
+/// dropping the fake ends it. The stop takes less than 2 s, where waiting for the unlink would
+/// take the 120 s; a stop that routed a `Supersede` is caught by `quit_supersede`.
+#[test]
+fn a_quit_during_an_unlink_ends_revoked_at_restart_with_the_keychain_double_and_not_confirmed_with_the_memory_store()
+ {
+    for (label, kept, recorded, sent) in [
+        ("google-quit-unlink-kept", true, "revoked", 2),
+        ("google-quit-unlink-new", false, "not_confirmed", 1),
+    ] {
+        let store = MemoryTokenStore::new();
+        let (dir, fake, browser, account_id) = {
+            let browser = RecordingBrowser::new();
+            let mut run = Run::on(
+                TempDir::new(label),
+                google_fake(),
+                Some(browser.clone()),
+                Some(store.clone()),
+                Checker::Ready,
+                false,
+            );
+            let account_id = run.signed_in(&browser);
+            run.drain();
+            let _ = run.fake.arm(late_revocation(120_000));
+            let _ = run.disconnect(&account_id, true);
+            let began = Instant::now();
+            while run.fake.log().revocations().is_empty() {
+                assert!(
+                    began.elapsed() < ANSWER_BOUND,
+                    "the revocation was not sent"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            run.shell.quit(&mut run.broker, now_ms()).unwrap();
+            assert!(run.shell.quit_supersede.is_none());
+            let Run {
+                _dir,
+                fake,
+                broker,
+                shell,
+                events,
+                ..
+            } = run;
+            let stopped = Instant::now();
+            assert!(shell.stop(&events));
+            assert!(
+                stopped.elapsed() < Duration::from_secs(2),
+                "the stop waited for the unlink"
+            );
+            drop(broker);
+            drop(events);
+            (_dir, fake, browser, account_id)
+        };
+        assert!(
+            store.read(&account_id).expect("a read").is_some(),
+            "{label}: the first run's forget ran before the restart"
+        );
+        let restarted = if kept {
+            store.clone()
+        } else {
+            MemoryTokenStore::new()
+        };
+        let mut run = Run::on(
+            dir,
+            fake,
+            Some(browser),
+            Some(restarted.clone()),
+            Checker::Ready,
+            false,
+        );
+        let started = unlinks(&run.started);
+        assert_eq!(started.len(), 1, "{label}: {:?}", run.started);
+        assert_eq!(
+            (&started[0].account_id, started[0].revoke),
+            (&account_id, true)
+        );
+        run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+        let provider = run.entry("provider_accounts", &account_id);
+        assert_eq!(
+            provider["revocation"],
+            json!(recorded),
+            "{label}: {provider}"
+        );
+        assert_eq!(run.fake.log().revocations().len(), sent, "{label}");
+        assert!(restarted.read(&account_id).expect("a read").is_none());
+        run.stop();
+    }
+}
+
+/// D.8.6, D.8.4: a stop after the unlink's forget and before its commit. A disconnect with a
+/// revocation: the unlink worker revokes at the fake and forgets the token, and its answer
+/// waits unread when the shell stops (a fault's path: no quit). At the next start on the same
+/// store and memory store, the account's revocation is still pending: the start's `Unlink` with
+/// a revocation finds no token, sends nothing, and the revocation is recorded `not_confirmed`,
+/// although the fake did revoke. The memory store held across the restart stands for a store
+/// that outlives the process, which with the product is the Keychain; with the test key the
+/// product's own store is empty at every start, and the result is the same.
+#[test]
+fn a_stop_after_the_unlinks_forget_and_before_its_commit_records_not_confirmed_at_restart() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-stop-before-commit", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    run.drain();
+    let store = run.store.clone().expect("the test's store");
+    let _ = run.disconnect(&account_id, true);
+    let Event::Unlinked(_, _, outcome) = run.next_event() else {
+        panic!("not the unlink's answer");
+    };
+    assert_eq!(outcome, Some(RevokeOutcome::Revoked));
+    assert!(store.is_empty());
+    assert_eq!(run.fake.log().revocations().len(), 1);
+
+    let mut run = run.restart(Some(browser), Some(store.clone()), Checker::Ready);
+    let started = unlinks(&run.started);
+    assert_eq!(started.len(), 1, "{:?}", run.started);
+    assert_eq!(
+        (&started[0].account_id, started[0].revoke),
+        (&account_id, true)
+    );
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    let provider = run.entry("provider_accounts", &account_id);
+    assert_eq!(provider["revocation"], json!("not_confirmed"), "{provider}");
+    assert_eq!(run.fake.log().revocations().len(), 1);
+    run.stop();
+}
+
+/// D.8.6, D.8.4 (R8-75 as R8-82 changed it): a quit during a sign-in of a new
+/// account whose token is written. The person allows; the sign-in writes its token and its
+/// outcome waits unread; the quit routes its `Supersede`, and the stop goes on. At the next
+/// start on the same store, recovery cancels the account and the start's `Unlink` without a
+/// revocation forgets the token: no token is left, and nothing is revoked. The memory store
+/// held across the restart stands for a store that outlives the process, which with the
+/// product is the Keychain; with the test key the product's own store is empty at every start.
+/// What is not shown: the design's variant of this test, a token
+/// store whose write blocks past `QUIT_SUPERSEDE_WAIT_MS` while the quit's supersede waits; the
+/// run's token store is `crate::google::Tokens`, which has no such double.
+#[test]
+fn a_quit_during_a_sign_in_that_wrote_a_token_for_a_new_account_leaves_no_token_after_restart() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-quit-written", Some(browser.clone()));
+    let store = run.store.clone().expect("the test's store");
+    let account_id = run.connect_google();
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the sign-in opened the browser");
+    run.allow(&address);
+    let outcome = loop {
+        match run.next_event() {
+            Event::Connected(done) => break done,
+            event => run.feed(event),
+        }
+    };
+    assert!(
+        matches!(outcome.result, ConnectResult::Connected { .. }),
+        "{:?}",
+        outcome.result
+    );
+    assert!(store.read(&account_id).expect("a read").is_some());
+    run.shell.quit(&mut run.broker, now_ms()).unwrap();
+    assert!(
+        run.shell.quit_supersede.is_some(),
+        "the quit routed no Supersede"
+    );
+
+    let mut run = run.restart(Some(browser), Some(store.clone()), Checker::Ready);
+    let started = unlinks(&run.started);
+    assert_eq!(started.len(), 1, "{:?}", run.started);
+    assert_eq!(
+        (&started[0].account_id, started[0].revoke),
+        (&account_id, false)
+    );
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    assert!(store.is_empty());
+    assert_eq!(
+        run.entry("accounts", &account_id)["state"],
+        json!("cancelled")
+    );
+    assert!(run.fake.log().revocations().is_empty());
+    run.stop();
+}
+
+/// The shell alone with its workers on the fake, no core sending: the test routes the jobs.
+struct Bare {
+    _dir: TempDir,
+    fake: FakeGoogle,
+    browser: RecordingBrowser,
+    broker: Broker,
+    shell: Shell<Vec<u8>>,
+    events: Receiver<Event>,
+}
+
+impl Bare {
+    /// The shell with Google's workers over a recording browser, and a core that sends nothing.
+    fn new(label: &str) -> Bare {
+        let dir = TempDir::new(label);
+        let fake = FakeGoogle::start();
+        let config = google_config(&dir, &fake);
+        let browser = RecordingBrowser::new();
+        let (google, _) = build_with_browser(&config, Box::new(browser.clone()));
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let workers = GoogleWorkers::start(google, &sender).expect("the workers start");
+        let (broker, _) = start_google(&config);
+        let shell = Shell::with_google(Vec::new(), plan_of(&config, 0), Some(workers), sender);
+        Bare {
+            _dir: dir,
+            fake,
+            browser,
+            broker,
+            shell,
+            events,
+        }
+    }
+
+    /// The next event, within [`ANSWER_BOUND`].
+    fn next_event(&self) -> Event {
+        self.events
+            .recv_timeout(ANSWER_BOUND)
+            .unwrap_or_else(|e| panic!("no answer of a worker: {e}"))
+    }
+
+    /// The answer of a `Supersede` of `flow`, routed now.
+    fn supersede(&mut self, flow: &FlowName) -> bool {
+        self.shell
+            .route(&self.broker, vec![Job::Supersede(flow.clone())]);
+        let Event::Superseded(named, ended) = self.next_event() else {
+            panic!("not the supersede's answer");
+        };
+        assert_eq!(*named, *flow);
+        ended
+    }
+}
+
+/// `account_id` at `generation`.
+fn flow(account_id: &Id, generation: u64) -> FlowName {
+    FlowName {
+        account_id: account_id.clone(),
+        generation,
+    }
+}
+
+/// D.8.6: a superseded queued `Connect` answers cancelled without starting. A `Connect` of A
+/// waits at the browser; a `Connect` of B is queued behind it; the `Supersede` of B's flow
+/// lands before the worker takes B's `Connect`, and finds nothing running (false). Once A's
+/// flow is superseded too, B's `Connect` is answered `Cancelled(Superseded)`, the browser
+/// recorded no address for it, and the fake saw no request. Whether a listener was bound for
+/// it is not observed here.
+#[test]
+fn a_superseded_queued_connect_answers_cancelled_without_starting() {
+    let mut bare = Bare::new("google-queued-superseded");
+    let a = Id::new("account-a").expect("an id");
+    let b = Id::new("account-b").expect("an id");
+    bare.shell
+        .route(&bare.broker, vec![connect_order(&a), connect_order(&b)]);
+    let _ = bare
+        .browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("A's sign-in opened the browser");
+    assert!(!bare.supersede(&flow(&b, 1)));
+    bare.shell
+        .route(&bare.broker, vec![Job::Supersede(flow(&a, 1))]);
+    let mut outcomes = Vec::new();
+    let mut ended = None;
+    while outcomes.len() < 2 || ended.is_none() {
+        match bare.next_event() {
+            Event::Connected(done) => outcomes.push((done.account_id, done.result)),
+            Event::Superseded(named, true) if *named == flow(&a, 1) => ended = Some(true),
+            _ => panic!("an event that is neither a supersede's nor a sign-in's"),
+        }
+    }
+    let cancelled = ConnectResult::Cancelled(ConnectProblem::Superseded);
+    assert_eq!(outcomes, [(a, cancelled.clone()), (b, cancelled)]);
+    assert!(
+        bare.browser
+            .wait_for_address(Duration::from_millis(300))
+            .is_none(),
+        "B's sign-in opened the browser"
+    );
+    assert!(bare.fake.log().is_empty(), "the fake was asked");
+    assert!(bare.shell.stop(&bare.events));
+}
+
+/// D.8.6: a supersede names its flow by account and core generation. A `Connect` of A at
+/// generation 2 waits at the browser; supersedes of (A, 1) and (B, 2) leave it running and are
+/// answered false; the supersede of (A, 2) ends it, answered true, and the sign-in ends
+/// `Cancelled(Superseded)`.
+#[test]
+fn a_supersede_names_its_flow_by_account_and_core_generation() {
+    let mut bare = Bare::new("google-supersede-names");
+    let a = Id::new("account-a").expect("an id");
+    let b = Id::new("account-b").expect("an id");
+    bare.shell.route(
+        &bare.broker,
+        vec![Job::Connect(ConnectOrder {
+            account_id: a.clone(),
+            generation: 2,
+            subject: None,
+            known_subjects: Vec::new(),
+        })],
+    );
+    let _ = bare
+        .browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the sign-in opened the browser");
+    assert!(!bare.supersede(&flow(&a, 1)));
+    assert!(!bare.supersede(&flow(&b, 2)));
+    assert!(
+        bare.events
+            .recv_timeout(Duration::from_millis(300))
+            .is_err(),
+        "the sign-in ended"
+    );
+    bare.shell
+        .route(&bare.broker, vec![Job::Supersede(flow(&a, 2))]);
+    let mut answered = (None, None);
+    while answered.0.is_none() || answered.1.is_none() {
+        match bare.next_event() {
+            Event::Superseded(named, ended) => {
+                assert_eq!(*named, flow(&a, 2));
+                answered.0 = Some(ended);
+            }
+            Event::Connected(done) => answered.1 = Some((done.generation, done.result)),
+            _ => panic!("an event that is neither a supersede's nor a sign-in's"),
+        }
+    }
+    assert_eq!(answered.0, Some(true));
+    assert_eq!(
+        answered.1,
+        Some((2, ConnectResult::Cancelled(ConnectProblem::Superseded)))
+    );
+    assert!(bare.shell.stop(&bare.events));
+}
+
+/// D.8.6: no supersede runs on the main loop. The unlink worker is held by a revocation whose
+/// answer the fake delays 3 s, an `Unlink` the test routed for an account of its own. Meanwhile
+/// `connect_google` of an account whose sign-in waits at the browser makes the core hand out a
+/// `Supersede` of that flow and a new `Connect`; its turn and a `get_snapshot` after it are
+/// answered within 1.5 s, while the supersede waits behind the revocation on the unlink worker.
+/// The unlink's answer comes first, then the supersede ends the flow, and the new sign-in
+/// opens the browser. The design names a link double whose `supersede` blocks; the run's link
+/// is the adapter's, so the block here is a job ahead of the supersede on its one worker.
+#[test]
+fn no_supersede_runs_on_the_main_loop() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-no-supersede-on-main", Some(browser.clone()));
+    let account_id = run.connect_google();
+    let _ = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the sign-in opened the browser");
+    run.drain();
+    let busy = Id::new("account-busy").expect("an id");
+    let mut writer = run.store.clone().expect("the test's store");
+    writer
+        .write(&busy, &Secret::from("1//a-token-of-the-test"))
+        .expect("a write");
+    let _ = run.fake.arm(late_revocation(3_000));
+    run.shell.route(
+        &run.broker,
+        vec![Job::Unlink(UnlinkOrder {
+            unlink_id: 41,
+            account_id: busy.clone(),
+            revoke: true,
+            supersede: None,
+        })],
+    );
+    let began = Instant::now();
+    while run.fake.log().revocations().is_empty() {
+        assert!(
+            began.elapsed() < ANSWER_BOUND,
+            "the revocation was not sent"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let began = Instant::now();
+    let (answer, jobs) = run.owner_step("connect_google", json!({ "account_id": null }));
+    assert_eq!(answer["account"]["account_id"], json!(account_id.as_str()));
+    assert!(
+        jobs.contains(&Seen::Supersede(flow(&account_id, 1))),
+        "{jobs:?}"
+    );
+    assert!(
+        jobs.contains(&Seen::Connect(account_id.clone(), 2)),
+        "{jobs:?}"
+    );
+    let _ = run.owner("get_snapshot", json!({}));
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(1_500),
+        "the turns took {took:?}"
+    );
+    let Event::Unlinked(41, unlinked, _) = run.next_event() else {
+        panic!("the first answer is not the unlink's");
+    };
+    assert_eq!(*unlinked, busy);
+    let mut answered = (false, false);
+    while answered != (true, true) {
+        let event = run.next_event();
+        match &event {
+            Event::Superseded(named, true) if **named == flow(&account_id, 1) => {
+                answered.0 = true;
+            }
+            Event::Connected(done) if done.generation == 1 => answered.1 = true,
+            _ => panic!("an event that is neither the supersede's nor the sign-in's"),
+        }
+        run.feed(event);
+    }
+    let _ = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the new sign-in opened the browser");
+    run.stop();
+}
+
+/// D.8.6: a source scan of the broker's crate, `src` and `tests`: no file names, as a word, the
+/// adapter's method of `Flow` that supersedes the latest flow without naming it, so the shell
+/// never calls it; a supersede always names its flow by account and generation. The name
+/// searched for is put together here, so this file does not hold it as a word either.
+#[test]
+fn the_shell_never_calls_supersede_latest() {
+    let word = concat!("supersede", "_latest");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.join("src"), root.join("tests")];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the directory reads") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(
+        files.iter().any(|f| f.ends_with("shell.rs")),
+        "the scan missed the shell"
+    );
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("the file reads");
+        for (at, _) in text.match_indices(word) {
+            let before = text[..at].chars().next_back();
+            assert!(
+                before.is_some_and(|c| c == '_' || c.is_alphanumeric()),
+                "{} names {word}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The text every refresh token of the fake starts with.
+const REFRESH_MARKER: &str = "1//fake-refresh-";
+/// The text every access token of the fake starts with.
+const ACCESS_MARKER: &str = "ya29.fake-access-";
+
+/// ST1 and A.7 on the owner channel: no token reaches the owner. After a sign-in, a list and a
+/// disconnect, while the fake did issue refresh and access tokens with its markers, no owner
+/// frame the shell wrote in the run and no member of the snapshot's provider account entries
+/// holds either marker. Not searched: the stored ledger, the `provider_accounts` rows as
+/// stored, the database file, its WAL and a backup, which need a reader the store does not
+/// export.
+#[test]
+fn no_owner_frame_of_a_google_run_holds_a_token() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-no-token-out", Some(browser.clone()));
+    let account_id = run.signed_in(&browser);
+    let _ = run.permit_list(&account_id);
+    run.feed_until(|e| matches!(e, Event::Listed(_)));
+    let _ = run.disconnect(&account_id, true);
+    run.feed_until(|e| matches!(e, Event::Unlinked(..)));
+    let issued: Vec<String> = run
+        .fake
+        .log()
+        .token_requests()
+        .iter()
+        .filter_map(|t| t.answer_body.as_ref())
+        .map(|body| String::from_utf8_lossy(body).into_owned())
+        .collect();
+    assert!(
+        issued.iter().any(|b| b.contains(REFRESH_MARKER))
+            && issued.iter().any(|b| b.contains(ACCESS_MARKER)),
+        "the fake issued no marked token"
+    );
+    let snapshot = run.owner("get_snapshot", json!({}));
+    let entries = snapshot["provider_accounts"].to_string();
+    assert!(entries.contains(account_id.as_str()), "{entries}");
+    let frames = String::from_utf8_lossy(run.shell.stdout_mut()).into_owned();
+    assert!(
+        frames.contains("provider_accounts"),
+        "no snapshot was written"
+    );
+    for marker in [
+        REFRESH_MARKER,
+        ACCESS_MARKER,
+        "fake-refresh-",
+        "fake-access-",
+    ] {
+        assert!(!frames.contains(marker), "an owner frame holds {marker}");
+        assert!(
+            !entries.contains(marker),
+            "a provider account entry holds {marker}"
+        );
+    }
+    run.stop();
 }

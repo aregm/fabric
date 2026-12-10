@@ -256,18 +256,32 @@ pub(crate) fn build_with_browser(
         matches!(config.key_source, KeySource::Test),
         "a test of the adapter has the test key"
     );
-    let settings = config.google.as_ref().expect("a configuration with Google");
     let store = MemoryTokenStore::new();
-    let held = store.clone();
-    let google = assemble::built(
+    (build_over(config, browser, store.clone()), store)
+}
+
+/// The adapter of `config` as [`build_with_browser`] makes it, over the memory store `store`,
+/// which a test may hold across a restart in its process, so a second adapter finds the tokens
+/// the first one stored. No test builds the Keychain store.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn build_over(
+    config: &Config,
+    browser: Box<dyn BrowserOpener + Send>,
+    store: MemoryTokenStore,
+) -> Google {
+    assert!(
+        matches!(config.key_source, KeySource::Test),
+        "a test of the adapter has the test key"
+    );
+    let settings = config.google.as_ref().expect("a configuration with Google");
+    assemble::built(
         settings,
         KeySource::Test,
-        move || Tokens::Memory(held),
+        move || Tokens::Memory(store),
         move |_| browser,
     )
     .expect("the adapter is built")
-    .expect("a run with Google");
-    (google, store)
+    .expect("a run with Google")
 }
 
 #[cfg(all(test, debug_assertions, target_os = "macos"))]
