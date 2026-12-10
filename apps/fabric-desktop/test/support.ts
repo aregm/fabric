@@ -174,9 +174,9 @@ export function setup() {
 }
 
 // Runs hello, snapshot and subscribe for a new run.
-export function connect(host: FakeHost, run: number, snap: Snapshot): void {
+export function connect(host: FakeHost, run: number, snap: Snapshot, hello: unknown = HELLO_RESULT): void {
   host.state({ name: "connected" }, run);
-  host.reply("hello", HELLO_RESULT);
+  host.reply("hello", hello);
   host.reply("get_snapshot", snap);
   host.reply("subscribe", { cursor: snap.cursor });
 }

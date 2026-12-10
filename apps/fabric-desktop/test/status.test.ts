@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Agent, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
-  ATTENTION_LINK, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, proverCauseText, proverText, storeText,
+  ATTENTION_LINK, PRACTICE_CAPABILITY, attention, buildLine, calendarLine, channelCauseText, channelText, connectionText, practiceLineShown,
+  proverCauseText, proverText, storeText,
 } from "../ui/src/status.ts";
 import { connectionLines } from "../ui/src/accounts.ts";
 import {
@@ -22,6 +23,43 @@ test("a healthy, empty broker needs nothing", () => {
   assert.equal(storeText(s.model), "Open");
   assert.equal(proverText(s.model), "Running");
   assert.equal(buildLine(s.model), "Development build. Broker: Fabric broker, build " + HELLO_RESULT.broker.build + ".");
+});
+
+// A `hello` answer with these capabilities, and this build string if given.
+const hello = (capabilities: string[], build: string = HELLO_RESULT.broker.build) =>
+  ({ ...HELLO_RESULT, broker: { ...HELLO_RESULT.broker, build }, capabilities });
+
+test("the practice line: shown only when the broker's hello lists practice_calendar", () => {
+  const s = setup();
+  assert.equal(practiceLineShown(s.model), false);
+  connect(s.host, 1, snapshot(0));
+  assert.equal(practiceLineShown(s.model), false);
+  for (const [capabilities, shown] of [[[], false], [["other_capability"], false], [[PRACTICE_CAPABILITY], true],
+    [["other_capability", PRACTICE_CAPABILITY], true]] as const) {
+    const t = setup();
+    connect(t.host, 1, snapshot(0), hello([...capabilities]));
+    assert.equal(practiceLineShown(t.model), shown, JSON.stringify(capabilities));
+  }
+});
+
+test("the practice line: the build string is never read for it", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0), hello([], "0.1.0-dev+practice"));
+  assert.equal(practiceLineShown(s.model), false);
+});
+
+test("the practice line: the latest hello decides, after the broker restarts", () => {
+  const s = setup();
+  connect(s.host, 1, snapshot(0), hello([PRACTICE_CAPABILITY]));
+  assert.equal(practiceLineShown(s.model), true);
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  s.model.restart();
+  connect(s.host, 2, snapshot(0), hello([]));
+  assert.equal(practiceLineShown(s.model), false);
+  s.host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  s.model.restart();
+  connect(s.host, 3, snapshot(0), hello([PRACTICE_CAPABILITY]));
+  assert.equal(practiceLineShown(s.model), true);
 });
 
 test("the broker not running: restart only when it is disconnected", () => {

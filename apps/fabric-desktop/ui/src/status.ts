@@ -138,6 +138,14 @@ export function buildLine(m: Model): string {
   return m.broker === null ? "Development build." : `Development build. Broker: ${brokerText(m)}.`;
 }
 
+// The header's practice line is shown only in a practice run, which the broker says by this capability
+// of its `hello` answer. The build string is never read for it.
+export const PRACTICE_CAPABILITY = "practice_calendar";
+
+export function practiceLineShown(m: Model): boolean {
+  return m.broker !== null && m.broker.capabilities.includes(PRACTICE_CAPABILITY);
+}
+
 export function storeText(m: Model): string {
   const h = currentHealth(m);
   return h === null ? NOT_KNOWN : STORE_TEXT[h.store];
