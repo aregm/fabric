@@ -43,7 +43,12 @@ if (host === null) {
     preferences: new PreferencesView(model),
     status: null, // the shell renders the Status screen
   };
-  const nav = new Nav((id) => screens[id]?.render());
+  // The broker sends no notice when an agent calls, so the Agents screen reads the state again each
+  // time it is shown. `refresh` does nothing while the page is not live.
+  const nav = new Nav((id) => {
+    if (id === "agents") model.refresh();
+    screens[id]?.render();
+  });
   shell = new Shell(model, nav, review, agents, calendars);
   render = () => {
     shell?.render();

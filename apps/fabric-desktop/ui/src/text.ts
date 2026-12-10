@@ -958,12 +958,16 @@ export function grantFacts(g: Grant, names: Names, groups: ReadonlyMap<string, R
   return facts;
 }
 
+// The broker sends no notice when an agent calls, so an agent's last call is as the page last read it.
+export const LAST_CALL_NOTE = "As this page last read it. It reads again when you open this screen.";
+
 // What an agent is: where its data goes, connected or not, its last call, paused or not.
 export function agentFacts(a: Agent, zone: string): Fact[] {
+  const lastCall = a.last_tool_call_at === null ? "None since the broker started" : formatInstant(a.last_tool_call_at, zone);
   return [
     { term: "Where its data goes", values: [destinationText(a)] },
     { term: "Connected", values: [a.session === null ? "Not connected" : `Since ${formatInstant(a.session.started_at, zone)}`] },
-    { term: "Last call", values: [a.last_tool_call_at === null ? "None since the broker started" : formatInstant(a.last_tool_call_at, zone)] },
+    { term: "Last call", values: a.enrollment === "removed" ? [lastCall] : [lastCall, LAST_CALL_NOTE] },
     { term: "Paused", values: [a.paused ? "Yes: it can do nothing until you resume it" : "No"] },
   ];
 }

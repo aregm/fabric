@@ -6,12 +6,12 @@ import { test } from "node:test";
 import type { Agent, Grant, OwnerError, Snapshot } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import {
   ADD_NOT_KNOWN, ADD_REFUSED, AgentsModel, APPROVE_CONFLICT, BAD_NAME, CODE_CHANGED, CODE_NOT_CURRENT, COMPARE_FIRST, COPIED, NOT_APPROVED,
-  NOT_COPIED, NO_BRIDGE, NO_CLIENT, NO_ROOM, NO_ROOM_TO_APPROVE, READING_TEXT, REMOVED_NOTE, REMOVE_CONFLICT, SEEDED_LINE, TEXT_REFUSED,
-  approvalAllows, destinationNotice, removedHeading,
+  NOT_COPIED, NO_CODE_YET, NO_BRIDGE, NO_CLIENT, NO_ROOM, NO_ROOM_TO_APPROVE, READING_TEXT, REMOVED_NOTE, REMOVE_CONFLICT, SEEDED_LINE, TEXT_REFUSED,
+  approvalAllows, cannotConnectLine, destinationNotice, removedHeading,
 } from "../ui/src/agents.ts";
 import type { AgentItem } from "../ui/src/agents.ts";
 import { SCREENS, screenFromHash } from "../ui/src/nav.ts";
-import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, SESSION_NOTE, UNKNOWN_METHOD } from "../ui/src/text.ts";
+import { ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, LAST_CALL_NOTE, SESSION_NOTE, UNKNOWN_METHOD } from "../ui/src/text.ts";
 import { AGENT, assertRequestsValid, connect, details, fixture, flush, request, setup, snapshot } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
@@ -242,11 +242,42 @@ test("a pending agent without a code waits for its program", () => {
   assert.equal(i.code, null);
   assert.equal(i.tick.shown, false);
   assert.equal(i.allows.length, 5, "what approving allows is always shown");
-  assert.deepEqual(i.approve, { offered: true, blocked: COMPARE_FIRST });
+  assert.deepEqual(i.approve, { offered: true, blocked: NO_CODE_YET });
+  assert.equal(NO_CODE_YET, "There is no code to compare yet.");
   assert.equal(i.pause.offered, false);
   assert.equal(i.remove.offered, true);
   assert.equal(i.grants, null);
   assert.deepEqual(i.facts, []);
+});
+
+test("a pending agent without a code while programs of agents cannot connect: one line, with a cause or without one", () => {
+  const { agents, notice } = live();
+  notice({ kind: "agent", agent: { ...PENDING_NOTICE, revision: 3, pairing_code: null, key_proven_at: null } });
+  const waiting = [
+    "Waiting for Claude Code to connect.",
+    "Paste the text for Claude Code into it and use Fabric Calendar from there once. A code then appears here.",
+  ];
+  const closed = ["Programs of agents cannot connect in this run, so Claude Code cannot connect and no code can appear here."];
+  assert.deepEqual(item(agents, PENDING).lines, waiting, "the channel listens");
+  notice({ kind: "health", health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: "bind_failed" } });
+  assert.deepEqual(item(agents, PENDING).lines, closed, "with a cause");
+  assert.deepEqual(closed, [cannotConnectLine("Claude Code")]);
+  notice({ kind: "health", health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: null } });
+  assert.deepEqual(item(agents, PENDING).lines, closed, "without a cause");
+  assert.equal(item(agents, PENDING).approve.blocked, NO_CODE_YET);
+  notice({ kind: "health", health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "listening", agent_channel_problem: null } });
+  assert.deepEqual(item(agents, PENDING).lines, waiting, "listening again");
+});
+
+test("a pending agent without a code while the broker is not running: the two waiting lines, whatever the last health said", () => {
+  const { host, agents, notice } = live();
+  notice({ kind: "agent", agent: { ...PENDING_NOTICE, revision: 3, pairing_code: null, key_proven_at: null } });
+  notice({ kind: "health", health: { prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: null } });
+  host.state({ name: "disconnected", reason: "exited", detail: "exit code 1" });
+  assert.deepEqual(item(agents, PENDING).lines, [
+    "Waiting for Claude Code to connect.",
+    "Paste the text for Claude Code into it and use Fabric Calendar from there once. A code then appears here.",
+  ]);
 });
 
 test("a pending agent with a code: the code, how to compare it, and what approving allows", () => {
@@ -259,6 +290,7 @@ test("a pending agent with a code: the code, how to compare it, and what approvi
     compare: "Compare this code with the code the agent shows you in Claude Code. The agent's words pass through its model; to read the code without the model, run the bridge program in Terminal:",
     command: "fabric-mcp-bridge code --enrollment agent-0123456789abcdef0123456789abcdef",
     path: "The text for Claude Code holds the program's full path.",
+    option: "If the text for Claude Code has the option --key-dir, add --key-dir and its folder to this command. If it has --socket and no --key-dir, add --socket and its path. The text of an installed Fabric Calendar has neither.",
     same: "Approve only if the two codes are the same. A different code means that another program proved a key for this agent.",
   });
   assert.deepEqual(i.allows, [
@@ -285,7 +317,7 @@ test("the tick belongs to the code shown when it was ticked: a new code clears i
   assert.equal(item(agents, PENDING).code?.code, "4E7A-9852-EC06");
   agents.tick(PENDING, true);
   assert.deepEqual(item(agents, PENDING).tick, { shown: true, checked: true });
-  assert.equal(item(agents, PENDING).approve.blocked, null);
+  assert.equal(item(agents, PENDING).approve.blocked, null, "a code shown and ticked");
   agents.tick(PENDING, false);
   assert.equal(item(agents, PENDING).approve.blocked, COMPARE_FIRST, "cleared by hand");
   agents.tick(PENDING, true);
@@ -375,7 +407,7 @@ test("an approved agent's facts, its destination notice, and its controls", () =
   const { agents } = live();
   const i = item(agents, "agent-codex-desktop");
   assert.deepEqual(facts(i.facts), {
-    "Added as": ["Codex desktop"], Connected: ["Not connected"], "Last call": ["None since the broker started"],
+    "Added as": ["Codex desktop"], Connected: ["Not connected"], "Last call": ["None since the broker started", LAST_CALL_NOTE],
     Paused: ["Yes: it can do nothing until you resume it"],
     Added: ["Wednesday, November 18, 2026 at 3:00 AM Central Standard Time"],
     "Key proved": ["Wednesday, November 18, 2026 at 3:02 AM Central Standard Time"],
@@ -392,6 +424,20 @@ test("an approved agent's facts, its destination notice, and its controls", () =
   assert.equal(i.configuration?.toggle, "Show the text for Codex desktop");
   assert.match(facts(item(agents, "agent-claude-code").facts).Connected?.[0] ?? "", /^Since Friday, November 20, 2026/);
   assert.equal(item(agents, "agent-claude-code").state, "Connected.");
+});
+
+test("\"Last call\" is as the page last read it, with and without a call time; a removed agent's has no note", () => {
+  const { agents, notice } = live();
+  assert.equal(LAST_CALL_NOTE, "As this page last read it. It reads again when you open this screen.");
+  assert.deepEqual(facts(item(agents, "agent-codex-desktop").facts)["Last call"], ["None since the broker started", LAST_CALL_NOTE]);
+  const a = RICH.agents.find((x) => x.agent_id === "agent-codex-desktop");
+  assert.ok(a !== undefined);
+  notice({ kind: "agent", agent: { ...a, revision: a.revision + 1, last_tool_call_at: "2026-11-20T16:00:00.000Z" } });
+  assert.deepEqual(facts(item(agents, "agent-codex-desktop").facts)["Last call"], [
+    "Friday, November 20, 2026 at 10:00 AM Central Standard Time", LAST_CALL_NOTE,
+  ]);
+  assert.equal(facts(agents.removed[0]?.facts ?? [])["Last call"]?.length, 1);
+  assert.equal(facts(agents.removed[0]?.facts ?? [])["Last call"]?.includes(LAST_CALL_NOTE), false);
 });
 
 test("a time that is null is left out of an approved agent's facts", () => {
