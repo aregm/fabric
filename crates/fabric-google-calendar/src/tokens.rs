@@ -341,8 +341,11 @@ pub enum AccessFailure {
     /// The refresh was not answered, or answered with a failure that may pass, or the token
     /// store is locked. Transient for the call.
     Transient,
-    /// The account's sign-in is gone. Its stored refresh token and its cached access token
-    /// were deleted. Rejected `account_authentication_required` for the call.
+    /// The account's sign-in is gone. Its cached access token is dropped. Its stored refresh
+    /// token was deleted, with three exceptions: none was stored; the store refused or failed
+    /// the delete, and the token stays stored (RK26); a sign-in whose write failed overtook the
+    /// refresh, and nothing was deleted. Rejected `account_authentication_required` for the
+    /// call.
     AuthLost(AuthLostCause),
     /// The token store refused or failed (`Refused` or `Failed`, never `Locked`). Rejected
     /// `account_authentication_required` for the call.
@@ -369,13 +372,17 @@ pub fn token_ref(account: &Id) -> String {
     format!("refresh-token-v1.{}", account.as_str())
 }
 
-/// Removes the account from the token store and from the cache in one step (section 4):
-/// `AuthLost`, a failed reconnect and `disconnect_google` all go through it. The cached access
-/// token is dropped first and always, so it never outlives the refresh token in the cache even
-/// when the store fails; the store's error is returned. The account's generation is raised and
-/// the store's delete runs in the same section under the cache's lock
-/// (`AccessCache::forget_with`), so a refresh under way stores nothing when it returns, not
-/// even a rotated refresh token. When the delete fails, the refresh token stays in the store
+/// Removes the account from the token store and from the cache in one step (section 4): a
+/// failed reconnect, an unlink (`disconnect_google`, the sign-in watchdog, a start) and the
+/// port's `forget` go through it. A refresh that ends `AuthLost` takes the same step through
+/// `AccessCache::forget_if_current`, which first checks the refresh's generation. A Calendar
+/// call answered 403 `insufficientPermissions` signals `AuthLost` and forgets nothing (6.10).
+///
+/// The cached access token is dropped first and always, so it never outlives the refresh
+/// token in the cache even when the store fails; the store's error is returned. The account's
+/// generation is raised and the store's delete runs in the same section under the cache's
+/// lock (`AccessCache::forget_with`), so a refresh under way stores nothing when it returns,
+/// not even a rotated refresh token. When the delete fails, the refresh token stays in the store
 /// and a later refresh would find it; the core sends no order for an account it disconnected
 /// and deletes again at its next start (phase 2 design D.8.3, D.8.4).
 pub fn forget(
