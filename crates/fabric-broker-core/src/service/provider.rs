@@ -101,9 +101,9 @@ mod tests {
         }
     }
 
-    /// 0.5.3: the six rows of the table. DD13 holds by what is attached: no code outside tests
-    /// attaches Google, so no run reaches the Google rows. A release build has no practice
-    /// provider (ED8), so it checks the four other rows.
+    /// 0.5.3: the six rows of the table. DD13 holds by what is attached: a run reaches the
+    /// Google rows only with Google attached. A release build has no practice provider (ED8), so
+    /// it checks the four other rows.
     #[test]
     fn can_carry_out_is_the_table_of_0_5_3() {
         let rows = [

@@ -16,7 +16,9 @@ use fabric_storage::{Counters, ProverKind, Store};
 use serde_json::{Value, json};
 
 use super::profiles::expansion;
-use crate::broker::{Attachments, Broker, Input, Job, Output, Seed, SeedAgent, Settings};
+use crate::broker::{
+    Attachments, Broker, Input, Job, Output, ProviderKind, Seed, SeedAgent, Settings,
+};
 use crate::ports::{
     AgentInput, AttemptDone, AttemptReport, ConnectionId, Notification, ProofDone, ProofJob,
     ProverIdentity, ProverStatus,
@@ -447,6 +449,65 @@ fn hello_lists_the_practice_calendar_exactly_with_the_practice_provider() {
     }
 }
 
+/// The capabilities of the contract's fixture `name`, which lists exactly one.
+fn fixture_capabilities(name: &str) -> Value {
+    let path = format!(
+        "{}/../../contracts/desktop/v1/fixtures/messages/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let capabilities = fixture["value"]["result"]["capabilities"].clone();
+    assert_eq!(capabilities.as_array().map(Vec::len), Some(1), "{fixture}");
+    capabilities
+}
+
+/// README section 7, ruling R8-85: the broker reports `google_calendar` exactly when it runs
+/// with Google Calendar as its provider, both on a ready store and while another opener holds
+/// the store at the start, so that no core runs. The name is the one in the contract's fixture of
+/// a Google `hello`; with no provider the list is empty, and with the practice provider it is
+/// the practice fixture's, without the Google name. The two names never appear together: the
+/// provider is one value of one type, so no attachments can say both. The other half of the
+/// sentence, that a run which does not report it signs no account in to Google and sends nothing
+/// there, is shown by `connect_google_is_unknown_in_a_run_without_google_and_not_stored` here,
+/// by `connect_google_without_google_is_unknown_method_and_not_stored` and
+/// `no_link_job_leaves_a_run_without_google` (tests/google_link.rs),
+/// `without_google_no_unlink_and_no_supersede_leaves` (tests/google_unlink.rs),
+/// `refresh_calendars_without_google_is_unknown_method_and_not_stored` (tests/google_refresh.rs),
+/// `without_google_nothing_of_a_link_job_is_kept` (service/link.rs) and the `resolve_target`
+/// and `can_carry_out` tests of service/provider.rs.
+#[test]
+fn hello_lists_the_google_calendar_exactly_with_the_google_provider() {
+    let google = fixture_capabilities("accept-owner-response-hello-google.json");
+    let practice = fixture_capabilities("accept-owner-response-hello-practice.json");
+    assert_ne!(google, practice);
+    let with_google = Attachments {
+        provider: Some(ProviderKind::Google),
+        ..testing::isabelle()
+    };
+    let mut no_provider = testing::isabelle();
+    no_provider.provider = None;
+    let params = hello_params(fabric_desktop_contracts::SCHEMA_VERSION);
+    for (attachments, expected) in [
+        (with_google, google),
+        (no_provider, json!([])),
+        (testing::isabelle(), practice),
+    ] {
+        let label = format!("{:?}", attachments.provider);
+        let mut run = Run::new(attachments);
+        assert!(run.broker.as_ref().expect("a broker").store_ready());
+        let answer = run.ok("hello", params.clone());
+        assert_eq!(answer["capabilities"], expected, "ready, {label}");
+
+        run.broker = None;
+        let held = (testing::opener(&run.dir))(i64::try_from(run.now).unwrap()).unwrap();
+        run.start();
+        assert!(!run.broker.as_ref().expect("a broker").store_ready());
+        let answer = run.ok("hello", params.clone());
+        assert_eq!(answer["capabilities"], expected, "store held, {label}");
+        held.close().unwrap();
+    }
+}
+
 #[test]
 fn hello_with_another_schema_version_is_refused() {
     let mut run = Run::new(testing::isabelle());
@@ -534,7 +595,7 @@ fn an_oversized_line_is_malformed() {
 }
 
 #[test]
-fn connect_google_is_unknown_in_this_build_and_not_stored() {
+fn connect_google_is_unknown_in_a_run_without_google_and_not_stored() {
     let mut run = Run::new(testing::isabelle());
     let output = run.send("connect-1", "connect_google", json!({"account_id": null}));
     let OwnerResponse::Error { error, .. } = (match &output.owner[..] {
@@ -547,7 +608,7 @@ fn connect_google_is_unknown_in_this_build_and_not_stored() {
     assert_eq!(error.fault.detail(), Value::Null);
     assert_eq!(
         error.message.as_str(),
-        "This build cannot connect a Google account yet; CD-W05 adds it."
+        "This run of Fabric Calendar is not set up for Google, so it cannot start a sign-in. Nothing was changed."
     );
     assert_eq!(
         run.store(|s| s.read(|r| r.command(&id("connect-1"))).unwrap()),

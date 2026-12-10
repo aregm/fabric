@@ -39,7 +39,12 @@ const PRIMARY_GID: &str = "primary-owner@example.com";
 const TEAM_GID: &str = "team@group.calendar.google.com";
 const SHARED_GID: &str = "shared@group.calendar.google.com";
 
-/// The fixed answer to a method this build cannot run (`frames::NOT_IN_THIS_BUILD_MESSAGE`).
+/// The fixed answer to `refresh_calendars` in a run without Google
+/// (`frames::REFRESH_CALENDARS_MESSAGE`).
+const REFRESH_WITHOUT_GOOGLE: &str = "This run of Fabric Calendar is not set up for Google, so it cannot list calendars. Nothing was changed.";
+/// The fixed answer to a method or change that this build cannot run yet
+/// (`frames::NOT_IN_THIS_BUILD_MESSAGE`), which `list_ended_requests` and the deletion of a
+/// custom profile keep (R8-83).
 const NOT_IN_THIS_BUILD: &str =
     "This build cannot do this yet; it came with contract schema version 3.";
 /// The refusal of an account with no provider account.
@@ -478,7 +483,7 @@ fn refresh_calendars_without_google_is_unknown_method_and_not_stored() {
         h.setup();
         let head = h.ledger_head();
         let (first, output) = refresh(&mut h, "command-refresh", ACCOUNT);
-        let refusal = refused_with(&first, "unknown_method", NOT_IN_THIS_BUILD);
+        let refusal = refused_with(&first, "unknown_method", REFRESH_WITHOUT_GOOGLE);
         assert!(refusal["detail"].is_null(), "{name}: {refusal}");
         assert!(notices(&output).is_empty(), "{name}");
         assert!(list_proofs(&output).is_empty(), "{name}");
@@ -497,6 +502,39 @@ fn refresh_calendars_without_google_is_unknown_method_and_not_stored() {
         let _ = result(&other);
         h.verify();
     }
+}
+
+/// R8-83: in a run without Google, `list_ended_requests` keeps the shared text: it is refused
+/// `unknown_method` with exactly that text and no detail, and is not stored (the same id is
+/// answered the same way again, and nothing is committed). `refresh_calendars` in the same run
+/// carries its own text, not the shared one. The deletion of a custom profile is refused
+/// `unknown_method` with the shared text as well.
+#[test]
+fn list_ended_requests_keeps_the_shared_text_and_refresh_calendars_has_its_own() {
+    let mut h = Harness::new("gr-shared-text", isabelle());
+    h.setup();
+    let head = h.ledger_head();
+    let params = json!({"before": null, "limit": 50});
+    let (first, output) = h.send("ended-1", "list_ended_requests", params.clone());
+    let refusal = refused_with(&first, "unknown_method", NOT_IN_THIS_BUILD);
+    assert!(refusal["detail"].is_null(), "{refusal}");
+    assert!(notices(&output).is_empty());
+    let (again, _) = h.send("ended-1", "list_ended_requests", params);
+    assert_eq!(again, first, "answered the same way again");
+    assert_eq!(h.ledger_head(), head, "nothing is committed");
+
+    let (refreshed, _) = refresh(&mut h, "command-refresh", ACCOUNT);
+    let refusal = refused_with(&refreshed, "unknown_method", REFRESH_WITHOUT_GOOGLE);
+    assert_ne!(refusal["message"], json!(NOT_IN_THIS_BUILD));
+
+    let (deleted, _) = h.send(
+        "command-delete",
+        "save_profile",
+        json!({"expected_revision": 0,
+               "change": {"kind": "delete_custom", "profile_id": "custom-assistant"}}),
+    );
+    let _ = refused_with(&deleted, "unknown_method", NOT_IN_THIS_BUILD);
+    h.verify();
 }
 
 // Refusals with Google.
@@ -1176,7 +1214,7 @@ fn a_stored_refresh_is_unknown_method_in_a_later_run_without_google() {
     let _ = h.start();
     let head = h.ledger_head();
     let (response, output) = refresh(&mut h, "command-refresh", GOOGLE);
-    let refusal = refused_with(&response, "unknown_method", NOT_IN_THIS_BUILD);
+    let refusal = refused_with(&response, "unknown_method", REFRESH_WITHOUT_GOOGLE);
     assert!(refusal["detail"].is_null(), "{refusal}");
     assert!(notices(&output).is_empty());
     assert_eq!(h.ledger_head(), head, "nothing is written");

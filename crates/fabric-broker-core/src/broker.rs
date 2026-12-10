@@ -144,7 +144,7 @@ pub struct Attachments {
 
 impl Attachments {
     /// Whether a run with these attachments serves the practice calendar: the practice provider
-    /// is attached (ruling R6-16). The owner's `hello` and the agent's proof answer both read it.
+    /// is attached (ruling R6-16). The agent's proof answer reads it.
     #[cfg(debug_assertions)]
     pub(crate) fn practice(&self) -> bool {
         self.provider == Some(ProviderKind::Practice)
@@ -155,6 +155,22 @@ impl Attachments {
     #[cfg(not(debug_assertions))]
     pub(crate) fn practice(&self) -> bool {
         false
+    }
+
+    /// The capability `hello` lists for these attachments: `practice_calendar` with the practice
+    /// provider, `google_calendar` with Google, none without a provider (README section 7,
+    /// rulings R6-16, R8-85). The provider is one value, so the two names never appear together.
+    pub(crate) fn capability(&self) -> Option<&'static str> {
+        match self.provider {
+            #[cfg(debug_assertions)]
+            Some(ProviderKind::Practice) => {
+                Some(fabric_desktop_contracts::owner::CAPABILITY_PRACTICE_CALENDAR)
+            }
+            Some(ProviderKind::Google) => {
+                Some(fabric_desktop_contracts::owner::CAPABILITY_GOOGLE_CALENDAR)
+            }
+            None => None,
+        }
     }
 }
 
@@ -479,7 +495,7 @@ impl Broker {
         texts: ConfigurationTexts,
         now_ms: u64,
     ) -> Result<(Broker, Output), StartError> {
-        let mut owner = OwnerChannel::new(settings.build.clone(), attachments.practice());
+        let mut owner = OwnerChannel::new(settings.build.clone(), attachments.capability());
         let mut out = Output::default();
         let state = match Core::open(&mut opener, settings.clone(), attachments.clone(), now_ms) {
             Ok((core, opened)) => {

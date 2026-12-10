@@ -4,8 +4,10 @@
 //! The host starts the broker with no arguments and an environment cleared of everything but,
 //! on Unix, the relay's fixed `PATH`, then adds the data directory and the key source, in a
 //! synthetic test run the synthetic agent, and where a rule prover runs either the three Isabelle
-//! paths of the developer mode or the two folders of the installed layout (the eight variables
-//! below). The broker reads those eight,
+//! paths of the developer mode or the two folders of the installed layout; a debug host also
+//! passes on the client file and the loopback port of the fake Google server when it was given
+//! them, and a release host never does. The broker reads the variables below (ten in a debug
+//! build, nine in a release build, which has no loopback port),
 //! refuses any other name that starts with `FABRIC_BROKER_` (a misspelt name is an error, not a
 //! silent default), and ignores every variable outside that prefix. A refusal is one stderr line
 //! naming the variable and the reason, and exit code 78; it never prints the value of a variable
@@ -37,7 +39,9 @@ use fabric_broker_policy::gate::{
 
 /// The exit code when stdin or stdout fails (`EX_IOERR`); moved here from main.
 pub const EXIT_IO: u8 = 74;
-/// The exit code after a failed write to the store: the run is over (`EX_TEMPFAIL`).
+/// The exit code after a failed write to the store: the run is over (`EX_TEMPFAIL`). Main also
+/// returns it when a worker of a run with Google cannot be started, before the store opens
+/// (R8-84).
 pub const EXIT_HALT: u8 = 75;
 /// The exit code for a refused configuration (`EX_CONFIG`).
 pub const EXIT_CONFIG: u8 = 78;
@@ -63,6 +67,13 @@ pub const APP_RESOURCES_DIR: &str = "FABRIC_BROKER_APP_RESOURCES_DIR";
 /// The installed layout: the application's own folder for this user, where Isabelle is looked for
 /// in `Isabelle2025-2` and Isabelle's user home is `isabelle-user-home`.
 pub const APP_SUPPORT_DIR: &str = "FABRIC_BROKER_APP_SUPPORT_DIR";
+/// The absolute path of Google's client file: set, it asks for a run with Google (CO10). Every
+/// build reads it; whether the file can be read is checked when the adapter is built.
+pub const GOOGLE_CLIENT_FILE: &str = "FABRIC_BROKER_GOOGLE_CLIENT_FILE";
+/// The loopback port of the fake Google server, from 1 to 65535: debug builds, with the test key
+/// and the client file only (CO10, R8-70). A release build does not have this name.
+#[cfg(debug_assertions)]
+pub const GOOGLE_LOOPBACK_PORT: &str = "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT";
 
 /// Where the store key comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +99,17 @@ pub struct IsabelleSettings {
     pub user_home: PathBuf,
     /// The value of [`RULES_DIR`], absolute.
     pub rules_dir: PathBuf,
+}
+
+/// Where Google is for a run with Google: the client file and, in a debug build, the fake's port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleSettings {
+    /// The value of [`GOOGLE_CLIENT_FILE`], absolute. Not read here.
+    pub client_file: PathBuf,
+    /// The value of [`GOOGLE_LOOPBACK_PORT`]: the run talks to the fake Google server on this
+    /// port of the loopback address. It is `Some` only with the test key.
+    #[cfg(debug_assertions)]
+    pub loopback_port: Option<u16>,
 }
 
 /// What the broker found of the installed layout, once, before its plan.
@@ -172,30 +194,41 @@ pub struct Config {
     pub isabelle: Option<IsabelleSettings>,
     /// What was found of the installed layout.
     pub installation: Installation,
+    /// `Some` when [`GOOGLE_CLIENT_FILE`] is set: a run with Google. `None` when neither Google
+    /// name is set.
+    pub google: Option<GoogleSettings>,
 }
 
 impl Config {
     /// True when this run uses the practice calendar: a debug build, the test key and a
-    /// configured Isabelle, either the three paths or an installed Isabelle that was found. The
-    /// synthetic agent is not needed: an agent program the owner approved acts on the practice
-    /// calendar too. A Keychain value is never practice, and a release build never is.
+    /// configured Isabelle, either the three paths or an installed Isabelle that was found, and
+    /// no Google. The synthetic agent is not needed: an agent program the owner approved acts on
+    /// the practice calendar too. A Keychain value is never practice, a run with Google never is
+    /// (ED2 refuses the test key and the rule prover with Google), and a release build never is.
     #[must_use]
     pub fn practice(&self) -> bool {
-        // E.1.1's third term, `&& self.google.is_none()`, belongs with a Google provider, which
-        // this broker does not have.
-        cfg!(debug_assertions) && self.key_source_is_test() && self.isabelle.is_some()
+        cfg!(debug_assertions)
+            && self.key_source_is_test()
+            && self.isabelle.is_some()
+            && self.google.is_none()
     }
 
     /// True when the key source is the public test key, which only a debug build has.
     fn key_source_is_test(&self) -> bool {
-        #[cfg(debug_assertions)]
-        {
-            matches!(self.key_source, KeySource::Test)
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            false
-        }
+        is_test_key(self.key_source)
+    }
+}
+
+/// True when `key_source` is the public test key, which only a debug build has.
+fn is_test_key(key_source: KeySource) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        matches!(key_source, KeySource::Test)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = key_source;
+        false
     }
 }
 
@@ -239,10 +272,11 @@ fn refuse(variable: &str, reason: &str) -> ConfigError {
     ConfigError(format!("fabric-broker: {variable} {reason}"))
 }
 
-/// Reads the eight names (3.3); refuses any other `FABRIC_BROKER_*` name, the
-/// synthetic agent without the test key, one or two of the Isabelle paths without the
+/// Reads the names of the module's doc (3.3, CO10); refuses any other `FABRIC_BROKER_*` name,
+/// the synthetic agent without the test key, one or two of the Isabelle paths without the
 /// others, one of the two installed folders without the other, and either of those with any of
-/// the three Isabelle paths; ignores every variable outside the prefix.
+/// the three Isabelle paths; ignores every variable outside the prefix. Once the rule prover is
+/// known it checks the Google names in the order of [`google_from`].
 ///
 /// The data directory must be absolute and, when something exists at the path, a directory.
 /// Whether a missing directory can be created, and the mode of an existing one, are checked by
@@ -265,8 +299,16 @@ pub fn config_from(
     let mut rules_dir = None;
     let mut resources_dir = None;
     let mut support_dir = None;
+    let mut client_file = None;
+    #[cfg(debug_assertions)]
+    let mut loopback_port = None;
     for (name, value) in vars {
         if !is_broker_variable(&name) {
+            continue;
+        }
+        #[cfg(debug_assertions)]
+        if is(&name, GOOGLE_LOOPBACK_PORT) {
+            loopback_port = Some(value);
             continue;
         }
         if is(&name, DATA_DIR) {
@@ -285,11 +327,10 @@ pub fn config_from(
             resources_dir = Some(value);
         } else if is(&name, APP_SUPPORT_DIR) {
             support_dir = Some(value);
+        } else if is(&name, GOOGLE_CLIENT_FILE) {
+            client_file = Some(value);
         } else {
-            return Err(ConfigError(format!(
-                "fabric-broker: {} is not a variable of the broker; it reads only {DATA_DIR}, {KEY_SOURCE}, {SYNTHETIC_AGENT}, {ISABELLE_HOME}, {ISABELLE_USER_HOME}, {RULES_DIR}, {APP_RESOURCES_DIR} and {APP_SUPPORT_DIR}",
-                name.to_string_lossy()
-            )));
+            return Err(not_a_variable(&name));
         }
     }
     let data_dir = data_dir_from(data_dir)?;
@@ -322,13 +363,133 @@ pub fn config_from(
             Installation::NotAsked,
         ),
     };
+    let test_key = is_test_key(key_source);
+    #[cfg(debug_assertions)]
+    let google = google_from(client_file, loopback_port, test_key, isabelle.is_some())?;
+    #[cfg(not(debug_assertions))]
+    let google = google_from(client_file, test_key, isabelle.is_some())?;
     Ok(Config {
         data_dir,
         key_source,
         synthetic_agent,
         isabelle,
         installation,
+        google,
     })
+}
+
+/// The refusal of a `FABRIC_BROKER_*` name the broker does not read, with the list of those it
+/// reads. A release build has no loopback port, so its list does not name it.
+fn not_a_variable(name: &OsStr) -> ConfigError {
+    #[cfg(debug_assertions)]
+    let last = format!("{APP_SUPPORT_DIR}, {GOOGLE_CLIENT_FILE} and {GOOGLE_LOOPBACK_PORT}");
+    #[cfg(not(debug_assertions))]
+    let last = format!("{APP_SUPPORT_DIR} and {GOOGLE_CLIENT_FILE}");
+    ConfigError(format!(
+        "fabric-broker: {} is not a variable of the broker; it reads only {DATA_DIR}, {KEY_SOURCE}, {SYNTHETIC_AGENT}, {ISABELLE_HOME}, {ISABELLE_USER_HOME}, {RULES_DIR}, {APP_RESOURCES_DIR}, {last}",
+        name.to_string_lossy()
+    ))
+}
+
+/// The Google settings from the two names, checked once the key source and the rule prover are
+/// known. Each refusal names its variable and never prints a value. They come in one fixed
+/// order, so a configuration that two of them refuse gets the first one's line:
+///
+/// 1. ED2: a Google name with the test key and a rule prover (either layout). That is a practice
+///    run, which has no Google provider.
+/// 2. The loopback port without the test key (CO10).
+/// 3. The loopback port without the client file.
+/// 4. The client file without the loopback port, with the test key: no run with the test key
+///    reaches Google (R8-70).
+///
+/// Then the values: a client file that is not an absolute path, and a port that is not a number
+/// from 1 to 65535. They come last because each of the four above asks to set or remove a name,
+/// which a corrected value would not cure; a value is worth correcting only once its names are
+/// right. A client file that cannot be read or is malformed is not checked here: it is refused
+/// when the adapter is built. A Keychain key source with the client file is accepted with or
+/// without a rule prover (row 7 of E.1.2, and the run R8-82 rules on), and so is the
+/// test key with the client file and the port and no rule prover (row 8).
+///
+/// # Errors
+///
+/// A [`ConfigError`] naming the variable refused.
+fn google_from(
+    client_file: Option<OsString>,
+    #[cfg(debug_assertions)] loopback_port: Option<OsString>,
+    test_key: bool,
+    rule_prover: bool,
+) -> Result<Option<GoogleSettings>, ConfigError> {
+    #[cfg(debug_assertions)]
+    let named = if client_file.is_some() {
+        Some(GOOGLE_CLIENT_FILE)
+    } else {
+        loopback_port.as_ref().map(|_| GOOGLE_LOOPBACK_PORT)
+    };
+    #[cfg(not(debug_assertions))]
+    let named = client_file.as_ref().map(|_| GOOGLE_CLIENT_FILE);
+    if let Some(variable) = named
+        && test_key
+        && rule_prover
+    {
+        return Err(refuse(
+            variable,
+            &format!(
+                "is set together with {KEY_SOURCE}=test and the rule prover; that is a practice run, which has no Google provider"
+            ),
+        ));
+    }
+    #[cfg(debug_assertions)]
+    if loopback_port.is_some() {
+        if !test_key {
+            return Err(refuse(
+                GOOGLE_LOOPBACK_PORT,
+                &format!(
+                    "is set, which needs {KEY_SOURCE}=test: only a run with the test key talks to the fake Google server"
+                ),
+            ));
+        }
+        if client_file.is_none() {
+            return Err(refuse(
+                GOOGLE_LOOPBACK_PORT,
+                &format!("is set without {GOOGLE_CLIENT_FILE}, which a run with Google needs"),
+            ));
+        }
+    } else if test_key && client_file.is_some() {
+        return Err(refuse(
+            GOOGLE_CLIENT_FILE,
+            &format!(
+                "is set with {KEY_SOURCE}=test and without {GOOGLE_LOOPBACK_PORT}: a run with the test key never reaches Google, only the fake Google server"
+            ),
+        ));
+    }
+    let Some(client_file) = client_file else {
+        return Ok(None);
+    };
+    let client_file = PathBuf::from(client_file);
+    if !client_file.is_absolute() {
+        return Err(refuse(
+            GOOGLE_CLIENT_FILE,
+            "is not an absolute path; it must name Google's client file by one",
+        ));
+    }
+    #[cfg(debug_assertions)]
+    let loopback_port = match loopback_port {
+        None => None,
+        Some(value) => match value.to_str().and_then(|text| text.parse::<u16>().ok()) {
+            Some(port) if port != 0 => Some(port),
+            _ => {
+                return Err(refuse(
+                    GOOGLE_LOOPBACK_PORT,
+                    "is not a port number from 1 to 65535",
+                ));
+            }
+        },
+    };
+    Ok(Some(GoogleSettings {
+        client_file,
+        #[cfg(debug_assertions)]
+        loopback_port,
+    }))
 }
 
 /// The refusal of one of the two installed folders without the other.
@@ -1020,13 +1181,16 @@ mod tests {
                 rules_dir: layout.rules.clone(),
             }),
             installation: Installation::NotAsked,
+            google: None,
         };
         assert!(!config.practice());
     }
 
-    /// PW c43: the refusal of an unknown name lists the eight names the broker reads (D27).
+    /// PW c43: the refusal of an unknown name lists every name the broker reads (D27, CO10): the
+    /// eight of the store, the synthetic agent and the rule prover, the client file, and in a
+    /// debug build the loopback port.
     #[test]
-    fn the_refusal_lists_eight_names() {
+    fn the_refusal_lists_every_name_the_broker_reads() {
         let dir = absolute();
         let line = refused(&[(DATA_DIR, &dir), ("FABRIC_BROKER_ISABELLE", "x")]);
         for name in [
@@ -1038,6 +1202,9 @@ mod tests {
             RULES_DIR,
             APP_RESOURCES_DIR,
             APP_SUPPORT_DIR,
+            GOOGLE_CLIENT_FILE,
+            #[cfg(debug_assertions)]
+            GOOGLE_LOOPBACK_PORT,
         ] {
             assert!(line.contains(name), "{name}: {line}");
         }
@@ -1465,6 +1632,453 @@ mod tests {
         assert!(
             line.contains(KEY_SOURCE) && line.contains("keychain-debug") && line.contains("macOS"),
             "{line}"
+        );
+    }
+
+    /// A value no refusal may print: it would be recognised in a line.
+    const SECRET: &str = "secret-value-7f3a";
+
+    /// An absolute client file whose path holds [`SECRET`]. Nothing is created: the file is not
+    /// read here.
+    fn client_file() -> String {
+        std::env::temp_dir()
+            .join(SECRET)
+            .join("client.json")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The four lines of the Google refusals, in their order.
+    #[cfg(debug_assertions)]
+    fn practice_with_google(variable: &str) -> String {
+        format!(
+            "fabric-broker: {variable} is set together with FABRIC_BROKER_KEY_SOURCE=test and the rule prover; that is a practice run, which has no Google provider"
+        )
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    const PORT_WITHOUT_THE_TEST_KEY: &str = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set, which needs FABRIC_BROKER_KEY_SOURCE=test: only a run with the test key talks to the fake Google server";
+    #[cfg(debug_assertions)]
+    const PORT_WITHOUT_A_CLIENT_FILE: &str = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set without FABRIC_BROKER_GOOGLE_CLIENT_FILE, which a run with Google needs";
+    #[cfg(debug_assertions)]
+    const TEST_KEY_WITHOUT_A_PORT: &str = "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is set with FABRIC_BROKER_KEY_SOURCE=test and without FABRIC_BROKER_GOOGLE_LOOPBACK_PORT: a run with the test key never reaches Google, only the fake Google server";
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    const RELATIVE_CLIENT_FILE: &str = "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is not an absolute path; it must name Google's client file by one";
+    #[cfg(debug_assertions)]
+    const NOT_A_PORT: &str =
+        "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is not a port number from 1 to 65535";
+
+    /// `line` is `expected` and holds neither the client file's path nor [`SECRET`].
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    fn assert_refused(list: &[(&str, &str)], expected: &str) {
+        let line = refused(list);
+        assert_eq!(line, expected, "{list:?}");
+        assert!(!line.contains(SECRET), "{line}");
+        assert!(!line.contains(&client_file()), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    /// e04 (ED2): the test key, a rule prover and a Google name are refused, naming the Google
+    /// variable and printing no value: with the three paths and with an installed Isabelle that
+    /// was found, with the client file, the port, or both (the client file is named first).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_test_key_the_rule_prover_and_google_are_refused() {
+        let dir = absolute();
+        let file = client_file();
+        let layout = Layout::new("ed2");
+        let paths = layout.variables();
+        let installed = Installed::new("ed2");
+        installed.install(Some(ISABELLE_VERSION));
+        let folders = installed.variables();
+        for prover in [&paths, &folders] {
+            let base: Vec<(&str, &str)> = prover.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            for (google, named) in [
+                (
+                    vec![(GOOGLE_CLIENT_FILE, file.as_str())],
+                    GOOGLE_CLIENT_FILE,
+                ),
+                (vec![(GOOGLE_LOOPBACK_PORT, "4711")], GOOGLE_LOOPBACK_PORT),
+                (
+                    vec![
+                        (GOOGLE_LOOPBACK_PORT, "4711"),
+                        (GOOGLE_CLIENT_FILE, file.as_str()),
+                    ],
+                    GOOGLE_CLIENT_FILE,
+                ),
+            ] {
+                let mut list = base.clone();
+                list.extend(google);
+                assert_refused(&with_base(&dir, &list), &practice_with_google(named));
+                list.push((SYNTHETIC_AGENT, "1"));
+                assert_refused(&with_base(&dir, &list), &practice_with_google(named));
+            }
+        }
+    }
+
+    /// R8-69: the loopback port without a client file, and R8-70: the client file without the
+    /// loopback port under the test key, each with its own line.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_test_key_needs_the_client_file_and_the_port_together() {
+        let dir = absolute();
+        let file = client_file();
+        assert_refused(
+            &with_base(&dir, &[(GOOGLE_LOOPBACK_PORT, "4711")]),
+            PORT_WITHOUT_A_CLIENT_FILE,
+        );
+        assert_refused(
+            &with_base(&dir, &[(GOOGLE_CLIENT_FILE, &file)]),
+            TEST_KEY_WITHOUT_A_PORT,
+        );
+        assert_refused(
+            &with_base(&dir, &[(GOOGLE_CLIENT_FILE, &file), (SYNTHETIC_AGENT, "1")]),
+            TEST_KEY_WITHOUT_A_PORT,
+        );
+    }
+
+    /// R8-69: the loopback port with a Keychain key source is refused, with and without the
+    /// client file. Only the variables are read; nothing here opens a store.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn the_loopback_port_needs_the_test_key() {
+        let dir = absolute();
+        let file = client_file();
+        for source in ["keychain", "keychain-debug"] {
+            for list in [
+                vec![(DATA_DIR, dir.as_str()), (KEY_SOURCE, source)],
+                vec![
+                    (DATA_DIR, dir.as_str()),
+                    (KEY_SOURCE, source),
+                    (GOOGLE_CLIENT_FILE, file.as_str()),
+                ],
+            ] {
+                let mut list = list;
+                list.push((GOOGLE_LOOPBACK_PORT, "4711"));
+                assert_refused(&list, PORT_WITHOUT_THE_TEST_KEY);
+            }
+        }
+    }
+
+    /// The values: a client file that is not absolute, and a port that is not a number from 1 to
+    /// 65535, each refused without printing it.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_google_values_are_checked() {
+        let dir = absolute();
+        let file = client_file();
+        let relative = format!("{SECRET}/client.json");
+        assert_refused(
+            &with_base(
+                &dir,
+                &[
+                    (GOOGLE_CLIENT_FILE, &relative),
+                    (GOOGLE_LOOPBACK_PORT, "4711"),
+                ],
+            ),
+            RELATIVE_CLIENT_FILE,
+        );
+        assert_refused(
+            &with_base(
+                &dir,
+                &[(GOOGLE_CLIENT_FILE, ""), (GOOGLE_LOOPBACK_PORT, "4711")],
+            ),
+            RELATIVE_CLIENT_FILE,
+        );
+        for port in ["0", "65536", "99999999999", "-1", "", " 4711", SECRET] {
+            assert_refused(
+                &with_base(
+                    &dir,
+                    &[(GOOGLE_CLIENT_FILE, &file), (GOOGLE_LOOPBACK_PORT, port)],
+                ),
+                NOT_A_PORT,
+            );
+        }
+        // Both values wrong: the client file is named first.
+        assert_refused(
+            &with_base(
+                &dir,
+                &[
+                    (GOOGLE_CLIENT_FILE, &relative),
+                    (GOOGLE_LOOPBACK_PORT, SECRET),
+                ],
+            ),
+            RELATIVE_CLIENT_FILE,
+        );
+        // Accepted, as recorded: a leading plus sign and a leading zero are read as 4711.
+        for port in ["+4711", "04711"] {
+            let config = config_from(vars(&with_base(
+                &dir,
+                &[(GOOGLE_CLIENT_FILE, &file), (GOOGLE_LOOPBACK_PORT, port)],
+            )))
+            .unwrap_or_else(|e| panic!("{port}: {e}"));
+            assert_eq!(
+                config.google.and_then(|google| google.loopback_port),
+                Some(4711),
+                "{port}"
+            );
+        }
+    }
+
+    /// The order of the refusals (`google_from`): a configuration that two of them refuse gets
+    /// the earlier one's line. The pairs (1, 2) and (3, 4) cannot meet: (1) needs the test key
+    /// and (2) its absence, (3) needs the port and (4) its absence. Every rule of a name comes
+    /// before the checks of the values.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_google_refusals_come_in_one_order() {
+        let dir = absolute();
+        let file = client_file();
+        let relative = format!("{SECRET}/client.json");
+        let layout = Layout::new("order");
+        let paths = layout.variables();
+        let prover: Vec<(&str, &str)> = paths.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let with_prover = |google: &[(&'static str, &str)]| -> Vec<(String, String)> {
+            let mut list: Vec<(&str, &str)> = prover.clone();
+            list.extend_from_slice(google);
+            with_base(&dir, &list)
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let check = |owned: Vec<(String, String)>, expected: &str| {
+            let list: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            assert_refused(&list, expected);
+        };
+        // (1) before (3): the test key, the rule prover and the port without a client file.
+        check(
+            with_prover(&[(GOOGLE_LOOPBACK_PORT, "4711")]),
+            &practice_with_google(GOOGLE_LOOPBACK_PORT),
+        );
+        // (1) before (4): the test key, the rule prover and the client file without the port.
+        check(
+            with_prover(&[(GOOGLE_CLIENT_FILE, &file)]),
+            &practice_with_google(GOOGLE_CLIENT_FILE),
+        );
+        // (1) before the values.
+        check(
+            with_prover(&[(GOOGLE_CLIENT_FILE, &relative), (GOOGLE_LOOPBACK_PORT, "0")]),
+            &practice_with_google(GOOGLE_CLIENT_FILE),
+        );
+        // (3) before the port's value.
+        assert_refused(
+            &with_base(&dir, &[(GOOGLE_LOOPBACK_PORT, SECRET)]),
+            PORT_WITHOUT_A_CLIENT_FILE,
+        );
+        // (4) before the client file's value.
+        assert_refused(
+            &with_base(&dir, &[(GOOGLE_CLIENT_FILE, &relative)]),
+            TEST_KEY_WITHOUT_A_PORT,
+        );
+        // (2) before (3), and before the port's value.
+        #[cfg(target_os = "macos")]
+        for port in ["4711", SECRET] {
+            assert_refused(
+                &[
+                    (DATA_DIR, &dir),
+                    (KEY_SOURCE, "keychain"),
+                    (GOOGLE_LOOPBACK_PORT, port),
+                ],
+                PORT_WITHOUT_THE_TEST_KEY,
+            );
+        }
+        // (2) before the client file's value: a Keychain key source, the port and a relative
+        // client file.
+        #[cfg(target_os = "macos")]
+        assert_refused(
+            &[
+                (DATA_DIR, &dir),
+                (KEY_SOURCE, "keychain"),
+                (GOOGLE_LOOPBACK_PORT, "4711"),
+                (GOOGLE_CLIENT_FILE, &relative),
+            ],
+            PORT_WITHOUT_THE_TEST_KEY,
+        );
+        // The rules of the key source and the rule prover come before every Google rule.
+        assert!(
+            refused(&with_base(
+                &dir,
+                &[(ISABELLE_HOME, "isabelle"), (GOOGLE_LOOPBACK_PORT, "4711")]
+            ))
+            .contains("together, or none")
+        );
+    }
+
+    /// Row 8 of E.1.2: the test key, the client file and the loopback port, no rule prover, with
+    /// or without the synthetic agent, are accepted and are not a practice run.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_test_key_with_google_on_the_fake_is_accepted() {
+        let dir = absolute();
+        let file = client_file();
+        for synthetic in [false, true] {
+            let mut list = with_base(
+                &dir,
+                &[(GOOGLE_CLIENT_FILE, &file), (GOOGLE_LOOPBACK_PORT, "65535")],
+            );
+            if synthetic {
+                list.push((SYNTHETIC_AGENT, "1"));
+            }
+            let config = config_from(vars(&list)).unwrap();
+            assert_eq!(config.key_source, KeySource::Test);
+            assert_eq!(config.synthetic_agent, synthetic);
+            assert_eq!(config.isabelle, None);
+            assert_eq!(
+                config.google,
+                Some(GoogleSettings {
+                    client_file: PathBuf::from(&file),
+                    loopback_port: Some(65535),
+                })
+            );
+            assert!(!config.practice(), "row 8 is not a practice run");
+        }
+        // An installation that is missing is no rule prover: still row 8, not ED2.
+        let installed = Installed::new("row-8");
+        let mut list: Vec<(&str, String)> = installed.variables();
+        list.push((GOOGLE_CLIENT_FILE, file.clone()));
+        list.push((GOOGLE_LOOPBACK_PORT, "1".to_owned()));
+        let pairs: Vec<(&str, &str)> = list.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let config = config_from(vars(&with_base(&dir, &pairs))).unwrap();
+        assert_eq!(config.isabelle, None);
+        assert!(config.google.is_some() && !config.practice());
+    }
+
+    /// Neither Google name: no Google settings.
+    #[cfg(any(debug_assertions, target_os = "macos"))]
+    #[test]
+    fn without_a_google_name_there_is_no_google() {
+        let dir = absolute();
+        assert_eq!(
+            config_from(vars(&with_base(&dir, &[]))).unwrap().google,
+            None
+        );
+    }
+
+    /// A client file that is not an absolute path is refused with a Keychain key source too,
+    /// without printing it. Only the variables are read; nothing here opens a store.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_relative_client_file_is_refused_with_the_keychain() {
+        let dir = absolute();
+        let relative = format!("{SECRET}/client.json");
+        assert_refused(
+            &[
+                (DATA_DIR, &dir),
+                (KEY_SOURCE, "keychain"),
+                (GOOGLE_CLIENT_FILE, &relative),
+            ],
+            RELATIVE_CLIENT_FILE,
+        );
+    }
+
+    /// R8-82 and row 7 of E.1.2: a Keychain key source with the client file is accepted with and
+    /// without a rule prover, has no port and is never practice. Only the variables are read;
+    /// parsing names the key source and opens no Keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_keychain_key_source_with_google_is_accepted_with_and_without_a_rule_prover() {
+        let dir = absolute();
+        let file = client_file();
+        let layout = Layout::new("keychain-google");
+        let paths = layout.variables();
+        #[cfg(debug_assertions)]
+        let sources = ["keychain", "keychain-debug"];
+        #[cfg(not(debug_assertions))]
+        let sources = ["keychain"];
+        for source in sources {
+            for prover in [false, true] {
+                let mut list: Vec<(&str, &str)> = vec![
+                    (DATA_DIR, &dir),
+                    (KEY_SOURCE, source),
+                    (GOOGLE_CLIENT_FILE, &file),
+                ];
+                if prover {
+                    list.extend(paths.iter().map(|(k, v)| (*k, v.as_str())));
+                }
+                let config = config_from(vars(&list)).unwrap();
+                assert_eq!(config.isabelle.is_some(), prover, "{source}");
+                assert_eq!(
+                    config.google,
+                    Some(GoogleSettings {
+                        client_file: PathBuf::from(&file),
+                        #[cfg(debug_assertions)]
+                        loopback_port: None,
+                    }),
+                    "{source}"
+                );
+                assert!(!config.practice(), "{source}");
+            }
+        }
+    }
+
+    /// E.1.1's third term: a configuration with Google is never practice, even one built by hand
+    /// with the test key and a rule prover, which the rules refuse (ED2).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_run_with_google_is_never_practice() {
+        let dir = absolute();
+        let layout = Layout::new("practice-google");
+        let paths = layout.variables();
+        let pairs: Vec<(&str, &str)> = paths.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let practice = config_from(vars(&with_base(&dir, &pairs))).unwrap();
+        assert!(practice.practice());
+        let by_hand = Config {
+            google: Some(GoogleSettings {
+                client_file: PathBuf::from(client_file()),
+                loopback_port: Some(4711),
+            }),
+            ..practice
+        };
+        assert!(!by_hand.practice());
+    }
+
+    /// The Google names, as the host and the relay spell them; in a debug build the refusal of
+    /// an unknown name lists both.
+    #[test]
+    fn the_google_names_are_those_the_host_and_the_relay_spell() {
+        assert_eq!(GOOGLE_CLIENT_FILE, "FABRIC_BROKER_GOOGLE_CLIENT_FILE");
+        #[cfg(debug_assertions)]
+        assert_eq!(GOOGLE_LOOPBACK_PORT, "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT");
+        let dir = absolute();
+        let line = refused(&[(DATA_DIR, &dir), ("FABRIC_BROKER_GOOGLE", "x")]);
+        assert!(line.contains(GOOGLE_CLIENT_FILE), "{line}");
+        assert_eq!(
+            line.contains("FABRIC_BROKER_GOOGLE_LOOPBACK_PORT"),
+            cfg!(debug_assertions),
+            "{line}"
+        );
+    }
+
+    /// CO10: a release build does not have the loopback port's name. It is refused by the line of
+    /// an unknown name, whose list does not hold it, before anything else is read.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_does_not_know_the_loopback_port() {
+        let dir = absolute();
+        let line = refused(&[
+            (DATA_DIR, &dir),
+            (KEY_SOURCE, "keychain"),
+            (GOOGLE_CLIENT_FILE, &client_file()),
+            ("FABRIC_BROKER_GOOGLE_LOOPBACK_PORT", "4711"),
+        ]);
+        assert_eq!(
+            line,
+            "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is not a variable of the broker; it reads only FABRIC_BROKER_DATA_DIR, FABRIC_BROKER_KEY_SOURCE, FABRIC_BROKER_SYNTHETIC_AGENT, FABRIC_BROKER_ISABELLE_HOME, FABRIC_BROKER_ISABELLE_USER_HOME, FABRIC_BROKER_RULES_DIR, FABRIC_BROKER_APP_RESOURCES_DIR, FABRIC_BROKER_APP_SUPPORT_DIR and FABRIC_BROKER_GOOGLE_CLIENT_FILE"
+        );
+        assert!(!line.contains("4711"), "{line}");
+    }
+
+    /// In a debug build the refusal of an unknown name lists the ten names.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_build_lists_ten_names() {
+        let dir = absolute();
+        let line = refused(&[(DATA_DIR, &dir), ("FABRIC_BROKER_ISABELLE", "x")]);
+        assert_eq!(
+            line,
+            "fabric-broker: FABRIC_BROKER_ISABELLE is not a variable of the broker; it reads only FABRIC_BROKER_DATA_DIR, FABRIC_BROKER_KEY_SOURCE, FABRIC_BROKER_SYNTHETIC_AGENT, FABRIC_BROKER_ISABELLE_HOME, FABRIC_BROKER_ISABELLE_USER_HOME, FABRIC_BROKER_RULES_DIR, FABRIC_BROKER_APP_RESOURCES_DIR, FABRIC_BROKER_APP_SUPPORT_DIR, FABRIC_BROKER_GOOGLE_CLIENT_FILE and FABRIC_BROKER_GOOGLE_LOOPBACK_PORT"
         );
     }
 }

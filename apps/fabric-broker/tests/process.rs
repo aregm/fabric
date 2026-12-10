@@ -9,8 +9,9 @@
 //! names its own new data directory under the system's temporary directory and the public test
 //! key. No broker here opens a store with the Keychain: the only starts without
 //! `FABRIC_BROKER_KEY_SOURCE=test` are the configuration refusals, whose key source is unset,
-//! unknown, `keychain` on a platform that has no Keychain, or `keychain-debug` with the synthetic
-//! agent, which the configuration check refuses before any store opens.
+//! unknown, `keychain` on a platform that has no Keychain, `keychain-debug` with the synthetic
+//! agent, or `keychain-debug` with the loopback port, which the configuration check refuses
+//! before any store opens.
 //!
 //! Bare numbers and the test ids p01 to p08 cite the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`); "PW" numbers, such as PW p40 to PW p48,
@@ -64,6 +65,8 @@ const ISABELLE_USER_HOME: &str = "FABRIC_BROKER_ISABELLE_USER_HOME";
 const RULES_DIR: &str = "FABRIC_BROKER_RULES_DIR";
 const APP_RESOURCES_DIR: &str = "FABRIC_BROKER_APP_RESOURCES_DIR";
 const APP_SUPPORT_DIR: &str = "FABRIC_BROKER_APP_SUPPORT_DIR";
+const GOOGLE_CLIENT_FILE: &str = "FABRIC_BROKER_GOOGLE_CLIENT_FILE";
+const GOOGLE_LOOPBACK_PORT: &str = "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT";
 
 /// The title of every event the synthetic agent proposes (`fabric_broker::synthetic::TITLE`;
 /// the synthetic test checks they agree). It must never appear on stdout outside a full-detail
@@ -968,7 +971,7 @@ fn refused_decisions_and_a_denial() {
 }
 
 #[test]
-fn connect_google_is_not_available_until_cd_w05() {
+fn connect_google_is_not_available_in_a_run_without_google() {
     let fixtures = contract_dir().join("fixtures/messages");
     let mut frames = Vec::new();
     for entry in std::fs::read_dir(fixtures).unwrap() {
@@ -999,7 +1002,7 @@ fn connect_google_is_not_available_until_cd_w05() {
         };
         assert_eq!(
             error.message.as_str(),
-            "This build cannot connect a Google account yet; CD-W05 adds it."
+            "This run of Fabric Calendar is not set up for Google, so it cannot start a sign-in. Nothing was changed."
         );
     }
     // Not stored: the same id is answered the same way again, not as a reused command.
@@ -1552,6 +1555,250 @@ fn keychain_debug_with_the_synthetic_agent_exits_78_before_any_store() {
     };
     assert_eq!(stderr, expected);
     assert!(!data.exists(), "the store was created");
+}
+
+/// Starts the broker with `variables` and stdin open and empty, and expects it to exit 78 at
+/// once, with nothing on stdout and no store at `data`. Returns its stderr.
+fn refused_at_once(variables: &[(&str, OsString)], data: &Path) -> String {
+    let mut command = bare_command();
+    for (name, value) in variables {
+        command.env(name, value);
+    }
+    let mut child = spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let status = wait_with_bound(&mut child, LAUNCH_AND_EXIT);
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(78), "{stderr}");
+    assert!(stdout.is_empty(), "a frame was written");
+    assert!(!data.exists(), "the store was created");
+    stderr
+}
+
+/// A value no refusal may print, in the client file's path and as a port.
+const GOOGLE_SECRET: &str = "secret-value-7f3a";
+
+/// e04 (ED2, E.1.12): the test key, Isabelle and the Google variable are refused with exit 78
+/// and one stderr line, naming the Google variable and printing no value, before any frame and
+/// before any store opens. The test key and Google without Isabelle are not refused by this
+/// rule: that configuration, with the client file and no port, gets the line of another rule.
+/// The client file does not exist; nothing of Google is reached, since the broker refuses
+/// before it builds anything.
+#[test]
+fn e04_the_test_key_isabelle_and_google_exit_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let fake = FakeIsabelle::new(&dir.0.join("fake"));
+    let client_file = dir.0.join(GOOGLE_SECRET).join("client.json");
+    let os = OsString::from;
+    let base = vec![
+        (DATA_DIR, data.as_os_str().to_owned()),
+        (KEY_SOURCE, os("test")),
+    ];
+    let isabelle = [
+        (ISABELLE_HOME, fake.home.as_os_str().to_owned()),
+        (ISABELLE_USER_HOME, fake.user.as_os_str().to_owned()),
+        (RULES_DIR, fake.rules.as_os_str().to_owned()),
+    ];
+    for (google, named) in [
+        (
+            vec![(GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned())],
+            GOOGLE_CLIENT_FILE,
+        ),
+        (
+            vec![
+                (GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned()),
+                (GOOGLE_LOOPBACK_PORT, os("4711")),
+            ],
+            GOOGLE_CLIENT_FILE,
+        ),
+        (
+            vec![(GOOGLE_LOOPBACK_PORT, os(GOOGLE_SECRET))],
+            GOOGLE_LOOPBACK_PORT,
+        ),
+    ] {
+        let mut variables = base.clone();
+        variables.extend(isabelle.iter().cloned());
+        variables.extend(google);
+        let stderr = refused_at_once(&variables, &data);
+        assert_eq!(
+            stderr,
+            format!(
+                "fabric-broker: {named} is set together with FABRIC_BROKER_KEY_SOURCE=test and the rule prover; that is a practice run, which has no Google provider\n"
+            )
+        );
+        assert!(!stderr.contains(GOOGLE_SECRET), "{stderr}");
+    }
+    // Without Isabelle this rule does not refuse: the client file without the loopback port
+    // under the test key gets the line of R8-70.
+    let mut variables = base;
+    variables.push((GOOGLE_CLIENT_FILE, client_file.into_os_string()));
+    let stderr = refused_at_once(&variables, &data);
+    assert_eq!(
+        stderr,
+        "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is set with FABRIC_BROKER_KEY_SOURCE=test and without FABRIC_BROKER_GOOGLE_LOOPBACK_PORT: a run with the test key never reaches Google, only the fake Google server\n"
+    );
+}
+
+/// R8-70: the test key with the client file and no loopback port is refused with exit 78 and one
+/// stderr line, before any frame and before any store opens: no run with the test key reaches
+/// Google. The client file does not exist; nothing of Google is reached.
+#[test]
+fn the_test_key_with_the_client_file_and_no_port_exits_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let client_file = dir.0.join(GOOGLE_SECRET).join("client.json");
+    let stderr = refused_at_once(
+        &[
+            (DATA_DIR, data.as_os_str().to_owned()),
+            (KEY_SOURCE, OsString::from("test")),
+            (GOOGLE_CLIENT_FILE, client_file.into_os_string()),
+        ],
+        &data,
+    );
+    assert_eq!(
+        stderr,
+        "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is set with FABRIC_BROKER_KEY_SOURCE=test and without FABRIC_BROKER_GOOGLE_LOOPBACK_PORT: a run with the test key never reaches Google, only the fake Google server\n"
+    );
+}
+
+/// R8-68, point 10 of R8-82: with the test key, the loopback port and no rule
+/// checker, a client file that does not exist or is not a client file is refused when the
+/// adapter is built: exit 78 and one stderr line that names the variable and prints neither the
+/// path nor anything of the file, before any frame and before any store. The port is the test's
+/// own listener on the loopback address, and nothing connects to it: the adapter sends nothing
+/// when it is built, and the refusal comes before the store opens and before any worker.
+#[cfg(debug_assertions)]
+#[test]
+fn a_client_file_the_adapter_cannot_use_exits_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("a listener that does not block");
+    let port = listener.local_addr().expect("its address").port();
+    let folder = dir.0.join(GOOGLE_SECRET);
+    std::fs::create_dir_all(&folder).expect("the client file's folder");
+    let malformed = folder.join("malformed.json");
+    std::fs::write(&malformed, format!("not JSON {GOOGLE_SECRET}")).expect("a file");
+    for (client_file, problem) in [
+        (folder.join("missing.json"), "cannot be read"),
+        (malformed, "is not JSON"),
+    ] {
+        let stderr = refused_at_once(
+            &[
+                (DATA_DIR, data.as_os_str().to_owned()),
+                (KEY_SOURCE, OsString::from("test")),
+                (GOOGLE_CLIENT_FILE, client_file.into_os_string()),
+                (GOOGLE_LOOPBACK_PORT, OsString::from(port.to_string())),
+            ],
+            &data,
+        );
+        assert_eq!(
+            stderr,
+            format!(
+                "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE names a file that {problem}\n"
+            )
+        );
+        assert!(!stderr.contains(GOOGLE_SECRET), "{stderr}");
+    }
+    match listener.accept() {
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "something came to the loopback port"
+        ),
+        Ok(_) => panic!("something connected to the loopback port"),
+    }
+}
+
+/// The configuration's other Google refusals in the built binary, each with its exact line,
+/// exit 78, no value printed, before any frame and before any store: the port without the test
+/// key (macOS, with `keychain-debug` as e22 names it: `config_from` refuses it before the adapter
+/// is built or a store opens, so no key is asked for; were that refusal lost, the port's value
+/// and then the missing client file would still be refused before any key is asked for), the
+/// port without a client file, a client file that is not an absolute path, and a port that is
+/// not a number, is 0, or is out of range. Nothing of Google is reached: the client file does
+/// not exist.
+#[cfg(debug_assertions)]
+#[test]
+fn the_other_google_refusals_exit_78() {
+    let dir = TempDir::new();
+    let data = dir.data();
+    let client_file = dir.0.join(GOOGLE_SECRET).join("client.json");
+    let relative = std::path::Path::new(GOOGLE_SECRET).join("client.json");
+    let os = OsString::from;
+    let port_without_the_test_key = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set, which needs FABRIC_BROKER_KEY_SOURCE=test: only a run with the test key talks to the fake Google server\n";
+    let port_without_a_client_file = "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is set without FABRIC_BROKER_GOOGLE_CLIENT_FILE, which a run with Google needs\n";
+    let relative_client_file = "fabric-broker: FABRIC_BROKER_GOOGLE_CLIENT_FILE is not an absolute path; it must name Google's client file by one\n";
+    let not_a_port =
+        "fabric-broker: FABRIC_BROKER_GOOGLE_LOOPBACK_PORT is not a port number from 1 to 65535\n";
+    let mut cases = vec![
+        (
+            "the port without a client file",
+            os("test"),
+            vec![(GOOGLE_LOOPBACK_PORT, os("4711"))],
+            port_without_a_client_file,
+        ),
+        (
+            "a client file that is not absolute",
+            os("test"),
+            vec![
+                (GOOGLE_CLIENT_FILE, relative.into_os_string()),
+                (GOOGLE_LOOPBACK_PORT, os("4711")),
+            ],
+            relative_client_file,
+        ),
+    ];
+    for port in [GOOGLE_SECRET, "0", "65536"] {
+        cases.push((
+            "a port that is not one",
+            os("test"),
+            vec![
+                (GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned()),
+                (GOOGLE_LOOPBACK_PORT, os(port)),
+            ],
+            not_a_port,
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        cases.push((
+            "the port without the test key",
+            os("keychain-debug"),
+            vec![
+                (GOOGLE_CLIENT_FILE, client_file.as_os_str().to_owned()),
+                (GOOGLE_LOOPBACK_PORT, os(GOOGLE_SECRET)),
+            ],
+            port_without_the_test_key,
+        ));
+    }
+    for (case, key_source, google, expected) in cases {
+        let mut variables = vec![
+            (DATA_DIR, data.as_os_str().to_owned()),
+            (KEY_SOURCE, key_source),
+        ];
+        variables.extend(google);
+        let stderr = refused_at_once(&variables, &data);
+        assert_eq!(stderr, expected, "{case}");
+        assert!(!stderr.contains(GOOGLE_SECRET), "{case}: {stderr}");
+    }
 }
 
 /// p02: the store's lock keeps a second broker out; it stays up, answers `hello`, and answers

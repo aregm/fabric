@@ -32,7 +32,7 @@ const FIVE: [&str; 5] = [
     "https://www.googleapis.com/auth/calendar.events",
 ];
 /// The refusal of a new account past the owner's budget.
-const NO_ROOM: &str = "Fabric cannot hold another account.";
+const NO_ROOM: &str = "Fabric Calendar has no room left for another account. Disconnecting an account does not make room; deleting a group or taking back a permission can.";
 /// The owner's budget: a literal copy of the core's `OWNER_STATE_BUDGET_BYTES` (720 KiB),
 /// which is not public. The `const` assertion in the test, which counts seven accounts at
 /// `ACCOUNT_RESERVE_BYTES` within it and not eight, is what ties this copy to the reserve.

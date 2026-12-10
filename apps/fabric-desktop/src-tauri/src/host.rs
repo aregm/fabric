@@ -5,7 +5,9 @@
 //! asks for. It holds no Google credential and no database: it tells the broker where its
 //! store lives and where its key comes from ([`BrokerStore`]), and the broker opens it. It also
 //! tells it where Isabelle and the rule theory are ([`BrokerProver`]): the installed layout, or
-//! in a debug build the developer's three paths; the broker checks them and runs the prover.
+//! in a debug build the developer's three paths; the broker checks them and runs the prover. A
+//! debug host also passes on the two Google names it was given ([`BrokerGoogle`]), as given; the
+//! broker reads them.
 
 #[cfg(debug_assertions)]
 use std::ffi::OsStr;
@@ -18,7 +20,8 @@ use fabric_desktop_contracts::owner::OwnerResponse;
 use fabric_desktop_contracts::{Entry, Frame, decode};
 use fabric_desktop_relay::{
     BROKER_APP_RESOURCES_DIR as APP_RESOURCES_DIR, BROKER_APP_SUPPORT_DIR as APP_SUPPORT_DIR,
-    BROKER_DATA_DIR as DATA_DIR, BROKER_ISABELLE_HOME as ISABELLE_HOME,
+    BROKER_DATA_DIR as DATA_DIR, BROKER_GOOGLE_CLIENT_FILE as GOOGLE_CLIENT_FILE,
+    BROKER_GOOGLE_LOOPBACK_PORT as GOOGLE_LOOPBACK_PORT, BROKER_ISABELLE_HOME as ISABELLE_HOME,
     BROKER_ISABELLE_USER_HOME as ISABELLE_USER_HOME, BROKER_KEY_SOURCE as KEY_SOURCE,
     BROKER_RULES_DIR as RULES_DIR, BROKER_SYNTHETIC_AGENT as SYNTHETIC_AGENT, BrokerConfig,
     ENVIRONMENT_ALLOWLIST, Event, InstanceError, InstanceLock, QUIT_DRAIN, Session,
@@ -128,7 +131,34 @@ pub struct BrokerStore {
     /// Where Isabelle and the rule theory are. The host always sets it; `None` (only in tests)
     /// passes none of the prover's variables.
     pub prover: Option<BrokerProver>,
+    /// The Google names to pass on: empty in a release build, which ignores them.
+    pub google: BrokerGoogle,
 }
+
+/// The two Google names a debug host passes on to the broker, each exactly as it was given. The
+/// host does not look at the values; every rule about them is the broker's (ED2, CO10, R8-70),
+/// but for ED2's case of the three prover paths and the need of a scratch directory
+/// ([`BrokerStore::from_environment`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrokerGoogle {
+    /// The value of `FABRIC_BROKER_GOOGLE_CLIENT_FILE`.
+    pub client_file: Option<OsString>,
+    /// The value of `FABRIC_BROKER_GOOGLE_LOOPBACK_PORT`.
+    pub loopback_port: Option<OsString>,
+}
+
+impl BrokerGoogle {
+    /// The first Google name that is set, in the order of [`GOOGLE_NAMES`].
+    fn first_set(&self) -> Option<&'static str> {
+        GOOGLE_NAMES
+            .into_iter()
+            .zip([&self.client_file, &self.loopback_port])
+            .find_map(|(name, value)| value.as_ref().map(|_| name))
+    }
+}
+
+/// The two Google names, in the order of [`BrokerGoogle`]'s fields.
+const GOOGLE_NAMES: [&str; 2] = [GOOGLE_CLIENT_FILE, GOOGLE_LOOPBACK_PORT];
 
 /// The variable that moves the host's directory, and with it the lock and the store, in a
 /// debug build.
@@ -138,13 +168,18 @@ const BROKER_DIRECTORY: &str = "broker";
 
 impl BrokerStore {
     /// From the host's own environment. Release builds: root = `app_data_dir`, Keychain, no synthetic agent, the
-    /// installed layout, all six names ignored. Debug builds: root = `FABRIC_DESKTOP_DATA_DIR` if set, which must
-    /// not be `app_data_dir` or lie inside it ([`scratch_refusal`]); with it, no key source or `keychain` sends
+    /// installed layout, all six names and the two Google names ignored. Debug builds: root =
+    /// `FABRIC_DESKTOP_DATA_DIR` if set, which must not be `app_data_dir` or lie inside it ([`scratch_refusal`]);
+    /// with it, no key source or `keychain` sends
     /// `keychain-debug` and `test` sends `test`; without it the key source is `keychain`. `FABRIC_BROKER_KEY_SOURCE=test`
     /// and `FABRIC_BROKER_SYNTHETIC_AGENT=1` are honoured only with `FABRIC_DESKTOP_DATA_DIR` set, and the synthetic
     /// agent only with the test key; `keychain-debug` in the host's own environment is refused; the three prover
     /// paths are passed when all three are set and absolute, with any store, and the installed layout when none is
-    /// set; otherwise `Err(detail)`. `resources_dir` is the
+    /// set; the two Google names are passed on as given, and only with `FABRIC_DESKTOP_DATA_DIR`, so a run with
+    /// Google never keeps Google's tokens under the product's Keychain names; with the test key and the three
+    /// prover paths a Google name is refused (ED2), after every other refusal; otherwise `Err(detail)`. The
+    /// refusals come in this order: those of the store's variables, those of the prover's, then a Google name
+    /// without `FABRIC_DESKTOP_DATA_DIR`, then ED2. `resources_dir` is the
     /// application's resources folder, `None` when Tauri could not resolve it. Returns the root (the lock
     /// directory) and the store settings (`data_dir = root/broker`).
     pub fn from_environment(
@@ -156,6 +191,7 @@ impl BrokerStore {
         let mut key = None;
         let mut synthetic = None;
         let mut prover = [None, None, None];
+        let mut google = BrokerGoogle::default();
         for (name, value) in vars {
             if is_variable(&name, DESKTOP_DATA_DIR) {
                 desktop = Some(value);
@@ -165,18 +201,54 @@ impl BrokerStore {
                 synthetic = Some(value);
             } else if let Some(index) = PROVER_NAMES.iter().position(|n| is_variable(&name, n)) {
                 prover[index] = Some(value);
+            } else if is_variable(&name, GOOGLE_CLIENT_FILE) {
+                google.client_file = Some(value);
+            } else if is_variable(&name, GOOGLE_LOOPBACK_PORT) {
+                google.loopback_port = Some(value);
             }
         }
         let release = cfg!(not(debug_assertions));
+        let scratch = desktop.is_some();
         let (root, store) = BrokerStore::store_from(app_data_dir, desktop, key, synthetic, release);
         let prover = BrokerProver::prover_from(prover, release, &root, resources_dir);
         let store = store.and_then(|store| {
-            Ok(BrokerStore {
+            BrokerStore {
                 prover: prover?,
                 ..store
-            })
+            }
+            .with_google(google, scratch, release)
         });
         (root, store)
+    }
+
+    /// This store with the Google names `google`, once the store and the prover are known.
+    /// `scratch` is true when `FABRIC_DESKTOP_DATA_DIR` was set, and `release` true in a release
+    /// build, which ignores the names and passes none (E.1.2's release row, W05 CO10). A debug
+    /// build passes both names as given, or refuses: a Google name without a scratch directory,
+    /// and then a Google name with the test key and the three prover paths (ED2; the broker
+    /// refuses the test key with an installed Isabelle and Google itself, exit 78).
+    fn with_google(
+        self,
+        google: BrokerGoogle,
+        scratch: bool,
+        release: bool,
+    ) -> Result<BrokerStore, String> {
+        let Some(name) = google.first_set().filter(|_| !release) else {
+            return Ok(self);
+        };
+        if !scratch {
+            return Err(format!(
+                "{name} is set without {DESKTOP_DATA_DIR}; a debug build passes a Google name only with a scratch directory, so Google's tokens never go under the product's Keychain names; nothing was started"
+            ));
+        }
+        if self.key_source == BrokerKeySource::Test
+            && matches!(self.prover, Some(BrokerProver::Developer { .. }))
+        {
+            return Err(format!(
+                "{name} is set with {KEY_SOURCE}=test and the three rule prover paths: the test key and the rule prover make a practice run, which has no Google provider; nothing was started"
+            ));
+        }
+        Ok(BrokerStore { google, ..self })
     }
 
     /// The rule of [`BrokerStore::from_environment`] once the variables are found; `release` is
@@ -302,11 +374,13 @@ impl BrokerStore {
             key_source,
             synthetic_agent,
             prover: None,
+            google: BrokerGoogle::default(),
         }
     }
 
     /// The broker's variables: data dir, key source, the synthetic pair only when `synthetic_agent` is true, then
-    /// the three developer paths or the two folders of the installed layout, as `prover` says.
+    /// the three developer paths or the two folders of the installed layout, as `prover` says, then each Google
+    /// name that `google` holds, with its value as given.
     #[must_use]
     pub fn variables(&self) -> Vec<(OsString, OsString)> {
         let mut variables = vec![
@@ -347,6 +421,14 @@ impl BrokerStore {
                 ] {
                     variables.push((OsString::from(name), path.clone().into_os_string()));
                 }
+            }
+        }
+        for (name, value) in GOOGLE_NAMES
+            .into_iter()
+            .zip([&self.google.client_file, &self.google.loopback_port])
+        {
+            if let Some(value) = value {
+                variables.push((OsString::from(name), value.clone()));
             }
         }
         variables
@@ -939,6 +1021,7 @@ mod tests {
             key_source: BrokerKeySource::Test,
             synthetic_agent: false,
             prover: None,
+            google: BrokerGoogle::default(),
         })
     }
 
@@ -1181,6 +1264,7 @@ mod tests {
                 key_source: BrokerKeySource::Keychain,
                 synthetic_agent: false,
                 prover: installed(app),
+                google: BrokerGoogle::default(),
             })
         );
 
@@ -1750,6 +1834,7 @@ mod tests {
             key_source: BrokerKeySource::Keychain,
             synthetic_agent: false,
             prover: None,
+            google: BrokerGoogle::default(),
         });
         let scratch = std::env::temp_dir().join("fabric-scratch").into_os_string();
         let some = |text: &str| Some(OsString::from(text));
@@ -1988,6 +2073,7 @@ mod tests {
             key_source: BrokerKeySource::Test,
             synthetic_agent: true,
             prover: None,
+            google: BrokerGoogle::default(),
         };
         assert_eq!(store.variables().len(), 3);
         store.prover = Some(BrokerProver::Developer {
@@ -2018,6 +2104,7 @@ mod tests {
             key_source: BrokerKeySource::Test,
             synthetic_agent: false,
             prover: None,
+            google: BrokerGoogle::default(),
         };
         let environment = broker_environment(&store);
         let broker: Vec<String> = environment
@@ -2063,6 +2150,355 @@ mod tests {
         );
         assert!(is_broker_variable(OsStr::new("FABRIC_BROKER_UNDER_TEST")));
         assert!(!is_broker_variable(OsStr::new("FABRIC_DESKTOP_DATA_DIR")));
+    }
+
+    /// A value the host passes on and never looks at.
+    const SECRET: &str = "secret-value-7f3a";
+
+    /// Google names and their values, as text.
+    type GoogleVariables = Vec<(String, String)>;
+
+    /// The Google names among `store`'s variables, as text.
+    fn google_variables(store: &BrokerStore) -> GoogleVariables {
+        store
+            .variables()
+            .into_iter()
+            .filter(|(name, _)| GOOGLE_NAMES.iter().any(|n| is_variable(name, n)))
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// R8-79: a debug host with a scratch directory passes both Google names exactly as given,
+    /// whatever their values and whatever the key source and the prover; the broker decides. The
+    /// names reach the broker: the environment keeps them and the relay's allowlist holds them.
+    /// Only values are computed; nothing is created or started.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_passes_the_google_names_as_given() {
+        let app = Path::new("/Users/someone/Library/Application Support/app");
+        let scratch = std::env::temp_dir().join("fabric-scratch");
+        let scratch_text = scratch.to_string_lossy().into_owned();
+        let resources = Some(Path::new(RESOURCES));
+        let [home, user_home, rules] = prover_paths();
+        let relative = format!("{SECRET}/client.json");
+        let both = [
+            (GOOGLE_CLIENT_FILE, relative.as_str()),
+            (GOOGLE_LOOPBACK_PORT, SECRET),
+        ];
+        let developer = [
+            (ISABELLE_HOME, home.as_str()),
+            (ISABELLE_USER_HOME, user_home.as_str()),
+            (RULES_DIR, rules.as_str()),
+        ];
+        let expected_both = vec![
+            (GOOGLE_CLIENT_FILE.to_owned(), relative.clone()),
+            (GOOGLE_LOOPBACK_PORT.to_owned(), SECRET.to_owned()),
+        ];
+        let cases: Vec<(Vec<(&str, &str)>, GoogleVariables)> = vec![
+            // The test key on the fake, with the installed layout: row 8 as the broker sees it.
+            (
+                vec![(KEY_SOURCE, "test")].into_iter().chain(both).collect(),
+                expected_both.clone(),
+            ),
+            // The debug Keychain with both names, which the broker refuses for the port.
+            (both.to_vec(), expected_both.clone()),
+            // The debug Keychain with the three prover paths and the client file alone.
+            (
+                developer
+                    .into_iter()
+                    .chain([(GOOGLE_CLIENT_FILE, relative.as_str())])
+                    .collect(),
+                vec![(GOOGLE_CLIENT_FILE.to_owned(), relative.clone())],
+            ),
+            // The test key and the port alone, which the broker refuses.
+            (
+                vec![(KEY_SOURCE, "test"), (GOOGLE_LOOPBACK_PORT, SECRET)],
+                vec![(GOOGLE_LOOPBACK_PORT.to_owned(), SECRET.to_owned())],
+            ),
+            // Both names set to the empty string: passed as given, as a value that is not empty
+            // is; the broker decides.
+            (
+                vec![
+                    (KEY_SOURCE, "test"),
+                    (GOOGLE_CLIENT_FILE, ""),
+                    (GOOGLE_LOOPBACK_PORT, ""),
+                ],
+                vec![
+                    (GOOGLE_CLIENT_FILE.to_owned(), String::new()),
+                    (GOOGLE_LOOPBACK_PORT.to_owned(), String::new()),
+                ],
+            ),
+            // No Google name: none is passed.
+            (vec![(KEY_SOURCE, "test")], vec![]),
+        ];
+        for (list, expected) in cases {
+            let mut list = list;
+            list.push((DESKTOP_DATA_DIR, &scratch_text));
+            let (root, store) = BrokerStore::from_environment(app, resources, vars(&list));
+            assert_eq!(root, scratch, "{list:?}");
+            let store = store.unwrap_or_else(|detail| panic!("{list:?}: {detail}"));
+            assert_eq!(google_variables(&store), expected, "{list:?}");
+            let environment = environment_from(vars(&[("HOME", "/h")]), &store);
+            for (name, value) in &expected {
+                assert!(
+                    environment.contains(&(OsString::from(name), OsString::from(value))),
+                    "{name}"
+                );
+                assert!(
+                    ENVIRONMENT_ALLOWLIST
+                        .iter()
+                        .any(|allowed| is_variable(OsStr::new(name), allowed)),
+                    "{name} would not reach the broker"
+                );
+            }
+        }
+        // An inherited Google name is never passed on its own: only the host's reading of it.
+        let store = BrokerStore {
+            data_dir: scratch.join("broker"),
+            key_source: BrokerKeySource::Test,
+            synthetic_agent: false,
+            prover: None,
+            google: BrokerGoogle::default(),
+        };
+        let environment = environment_from(vars(&both), &store);
+        assert!(
+            environment
+                .iter()
+                .all(|(name, _)| !GOOGLE_NAMES.iter().any(|n| is_variable(name, n))),
+            "{environment:?}"
+        );
+    }
+
+    /// R8-79: a debug host passes a Google name only with a scratch directory; without one it
+    /// refuses to start, naming the variable (the client file first) and printing no value. The
+    /// refusals of the store's and the prover's variables come first. Only values are computed;
+    /// nothing is created or started.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_passes_a_google_name_only_with_a_scratch_directory() {
+        let app = Path::new("/Users/someone/Library/Application Support/app");
+        let resources = Some(Path::new(RESOURCES));
+        let file = std::env::temp_dir()
+            .join(SECRET)
+            .join("client.json")
+            .to_string_lossy()
+            .into_owned();
+        let without = |name: &str| {
+            format!(
+                "{name} is set without FABRIC_DESKTOP_DATA_DIR; a debug build passes a Google name only with a scratch directory, so Google's tokens never go under the product's Keychain names; nothing was started"
+            )
+        };
+        for (list, named) in [
+            (
+                vec![(GOOGLE_CLIENT_FILE, file.as_str())],
+                GOOGLE_CLIENT_FILE,
+            ),
+            (vec![(GOOGLE_LOOPBACK_PORT, SECRET)], GOOGLE_LOOPBACK_PORT),
+            // A name set to the empty string is set: refused as a value that is not empty is.
+            (vec![(GOOGLE_CLIENT_FILE, "")], GOOGLE_CLIENT_FILE),
+            (
+                vec![
+                    (GOOGLE_LOOPBACK_PORT, SECRET),
+                    (GOOGLE_CLIENT_FILE, file.as_str()),
+                ],
+                GOOGLE_CLIENT_FILE,
+            ),
+            (
+                vec![
+                    (KEY_SOURCE, "keychain"),
+                    (GOOGLE_CLIENT_FILE, file.as_str()),
+                ],
+                GOOGLE_CLIENT_FILE,
+            ),
+        ] {
+            let (root, store) = BrokerStore::from_environment(app, resources, vars(&list));
+            assert_eq!(root, app, "{list:?}");
+            let detail = store.unwrap_err();
+            assert_eq!(detail, without(named), "{list:?}");
+            assert!(!detail.contains(SECRET), "{detail}");
+        }
+        // The order: the test key without a scratch directory, keychain-debug in the host's own
+        // environment, and one prover path alone each keep their own text.
+        let (_, store) = BrokerStore::from_environment(
+            app,
+            resources,
+            vars(&[(KEY_SOURCE, "test"), (GOOGLE_CLIENT_FILE, &file)]),
+        );
+        assert_eq!(
+            store,
+            Err("the test key and the synthetic agent need FABRIC_DESKTOP_DATA_DIR, a scratch directory, so they never touch the real store; nothing was started".to_owned())
+        );
+        let (_, store) = BrokerStore::from_environment(
+            app,
+            resources,
+            vars(&[(KEY_SOURCE, "keychain-debug"), (GOOGLE_CLIENT_FILE, &file)]),
+        );
+        assert!(
+            store
+                .unwrap_err()
+                .starts_with("FABRIC_BROKER_KEY_SOURCE is keychain-debug")
+        );
+        let [home, _, _] = prover_paths();
+        let (_, store) = BrokerStore::from_environment(
+            app,
+            resources,
+            vars(&[(ISABELLE_HOME, &home), (GOOGLE_CLIENT_FILE, &file)]),
+        );
+        assert!(store.unwrap_err().starts_with("the rule prover needs"));
+    }
+
+    /// e04 and E.1.2's host row (ED2): a debug host refuses the test key with the three prover
+    /// paths and a Google name, naming it (the client file first), as its configuration error.
+    /// The test key with the installed layout is the broker's to refuse, and a Keychain key
+    /// source with the three paths is passed on. Only values are computed; nothing is created
+    /// or started.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_host_refuses_the_test_key_the_prover_paths_and_google() {
+        let app = Path::new("/Users/someone/Library/Application Support/app");
+        let scratch = std::env::temp_dir().join("fabric-scratch");
+        let scratch_text = scratch.to_string_lossy().into_owned();
+        let resources = Some(Path::new(RESOURCES));
+        let [home, user_home, rules] = prover_paths();
+        let base = [
+            (DESKTOP_DATA_DIR, scratch_text.as_str()),
+            (ISABELLE_HOME, home.as_str()),
+            (ISABELLE_USER_HOME, user_home.as_str()),
+            (RULES_DIR, rules.as_str()),
+        ];
+        let practice = |name: &str| {
+            format!(
+                "{name} is set with FABRIC_BROKER_KEY_SOURCE=test and the three rule prover paths: the test key and the rule prover make a practice run, which has no Google provider; nothing was started"
+            )
+        };
+        for (google, named) in [
+            (vec![(GOOGLE_CLIENT_FILE, SECRET)], GOOGLE_CLIENT_FILE),
+            (vec![(GOOGLE_LOOPBACK_PORT, SECRET)], GOOGLE_LOOPBACK_PORT),
+            (
+                vec![(GOOGLE_CLIENT_FILE, SECRET), (GOOGLE_LOOPBACK_PORT, "4711")],
+                GOOGLE_CLIENT_FILE,
+            ),
+        ] {
+            for synthetic in [false, true] {
+                let mut list: Vec<(&str, &str)> = base.to_vec();
+                list.push((KEY_SOURCE, "test"));
+                list.extend(google.iter().copied());
+                if synthetic {
+                    list.push((SYNTHETIC_AGENT, "1"));
+                }
+                let (root, store) = BrokerStore::from_environment(app, resources, vars(&list));
+                assert_eq!(root, scratch, "{list:?}");
+                let detail = store.unwrap_err();
+                assert_eq!(detail, practice(named), "{list:?}");
+                assert!(!detail.contains(SECRET), "{detail}");
+            }
+        }
+        // The debug Keychain with the three paths and Google is passed on.
+        let mut list: Vec<(&str, &str)> = base.to_vec();
+        list.push((GOOGLE_CLIENT_FILE, SECRET));
+        let (_, store) = BrokerStore::from_environment(app, resources, vars(&list));
+        let store = store.unwrap();
+        assert_eq!(store.key_source, BrokerKeySource::KeychainDebug);
+        assert_eq!(
+            google_variables(&store),
+            vec![(GOOGLE_CLIENT_FILE.to_owned(), SECRET.to_owned())]
+        );
+        // The test key with the installed layout is passed on: the broker refuses it if it
+        // finds Isabelle installed there (exit 78).
+        let (_, store) = BrokerStore::from_environment(
+            app,
+            resources,
+            vars(&[
+                (DESKTOP_DATA_DIR, &scratch_text),
+                (KEY_SOURCE, "test"),
+                (GOOGLE_CLIENT_FILE, SECRET),
+            ]),
+        );
+        let store = store.unwrap();
+        assert_eq!(store.prover, installed(&scratch));
+        assert_eq!(google_variables(&store).len(), 1);
+        // One prover path alone keeps the prover's text before ED2.
+        let (_, store) = BrokerStore::from_environment(
+            app,
+            resources,
+            vars(&[
+                (DESKTOP_DATA_DIR, &scratch_text),
+                (KEY_SOURCE, "test"),
+                (RULES_DIR, &rules),
+                (GOOGLE_CLIENT_FILE, SECRET),
+            ]),
+        );
+        assert!(store.unwrap_err().starts_with("the rule prover needs"));
+    }
+
+    /// E.1.2's release row and W05 CO10: a release host passes no Google name, with or without
+    /// a scratch directory, whatever the values. Only values are computed.
+    #[test]
+    fn a_release_host_passes_no_google_name() {
+        let app = Path::new("/Users/someone/Library/Application Support/app");
+        let google = BrokerGoogle {
+            client_file: Some(OsString::from(SECRET)),
+            loopback_port: Some(OsString::from("4711")),
+        };
+        let product = BrokerStore {
+            prover: installed(app),
+            ..BrokerStore::under(app, BrokerKeySource::Keychain, false)
+        };
+        for scratch in [false, true] {
+            let store = product
+                .clone()
+                .with_google(google.clone(), scratch, true)
+                .unwrap();
+            assert_eq!(store, product, "{scratch}");
+            assert!(google_variables(&store).is_empty());
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let scratch = std::env::temp_dir()
+                .join("fabric-scratch")
+                .to_string_lossy()
+                .into_owned();
+            let (root, store) = BrokerStore::from_environment(
+                app,
+                Some(Path::new(RESOURCES)),
+                vars(&[
+                    (DESKTOP_DATA_DIR, &scratch),
+                    (KEY_SOURCE, "test"),
+                    (GOOGLE_CLIENT_FILE, SECRET),
+                    (GOOGLE_LOOPBACK_PORT, "4711"),
+                ]),
+            );
+            assert_eq!(root, app);
+            assert_eq!(store, Ok(product));
+        }
+    }
+
+    /// The host spells the Google names as the broker does, and the relay's allowlist holds them,
+    /// the loopback port in a debug build only.
+    #[test]
+    fn the_google_names_pass_the_relay_allowlist() {
+        assert_eq!(
+            GOOGLE_NAMES,
+            [
+                "FABRIC_BROKER_GOOGLE_CLIENT_FILE",
+                "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT"
+            ]
+        );
+        for name in GOOGLE_NAMES {
+            assert!(is_broker_variable(OsStr::new(name)), "{name}");
+        }
+        // The relay passes the loopback port in a debug build only; a release host passes no
+        // Google name at all.
+        assert!(ENVIRONMENT_ALLOWLIST.contains(&GOOGLE_CLIENT_FILE));
+        assert_eq!(
+            ENVIRONMENT_ALLOWLIST.contains(&GOOGLE_LOOPBACK_PORT),
+            cfg!(debug_assertions)
+        );
     }
 
     #[test]

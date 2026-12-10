@@ -2,19 +2,25 @@
 //! of `fabric_broker`.
 //!
 //! The process shell (design 10.6): it refuses arguments (exit 64) and a refused configuration
-//! (exit 78) before it reads stdin or starts a thread; it opens the store through the authority
-//! core, reads stdin as bounded lines on a thread, runs the prover and the provider on worker
-//! threads through `fabric_broker::shell`, runs due work, and writes frames to stdout one at a
-//! time. On unix, once the store is open, the shell binds the agent channel's socket in the data
-//! directory, and its connections' frames reach the core through the same loop (C.9). stdout
-//! carries frames only; diagnostics go to stderr. End of input on stdin is the order
-//! to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write to the
-//! store ends the run with exit 75. Every exit after the shell exists first stops the shell
-//! (`Shell::stop`) within its bounds, then closes the store.
+//! (exit 78) before it reads stdin or starts a thread. A run whose configuration names Google
+//! then builds the Google adapter (`fabric_broker::google`), which reads the client file and
+//! refuses one that cannot be read or is malformed (exit 78); building its HTTP client may start a
+//! thread. The installation's line, when there is one, is printed before the adapter is built, so a
+//! refused client file's line can come after it on stderr. Such a run then starts the Google
+//! provider's worker and the account link's sign-in and unlink workers before the store opens; a
+//! worker that cannot be started ends the start with exit 75, as a store that cannot be written
+//! does. Then it opens the store through the authority core, reads stdin as bounded lines on a
+//! thread, runs the prover and the provider on worker threads through `fabric_broker::shell`, runs
+//! due work, and writes frames to stdout one at a time. On unix, once the store is open, the shell
+//! binds the agent channel's socket in the data directory, and its connections' frames reach the
+//! core through the same loop (C.9). stdout carries frames only; diagnostics go to stderr. End of
+//! input on stdin is the order to stop (exit 0). A failed read of stdin or write of stdout is exit
+//! 74; a failed write to the store ends the run with exit 75. Every exit after the shell exists
+//! first stops the shell (`Shell::stop`) within its bounds, then closes the store.
 //!
-//! A practice run (a debug build with the test key and Isabelle, `Config::practice`) writes one
-//! fixed line on stderr before the store opens: approved changes go to a practice calendar in
-//! memory.
+//! A practice run (a debug build with the test key and Isabelle and no Google,
+//! `Config::practice`) writes one fixed line on stderr before the store opens: approved changes
+//! go to a practice calendar in memory. A practice run has no Google provider.
 
 use std::io;
 use std::process::ExitCode;
@@ -24,7 +30,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 
 use fabric_broker::config::{self, EXIT_CONFIG, EXIT_HALT, EXIT_IO};
-use fabric_broker::shell::{self, Event, Plan, QUEUED_EVENTS, Shell, now_ms};
+use fabric_broker::google;
+use fabric_broker::shell::{self, Event, GoogleWorkers, Plan, QUEUED_EVENTS, Shell, now_ms};
 use fabric_broker::{Line, LineReader};
 use fabric_broker_core::{Broker, Input, Settings, StartError};
 use fabric_desktop_contracts::MAX_FRAME_BYTES;
@@ -63,8 +70,22 @@ fn spawn_reader(events: SyncSender<Event>, ending: Arc<AtomicBool>) {
 
 fn main() -> ExitCode {
     if std::env::args_os().len() > 1 {
+        // A release build has no loopback port of the fake Google server.
+        #[cfg(debug_assertions)]
+        let last = format!(
+            "{}, {} and {}",
+            config::APP_SUPPORT_DIR,
+            config::GOOGLE_CLIENT_FILE,
+            config::GOOGLE_LOOPBACK_PORT
+        );
+        #[cfg(not(debug_assertions))]
+        let last = format!(
+            "{} and {}",
+            config::APP_SUPPORT_DIR,
+            config::GOOGLE_CLIENT_FILE
+        );
         eprintln!(
-            "usage: fabric-broker (no arguments; it speaks the owner channel of fabric-desktop/1 on stdin and stdout, and reads {}, {}, {}, {}, {}, {}, {} and {})",
+            "usage: fabric-broker (no arguments; it speaks the owner channel of fabric-desktop/1 on stdin and stdout, and reads {}, {}, {}, {}, {}, {}, {}, {last})",
             config::DATA_DIR,
             config::KEY_SOURCE,
             config::SYNTHETIC_AGENT,
@@ -72,7 +93,6 @@ fn main() -> ExitCode {
             config::ISABELLE_USER_HOME,
             config::RULES_DIR,
             config::APP_RESOURCES_DIR,
-            config::APP_SUPPORT_DIR
         );
         return ExitCode::from(EXIT_USAGE);
     }
@@ -88,6 +108,15 @@ fn main() -> ExitCode {
     if let Some(line) = config.installation.line() {
         eprintln!("{line}");
     }
+    // Every refusal of the configuration came before; the adapter is built before the store
+    // opens, and a client file it cannot use is refused here (R8-68).
+    let google = match google::build(&config) {
+        Ok(google) => google,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+    };
     let plan = Plan::of(&config, now_ms());
     // A practice run says so once, with no id and no title.
     #[cfg(debug_assertions)]
@@ -96,11 +125,24 @@ fn main() -> ExitCode {
             "fabric-broker: practice run: approved changes go to a practice calendar in memory; nothing real changes"
         );
     }
+    // The channel, then the three workers of a run with Google, before the store opens: a
+    // worker that cannot be started refuses the start, as a start that fails for a cause that
+    // is not the configuration (R8-84). Each worker ends when its queue closes, so a later
+    // refusal or a failed start leaves none behind.
+    let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+    let google = match google.map(|google| GoogleWorkers::start(google, &sender)) {
+        None => None,
+        Some(Ok(workers)) => Some(workers),
+        Some(Err(line)) => {
+            eprintln!("{line}");
+            return ExitCode::from(EXIT_HALT);
+        }
+    };
     let settings = Settings::cd_w04(shell::build_label(&config));
     let (mut broker, started) = match Broker::start(
         shell::opener(&config),
         settings,
-        plan.attachments(),
+        plan.attachments_with(google.as_ref()),
         shell::configuration_texts(&config),
         now_ms(),
     ) {
@@ -114,14 +156,20 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
-    let mut shell = Shell::new(io::stdout().lock(), plan, sender.clone());
+    let mut shell = match google {
+        None => Shell::new(io::stdout().lock(), plan, sender.clone()),
+        Some(workers) => {
+            Shell::with_google(io::stdout().lock(), plan, Some(workers), sender.clone())
+        }
+    };
     let ending = Arc::new(AtomicBool::new(false));
     spawn_reader(sender, Arc::clone(&ending));
     let code = run(&mut shell, &mut broker, started, &events, &ending);
-    // After the last frames: the agent channel ends, then the Isabelle worker stops and its
-    // work directory goes. Then the store closes, so its lock covered that stop; a fault of the
-    // close is said on stderr and leaves the exit code as it is.
+    // After the last frames: the link's quit mark is set, the agent channel ends, with the wait for
+    // the quit's `Supersede`, when the quit routed one, between the writers' closes and the wait
+    // for them, then the Isabelle worker stops and its work directory goes. Then the store closes,
+    // so its lock covered that stop; a fault of the close is said on stderr and leaves the exit
+    // code as it is.
     shell.stop(&events);
     if let Err(fault) = broker.close() {
         eprintln!("fabric-broker: the store did not close cleanly: {fault}");

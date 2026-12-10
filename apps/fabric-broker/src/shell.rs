@@ -12,7 +12,11 @@
 //! - in a debug build, the synthetic classifier of a synthetic run without Isabelle, on a worker
 //!   thread of its own;
 //! - in a practice run (debug builds), the practice calendar's provider, on a worker thread of its
-//!   own.
+//!   own;
+//! - in a run with Google, the Google provider's worker in the same provider slot, and the
+//!   account link's sign-in worker and unlink worker, one thread each (R8-73), all over the one
+//!   adapter; main builds the adapter and starts the three workers before the store opens
+//!   ([`crate::google`], [`GoogleWorkers`], R8-84).
 //!
 //! Every worker sends its results on the main loop's bounded channel. The main thread never sends
 //! on that channel itself (it is its only receiver, so a full channel would never drain): the
@@ -43,18 +47,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(debug_assertions)]
 use fabric_broker_core::ProviderKind;
 use fabric_broker_core::ports::ConfigurationTexts;
 #[cfg(debug_assertions)]
 use fabric_broker_core::ports::Prover;
+use fabric_broker_core::ports::{
+    AccountLink, AttemptDone, AttemptReport, ConnectOrder, ConnectOutcome, DispatchOrder, FlowName,
+    ListDone, ListOrder, ObserveDone, ObserveOrder, ProofDone, ProofJob, ProverStatus, Provider,
+    ReadBack, ReadDone, ReadOrder, ReconcileDone, ReconcileOrder, RevokeOutcome, SystemProofDone,
+    SystemProofJob, UnlinkOrder,
+};
 #[cfg(unix)]
 use fabric_broker_core::ports::{AgentInput, AgentReply, ConnectionId};
-use fabric_broker_core::ports::{
-    AttemptDone, AttemptReport, DispatchOrder, ListDone, ListOrder, ObserveDone, ObserveOrder,
-    ProofDone, ProofJob, ProverStatus, Provider, ReadBack, ReadDone, ReadOrder, ReconcileDone,
-    ReconcileOrder, SystemProofDone, SystemProofJob,
-};
 use fabric_broker_core::{Attachments, Broker, Input, Job, Opener, Output, PROVIDER_CALL_MS};
 use fabric_desktop_contracts::agent::EventView;
 use fabric_desktop_contracts::common::ToolName;
@@ -70,6 +74,7 @@ use fabric_storage::{OpenOptions, Store};
 #[cfg(any(target_os = "macos", debug_assertions))]
 use crate::config::KeySource;
 use crate::config::{Config, EXIT_HALT, EXIT_IO};
+use crate::google::Google;
 #[cfg(unix)]
 use crate::listener::{AgentEvent, AgentListener, AgentWriter};
 use crate::prover::{IsabelleProver, ProverEvent, ProverJob, ProverOptions, QUIT_BOUND, map};
@@ -86,6 +91,10 @@ pub const LOSS_LOOK_MS: u64 = 250;
 /// How long a stop waits in all for the agent channel's writers to write what they hold
 /// (CD19).
 pub const QUIT_WRITE_BOUND_MS: u64 = 500;
+
+/// How long a stop waits at most for the answer of the quit's `Supersede`, counted inside the
+/// stop's one deadline (D.8.1, DD18; R8-75 as R8-82 changed it).
+pub const QUIT_SUPERSEDE_WAIT_MS: u64 = 250;
 
 /// How often a stop looks whether the writers ended.
 #[cfg(unix)]
@@ -128,6 +137,13 @@ pub enum Event {
     Reconciled(Box<ReconcileDone>, Option<Box<EventView>>),
     /// The provider's answer to one list order.
     Listed(Box<ListDone>),
+    /// The sign-in worker's outcome of one sign-in.
+    Connected(Box<ConnectOutcome>),
+    /// The unlink worker's answer to one supersede: whether it ended a sign-in that was running.
+    Superseded(Box<FlowName>, bool),
+    /// The unlink worker's answer to one unlink: its id, the account, and the revocation
+    /// attempt's outcome when the unlink asked for one.
+    Unlinked(u64, Box<Id>, Option<RevokeOutcome>),
     /// What the agent channel's listener tells about one of its connections.
     #[cfg(unix)]
     Agent(AgentEvent),
@@ -288,6 +304,19 @@ impl Plan {
         #[cfg(not(debug_assertions))]
         let provider = None;
         Attachments { prover, provider }
+    }
+
+    /// [`Plan::attachments`] for a run with `google`: the provider is `ProviderKind::Google`
+    /// exactly when `google` holds the Google workers, already running, which
+    /// [`Shell::with_google`] then takes, so a run never attaches Google without them (R8-68,
+    /// R8-84). A run with Google has no practice calendar (`Config::practice`).
+    #[must_use]
+    pub fn attachments_with(&self, google: Option<&GoogleWorkers>) -> Attachments {
+        let mut attachments = self.attachments();
+        if google.is_some() {
+            attachments.provider = Some(ProviderKind::Google);
+        }
+        attachments
     }
 }
 
@@ -541,6 +570,13 @@ pub fn input_of(event: Event) -> Option<Input> {
         Event::Read(done) => Some(Input::ReadDone(*done)),
         Event::Reconciled(done, view) => Some(Input::Reconciled(*done, view.map(|v| *v))),
         Event::Listed(done) => Some(Input::Listed(*done)),
+        Event::Connected(outcome) => Some(Input::Connected(*outcome)),
+        Event::Superseded(flow, ended) => Some(Input::Superseded { flow: *flow, ended }),
+        Event::Unlinked(unlink_id, account_id, outcome) => Some(Input::Unlinked {
+            unlink_id,
+            account_id: *account_id,
+            outcome,
+        }),
         Event::End | Event::Failed(_) => None,
         #[cfg(unix)]
         Event::Agent(_) => None,
@@ -610,6 +646,14 @@ pub struct Shell<W: Write> {
     stale_work_dir: Option<std::path::PathBuf>,
     /// The provider worker's jobs; `None` when no provider is attached.
     provider: Option<Sender<ProviderJob>>,
+    /// The account link's workers; `None` in a run without Google.
+    link: Option<LinkWorkers>,
+    /// Set by [`Shell::quit`] just before the core's quit: a `Supersede` that `route` hands to
+    /// the unlink worker from then on is the quit's.
+    quitting: bool,
+    /// The answer of the quit's `Supersede`, on a channel of its own from the unlink worker;
+    /// `Some` once this quit routed one to that worker. [`Shell::stop`] waits for it.
+    quit_supersede: Option<Receiver<()>>,
     /// The synthetic agent.
     #[cfg(debug_assertions)]
     agent: Option<crate::synthetic::SyntheticAgent>,
@@ -638,8 +682,7 @@ pub struct Shell<W: Write> {
     /// worker is due while a job is out (PW 2.2).
     last_turn_ms: u64,
     /// The stderr line of each job dropped by `route`, in order: a provider order with no
-    /// provider attached, and a job of the account link, which no worker of this binary carries
-    /// out.
+    /// provider attached, and a job of the account link in a shell with no link workers.
     #[cfg(all(test, debug_assertions))]
     dropped: Vec<&'static str>,
     /// Where the listener binds, until the first route that sees the store ready takes it.
@@ -667,10 +710,23 @@ pub struct Shell<W: Write> {
 }
 
 impl<W: Write> Shell<W> {
-    /// Starts the classifier and provider workers now; the Isabelle worker waits for the open
-    /// store.
+    /// [`Shell::with_google`] with no Google: a run without Google.
     #[must_use]
     pub fn new(stdout: W, plan: Plan, events: SyncSender<Event>) -> Shell<W> {
+        Shell::with_google(stdout, plan, None, events)
+    }
+
+    /// Starts the classifier worker now, and the practice provider's worker in a practice run;
+    /// with `google` it takes the Google workers, which run already, as its provider worker and
+    /// its link workers. The Isabelle worker waits for the open store. `google` holds the
+    /// workers whose presence [`Plan::attachments_with`] told the core.
+    #[must_use]
+    pub fn with_google(
+        stdout: W,
+        plan: Plan,
+        google: Option<GoogleWorkers>,
+        events: SyncSender<Event>,
+    ) -> Shell<W> {
         let prover = match plan.prover {
             ProverChoice::None => ProverSlot::None,
             #[cfg(debug_assertions)]
@@ -680,13 +736,18 @@ impl<W: Write> Shell<W> {
             )),
             ProverChoice::Isabelle(options) => ProverSlot::Waiting(options),
         };
-        #[cfg(debug_assertions)]
-        let provider = plan
-            .practice
-            .as_ref()
-            .map(|calendar| spawn_provider(Box::new(calendar.provider()), events.clone()));
-        #[cfg(not(debug_assertions))]
-        let provider = None;
+        let (provider, link) = match google {
+            Some(GoogleWorkers { provider, link }) => (Some(provider), Some(link)),
+            #[cfg(debug_assertions)]
+            None => (
+                plan.practice
+                    .as_ref()
+                    .map(|calendar| spawn_provider(Box::new(calendar.provider()), events.clone())),
+                None,
+            ),
+            #[cfg(not(debug_assertions))]
+            None => (None, None),
+        };
         #[cfg(debug_assertions)]
         let practice = plan.practice.is_some();
         Shell {
@@ -695,6 +756,9 @@ impl<W: Write> Shell<W> {
             prover,
             stale_work_dir: Some(plan.work_dir),
             provider,
+            link,
+            quitting: false,
+            quit_supersede: None,
             #[cfg(debug_assertions)]
             agent: plan.agent,
             #[cfg(debug_assertions)]
@@ -1041,9 +1105,14 @@ impl<W: Write> Shell<W> {
     /// prover as they are, and the provider's orders (`Dispatch`, `Observe`, `Read`,
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
     /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. The account link's jobs
-    /// (`Connect`, `Supersede`, `Forget`, `Unlink`) have no worker in this binary: each prints
-    /// its fixed line and is dropped, with no input for the core (R8-53). Then binds the agent
-    /// channel's listener once, when the plan names one.
+    /// go to their workers in the order of `jobs` (R8-44, R8-73): `Connect` and `Forget` to the
+    /// sign-in worker, `Supersede` and `Unlink` to the unlink worker. A `Supersede` routed
+    /// while the quit is under way is the quit's: it goes with a channel of its own for its
+    /// answer, which the stop waits for (R8-75 as R8-82 changed it). A shell with no link
+    /// workers prints each one's fixed line and drops it, with no input for the core (R8-53,
+    /// R8-74); so does a link worker whose thread ended, which a quit of a run whose workers are
+    /// alive never meets, since the shell holds each queue until the stop, which takes the shell
+    /// (R8-85). Then binds the agent channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
         if broker.store_ready()
             && let Some(work_dir) = self.stale_work_dir.take()
@@ -1073,11 +1142,44 @@ impl<W: Write> Shell<W> {
                     self.prove_system(*job);
                     continue;
                 }
-                // Nothing answers it, and no input is made up for the core (R8-53).
-                Err(NotAnOrder::NoWorker(line)) => {
-                    eprintln!("{line}");
-                    #[cfg(all(test, debug_assertions))]
-                    self.dropped.push(line);
+                Err(NotAnOrder::Link(job)) => {
+                    match (&self.link, job) {
+                        // The shell holds each worker's queue until the stop, which takes the
+                        // shell, so a send fails only when the worker's thread ended during the
+                        // run, and never at a quit of a run whose workers are alive. Such a job
+                        // is dropped with the worker's line; the run goes on (R8-85).
+                        (Some(link), LinkJob::SignIn(job)) => {
+                            if link.sign_in.send(job).is_err() {
+                                let line = SIGN_IN_STOPPED;
+                                eprintln!("{line}");
+                                #[cfg(all(test, debug_assertions))]
+                                self.dropped.push(line);
+                            }
+                        }
+                        (Some(link), LinkJob::Unlink(job)) => {
+                            let job = match job {
+                                UnlinkJob::Supersede(flow, None) if self.quitting => {
+                                    let (answer, answered) = mpsc::channel();
+                                    self.quit_supersede = Some(answered);
+                                    UnlinkJob::Supersede(flow, Some(answer))
+                                }
+                                job => job,
+                            };
+                            if link.unlink.send(job).is_err() {
+                                let line = UNLINK_STOPPED;
+                                eprintln!("{line}");
+                                #[cfg(all(test, debug_assertions))]
+                                self.dropped.push(line);
+                            }
+                        }
+                        // Nothing answers it, and no input is made up for the core (R8-53).
+                        (None, job) => {
+                            let line = job.unattached();
+                            eprintln!("{line}");
+                            #[cfg(all(test, debug_assertions))]
+                            self.dropped.push(line);
+                        }
+                    }
                     continue;
                 }
             };
@@ -1308,12 +1410,18 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
-    /// On unix the listener's refusals once more (R6-64); then `broker.quit`, the agent's last
-    /// replies, settled: the held answers go to their writers before their connections' closes
-    /// (B.8.4).
+    /// On unix the listener's refusals once more (R6-64); then, in a run with Google, the link's
+    /// quit mark, so a `Connect` still queued on the sign-in worker starts no flow (D.8.1); then
+    /// `broker.quit`, the agent's last replies, settled: the held answers go to their writers
+    /// before their connections' closes (B.8.4), and the quit's `Supersede`, when the core
+    /// hands one out, is routed after the frames (R8-75 as R8-82 changed it).
     pub fn quit(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
         #[cfg(unix)]
         self.feed_refusals(broker, now_ms)?;
+        if let Some(link) = &self.link {
+            link.quit.set();
+        }
+        self.quitting = true;
         let mut output = broker.quit(now_ms);
         self.agent_replies(&mut output, now_ms);
         self.settle(broker, output, now_ms)
@@ -1355,22 +1463,39 @@ impl<W: Write> Shell<W> {
         &mut self.stdout
     }
 
-    /// The stop, on a quit and after a fault alike (R6-61). On unix the agent channel ends
-    /// first, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
-    /// (`end_agent_channel`), while the events still queued wait; its connections' entries are
-    /// dropped then, so the broker's last descriptors of the agents' streams are closed before
-    /// the Isabelle worker's stop begins (R6-84). Then the Isabelle worker stops within
-    /// `QUIT_BOUND`, draining `events` meanwhile, so a worker blocked on the full channel can
-    /// read its stop. False when the worker did not acknowledge in time; its work directory is
-    /// then removed by this thread. True when no Isabelle worker runs. The other workers end
-    /// when their channels close, with the shell. `main` closes the store after.
+    /// The stop, on a quit and after a fault alike (R6-61). In a run with Google it first sets
+    /// the link's quit mark, on every path, so a `Connect` still queued on the sign-in worker
+    /// opens no browser; that sends nothing and waits for nothing. On unix the agent channel
+    /// ends next, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
+    /// (`end_agent_channel`), while the events still queued wait; between the writers' closes
+    /// and the wait for the writers it waits for the answer of the quit's `Supersede`, only
+    /// when this quit routed one (`await_quit_supersede`). Off unix that wait is all there is
+    /// of this part. The connections' entries are dropped then, so the broker's last
+    /// descriptors of the agents' streams are closed before the Isabelle worker's stop begins
+    /// (R6-84). Then the Isabelle worker stops within `QUIT_BOUND`, draining `events`
+    /// meanwhile, so a worker blocked on the full channel can read its stop. False when the
+    /// worker did not acknowledge in time; its work directory is then removed by this thread.
+    /// True when no Isabelle worker runs. The other workers' queues close with the shell, and
+    /// each worker ends after the jobs it holds. A sign-in that waits in its listener does not
+    /// end so: on a quit, the quit's `Supersede` ends it, and the mark answers each `Connect`
+    /// queued behind it without a flow. Whatever still runs when `main` returns ends with the
+    /// process. `main` closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
+        self.stop_waited(events).0
+    }
+
+    /// The stop ([`Shell::stop`]), and how its wait for the quit's `Supersede` ended.
+    fn stop_waited(self, events: &Receiver<Event>) -> (bool, SupersedeWait) {
+        if let Some(link) = &self.link {
+            link.quit.set();
+        }
         #[cfg(unix)]
         let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
         let Shell {
             prover,
             events: sender,
             provider,
+            quit_supersede,
             #[cfg(unix)]
             listener,
             #[cfg(unix)]
@@ -1378,16 +1503,23 @@ impl<W: Write> Shell<W> {
             ..
         } = self;
         #[cfg(unix)]
-        let _ = end_agent_channel(listener.as_ref(), connections, deadline);
+        let mut waited = SupersedeWait::NoneRouted;
+        #[cfg(unix)]
+        let _ = end_agent_channel(listener.as_ref(), connections, deadline, || {
+            waited = await_quit_supersede(quit_supersede.as_ref(), Some(deadline));
+        });
+        #[cfg(not(unix))]
+        let waited = await_quit_supersede(quit_supersede.as_ref(), None);
         drop(provider);
         drop(sender);
-        match prover {
+        let stopped = match prover {
             ProverSlot::Isabelle(prover) => {
                 let mut drain = || while events.try_recv().is_ok() {};
                 prover.stop(QUIT_BOUND, &mut drain)
             }
             _ => true,
-        }
+        };
+        (stopped, waited)
     }
 
     /// Tells the synthetic agent the prover's health.
@@ -1431,11 +1563,46 @@ impl<W: Write> Shell<W> {
 }
 
 /// `instant` plus `ms` milliseconds, or `instant` itself when that cannot be told.
-#[cfg(unix)]
 fn after_ms(instant: Instant, ms: u64) -> Instant {
     instant
         .checked_add(Duration::from_millis(ms))
         .unwrap_or(instant)
+}
+
+/// The stop's wait for the answer of the quit's `Supersede` (D.8.1; R8-75 as R8-82 changed
+/// it). It returns how the wait ended. `NoneRouted` at once when `answer` is `None`: this quit
+/// routed no `Supersede` to the unlink worker, as on a fault's path or in a run without Google.
+/// Else it waits until the answer comes, the unlink worker is gone, or the earlier of
+/// [`QUIT_SUPERSEDE_WAIT_MS`] from now and `deadline` passes: the stop's one deadline on unix,
+/// none off unix, where the cap alone bounds it. It never waits for an `Unlink` in flight. A
+/// worker that is blocked on a send to the main loop's channel when the quit comes, or busy
+/// with a job ahead of the quit's (an `Unlink` with a revocation), takes the quit's job only
+/// after; the wait then ends at its cap. That is accepted.
+fn await_quit_supersede(answer: Option<&Receiver<()>>, deadline: Option<Instant>) -> SupersedeWait {
+    let Some(answer) = answer else {
+        return SupersedeWait::NoneRouted;
+    };
+    let cap = after_ms(Instant::now(), QUIT_SUPERSEDE_WAIT_MS);
+    let until = deadline.map_or(cap, |deadline| deadline.min(cap));
+    match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(()) => SupersedeWait::Answered,
+        Err(RecvTimeoutError::Disconnected) => SupersedeWait::Dropped,
+        Err(RecvTimeoutError::Timeout) => SupersedeWait::Ended,
+    }
+}
+
+/// How the stop's wait for the answer of the quit's `Supersede` ended
+/// ([`await_quit_supersede`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersedeWait {
+    /// This quit routed no `Supersede`: nothing was waited for.
+    NoneRouted,
+    /// The answer came.
+    Answered,
+    /// The job was dropped without an answer: its channel is disconnected.
+    Dropped,
+    /// The earlier of the cap and the deadline passed with no answer.
+    Ended,
 }
 
 /// Ends the agent channel at a stop (R6-61, R6-72), in these steps, no wait past `deadline`,
@@ -1444,9 +1611,10 @@ fn after_ms(instant: Instant, ms: u64) -> Instant {
 /// 1. the accept thread refuses every new stream, with no count;
 /// 2. every writer is sent its close, after the frames it holds, and its sender is dropped;
 ///    from here every close is sent;
-/// 3. the writers are awaited, together, until `deadline`;
-/// 4. the writers still running are shut down;
-/// 5. the socket file is removed if it is still this user's socket.
+/// 3. `between` runs: the stop's wait for the quit's `Supersede` (`await_quit_supersede`);
+/// 4. the writers are awaited, together, until `deadline`;
+/// 5. the writers still running are shut down;
+/// 6. the socket file is removed if it is still this user's socket.
 ///
 /// The entries stay, with their writers, until the caller drops them; the stop drops them at
 /// once after these steps, before the rule checker's stop ([`end_agent_channel`]).
@@ -1455,11 +1623,13 @@ fn stop_agent_channel(
     listener: Option<&AgentListener>,
     connections: &mut HashMap<ConnectionId, AgentConnection>,
     deadline: Instant,
+    between: impl FnOnce(),
 ) -> bool {
     if let Some(listener) = listener {
         listener.stop_accepting();
     }
     close_writers(connections);
+    between();
     let ended = await_writers(connections, deadline);
     shut_down_writers(connections);
     if let Some(listener) = listener {
@@ -1471,15 +1641,16 @@ fn stop_agent_channel(
 /// The agent channel's steps at a stop ([`stop_agent_channel`]), and then the drop of every
 /// connection's entry, with its writer's descriptor of the stream (R6-78 (c), R6-84): once
 /// the listener's reader and writer threads have let go too, a peer that waits in a read sees
-/// the end, without waiting for the rule checker's stop. Whether every writer ended before
-/// `deadline`.
+/// the end, without waiting for the rule checker's stop. `between` runs between the writers'
+/// closes and the wait for them. Whether every writer ended before `deadline`.
 #[cfg(unix)]
 fn end_agent_channel(
     listener: Option<&AgentListener>,
     mut connections: HashMap<ConnectionId, AgentConnection>,
     deadline: Instant,
+    between: impl FnOnce(),
 ) -> bool {
-    let ended = stop_agent_channel(listener, &mut connections, deadline);
+    let ended = stop_agent_channel(listener, &mut connections, deadline, between);
     drop(connections);
     ended
 }
@@ -1580,14 +1751,58 @@ enum ProviderOrder {
 enum NotAnOrder {
     /// A proof job or a system proof job, for the prover.
     Prover(ProverJob),
-    /// A job no worker of this binary carries out, with its fixed stderr line.
-    NoWorker(&'static str),
+    /// A job of the account link, for its workers.
+    Link(LinkJob),
+}
+
+/// A job of the account link (R8-73).
+enum LinkJob {
+    /// For the sign-in worker.
+    SignIn(SignInJob),
+    /// For the unlink worker.
+    Unlink(UnlinkJob),
+}
+
+impl LinkJob {
+    /// The fixed stderr line for this kind of job when the shell has no link workers (R8-53).
+    fn unattached(&self) -> &'static str {
+        match self {
+            LinkJob::SignIn(SignInJob::Connect(_)) => {
+                "fabric-broker: a sign-in came with no account link attached; it is not carried out"
+            }
+            LinkJob::Unlink(UnlinkJob::Supersede(..)) => {
+                "fabric-broker: a supersede came with no account link attached; it is not carried out"
+            }
+            LinkJob::SignIn(SignInJob::Forget(_)) => {
+                "fabric-broker: a forget came with no account link attached; it is not carried out"
+            }
+            LinkJob::Unlink(UnlinkJob::Unlink(_)) => {
+                "fabric-broker: an unlink came with no account link attached; it is not carried out"
+            }
+        }
+    }
+}
+
+/// One job of the sign-in worker.
+enum SignInJob {
+    /// A sign-in, answered by its outcome.
+    Connect(ConnectOrder),
+    /// A forget of the account's tokens, which has no answer.
+    Forget(Id),
+}
+
+/// One job of the unlink worker.
+enum UnlinkJob {
+    /// A supersede of one sign-in, answered `Superseded` on the main loop's channel; the
+    /// quit's carries the sender of a channel of its own, and is answered only there.
+    Supersede(FlowName, Option<Sender<()>>),
+    /// An unlink, answered `Unlinked`.
+    Unlink(UnlinkOrder),
 }
 
 impl ProviderOrder {
     /// The provider's order `job` carries; a proof job or a system proof job comes back as a
-    /// job for the prover, and a job of the account link, which no worker of this binary
-    /// carries out, as its fixed stderr line (R8-53).
+    /// job for the prover, and a job of the account link as a job for its workers.
     fn of(job: Job) -> Result<ProviderOrder, NotAnOrder> {
         match job {
             Job::Prove(job) => Err(NotAnOrder::Prover(ProverJob::Agent(Box::new(job)))),
@@ -1597,18 +1812,16 @@ impl ProviderOrder {
             Job::Read(order) => Ok(ProviderOrder::Read(order)),
             Job::Reconcile(order) => Ok(ProviderOrder::Reconcile(order)),
             Job::List(order) => Ok(ProviderOrder::List(order)),
-            Job::Connect(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a sign-in came with no account link attached; it is not carried out",
-            )),
-            Job::Supersede(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a supersede came with no account link attached; it is not carried out",
-            )),
-            Job::Forget(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: a forget came with no account link attached; it is not carried out",
-            )),
-            Job::Unlink(_) => Err(NotAnOrder::NoWorker(
-                "fabric-broker: an unlink came with no account link attached; it is not carried out",
-            )),
+            Job::Connect(order) => {
+                Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Connect(order))))
+            }
+            Job::Supersede(flow) => Err(NotAnOrder::Link(LinkJob::Unlink(UnlinkJob::Supersede(
+                flow, None,
+            )))),
+            Job::Forget(account_id) => Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Forget(
+                account_id,
+            )))),
+            Job::Unlink(order) => Err(NotAnOrder::Link(LinkJob::Unlink(UnlinkJob::Unlink(order)))),
         }
     }
 
@@ -1643,27 +1856,29 @@ struct ProviderJob {
 }
 
 /// Runs `provider` on its own thread, the same way: jobs over an unbounded channel, results
-/// on the main loop's bounded one.
-#[cfg_attr(
-    not(debug_assertions),
-    allow(dead_code, reason = "only practice runs have a provider")
-)]
-fn spawn_provider(
-    mut provider: Box<dyn Provider>,
-    events: SyncSender<Event>,
-) -> Sender<ProviderJob> {
+/// on the main loop's bounded one. The practice provider's worker, so debug builds only.
+#[cfg(debug_assertions)]
+fn spawn_provider(provider: Box<dyn Provider>, events: SyncSender<Event>) -> Sender<ProviderJob> {
     let (jobs, received) = mpsc::channel::<ProviderJob>();
-    thread::spawn(move || {
-        for job in received {
-            if events
-                .send(carry_out(provider.as_mut(), &job.order, job.until))
-                .is_err()
-            {
-                return;
-            }
-        }
-    });
+    thread::spawn(move || provide(provider, &received, &events));
     jobs
+}
+
+/// The provider worker's loop: each job carried out in its order, its answer sent on the main
+/// loop's channel; it returns when the queue closes or the main loop is gone.
+fn provide(
+    mut provider: Box<dyn Provider>,
+    received: &Receiver<ProviderJob>,
+    events: &SyncSender<Event>,
+) {
+    for job in received {
+        if events
+            .send(carry_out(provider.as_mut(), &job.order, job.until))
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// The provider worker's work for one job: the answer of the provider's method for the kind of
@@ -1671,10 +1886,6 @@ fn spawn_provider(
 /// its view of the event in two cases only: an `Applied` that is not confirmed and returned an
 /// event, and a `Found` that does not match the approval of a create (R5-55). A confirmed
 /// `Applied` ignores a stray returned event, so it asks for no view (R5-53).
-#[cfg_attr(
-    not(debug_assertions),
-    allow(dead_code, reason = "only practice runs have a provider")
-)]
 fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant) -> Event {
     match order {
         ProviderOrder::Dispatch(order) => {
@@ -1707,6 +1918,162 @@ fn carry_out(provider: &mut dyn Provider, order: &ProviderOrder, until: Instant)
         }
         ProviderOrder::List(order) => Event::Listed(Box::new(provider.list(order, until))),
     }
+}
+
+/// The three workers of a run with Google, running (R8-73, R8-84): the provider worker over the
+/// Google provider, the sign-in worker and the unlink worker. Main starts them before the store
+/// opens, and [`Plan::attachments_with`] attaches Google only with them; the shell then takes
+/// them ([`Shell::with_google`]). Each ends when its queue closes, after the job it is on.
+pub struct GoogleWorkers {
+    /// The provider worker's queue.
+    provider: Sender<ProviderJob>,
+    /// The account link's workers.
+    link: LinkWorkers,
+}
+
+impl GoogleWorkers {
+    /// Starts the three workers over `google`, whose answers go on `events`, each on a thread
+    /// of its own made by `thread::Builder`.
+    ///
+    /// # Errors
+    ///
+    /// The stderr line of the first worker whose thread could not be started. The workers
+    /// started before it end then, since their queues close; main refuses the start (R8-84).
+    pub fn start(
+        google: Google,
+        events: &SyncSender<Event>,
+    ) -> Result<GoogleWorkers, &'static str> {
+        let Google {
+            provider,
+            sign_in,
+            unlink,
+            quit,
+        } = google;
+        let provider = start_provider(Box::new(provider), events.clone()).map_err(|_| {
+            "fabric-broker: the Google provider's worker could not be started, so this run does not start"
+        })?;
+        let sign_in = start_sign_in(Box::new(sign_in), events.clone()).map_err(|_| {
+            "fabric-broker: the sign-in worker could not be started, so this run does not start"
+        })?;
+        let unlink = start_unlink(Box::new(unlink), events.clone()).map_err(
+            |_| "fabric-broker: the unlink worker could not be started, so this run does not start",
+        )?;
+        Ok(GoogleWorkers {
+            provider,
+            link: LinkWorkers {
+                sign_in,
+                unlink,
+                quit,
+            },
+        })
+    }
+}
+
+/// The stderr line of a job the sign-in worker cannot take, its thread having ended during the
+/// run: the job is not carried out (R8-85).
+const SIGN_IN_STOPPED: &str =
+    "fabric-broker: the sign-in worker has stopped; a job sent to it is not carried out";
+
+/// The stderr line of a job the unlink worker cannot take, its thread having ended during the
+/// run: the job is not carried out (R8-85).
+const UNLINK_STOPPED: &str =
+    "fabric-broker: the unlink worker has stopped; a job sent to it is not carried out";
+
+/// The account link's workers of a run with Google (R8-73).
+struct LinkWorkers {
+    /// The sign-in worker's queue.
+    sign_in: Sender<SignInJob>,
+    /// The unlink worker's queue.
+    unlink: Sender<UnlinkJob>,
+    /// The link's quit mark, taken before the sign-in handle moved to its thread (R8-72);
+    /// [`Shell::quit`] and [`Shell::stop`] set it.
+    quit: fabric_google_calendar::QuitMark,
+}
+
+/// Starts the provider worker over `provider` on a thread of its own made by `thread::Builder`,
+/// running [`provide`]; `Err` when the thread cannot be started.
+fn start_provider(
+    provider: Box<dyn Provider>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<ProviderJob>> {
+    let (jobs, received) = mpsc::channel::<ProviderJob>();
+    thread::Builder::new()
+        .name("fabric-provider".to_owned())
+        .spawn(move || provide(provider, &received, &events))?;
+    Ok(jobs)
+}
+
+/// Starts the sign-in handle `link` on one thread with one queue (R8-44, R8-73): it takes each
+/// job in the order `route` sent it and runs it to its end; the outcome of a `Connect` goes on
+/// the main loop's channel with a blocking send before the next job is taken, and the channel
+/// and the main loop keep that order into the core. A `Forget` has no answer. `Err` when the
+/// thread cannot be started.
+fn start_sign_in(
+    mut link: Box<dyn AccountLink>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<SignInJob>> {
+    let (jobs, received) = mpsc::channel::<SignInJob>();
+    thread::Builder::new()
+        .name("fabric-sign-in".to_owned())
+        .spawn(move || {
+            for job in received {
+                match job {
+                    SignInJob::Connect(order) => {
+                        let outcome = link.connect(&order);
+                        if events.send(Event::Connected(Box::new(outcome))).is_err() {
+                            return;
+                        }
+                    }
+                    SignInJob::Forget(account_id) => link.forget(&account_id),
+                }
+            }
+        })?;
+    Ok(jobs)
+}
+
+/// Starts the unlink handle `link` on one thread (R8-73). A `Supersede` supersedes its sign-in
+/// and is answered `Superseded`; the quit's is answered only on its own channel, to the stop,
+/// never on the main loop's (R8-75 as R8-82 changed it). An `Unlink` supersedes first when the
+/// order names a generation, then unlinks with the order's `revoke`, and is answered
+/// `Unlinked` with the order's id and account, and the revocation's outcome only when the order
+/// asked for one; the supersede inside it has no answer of its own. Every answer on the main
+/// loop's channel is a blocking send, so an `Unlinked` is never dropped. `Err` when the thread
+/// cannot be started.
+fn start_unlink(
+    mut link: Box<dyn AccountLink>,
+    events: SyncSender<Event>,
+) -> std::io::Result<Sender<UnlinkJob>> {
+    let (jobs, received) = mpsc::channel::<UnlinkJob>();
+    thread::Builder::new()
+        .name("fabric-unlink".to_owned())
+        .spawn(move || {
+            for job in received {
+                let event = match job {
+                    UnlinkJob::Supersede(flow, quit) => {
+                        let ended = link.supersede(&flow.account_id, flow.generation);
+                        if let Some(answer) = quit {
+                            // The stop may have stopped waiting; the core is stopped.
+                            let _ = answer.send(());
+                            continue;
+                        }
+                        Event::Superseded(Box::new(flow), ended)
+                    }
+                    UnlinkJob::Unlink(order) => {
+                        if let Some(generation) = order.supersede {
+                            let _ = link.supersede(&order.account_id, generation);
+                        }
+                        let outcome = link
+                            .unlink(&order.account_id, order.revoke)
+                            .filter(|_| order.revoke);
+                        Event::Unlinked(order.unlink_id, Box::new(order.account_id), outcome)
+                    }
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(jobs)
 }
 
 #[cfg(test)]
@@ -1778,6 +2145,7 @@ mod tests {
             synthetic_agent,
             isabelle,
             installation: crate::config::Installation::NotAsked,
+            google: None,
         }
     }
 
@@ -5207,6 +5575,10 @@ mod tests {
         }
     }
 
+    /// The shell with the Google adapter against the fake Google server, in process (R8-77).
+    #[cfg(debug_assertions)]
+    mod google_link;
+
     /// The agent channel through the shell (R6-47, R6-56 to R6-64, C.9.5, C.9.6, CD19). Each test
     /// sets the listener in its plan on a short scratch directory and opens the store with the
     /// test key; none touches the Keychain. A client speaks the handshake with the bridge's own
@@ -6265,6 +6637,7 @@ mod tests {
                 run.shell.listener.as_ref(),
                 &mut run.shell.connections,
                 deadline,
+                || {},
             );
             assert!(ended, "a writer did not end within its bound");
             assert!(
@@ -6317,6 +6690,7 @@ mod tests {
                 run.shell.listener.as_ref(),
                 &mut run.shell.connections,
                 deadline,
+                || {},
             );
             let took = began.elapsed();
             assert!(!ended, "the stuck writer ended");
@@ -6583,7 +6957,8 @@ mod tests {
             assert!(end_agent_channel(
                 run.shell.listener.as_ref(),
                 connections,
-                deadline
+                deadline,
+                || {}
             ));
             let within = 2 * Duration::from_millis(READ_POLL_MS) + Duration::from_secs(1);
             match ended.recv_timeout(within) {

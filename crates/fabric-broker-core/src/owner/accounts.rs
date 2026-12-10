@@ -17,8 +17,10 @@ use crate::ports::ConnectOrder;
 use crate::service::lists::{ACCOUNT_RESERVE_BYTES, put_provider_account};
 use crate::service::{Cx, OwnerRefusal, epochs, invariant};
 
-/// The answer to a `connect_google` that would add an account past the owner's budget.
-pub(crate) const ACCOUNT_BUDGET_MESSAGE: &str = "Fabric cannot hold another account.";
+/// The answer to a `connect_google` that would add an account past the owner's budget (R8-83).
+pub(crate) const ACCOUNT_BUDGET_MESSAGE: &str = "Fabric Calendar has no room left for another \
+     account. Disconnecting an account does not make room; deleting a group or taking back a \
+     permission can.";
 
 /// The provider account of a new Google account: revision 1, generation 1, no subject, no
 /// scopes, no token, nothing else (R8-39).

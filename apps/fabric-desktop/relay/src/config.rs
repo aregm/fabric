@@ -31,6 +31,13 @@ pub const BROKER_APP_RESOURCES_DIR: &str = "FABRIC_BROKER_APP_RESOURCES_DIR";
 /// The application's own folder for this user, where the broker looks for `Isabelle2025-2` and
 /// Isabelle's user home.
 pub const BROKER_APP_SUPPORT_DIR: &str = "FABRIC_BROKER_APP_SUPPORT_DIR";
+// The two Google names are defined by the broker in the same file (`GOOGLE_CLIENT_FILE`,
+// `GOOGLE_LOOPBACK_PORT`) and repeated here for the same reason.
+/// The absolute path of Google's client file: set, it asks the broker for a run with Google.
+pub const BROKER_GOOGLE_CLIENT_FILE: &str = "FABRIC_BROKER_GOOGLE_CLIENT_FILE";
+/// The loopback port of the fake Google server. Only a debug broker reads it, with any key
+/// source, and it refuses it without the test key.
+pub const BROKER_GOOGLE_LOOPBACK_PORT: &str = "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT";
 
 /// The names of the host's environment variables that the broker child receives. Every other
 /// variable of the host is left out.
@@ -47,9 +54,13 @@ pub const BROKER_APP_SUPPORT_DIR: &str = "FABRIC_BROKER_APP_SUPPORT_DIR";
 /// `FABRIC_BROKER_APP_SUPPORT_DIR`, the host's own folder, where the broker looks for Isabelle
 /// (installed there by `scripts/install-isabelle.sh`). The host computes both, never takes them
 /// from its own environment, and drops any it inherited. The broker never looks for Isabelle
-/// anywhere else, so without these five it runs no prover. On Windows also `SystemRoot`,
-/// without which a process can fail to start. A later work package that needs another variable
-/// adds its name here with the reason.
+/// anywhere else, so without these five it runs no prover. Then the two Google names:
+/// `FABRIC_BROKER_GOOGLE_CLIENT_FILE`, the path of Google's client file, and
+/// `FABRIC_BROKER_GOOGLE_LOOPBACK_PORT`, the port of the fake Google server. Only a debug host
+/// passes them, as it was given them; the broker decides whether they make a run. The port is
+/// in the list of a debug build only: a release broker does not know that name and would refuse
+/// to start. On Windows also `SystemRoot`, without which a process can fail to start. A later
+/// work package that needs another variable adds its name here with the reason.
 #[cfg(windows)]
 pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
     "SystemRoot",
@@ -61,6 +72,9 @@ pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
     BROKER_RULES_DIR,
     BROKER_APP_RESOURCES_DIR,
     BROKER_APP_SUPPORT_DIR,
+    BROKER_GOOGLE_CLIENT_FILE,
+    #[cfg(debug_assertions)]
+    BROKER_GOOGLE_LOOPBACK_PORT,
 ];
 
 /// The names of the host's environment variables that the broker child receives. Every other
@@ -78,8 +92,13 @@ pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
 /// `FABRIC_BROKER_APP_SUPPORT_DIR`, the host's own folder, where the broker looks for Isabelle
 /// (installed there by `scripts/install-isabelle.sh`). The host computes both, never takes them
 /// from its own environment, and drops any it inherited. The broker never looks for Isabelle
-/// anywhere else, so without these five it runs no prover. A later work package that needs
-/// another variable adds its name here with the reason.
+/// anywhere else, so without these five it runs no prover. Then the two Google names:
+/// `FABRIC_BROKER_GOOGLE_CLIENT_FILE`, the path of Google's client file, and
+/// `FABRIC_BROKER_GOOGLE_LOOPBACK_PORT`, the port of the fake Google server. Only a debug host
+/// passes them, as it was given them; the broker decides whether they make a run. The port is
+/// in the list of a debug build only: a release broker does not know that name and would refuse
+/// to start. A later work package that needs another variable adds its name here with the
+/// reason.
 #[cfg(not(windows))]
 pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
     BROKER_DATA_DIR,
@@ -90,6 +109,9 @@ pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
     BROKER_RULES_DIR,
     BROKER_APP_RESOURCES_DIR,
     BROKER_APP_SUPPORT_DIR,
+    BROKER_GOOGLE_CLIENT_FILE,
+    #[cfg(debug_assertions)]
+    BROKER_GOOGLE_LOOPBACK_PORT,
 ];
 
 /// The `PATH` the broker child gets on Unix, a fixed value that never comes from the host.
@@ -281,6 +303,9 @@ mod tests {
             "FABRIC_BROKER_RULES_DIR",
             "FABRIC_BROKER_APP_RESOURCES_DIR",
             "FABRIC_BROKER_APP_SUPPORT_DIR",
+            "FABRIC_BROKER_GOOGLE_CLIENT_FILE",
+            #[cfg(debug_assertions)]
+            "FABRIC_BROKER_GOOGLE_LOOPBACK_PORT",
         ];
         if cfg!(windows) {
             assert_eq!(ENVIRONMENT_ALLOWLIST[0], "SystemRoot");
@@ -288,6 +313,11 @@ mod tests {
         } else {
             assert_eq!(ENVIRONMENT_ALLOWLIST, &broker);
         }
+        // The loopback port only in a debug build: a release broker does not know the name.
+        assert_eq!(
+            ENVIRONMENT_ALLOWLIST.contains(&BROKER_GOOGLE_LOOPBACK_PORT),
+            cfg!(debug_assertions)
+        );
         // Nothing that would let the broker find the owner's home or a key elsewhere, and none
         // of Isabelle's own names: the broker learns where Isabelle is only from its five.
         for name in [
@@ -315,6 +345,8 @@ mod tests {
             BROKER_RULES_DIR,
             BROKER_APP_RESOURCES_DIR,
             BROKER_APP_SUPPORT_DIR,
+            BROKER_GOOGLE_CLIENT_FILE,
+            BROKER_GOOGLE_LOOPBACK_PORT,
         ] {
             assert!(is_broker_variable(OsStr::new(name)), "{name}");
             assert!(same_name(OsStr::new(name), name), "{name}");

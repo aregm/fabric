@@ -237,6 +237,8 @@ sources() {
     sh "$RUN" cargo clippy --release --locked -p fabric-broker --all-targets -- -D warnings
     sh "$RUN" cargo test --release --locked -p fabric-broker --lib
     sh "$RUN" cargo test --release --locked -p fabric-broker-core --lib
+    # The relay's library tests in release: its release allowlist has no loopback port.
+    sh "$RUN" cargo test --release --locked -p fabric-desktop-relay --lib
     # The release bridge must compile, and its library tests run in release: this shows that they
     # compile and pass in the release profile. They open no Keychain: the only test that does,
     # k06, is ignored, and the ignored tests are never run here.

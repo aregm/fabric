@@ -498,9 +498,10 @@ fn an_approval_past_the_owner_budget_is_refused() {
     assert_eq!(
         refusal["message"],
         json!(
-            "The recipient sets, profiles, grants and agents would no longer fit in one \
-             snapshot frame of 1,048,576 bytes, so remove or shorten some recipient sets, \
-             profiles or grants first."
+            "Fabric Calendar has no room for this: your groups, profiles, permissions, \
+             agents and accounts together must fit in a fixed space, and this would pass it. \
+             Delete or shorten a group, or take back a permission, and try again. Removing an \
+             agent or disconnecting an account frees no room."
         )
     );
     let rows: Vec<String> = h
