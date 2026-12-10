@@ -694,6 +694,11 @@ export interface ParamsHello {
   readonly client: Party;
   readonly schema_version: Count;
 }
+// The capabilities a broker reports in hello (README section 7): the first exactly when it
+// runs with the practice calendar, the second exactly when it runs with Google Calendar as its
+// provider.
+export const CAPABILITY_PRACTICE_CALENDAR = "practice_calendar";
+export const CAPABILITY_GOOGLE_CALENDAR = "google_calendar";
 export interface ResultHello {
   readonly broker: Party;
   readonly schema_version: PositiveCount;

@@ -4,11 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use fabric_desktop_contracts::digest::{Domain, digest};
+use fabric_desktop_contracts::owner::{CAPABILITY_GOOGLE_CALENDAR, CAPABILITY_PRACTICE_CALENDAR};
+use fabric_desktop_contracts::scalar::NameToken;
 use fabric_desktop_contracts::suite::{
     self, Judgment, RECORD_REFERENCES, lifecycle_first_invalid, scalar_valid, source_bytes,
 };
 use fabric_desktop_contracts::{Entry, canonical, parse_strict};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn contract() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/desktop/v1")
@@ -159,6 +161,29 @@ fn message_fixtures_match_their_expectations() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The two capability names of README section 7 are name tokens, and each is the one
+/// capability of its `hello` fixture.
+#[test]
+fn the_capability_names_are_those_of_the_hello_fixtures() {
+    for (file, name) in [
+        (
+            "messages/accept-owner-response-hello-practice.json",
+            CAPABILITY_PRACTICE_CALENDAR,
+        ),
+        (
+            "messages/accept-owner-response-hello-google.json",
+            CAPABILITY_GOOGLE_CALENDAR,
+        ),
+    ] {
+        assert!(NameToken::new(name).is_ok(), "{name}");
+        assert_eq!(
+            fixture(file)["value"]["result"]["capabilities"],
+            json!([name]),
+            "{file}"
+        );
+    }
 }
 
 #[test]
