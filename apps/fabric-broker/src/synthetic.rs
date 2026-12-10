@@ -15,7 +15,8 @@
 //! - [`SyntheticAgent`] does nothing until the owner's page has subscribed once. Then it seeds
 //!   its agent and account, connects, proposes an event one second later, polls the request's
 //!   status once a second while it is open, and proposes again one second after it ended: two
-//!   proposals per run at most.
+//!   proposals per run at most. In a practice run the shell has already seeded the account under
+//!   the practice calendar's name, so this seed adds only the agent and its list permission.
 //! - [`SyntheticAgent::practice`] is the same agent on the practice calendar of a run with the
 //!   rule prover: it proposes only while the prover is ready, and runs the
 //!   practice script, a create (A), a delete of the event Fabric did not make (B), an update (C)
@@ -366,7 +367,9 @@ impl SyntheticAgent {
         }
     }
 
-    /// The synthetic agent and account; created once, then found again (`broker.seed`).
+    /// The synthetic agent and account; created once, then found again (`broker.seed`). In a
+    /// practice run the shell has already seeded the account under the practice calendar's name,
+    /// so the core skips it and this seed adds only the agent and its list permission.
     #[must_use]
     pub fn seed() -> Seed {
         let account: Account = decode_record(&bytes(&json!({

@@ -18,13 +18,21 @@
 //! Other tests run the built broker. Every test is a top-level function of this file, so its
 //! name is its full test path.
 //!
+//! One test of the built broker, `a_real_agent_acts_on_the_practice_calendar_through_the_real_bridge`
+//! (phase 2 design, E.1.12 e17), also runs the real debug bridge: the one the variable
+//! `FABRIC_BRIDGE_UNDER_TEST` names, which must sit beside the built broker (`cargo build -p
+//! fabric-mcp-bridge`). It fails when the variable is unset; `scripts/verify-desktop.sh
+//! --live-proofs` builds that bridge and sets the variable. Its data directory has a short name,
+//! so its agent socket fits the system's limit, and the bridge keeps its key in the broker's key
+//! directory with a scratch home.
+//!
 //! Apart from p10, no test here gives the core a proof it did not get from Isabelle.
 //!
 //! Run them on an otherwise idle Mac: the in-process stop must be acknowledged within
 //! `QUIT_BOUND` (1.5 s); the worker gives Isabelle at most 1.2 s to stop and then kills its
 //! server, and a failing assertion names the time it took.
 //!
-//! The test ids PW L1 to PW L22 are those of section 7.3 of the prover wiring's design,
+//! The test ids PW L1 to PW L26 are those of section 7.3 of the prover wiring's design,
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`, not the CD-W04 design's package decisions
 //! L1 to L7; a bare DEF-n, D40 or p10 cites the CD-W04 design
 //! (`docs/plans/calendar-desktop-w04-design.md`).
@@ -67,17 +75,22 @@ use fabric_broker::config::{
     APP_RESOURCES_DIR, APP_SUPPORT_DIR, Config, DATA_DIR, ISABELLE_HOME, ISABELLE_USER_HOME,
     Installation, IsabelleSettings, KEY_SOURCE, KeySource, RULES_DIR, SYNTHETIC_AGENT, config_from,
 };
-use fabric_broker::practice::{FOREIGN_EVENT_ID, FOREIGN_TITLE, Faults, PracticeCalendar};
+use fabric_broker::listener::{SUN_PATH_MAX, path_fits};
+use fabric_broker::practice::{
+    FOREIGN_EVENT_ID, FOREIGN_TITLE, Faults, PRACTICE_CALENDAR_NAME, PracticeCalendar,
+};
 use fabric_broker::prover::map::{Lateness, context_of, done_of};
 use fabric_broker::prover::{
     ProverOptions, QUIT_BOUND, built_theory_sha256, gate_config, server_name,
 };
-use fabric_broker::shell::{self, Event, Plan, ProverChoice, QUEUED_EVENTS, Shell, now_ms};
+use fabric_broker::shell::{
+    self, BRIDGE_KEY_DIR, Event, Plan, ProverChoice, QUEUED_EVENTS, Shell, agent_socket, now_ms,
+};
 use fabric_broker::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent, TITLE};
 use fabric_broker_core::ports::{
     ObservedEvent, OrderProof, ProofDone, ProofJob, ReadAnswer, ReadOrder,
 };
-use fabric_broker_core::{Broker, Input, Output, RetryPolicy, Settings};
+use fabric_broker_core::{Broker, Input, Output, RetryPolicy, Settings, format_timestamp};
 use fabric_broker_policy::gate::{
     INSTALLED_ISABELLE_DIR, INSTALLED_RULES_DIR, INSTALLED_USER_HOME_DIR,
 };
@@ -87,8 +100,11 @@ use fabric_desktop_contracts::owner::{
     Change, GrantTerm, Health, LifecycleStatus, OwnerNotice, OwnerResponse, OwnerResult,
     ProfileRows, ProofOutcome, ProofPurpose, ProverHealth, ProverProblem, Request,
 };
-use fabric_desktop_contracts::{Entry, Frame, RequestState, canonical, decode};
+use fabric_desktop_contracts::{Entry, Frame, RequestState, SCHEMA_VERSION, canonical, decode};
 use fabric_desktop_relay::{BrokerConfig, ENVIRONMENT_ALLOWLIST};
+use fabric_mcp_bridge::bridge::ANSWER_LIMIT_MS;
+use fabric_mcp_bridge::config_text::TEST_LINE;
+use fabric_mcp_bridge::mcp::render::PRACTICE;
 use serde_json::{Value, json};
 
 /// How long a first start may take: Isabelle may build the rule theory's heap first.
@@ -1446,6 +1462,8 @@ struct Process {
     lines: Receiver<Vec<u8>>,
     /// Set once stderr said the prover is not tried again in this run.
     given_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Every line the broker wrote to stderr so far.
+    stderr: std::sync::Arc<Mutex<Vec<String>>>,
     next_id: u64,
     /// The name of its data directory's Isabelle server.
     server: String,
@@ -1457,9 +1475,10 @@ const UNIX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 impl Process {
     /// The built broker on `data_dir` with the test key and `isabelle`, and with `synthetic`
-    /// the synthetic agent (a practice run), started the way the host starts it: the relay's
-    /// allowlist and its command, which clears every other variable (no `HOME`) and sets only
-    /// the fixed [`UNIX_PATH`]. Its stderr is copied to the test's.
+    /// the synthetic agent, started the way the host starts it: the relay's allowlist and its
+    /// command, which clears every other variable (no `HOME`) and sets only the fixed
+    /// [`UNIX_PATH`]. With the test key and Isabelle every start is a practice run, with or
+    /// without the synthetic agent. Its stderr is copied to the test's and kept.
     fn start(data_dir: &Path, isabelle: &IsabelleSettings, synthetic: bool) -> Process {
         // The test's whole environment goes in; the relay keeps only its allowlist, and the
         // command clears everything else.
@@ -1519,12 +1538,17 @@ impl Process {
         let stderr = child.stderr.take().expect("piped stderr");
         let given_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&given_up);
+        let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let into = std::sync::Arc::clone(&kept);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 eprintln!("{line}");
                 if line.contains("in this run") {
                     flag.store(true, Ordering::SeqCst);
                 }
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line);
             }
         });
         let (sender, lines) = mpsc::channel();
@@ -1546,6 +1570,7 @@ impl Process {
             child,
             lines,
             given_up,
+            stderr: kept,
             next_id: 0,
             server: server_name(data_dir),
         }
@@ -1574,6 +1599,14 @@ impl Process {
                 return value["result"].clone();
             }
         }
+    }
+
+    /// The lines the broker wrote to stderr so far.
+    fn stderr_lines(&self) -> Vec<String> {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Asks for snapshots until the prover is `health`; returns when.
@@ -3188,4 +3221,871 @@ fn a_request_is_proved_through_the_installed_layout() {
             "something was created below the resources folder"
         );
     }
+}
+
+/// The line a practice run writes once to stderr (E.1.6).
+const PRACTICE_LINE: &str = "fabric-broker: practice run: approved changes go to a practice calendar in memory; nothing real changes";
+/// The bound of every wait for something that is due promptly; it only catches a hang.
+const WATCHDOG: Duration = Duration::from_secs(30);
+/// How long the test waits for each answer of the bridge: longer than the bridge's own 30 s for
+/// an answer, so a call that stalls shows the answer the bridge gives at its limit.
+const BRIDGE_ANSWER_WAIT: Duration = Duration::from_secs(40);
+const _: () = assert!(BRIDGE_ANSWER_WAIT.as_secs() * 1000 > ANSWER_LIMIT_MS);
+/// One hour in milliseconds.
+const HOUR_MS: u64 = 3_600_000;
+/// One day in milliseconds.
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// A fresh directory with mode 0700 under the system's temporary directory, removed on drop.
+/// Its name is short, so the agent socket of its data directory fits the system's limit, which
+/// [`TempDir`]'s longer names exceed on macOS.
+struct ShortScratch(PathBuf);
+
+impl ShortScratch {
+    fn new() -> ShortScratch {
+        use std::os::unix::fs::DirBuilderExt;
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("fbl-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .expect("a fresh scratch directory");
+        let scratch = ShortScratch(root);
+        let socket = agent_socket(&scratch.data());
+        assert!(
+            path_fits(&socket),
+            "the scratch socket path {} is {} bytes, over {SUN_PATH_MAX}",
+            socket.display(),
+            socket.as_os_str().len()
+        );
+        scratch
+    }
+
+    /// The broker's data directory, which the store makes.
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// A home directory for the bridge, with mode 0700.
+    fn home(&self) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let home = self.0.join("home");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .expect("a home");
+        home
+    }
+}
+
+impl Drop for ShortScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A child that is killed and reaped when dropped, also when its test fails.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One JSON-RPC line to the bridge's stdin.
+fn rpc(stdin: &mut std::process::ChildStdin, message: &Value) {
+    let mut line = serde_json::to_vec(message).expect("JSON");
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .and_then(|()| stdin.flush())
+        .expect("the bridge reads stdin");
+}
+
+/// The bridge's response with `id`, or the error of the wait when none came within `wait`;
+/// notifications before it are skipped.
+fn rpc_response(
+    lines: &Receiver<Vec<u8>>,
+    id: u64,
+    wait: Duration,
+) -> Result<Value, RecvTimeoutError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let line = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        let message: Value = serde_json::from_slice(&line).expect("a JSON line");
+        if message["id"] == json!(id) {
+            return Ok(message);
+        }
+    }
+}
+
+/// A thread that reads the child's error output to its end into a buffer the test can show at
+/// any time, so the child never blocks on a full pipe and the test never blocks on a read.
+fn collect(mut from: impl std::io::Read + Send + 'static) -> std::sync::Arc<Mutex<Vec<u8>>> {
+    let collected = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let into = std::sync::Arc::clone(&collected);
+    thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => into
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&buffer[..n]),
+            }
+        }
+    });
+    collected
+}
+
+/// The real debug bridge as an MCP client sees it: its stdin, its stdout lines on a channel and
+/// its error output kept.
+struct McpBridge {
+    child: Reaped,
+    stdin: Option<std::process::ChildStdin>,
+    lines: Receiver<Vec<u8>>,
+    stderr: std::sync::Arc<Mutex<Vec<u8>>>,
+    next_id: u64,
+}
+
+impl McpBridge {
+    /// Starts `command` with `args`, its home `home`, and initializes the MCP session.
+    fn start(command: &Path, args: &[String], home: &Path) -> McpBridge {
+        let mut child = Reaped(
+            Command::new(command)
+                .args(args)
+                .env("HOME", home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the bridge starts"),
+        );
+        let stdin = child.0.stdin.take();
+        let stdout = child.0.stdout.take().expect("piped stdout");
+        let stderr = collect(child.0.stderr.take().expect("piped stderr"));
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(line) = line else { return };
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut bridge = McpBridge {
+            child,
+            stdin,
+            lines,
+            stderr,
+            next_id: 0,
+        };
+        let initialized = bridge.request(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "fabric-broker-live-test", "version": "0"}}),
+        );
+        assert!(
+            initialized.get("result").is_some(),
+            "{initialized}; the bridge's error output: {}",
+            bridge.stderr_text()
+        );
+        rpc(
+            bridge.stdin.as_mut().expect("stdin is open"),
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        );
+        bridge
+    }
+
+    /// What the bridge wrote to its error output so far.
+    fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_owned()
+    }
+
+    /// One JSON-RPC request and its response.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        rpc(
+            self.stdin.as_mut().expect("stdin is open"),
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        rpc_response(&self.lines, id, BRIDGE_ANSWER_WAIT).unwrap_or_else(|e| {
+            panic!(
+                "no response {id} ({method}) from the bridge: {e}; its error output: {}",
+                self.stderr_text()
+            )
+        })
+    }
+
+    /// One tool call; the tool result, with its two text blocks.
+    fn call(&mut self, tool: &str, arguments: Value) -> ToolAnswer {
+        let response = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        let result = &response["result"];
+        let block = |n: usize| {
+            result["content"][n]["text"]
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{tool}: {response} has no text block {n}; the bridge's error output: {}",
+                        self.stderr_text()
+                    )
+                })
+                .to_owned()
+        };
+        let first = block(0);
+        let second = block(1);
+        let value = serde_json::from_str(&second).unwrap_or_else(|e| {
+            panic!(
+                "{tool}: {e}: {response}; the bridge's error output: {}",
+                self.stderr_text()
+            )
+        });
+        ToolAnswer {
+            tool: tool.to_owned(),
+            is_error: result["isError"] == json!(true),
+            first,
+            value,
+        }
+    }
+
+    /// Waits until the bridge's error output holds `text`.
+    fn logs(&self, text: &str, bound: Duration) {
+        let began = Instant::now();
+        while !self.stderr_text().contains(text) {
+            assert!(
+                began.elapsed() < bound,
+                "the bridge did not log {text:?} within {bound:?}; its error output: {}",
+                self.stderr_text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Closes stdin and waits for the exit, which must be a success.
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let began = Instant::now();
+        let status = loop {
+            if let Some(status) = self
+                .child
+                .0
+                .try_wait()
+                .expect("the bridge can be waited for")
+            {
+                break status;
+            }
+            assert!(
+                began.elapsed() < WATCHDOG,
+                "the bridge did not exit at the end of its input; its error output: {}",
+                self.stderr_text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            status.success(),
+            "{status:?}; the bridge's error output: {}",
+            self.stderr_text()
+        );
+    }
+}
+
+/// A tool result: whether it is an error, its first block (the bridge's fixed wording) and its
+/// second block (the contract's value) as JSON.
+struct ToolAnswer {
+    tool: String,
+    is_error: bool,
+    first: String,
+    value: Value,
+}
+
+impl ToolAnswer {
+    /// The request's state in a tool outcome.
+    fn state(&self) -> &str {
+        self.value["request"]["status"]["state"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}: not a tool outcome: {}", self.tool, self.value))
+    }
+
+    /// The request's id in a tool outcome.
+    fn request_id(&self) -> String {
+        self.value["request"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}: not a tool outcome: {}", self.tool, self.value))
+            .to_owned()
+    }
+
+    /// Checks that the first block begins with the bridge's practice sentence.
+    fn says_practice(&self) {
+        assert!(
+            self.first.starts_with(PRACTICE),
+            "{}: the first block does not begin with the practice sentence: {}",
+            self.tool,
+            self.first
+        );
+    }
+}
+
+/// The `command` and `args` of the `.mcp.json` entry in a Claude Code configuration text.
+fn mcp_entry(text: &str) -> (PathBuf, Vec<String>) {
+    let start = text
+        .find("{\n  \"mcpServers\"")
+        .unwrap_or_else(|| panic!("no .mcp.json in the text: {text}"));
+    let length = text[start..]
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("the .mcp.json does not end: {text}"));
+    let entry: Value = serde_json::from_str(&text[start..start + length + 2])
+        .unwrap_or_else(|e| panic!("{e}: the .mcp.json of {text}"));
+    let server = &entry["mcpServers"]["fabric-calendar"];
+    let command = PathBuf::from(server["command"].as_str().expect("a command"));
+    let args = server["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| a.as_str().expect("an argument").to_owned())
+        .collect();
+    (command, args)
+}
+
+/// The owner's details of `request_id`, redacted.
+fn process_details(broker: &mut Process, request_id: &str) -> Value {
+    broker.result(
+        "get_request_details",
+        json!({"request_id": request_id, "redaction": "redacted"}),
+    )
+}
+
+/// Checks a stored proof report: Isabelle's, on the built rule theory, with 18 rule verdicts
+/// and the outcome `outcome`. Returns it.
+fn process_isabelle_proof(broker: &mut Process, proof_id: &str, outcome: &str) -> Value {
+    let report = broker.result("get_proof", json!({"proof_id": proof_id}));
+    assert_eq!(report["outcome"], outcome, "{report}");
+    assert_eq!(report["isabelle_version"], "Isabelle2025-2", "{report}");
+    assert_eq!(
+        report["theory_hash"],
+        json!(format!("sha256:{}", built_theory_sha256())),
+        "{report}"
+    );
+    assert_eq!(
+        report["rule_verdicts"].as_array().map(Vec::len),
+        Some(18),
+        "{report}"
+    );
+    report
+}
+
+/// Checks that the details of request `request_id` list `count` system proofs, each of kind
+/// `refresh` on the practice calendar, permitted by Isabelle.
+fn process_refreshes(broker: &mut Process, request_id: &str, count: usize) {
+    let details = process_details(broker, request_id);
+    assert_eq!(details["more_system_proofs"], false, "{details}");
+    let proofs = details["system_proofs"].as_array().expect("system proofs");
+    assert_eq!(proofs.len(), count, "{request_id}: {proofs:?}");
+    for proof in proofs {
+        assert_eq!(proof["action"]["kind"], "refresh", "{proof}");
+        assert_eq!(proof["action"]["account_id"], ACCOUNT_ID, "{proof}");
+        assert_eq!(proof["action"]["calendar_id"], CALENDAR_ID, "{proof}");
+        assert_eq!(proof["outcome"], "permit", "{proof}");
+        assert_eq!(proof["prover_kind"], "isabelle", "{proof}");
+    }
+}
+
+/// The owner approves request `request_id`, which waits for a decision, for one request.
+fn approve_one_request(broker: &mut Process, request_id: &str) {
+    let request = process_details(broker, request_id)["request"].clone();
+    assert_eq!(request["status"]["state"], "pending_approval", "{request}");
+    broker.result(
+        "decide_request",
+        json!({
+            "request_id": request_id,
+            "request_digest": request["request_digest"],
+            "expected_revision": request["revision"],
+            "decision": "approve",
+            "selected": null,
+            "duration": {"kind": "one_request"},
+        }),
+    );
+}
+
+/// Asks the bridge for the status of `request_id` until it is `state`, for up to [`STEP`];
+/// the last answer. A state the bridge words as an error fails the test at once.
+fn status_until(bridge: &mut McpBridge, request_id: &str, state: &str) -> ToolAnswer {
+    let began = Instant::now();
+    loop {
+        let answer = bridge.call("fabric_request_status", json!({"request_id": request_id}));
+        answer.says_practice();
+        assert!(answer.value["result"].is_null(), "{}", answer.value);
+        // A state the bridge words as an error ends the wait at once.
+        assert!(
+            !answer.is_error,
+            "{request_id} before {state}: {}",
+            answer.value
+        );
+        if answer.state() == state {
+            return answer;
+        }
+        assert!(
+            began.elapsed() < STEP,
+            "{request_id} was not {state} within {STEP:?}: {}",
+            answer.value
+        );
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The owner's view of agent `agent_id`.
+fn process_agent(broker: &mut Process, agent_id: &str) -> Value {
+    broker.result("get_snapshot", json!({}))["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|a| a["agent_id"] == json!(agent_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("no agent {agent_id} in the snapshot"))
+}
+
+/// A `fabric_calendar_propose_create` of a one-hour block on the practice calendar, at hour
+/// `hour` (UTC) of the day `days` after today.
+fn practice_block(days: u64, hour: u64) -> Value {
+    let start_ms = (now_ms() / DAY_MS + days) * DAY_MS + hour * HOUR_MS;
+    let at = |ms: u64| {
+        let text = format_timestamp(ms);
+        json!({"date_time": format!("{}+00:00", &text.as_str()[..19]), "zone": "Etc/UTC"})
+    };
+    json!({
+        "account_id": ACCOUNT_ID,
+        "calendar_id": CALENDAR_ID,
+        "event": {
+            "title": "Live practice block",
+            "start": at(start_ms),
+            "end": at(start_ms + HOUR_MS),
+            "description": null,
+            "location": null
+        },
+        "task": "Hold an hour for planning."
+    })
+}
+
+/// PW L26, E.1.12 e17 (rulings R6-107, R6-113): a real agent in a practice run, end to end.
+/// The built broker in row 4 of E.1.2 (the test key and the real Isabelle, no synthetic agent),
+/// started as the host starts it, on a short scratch directory; the real debug bridge named by
+/// `FABRIC_BRIDGE_UNDER_TEST`, started from the broker's own configuration text (the command
+/// and arguments of its `.mcp.json`, which must name that bridge), with a scratch home, so it
+/// keeps its key in the key directory and never opens the Keychain. The test plays the owner on
+/// the broker's stdin and the MCP client on the bridge's stdin.
+///
+/// The broker says practice: its build ends ` CD-W04 practice`, `hello` lists
+/// `practice_calendar`, stderr holds the practice line once, and its store holds the practice
+/// account with the practice calendar and no agent. The agent is added and its configuration
+/// text read; its first call is answered pending with the pairing code the owner sees, and the
+/// owner approves it. Every tool result while the agent is connected begins with the bridge's
+/// practice sentence, which the bridge adds only when the broker's proof answer said practice,
+/// and the bridge logs that it connected to a practice run. The agent lists the practice calendar;
+/// reads availability, which the owner approves, and takes the result with
+/// `fabric_request_result`; proposes a create (asked on `authority`, approved, permitted and
+/// applied) and takes its effect, the event at revision 1; moves it and deletes it, each
+/// approved, observed under refresh proofs and applied; and proposes the delete of the seeded
+/// foreign event, blocked by `fabric_created`. Paused, its proposal is blocked by
+/// `agent_not_paused`; resumed, its list completes again. Removed last (the bridge remembers a
+/// refusal for 60 s), its connection is closed and its next call is refused `not_permitted`,
+/// without the practice sentence, since no connection is up.
+/// Each proof named is Isabelle's on the built rule theory. Both processes end at the end of
+/// their input, and no Isabelle server or prover directory is left.
+///
+/// Wiring evidence only (ED11): nothing here reaches Google. It prints how long each step took
+/// and asserts no step time. At the quit it holds the relay's drain (`DRAIN`, 2 s) for the
+/// broker's exit, as PW L13 does, and gives its Isabelle server the same drain (L13 gives it
+/// 500 ms): the broker must exit within it ("the broker exits within the drain"), and no Isabelle
+/// server may be left within it ("the Isabelle server is left").
+#[test]
+#[ignore = "live: needs Isabelle and the bridge in FABRIC_BRIDGE_UNDER_TEST; run sh scripts/verify-desktop.sh --live-proofs"]
+fn a_real_agent_acts_on_the_practice_calendar_through_the_real_bridge() {
+    let _live = live_lock();
+    let bridge_under_test = PathBuf::from(
+        std::env::var_os("FABRIC_BRIDGE_UNDER_TEST").unwrap_or_else(|| {
+            panic!("FABRIC_BRIDGE_UNDER_TEST is not set: it must name a debug fabric-mcp-bridge")
+        }),
+    );
+    let scratch = ShortScratch::new();
+    let data = scratch.data();
+    let server = server_name(&data);
+    // Dropped after the broker and the bridge: a server a failure leaves is killed.
+    let _servers = KillServersOnDrop(server.clone());
+    let isabelle = isabelle();
+    let began = Instant::now();
+    let step = |what: &str| println!("LIVE e17: {what} at {} ms", began.elapsed().as_millis());
+
+    // The broker in row 4 says practice.
+    let mut broker = Process::start(&data, &isabelle, false);
+    let hello = broker.result(
+        "hello",
+        json!({"client": {"name": "live test", "build": "0"}, "schema_version": SCHEMA_VERSION}),
+    );
+    assert_eq!(
+        hello["broker"]["build"],
+        json!(format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))),
+        "{hello}"
+    );
+    assert_eq!(
+        hello["capabilities"],
+        json!(["practice_calendar"]),
+        "{hello}"
+    );
+    let ready = broker.prover_becomes("ready", START);
+    step(&format!("prover ready after {} ms", ready.as_millis()));
+    // The name E.1.6 gives the practice calendar, so a reworded constant fails here.
+    assert_eq!(PRACTICE_CALENDAR_NAME, "Practice calendar (test build)");
+    let snapshot = broker.result("get_snapshot", json!({}));
+    assert_eq!(
+        snapshot["accounts"],
+        json!([{
+            "account_id": ACCOUNT_ID,
+            "revision": 1,
+            "state": "connected",
+            "email": "synthetic@example.invalid",
+            "calendars": [{
+                "calendar_id": CALENDAR_ID,
+                "name": PRACTICE_CALENDAR_NAME,
+                "access": "owner",
+                "selected": true,
+                "agent_drafts": false
+            }]
+        }]),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["agents"], json!([]), "{snapshot}");
+
+    // The owner adds the agent; its configuration text names the bridge under test and the
+    // scratch paths.
+    let added = broker.result(
+        "add_agent",
+        json!({"registered_name": "Live practice agent", "client": "claude_code"}),
+    );
+    let agent_id = added["agent"]["agent_id"]
+        .as_str()
+        .expect("an agent id")
+        .to_owned();
+    let text = broker.result(
+        "get_agent_configuration",
+        json!({"agent_id": agent_id}),
+    )["configuration"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "no configuration text: build the debug bridge (cargo build -p fabric-mcp-bridge) so that it sits beside the broker"
+            )
+        })
+        .to_owned();
+    assert!(text.starts_with(TEST_LINE), "{text}");
+    let (command, args) = mcp_entry(&text);
+    println!(
+        "LIVE e17: the text names {}; FABRIC_BRIDGE_UNDER_TEST is {}",
+        command.display(),
+        bridge_under_test.display()
+    );
+    assert_eq!(
+        command.canonicalize().expect("the text's bridge exists"),
+        bridge_under_test
+            .canonicalize()
+            .expect("the bridge under test exists"),
+        "the text names another bridge"
+    );
+    let socket = agent_socket(&data);
+    let key_dir = data.join(BRIDGE_KEY_DIR);
+    assert_eq!(
+        args,
+        [
+            "--enrollment".to_owned(),
+            agent_id.clone(),
+            "--socket".to_owned(),
+            socket.to_str().expect("text").to_owned(),
+            "--key-dir".to_owned(),
+            key_dir.to_str().expect("text").to_owned(),
+        ],
+        "{text}"
+    );
+    let mut bridge = McpBridge::start(&command, &args, &scratch.home());
+    step("the bridge started");
+
+    // The first call waits for the owner's approval, with the code the owner sees.
+    let pending = bridge.call("fabric_calendar_list", json!({}));
+    assert!(pending.is_error, "{}", pending.value);
+    pending.says_practice();
+    assert_eq!(
+        pending.value["error"]["code"], "not_permitted",
+        "{}",
+        pending.value
+    );
+    let view = process_agent(&mut broker, &agent_id);
+    let code = view["pairing_code"].as_str().expect("a pairing code");
+    assert!(pending.first.contains(code), "{}: {code}", pending.first);
+    let keys = std::fs::read_dir(&key_dir)
+        .expect("the key directory")
+        .count();
+    assert!(keys > 0, "no key file in {}", key_dir.display());
+    broker.result(
+        "approve_agent",
+        json!({"agent_id": agent_id, "expected_revision": view["revision"],
+               "pairing_code": code}),
+    );
+    step("the agent approved");
+
+    // The list: the practice calendar alone, under the list grant.
+    let listed = bridge.call("fabric_calendar_list", json!({}));
+    assert!(!listed.is_error, "{}", listed.value);
+    listed.says_practice();
+    assert_eq!(listed.state(), "completed", "{}", listed.value);
+    assert_eq!(
+        listed.value["result"],
+        json!({"kind": "calendars", "accounts": [{"account_id": ACCOUNT_ID, "calendars": [{
+            "calendar_id": CALENDAR_ID, "name": PRACTICE_CALENDAR_NAME, "access": "owner",
+            "agent_drafts": false}]}]}),
+        "{}",
+        listed.value
+    );
+    bridge.logs("connected, practice run", WATCHDOG);
+    step("the list completed");
+
+    // Availability over the days around the seeded foreign event: the owner approves the read,
+    // and its result is released once.
+    let day = (now_ms() / DAY_MS + 6) * DAY_MS;
+    let read = bridge.call(
+        "fabric_calendar_availability",
+        json!({
+            "account_id": ACCOUNT_ID,
+            "calendar_ids": [CALENDAR_ID],
+            "window": {
+                "start": format_timestamp(day).as_str(),
+                "end": format_timestamp(day + 3 * DAY_MS).as_str()
+            },
+            "task": "Find a free hour next week."
+        }),
+    );
+    read.says_practice();
+    assert_eq!(read.state(), "pending_approval", "{}", read.value);
+    let read_id = read.request_id();
+    approve_one_request(&mut broker, &read_id);
+    status_until(&mut bridge, &read_id, "reconciled");
+    let released = bridge.call("fabric_request_result", json!({"request_id": read_id}));
+    assert!(!released.is_error, "{}", released.value);
+    released.says_practice();
+    assert_eq!(released.state(), "completed", "{}", released.value);
+    assert_eq!(
+        released.value["result"]["kind"], "availability",
+        "{}",
+        released.value
+    );
+    let busy = released.value["result"]["busy"].as_array().expect("busy");
+    println!("LIVE e17: the read found {} busy intervals", busy.len());
+    assert_eq!(
+        busy.len(),
+        1,
+        "the seeded foreign event: {}",
+        released.value
+    );
+    assert_eq!(busy[0]["calendar_id"], CALENDAR_ID, "{}", released.value);
+    step("the availability read released");
+
+    // A create asks on `authority`, is approved, permitted and applied; its effect is the
+    // event at revision 1.
+    let created = bridge.call("fabric_calendar_propose_create", practice_block(10, 14));
+    created.says_practice();
+    assert_eq!(created.state(), "pending_approval", "{}", created.value);
+    let create_id = created.request_id();
+    let card = process_details(&mut broker, &create_id)["card"].clone();
+    assert_eq!(card["insufficiency"]["rule"], "authority", "{card}");
+    let asked = card["insufficiency"]["proof_id"]
+        .as_str()
+        .expect("the card's proof")
+        .to_owned();
+    let report = process_isabelle_proof(&mut broker, &asked, "need_approval");
+    assert_eq!(report["purpose"], "classification", "{report}");
+    approve_one_request(&mut broker, &create_id);
+    status_until(&mut bridge, &create_id, "reconciled");
+    let details = process_details(&mut broker, &create_id);
+    let permit = details["authorization"]["proof_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no authorization: {details}"))
+        .to_owned();
+    let report = process_isabelle_proof(&mut broker, &permit, "permit");
+    assert_eq!(report["purpose"], "fresh_permit", "{report}");
+    assert_eq!(details["attempts"][0]["outcome"], "applied", "{details}");
+    let effect = bridge.call("fabric_request_result", json!({"request_id": create_id}));
+    assert!(!effect.is_error, "{}", effect.value);
+    effect.says_practice();
+    assert_eq!(effect.state(), "completed", "{}", effect.value);
+    assert_eq!(effect.value["result"]["kind"], "effect", "{}", effect.value);
+    let event = effect.value["result"]["event"].clone();
+    assert_eq!(event["revision"], "1", "{}", effect.value);
+    assert_eq!(details["provider_event"], event, "{details}");
+    step("the create applied and its effect released");
+
+    // The update moves it an hour later; it is observed, approved, permitted and applied.
+    let moved = practice_block(10, 15);
+    let updated = bridge.call(
+        "fabric_calendar_propose_update",
+        json!({
+            "account_id": ACCOUNT_ID,
+            "calendar_id": CALENDAR_ID,
+            "event": event,
+            "changes": {
+                "title": null,
+                "start": moved["event"]["start"],
+                "end": moved["event"]["end"],
+                "description": null,
+                "location": null
+            },
+            "send_updates": "none",
+            "task": "Move the planning hour."
+        }),
+    );
+    updated.says_practice();
+    assert_eq!(updated.state(), "pending_approval", "{}", updated.value);
+    let update_id = updated.request_id();
+    approve_one_request(&mut broker, &update_id);
+    status_until(&mut bridge, &update_id, "reconciled");
+    process_refreshes(&mut broker, &update_id, 2);
+    let effect = bridge.call("fabric_request_result", json!({"request_id": update_id}));
+    effect.says_practice();
+    assert_eq!(effect.state(), "completed", "{}", effect.value);
+    let event = effect.value["result"]["event"].clone();
+    assert_eq!(event["revision"], "2", "{}", effect.value);
+    step("the update applied");
+
+    // The delete of it, observed, approved, permitted and applied: its effect is no event.
+    let deleted = bridge.call(
+        "fabric_calendar_propose_delete",
+        json!({
+            "account_id": ACCOUNT_ID,
+            "calendar_id": CALENDAR_ID,
+            "event": event,
+            "send_updates": "none",
+            "task": "Remove the planning hour."
+        }),
+    );
+    deleted.says_practice();
+    assert_eq!(deleted.state(), "pending_approval", "{}", deleted.value);
+    let delete_id = deleted.request_id();
+    approve_one_request(&mut broker, &delete_id);
+    status_until(&mut bridge, &delete_id, "reconciled");
+    process_refreshes(&mut broker, &delete_id, 2);
+    let effect = bridge.call("fabric_request_result", json!({"request_id": delete_id}));
+    effect.says_practice();
+    assert_eq!(effect.state(), "completed", "{}", effect.value);
+    assert_eq!(
+        effect.value["result"],
+        json!({"kind": "effect", "event": null}),
+        "{}",
+        effect.value
+    );
+    step("the delete applied");
+
+    // The delete of the event Fabric did not make is blocked by `fabric_created`.
+    let foreign = bridge.call(
+        "fabric_calendar_propose_delete",
+        json!({
+            "account_id": ACCOUNT_ID,
+            "calendar_id": CALENDAR_ID,
+            "event": {"event_id": FOREIGN_EVENT_ID, "revision": "1"},
+            "send_updates": "none",
+            "task": "Remove the dentist."
+        }),
+    );
+    assert!(foreign.is_error, "{}", foreign.value);
+    foreign.says_practice();
+    assert_eq!(foreign.state(), "blocked", "{}", foreign.value);
+    assert_eq!(
+        foreign.value["request"]["status"]["denial"]["rule"], "fabric_created",
+        "{}",
+        foreign.value
+    );
+    let foreign_id = foreign.request_id();
+    let status = process_details(&mut broker, &foreign_id)["request"]["status"].clone();
+    let proof_id = status["denial"]["proof_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no denial proof: {status}"))
+        .to_owned();
+    let report = process_isabelle_proof(&mut broker, &proof_id, "block");
+    assert_eq!(report["failing_rule"], "fabric_created", "{report}");
+    process_refreshes(&mut broker, &foreign_id, 1);
+    step("the foreign delete blocked");
+
+    // Paused, the agent's proposal is blocked by `agent_not_paused`; resumed, its list works.
+    let view = process_agent(&mut broker, &agent_id);
+    broker.result(
+        "pause_agent",
+        json!({"target": {"kind": "agent", "agent_id": agent_id,
+                          "expected_revision": view["revision"]}, "paused": true}),
+    );
+    let paused = bridge.call("fabric_calendar_propose_create", practice_block(11, 14));
+    assert!(paused.is_error, "{}", paused.value);
+    paused.says_practice();
+    assert_eq!(paused.state(), "blocked", "{}", paused.value);
+    assert_eq!(
+        paused.value["request"]["status"]["denial"]["rule"], PAUSED_RULE,
+        "{}",
+        paused.value
+    );
+    let status = process_details(&mut broker, &paused.request_id())["request"]["status"].clone();
+    let proof_id = status["denial"]["proof_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no denial proof: {status}"))
+        .to_owned();
+    let report = process_isabelle_proof(&mut broker, &proof_id, "block");
+    assert_eq!(report["purpose"], "classification", "{report}");
+    assert_eq!(report["failing_rule"], PAUSED_RULE, "{report}");
+    let view = process_agent(&mut broker, &agent_id);
+    broker.result(
+        "pause_agent",
+        json!({"target": {"kind": "agent", "agent_id": agent_id,
+                          "expected_revision": view["revision"]}, "paused": false}),
+    );
+    let listed = bridge.call("fabric_calendar_list", json!({}));
+    assert!(!listed.is_error, "{}", listed.value);
+    listed.says_practice();
+    assert_eq!(listed.state(), "completed", "{}", listed.value);
+    step("pause blocked and resume listed");
+
+    // Removed last: the connection closes and the next call is refused.
+    let view = process_agent(&mut broker, &agent_id);
+    broker.result(
+        "remove_agent",
+        json!({"agent_id": agent_id, "expected_revision": view["revision"]}),
+    );
+    bridge.logs("the broker closed the connection", WATCHDOG);
+    let refused = bridge.call("fabric_calendar_list", json!({}));
+    assert!(refused.is_error, "{}", refused.value);
+    assert_eq!(
+        refused.value["error"]["code"], "not_permitted",
+        "{}",
+        refused.value
+    );
+    assert!(
+        !refused.first.starts_with(PRACTICE),
+        "a refusal without a connection says practice: {}",
+        refused.first
+    );
+    step("the removed agent refused");
+
+    bridge.finish();
+    let lines = broker.stderr_lines();
+    assert_eq!(
+        lines.iter().filter(|line| *line == PRACTICE_LINE).count(),
+        1,
+        "{lines:?}"
+    );
+    let took = broker
+        .quit(DRAIN)
+        .expect("the broker exits within the drain");
+    step(&format!("the broker quit in {} ms", took.as_millis()));
+    assert!(servers_gone(&server, DRAIN), "the Isabelle server is left");
+    assert!(
+        !data.join("prover").exists(),
+        "the prover's directory is left"
+    );
 }

@@ -9,7 +9,7 @@ use fabric_desktop_contracts::{Frame, SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 use super::core::testing::{self, T0, TempDir};
-use crate::broker::{Broker, Input, Output, Settings};
+use crate::broker::{Broker, Input, Output, ProviderKind, Settings};
 use crate::ports::{AgentInput, ConnectionId};
 
 /// The seed of the contract's first handshake fixture: RFC 8032, test 1.
@@ -145,6 +145,15 @@ fn inputs(input: AgentInput) {
     }
 }
 
+/// ct30, compile-time half (ruling R6-110): in a release build Google is the only provider, so
+/// no run can attach the practice provider. This match is exhaustive only while `Practice` does
+/// not exist.
+fn providers(kind: ProviderKind) {
+    match kind {
+        ProviderKind::Google => {}
+    }
+}
+
 /// ct30, run-time half: a release core reaches a session only through the handshake. An agent
 /// the owner added proves a key with a fixed test seed and is told `pending` with no practice;
 /// the owner approves it by its pairing code; a tool line on a fresh connection, with no
@@ -156,6 +165,7 @@ fn a_release_core_reaches_a_session_only_through_the_handshake() {
     inputs(AgentInput::Disconnect {
         connection: ConnectionId(0),
     });
+    providers(ProviderKind::Google);
     let mut run = Release::start();
     let hello = run.owner(
         "hello",

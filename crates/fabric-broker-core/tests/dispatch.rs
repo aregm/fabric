@@ -83,10 +83,15 @@ fn an_authorization_from_before_a_restart_is_never_handed_off() {
     h.verify();
 }
 
+/// The explanation of a change whose retry budget is spent. It names no provider, so it holds
+/// on the practice calendar as on any other.
+const RETRY_BUDGET_SPENT: &str =
+    "The calendar failed for a passing reason too often; the retry budget is spent.";
+
 /// c26. Design 5.7 (`dispatching -> retry_wait`), D16 and `RetryPolicy::PLAN`: transient
 /// failures wait 2, 4 and 8 s; the fourth transient attempt ends `terminal_failure` with
-/// `retry_budget_exhausted`; a provider hint that would wake after the 120 s budget ends it at
-/// once.
+/// `retry_budget_exhausted` and an explanation that names no provider; a provider hint that would
+/// wake after the 120 s budget ends it at once.
 #[test]
 fn the_retry_budget_ends_in_retry_budget_exhausted() {
     let mut h = Harness::new("c26", isabelle());
@@ -132,6 +137,10 @@ fn the_retry_budget_ends_in_retry_budget_exhausted() {
         details["request"]["status"]["failure"]["code"],
         json!("retry_budget_exhausted")
     );
+    assert_eq!(
+        details["request"]["status"]["failure"]["explanation"],
+        json!(RETRY_BUDGET_SPENT)
+    );
     let attempts = details["attempts"].as_array().expect("attempts").clone();
     assert_eq!(attempts.len(), 4);
     assert!(
@@ -161,6 +170,10 @@ fn the_retry_budget_ends_in_retry_budget_exhausted() {
     assert_eq!(
         details["request"]["status"]["failure"]["code"],
         json!("retry_budget_exhausted")
+    );
+    assert_eq!(
+        details["request"]["status"]["failure"]["explanation"],
+        json!(RETRY_BUDGET_SPENT)
     );
     h.verify();
 }

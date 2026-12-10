@@ -1,15 +1,15 @@
-//! The practice calendar of a debug build: an in-memory calendar on the
-//! synthetic account that carries out an authorized request, so a person can see one go the
-//! whole way without a Google account.
+//! The practice calendar of a debug build: an in-memory calendar on the practice account that
+//! carries out an authorized request, so a person can see one go the whole way without a Google
+//! account.
 //!
-//! It exists only in a debug build with the synthetic agent and a configured Isabelle
-//! (`Config::practice` checks these three). The synthetic agent needs the test key, which the
-//! configuration checks; the scratch data directory is the host's and the harness's rule, not
-//! the broker's. It changes the calendar only on a dispatch order. It answers the provider's
-//! orders: a dispatch or a read, which rests on a consumed authorization, and an observe, a
-//! reconcile or a list, which rests on a system proof; it checks the proof of each. Its
-//! state lives in memory and is never written to a file. No event title reaches stderr or
-//! its `Debug` form.
+//! It exists only in a debug build whose configuration `Config::practice` accepts; the test key
+//! is one of its conditions, and the scratch data directory is the host's and the harness's
+//! rule, not the broker's. The shell seeds the practice account ([`seed`]) once the store is
+//! open: `synthetic-account` with one calendar named [`PRACTICE_CALENDAR_NAME`], and no agent.
+//! The calendar changes only on a dispatch order. It answers the provider's orders: a dispatch
+//! or a read, which rests on a consumed authorization, and an observe, a reconcile or a list,
+//! which rests on a system proof; it checks the proof of each. Its state lives in memory and is
+//! never written to a file. No event title reaches stderr or its `Debug` form.
 //!
 //! "PW" numbers, such as PW 4.3, refer to
 //! `docs/plans/calendar-desktop-prover-wiring-design.md`.
@@ -18,25 +18,26 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use fabric_broker_core::format_timestamp;
 use fabric_broker_core::ports::{
     AttemptDone, AttemptReport, CalendarTarget, DispatchOrder, ListAnswer, ListDone, ListOrder,
     ListedCalendarEntry, Notification, ObserveAnswer, ObserveDone, ObserveOrder, ObservedEvent,
     OrderProof, Provider, ReadAnswer, ReadBack, ReadDone, ReadFailure, ReadOrder, ReadSpan,
     ReconcileDone, ReconcileOrder, ReturnedEvent, SystemAction, system_action_digest,
 };
+use fabric_broker_core::{Seed, format_timestamp};
 use fabric_desktop_contracts::agent::{
     Action, AttendeeList, BusyInterval, CalendarAvailabilityArguments, CalendarReadArguments,
     EventSpan, EventView, ResponseTarget, ToolResult,
 };
-use fabric_desktop_contracts::canonical;
 use fabric_desktop_contracts::common::{
     CalendarRef, EventField, EventRef, EventTime, FailureCode, SendUpdates, Window,
 };
+use fabric_desktop_contracts::owner::Account;
 use fabric_desktop_contracts::scalar::{
     AnyList, Email, EventDescription, EventLocation, EventTitle, Explanation, IanaZone, Id, Label,
     OffsetDateTime, ProviderRef, ReadTitle, Timestamp,
 };
+use fabric_desktop_contracts::{canonical, decode_record};
 use serde_json::json;
 
 use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
@@ -50,6 +51,38 @@ pub const PRACTICE_CALENDAR_NAME: &str = "Practice calendar (test build)";
 
 /// The practice account's address: the organizer of every practice event.
 const PRACTICE_OWNER: &str = "synthetic@example.invalid";
+
+/// The practice account: `synthetic-account` at revision 1, connected, with the address
+/// `PRACTICE_OWNER` and one calendar `synthetic-calendar` named [`PRACTICE_CALENDAR_NAME`],
+/// which the account owns, selected for agents and not the Agent Drafts calendar.
+#[must_use]
+pub fn account() -> Account {
+    let record = json!({
+        "account_id": ACCOUNT_ID,
+        "revision": 1,
+        "state": "connected",
+        "email": PRACTICE_OWNER,
+        "calendars": [{
+            "calendar_id": CALENDAR_ID,
+            "name": PRACTICE_CALENDAR_NAME,
+            "access": "owner",
+            "selected": true,
+            "agent_drafts": false
+        }]
+    });
+    decode_record(canonical(&record).as_bytes())
+        .expect("the practice values make a valid contract record")
+}
+
+/// The shell's seed of a practice run: the practice account and no agent. The core skips an
+/// account that exists, so a second seed writes nothing.
+#[must_use]
+pub fn seed() -> Seed {
+    Seed {
+        agents: Vec::new(),
+        accounts: vec![account()],
+    }
+}
 
 /// The rejection of an order whose parts disagree.
 const NOT_TOGETHER: &str = "the order does not hold together";
