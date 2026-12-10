@@ -9,7 +9,7 @@ use fabric_desktop_contracts::{Frame, SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 use super::core::testing::{self, T0, TempDir};
-use crate::broker::{Broker, Input, Output, ProviderKind, Settings};
+use crate::broker::{Attachments, Broker, Input, Output, ProviderKind, Settings};
 use crate::ports::{AgentInput, ConnectionId};
 
 /// The seed of the contract's first handshake fixture: RFC 8032, test 1.
@@ -254,4 +254,34 @@ fn a_release_core_reaches_a_session_only_through_the_handshake() {
     assert_eq!(output.bound, vec![ConnectionId(12)]);
     let agent = run.owner("get_snapshot", json!({}))["agents"][0].clone();
     assert_ne!(agent["session"], Value::Null);
+}
+
+/// README section 7 of the contract (R8-85): a release core lists `google_calendar` in the
+/// owner's `hello` when the Google provider is attached, as a debug core does; the name is not
+/// debug-only.
+#[test]
+fn a_release_core_lists_google_calendar_with_the_google_provider() {
+    let dir = TempDir::new();
+    let (broker, output) = Broker::start(
+        testing::opener(&dir),
+        Settings::cd_w04("release test".to_owned()),
+        Attachments {
+            provider: Some(ProviderKind::Google),
+            ..testing::isabelle()
+        },
+        testing::no_texts(),
+        T0,
+    )
+    .unwrap_or_else(|e| panic!("the broker does not start: {e}"));
+    assert!(output.halt.is_none());
+    let mut run = Release {
+        dir,
+        broker,
+        now: T0,
+    };
+    let hello = run.owner(
+        "hello",
+        json!({"client": {"name": "test", "build": "1"}, "schema_version": SCHEMA_VERSION}),
+    );
+    assert_eq!(hello["capabilities"], json!(["google_calendar"]));
 }

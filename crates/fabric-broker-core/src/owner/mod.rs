@@ -44,9 +44,9 @@ pub(crate) struct OwnerChannel {
     ring: VecDeque<OwnerNotice>,
     base: u64,
     build: String,
-    /// Whether this run serves the practice calendar, from the attachments at the start
-    /// (ruling R6-16): `hello` then lists the capability.
-    practice: bool,
+    /// The capability `hello` lists, from the attachments at the start (README section 7,
+    /// rulings R6-16, R8-85).
+    capability: Option<&'static str>,
 }
 
 /// True when the frame's line, without its line feed, is within the frame bound.
@@ -69,16 +69,15 @@ fn request_of(line: &[u8]) -> Result<OwnerRequest, Box<Frame>> {
 }
 
 impl OwnerChannel {
-    /// A channel with no subscription, for a run that serves the practice calendar when
-    /// `practice` is true.
-    pub(crate) fn new(build: String, practice: bool) -> OwnerChannel {
+    /// A channel with no subscription, whose `hello` lists `capability`.
+    pub(crate) fn new(build: String, capability: Option<&'static str>) -> OwnerChannel {
         OwnerChannel {
             subscribed: false,
             ever_subscribed: false,
             ring: VecDeque::with_capacity(subscribe::RING_CAPACITY),
             base: 0,
             build,
-            practice,
+            capability,
         }
     }
 
@@ -129,7 +128,7 @@ impl OwnerChannel {
                 params,
                 &self.build,
                 core.settings().limits,
-                self.practice,
+                self.capability,
             )),
             OwnerCall::GetSnapshot(_) => out.push(views::snapshot(core, frame_id)?),
             OwnerCall::GetRequestDetails(params) => {
@@ -230,7 +229,7 @@ impl OwnerChannel {
                 params,
                 &self.build,
                 Limits::CD_G0,
-                self.practice,
+                self.capability,
             ),
             call => frames::store_unavailable(
                 Some(request.id.clone()),

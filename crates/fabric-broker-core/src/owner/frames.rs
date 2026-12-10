@@ -127,36 +127,24 @@ pub(crate) fn invalid_params(pointer: &str) -> OwnerFault {
     })
 }
 
-/// The capability of a run that serves the practice calendar (contract README, section 7).
-#[cfg(debug_assertions)]
-const PRACTICE_CALENDAR: &str = "practice_calendar";
-
-/// The capabilities `hello` lists: the practice calendar's exactly when the run serves it
-/// (rulings R6-16, R6-27).
-#[cfg(debug_assertions)]
-fn capabilities(practice: bool) -> Vec<NameToken> {
-    if practice {
-        vec![NameToken::new(PRACTICE_CALENDAR).expect("a capability name is a name token")]
-    } else {
-        Vec::new()
-    }
-}
-
-/// A release build serves no practice calendar, so `hello` lists no capability.
-#[cfg(not(debug_assertions))]
-fn capabilities(_practice: bool) -> Vec<NameToken> {
-    Vec::new()
+/// The capabilities `hello` lists: the attached provider's capability, if it has one (README
+/// section 7, rulings R6-16, R6-27, R8-85).
+fn capabilities(capability: Option<&'static str>) -> Vec<NameToken> {
+    capability
+        .map(|name| NameToken::new(name).expect("a capability name is a name token"))
+        .into_iter()
+        .collect()
 }
 
 /// `hello`: the broker's name, the build, the schema version, the capabilities and the limits;
-/// another schema version is refused. `practice` is true when the run serves the practice
-/// calendar.
+/// another schema version is refused. `capability` is the attached provider's capability, if it
+/// has one.
 pub(crate) fn hello(
     frame_id: Id,
     params: &HelloParams,
     build: &str,
     limits: Limits,
-    practice: bool,
+    capability: Option<&'static str>,
 ) -> Frame {
     if params.schema_version.get() != SCHEMA_VERSION {
         return refuse(
@@ -180,7 +168,7 @@ pub(crate) fn hello(
                 build,
             },
             schema_version: PositiveCount::of(SCHEMA_VERSION),
-            capabilities: List::new(capabilities(practice)).expect("at most one capability"),
+            capabilities: List::new(capabilities(capability)).expect("at most one capability"),
             limits,
         }),
     )
