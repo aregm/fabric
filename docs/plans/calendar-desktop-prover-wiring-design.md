@@ -559,6 +559,13 @@ refusal's cause (rulings R5-10, R5-15 and R5-36).
 Every exit path of main after the shell exists (end of input, read failure, halt, stdout failure) ends with
 `shell.stop(&events)`, after the last frames are written. Configuration and argument errors happen before any thread.
 
+Amendment (2026-12-10, step P7b, third pull request; approved by the owner with the merge of its pull request). In a
+run without Google this holds. In a run with Google it holds for the arguments, for every refusal of `config_from`
+and for a client file the adapter cannot read or parse. Building the adapter's transport may start a thread, and the
+three workers start before the store opens, so a transport that cannot be built (exit 78), a worker that cannot be
+started (exit 75) and the store's own refusals at `Broker::start` (exit 78) come after a thread, always before the
+store is written (phase 2 design, E.1.1, its paragraph "The start, as built").
+
 Amendment (2026-12-08, step P5b, second pull request; approved by the owner with the merge of its pull request). Each
 such path then calls `broker.close()`, which closes the store (phase 2 design, B.9; ruling R5-160). `Broker::close`
 runs one WAL checkpoint when a purge committed and no checkpoint followed it, then closes the store's connection and
@@ -665,6 +672,12 @@ layout are those of `GateConfig::for_installation`; `ProverOptions::new` means t
 ## 3. Configuration
 
 ### 3.1 Broker: exit 78, one stderr line naming variable and path, before stdin or threads
+
+Amendment (2026-12-10, step P7b, third pull request; approved by the owner with the merge of its pull request). The
+refusals of this section's table and every refusal of `config_from` still come before stdin or any thread. In a run
+with Google a transport that cannot be built (exit 78), a worker that cannot be started (exit 75) and the store's own
+refusals at `Broker::start` (exit 78) come after a thread, always before the store is written (phase 2 design, E.1.1,
+its paragraph "The start, as built").
 
 | Variable | Refused when |
 |---|---|

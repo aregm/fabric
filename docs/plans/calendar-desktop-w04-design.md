@@ -316,6 +316,13 @@ The relay starts the broker with `env_clear()` and no arguments (RELAY `config.r
 environment before reading stdin or starting any thread. Refusal: one stderr line naming the variable and the
 reason (never the value of a variable other than a path), **exit 78**.
 
+Amendment (2026-12-10, step P7b, third pull request; approved by the owner with the merge of its pull request). In a
+run with Google the broker still checks its whole environment, and refuses a client file it cannot read or parse,
+before reading stdin or starting any thread. Building the adapter's transport may start a thread, and the three
+workers start before the store opens, so a transport that cannot be built (exit 78), a worker that cannot be started
+(exit 75) and the store's own refusals at open (exit 78) come after a thread, always before the store is written
+(phase 2 design, E.1.1, its paragraph "The start, as built").
+
 | Variable | Values | Refused when |
 |---|---|---|
 | `FABRIC_BROKER_DATA_DIR` | absolute directory | unset, relative, an existing non-directory; a directory that cannot be created, or whose mode is open to others, is refused by the store at open (`OpenError::Config`, also exit 78) |
