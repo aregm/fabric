@@ -6113,17 +6113,19 @@ id and account. The browser of item 3 follows the key source, not the platform: 
 (`/usr/bin/open`) with a Keychain key source, which only macOS has, and with the test key, on every platform,
 `NoBrowser`, which opens nothing and answers that it did not open, so the sign-in ends `browser_not_opened` at once
 (ruling R8-76). The quit, as built (ruling R8-75 as R8-82 changed it): `Shell::quit` sets the adapter's quit mark
-before the core's quit, and `Shell::stop` sets it again when it begins, on every path, a fault's included; the mark is
-what stops a sign-in that has not started: every `Connect` the worker takes after it answers `Cancelled(Superseded)`
-without a flow. The core's `Supersede` is not sent before the core's last answers: `settle` writes the step's frames
-and then routes its jobs, the `Supersede` among them, with a channel of its own for its answer, which only the stop
-reads. It ends the sign-in under way and adds the acknowledgement the stop waits for. When the quit's first frames
-cannot be written (exit 74) or the store halts, no `Supersede` is routed and nothing waits. A write that fails after
-the quit's `Supersede` was routed, as of a disconnect's frames that `settle` writes next, leaves the stop waiting up
-to 250 ms, which is bounded and accepted. The wait is at most
-`QUIT_SUPERSEDE_WAIT_MS` (250 ms) and ends at the stop's deadline if that comes first (D.8.6). In a run without Google
-the text of `connect_google` is `CONNECT_GOOGLE_MESSAGE`, "This run of Fabric Calendar is not set up for Google, so
-it cannot start a sign-in. Nothing was changed.", and the budget's refusal of a new account is
+before the core's quit, and `Shell::stop` sets it again when it begins, on every path, a fault's included. The adapter
+reads the mark once, before a flow starts (GC `link.rs`, `sign_in`), so the mark stops a `Connect` that is still
+queued: every `Connect` the worker takes after it answers `Cancelled(Superseded)` without a flow. A `Connect` that the
+sign-in worker took just before the mark was set still starts its flow and can open the browser, during a stop after
+a fault too, where no `Supersede` is routed. On a quit the quit's `Supersede` ends it. The core's `Supersede` is not
+sent before the core's last answers: `settle` writes the step's frames and then routes its jobs, the `Supersede`
+among them, with a channel of its own for its answer, which only the stop reads. It ends the sign-in under way and
+adds the acknowledgement the stop waits for. When the quit's first frames cannot be written (exit 74) or the store
+halts, no `Supersede` is routed and nothing waits. A write that fails after the quit's `Supersede` was routed, as of a
+disconnect's frames that `settle` writes next, leaves the stop waiting up to 250 ms, which is bounded and accepted.
+The wait is at most `QUIT_SUPERSEDE_WAIT_MS` (250 ms) and ends at the stop's deadline if that comes first (D.8.6).
+In a run without Google the text of `connect_google` is `CONNECT_GOOGLE_MESSAGE`, "This run of Fabric Calendar is not
+set up for Google, so it cannot start a sign-in. Nothing was changed.", and the budget's refusal of a new account is
 `ACCOUNT_BUDGET_MESSAGE`, "Fabric Calendar has no room left for another account. Disconnecting an account does not
 make room; deleting a group or taking back a permission can.", in place of the text quoted above (ruling R8-83).
 
@@ -6474,7 +6476,14 @@ closes and the wait for the writers, so the deadline is the one `QUIT_WRITE_BOUN
 off unix it is not `cfg(unix)` and has the same cap and no other bound. An unblocked supersede returns at once. A
 worker that is blocked on a send to the main loop's channel when the quit comes, or busy with a job ahead of the
 quit's (an `Unlink` with a revocation), takes the quit's job only after, and the wait ends at its cap; that is accepted.
-The stop never waits for an `Unlink` in flight.
+The stop never waits for an `Unlink` in flight. The stop's mark stops only a `Connect` still queued on the sign-in
+worker: the adapter reads it once, before a flow starts, so a `Connect` taken just before the mark still starts its
+flow and can open the browser, on a fault's path too, where no `Supersede` is routed (D.8.1; an open point of I.22).
+
+A worker that dies during a run. A worker that cannot be started refuses the start (ruling R8-84). A worker whose
+thread panics later is gone for the rest of the run: the shell drops each job sent to it, an `Unlink` sent to it is
+never answered, and, with no unlink watchdog, the core holds that account's later sign-ins until their own watchdog.
+Whether such a run should halt is put to the lead (an open point of I.22).
 
 The unlink worker's bound (ruling R8-78, which amends R8-65 c). With the memory token store each job of the unlink
 worker ends within the adapter's own bounds, one revocation request at most, and a job also waits for each one ahead
@@ -7035,8 +7044,7 @@ account does not make room; deleting a group or taking back a permission can." (
 your groups, profiles, permissions, agents and accounts together must fit in a fixed space, and this would pass it.
 Delete or shorten a group, or take back a permission, and try again. Removing an agent or disconnecting an account
 frees no room." (CORE `owner/commands.rs` `BUDGET_MESSAGE`), in place of the texts quoted above, in D.8.1 and in
-C.3.2 (ruling R8-83).
-The rule and the figures do not change.
+C.3.2 (ruling R8-83). The rule and the figures do not change.
 
 ### D.12 What the practice provider must answer (DD14)
 
@@ -7199,7 +7207,7 @@ PW). "PW practice rule P1" means the practice rule P1 of PW 4.1; "PW decision P2
 | Id | Decision | Why |
 |---|---|---|
 | ED1 | Practice is on exactly when the build is a debug build, the key source is `test`, Isabelle is configured and no Google provider is configured. `FABRIC_BROKER_SYNTHETIC_AGENT=1` only adds the synthetic script on top. No new variable | P11. Practice rules P1 and P2 draw their protection from debug-only code and the test key, never from the synthetic agent: the host passes the test key only with an explicit `FABRIC_DESKTOP_DATA_DIR` (`apps/fabric-desktop/src-tauri/src/host.rs:212-222`). A fourth variable adds refusals and no guard (PW X2's argument) |
-| ED2 | A debug configuration with the test key, Isabelle and a Google provider is refused: the broker exits 78 with one stderr line, and the debug host refuses it first with "nothing was started". Built in step P7b, in the pull request that adds the Google variables. As built in the third pull request of step P7b (rulings R8-69, R8-79, R8-82): the broker refuses a Google name, the client file or the loopback port, with the test key and a rule prover of either layout, the three paths or an installed Isabelle that was found, as the first of its Google refusals (`google_from`), naming the client file when both are set; the debug host refuses a Google name with the test key and the three rule prover paths only, "<the variable> is set with FABRIC_BROKER_KEY_SOURCE=test and the three rule prover paths: the test key and the rule prover make a practice run, which has no Google provider; nothing was started", after its other refusals; with the test key and an installed Isabelle in the scratch directory the host passes the run and the broker exits 78 | P11 "a configuration with both is refused". Without it one run would hold the practice account and a Google account, both `connected`, with one provider slot (BR `shell.rs:270-274`), and the label "nothing real changes" would be false |
+| ED2 | A debug configuration with the test key, Isabelle and a Google provider is refused: the broker exits 78 with one stderr line, and the debug host refuses it first with "nothing was started". Built in step P7b, in the pull request that adds the Google variables. As built in the third pull request of step P7b (rulings R8-69, R8-79, R8-82): the broker refuses a Google name, the client file or the loopback port, with the test key and a rule prover of either layout, the three paths or an installed Isabelle that was found, as the first of its Google refusals (`google_from`), naming the client file when both are set; the debug host refuses a Google name with the test key and the three rule prover paths only, "<the variable> is set with FABRIC_BROKER_KEY_SOURCE=test and the three rule prover paths: the test key and the rule prover make a practice run, which has no Google provider; nothing was started", after its other refusals; with the test key and an installed Isabelle in the scratch directory the host passes the run and the broker exits 78. Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). This departs from the sentence above that the debug host refuses the configuration first: the host refuses it first only with the three rule prover paths. With an Isabelle installed in the scratch directory the owner sees "The broker stopped." with exit code 78 under "Details", and the broker's reason only in Terminal (rulings R8-79, R8-82) | P11 "a configuration with both is refused". Without it one run would hold the practice account and a Google account, both `connected`, with one provider slot (BR `shell.rs:270-274`), and the label "nothing real changes" would be false |
 | ED3 | The shell seeds the practice account through `Broker::seed` with an account-only seed, in the first turn in which the store is ready: before the turn's input is routed and again after it, before the synthetic agent's tick. The calendar is named "Practice calendar (test build)" in that seed only; `SyntheticAgent::seed()` is unchanged. As built (ruling R6-98): the first call comes after the listener's state, the pending health and the pending results, so on a normal start the listener's health notice stays the run's first notice | P11 "the shell seeds the practice account". A real agent must find the account without the script. Seeding twice in the turn closes the case where the input that reopens the store is the `subscribe` that starts the script (W04 D9), so the practice name always wins. The synthetic run without Isabelle keeps its own name (J-store practice minor) |
 | ED4 | The practice provider implements the whole `Provider` trait of D.2 (dispatch, observe, read, reconcile, list) in step P4. The shell's observation hook (BR `shell.rs:384-392`) goes in step P5, in the pull request in which the core first sends `ObserveOrder` | P11: the extended port before a real agent uses it (step P6). Removing the hook before the core observes would leave every practice update and delete without `facts.event`, so the theory would block them (MODEL `event_known`; PW X6) |
 | ED5 | The provider-neutral core of CO6 (observe before a proof, the CO6 table) and of CO8 (reconcile after an unknown outcome, the PD20 rule) is built in step P5, with the fence fix of P10 and the order watchdogs (V20). Step P7b adds only what is Google's | V1 puts `observations` in migration 2 for this reason; P10 "Google is not attached before reconciliation exists in the core"; REV-port cross-cutting "fence equality": setting `event_revision` without the fix discards every observed proof. Building them on the practice provider tests them before Google exists |
@@ -7274,20 +7282,22 @@ an absolute path; (6) a port that is not a number from 1 to 65535. The names com
 (1) to (4) asks to set or remove a name, which a corrected value would not cure. A Keychain key source with the client
 file is accepted with or without a rule prover (row 7, and row 9 below), and so is the test key with the client file,
 the port and no rule prover (row 8). Tests in BR `config.rs`: `the_google_refusals_come_in_one_order` and the tests
-of R8-69. The words "Nothing else in `config_from` changes" stay true: no run is refused for lacking a rule checker
-(ruling R8-80, overruled).
+of R8-69. The sentence "Nothing else in `config_from` changes" no longer holds as written: `config_from` gains the
+refusals of CO10 and ED2 above. What still holds is that no run is refused for lacking a rule checker (ruling R8-80,
+overruled).
 
 The start, as built. Main refuses arguments (exit 64) and every refusal of the configuration (exit 78) before it reads
-stdin or starts a thread. A run with Google then builds the adapter (BR `google.rs` `build`): it reads the client
-file first and refuses one that cannot be read or is malformed (exit 78), before the transport exists; building the
-transport's HTTP client may start a thread, so a later refusal of the adapter (a transport that cannot be built, exit
-78) can come after a thread has started. Main then makes the main loop's channel and starts the three workers
-(`GoogleWorkers::start`); a worker whose thread cannot be started refuses the start with its line and exit 75
-(ruling R8-84). Exit 75 (`EXIT_HALT`, BR `config.rs`) was the code of a halt after a failed write to the store only; it
-is now also what the binary returns when a worker of a run with Google cannot be started. Only then does the store
-open (`Broker::start`). So the sentence above, that the refusal comes before
-stdin or any thread, holds for every refusal of `config_from` and for a client file the adapter cannot use, and not
-for the refusals of the transport and the workers, which come before the store opens. Tests: BR `tests/process.rs`
+stdin or starts a thread. It then prints the installation's line, when there is one, before it builds the adapter,
+so a refused client file's line can come after that line on stderr. A run with Google then builds the adapter (BR
+`google.rs` `build`): it reads the client file first and refuses one that cannot be read or is malformed (exit 78),
+before the transport exists; building the transport's HTTP client may start a thread, so a later refusal of the
+adapter (a transport that cannot be built, exit 78) can come after a thread has started. Main then makes the main
+loop's channel and starts the three workers (`GoogleWorkers::start`); a worker whose thread cannot be started refuses
+the start with its line and exit 75 (ruling R8-84). Exit 75 (`EXIT_HALT`, BR `config.rs`) was the code of a halt
+after a failed write to the store only; it is now also what the binary returns when a worker of a run with Google
+cannot be started. Only then does the store open (`Broker::start`). So the sentence above, that the refusal comes
+before stdin or any thread, holds for every refusal of `config_from` and for a client file the adapter cannot use, and
+not for the refusals of the transport and the workers, which come before the store opens. Tests: BR `tests/process.rs`
 `e04_the_test_key_isabelle_and_google_exit_78`, `the_test_key_with_the_client_file_and_no_port_exits_78` and
 `a_client_file_the_adapter_cannot_use_exits_78`, each with nothing on stdout and no store.
 
@@ -7333,8 +7343,8 @@ Note (ruling R6-115 (a)): in row 2 a real agent the owner approved is answered b
 request it makes asks the owner, with the stand-in's reason, whatever permission the agent holds. That is what the
 stand-in is for; no code changes.
 
-Rows 6 to 9 as built in the third pull request of step P7b (rulings R8-68 to R8-71, R8-76, R8-80, R8-82, R8-84, I.22).
-`Plan::of` does not see Google: main builds the adapter, starts its three workers, and passes
+Rows 6 to 9 as built in the third pull request of step P7b (rulings R8-68 to R8-71, R8-76, R8-80, R8-82, R8-84,
+I.22). `Plan::of` does not see Google: main builds the adapter, starts its three workers, and passes
 `Plan::attachments_with` to the core, which attaches `ProviderKind::Google` exactly when the workers run. Row 6 is
 refused by ED2 with exit 78 (BR `config.rs` `the_test_key_the_rule_prover_and_google_are_refused`, BR
 `tests/process.rs` `e04_the_test_key_isabelle_and_google_exit_78`). Row 7, a Keychain key source with Google's client
@@ -7345,17 +7355,22 @@ sign-in ends `browser_not_opened` at once and only a test, with its own browser,
 8 and 9 never list: a list needs an Isabelle prover (ruling R8-16). Row 9 attaches as row 7 does. Accepted in BR
 `config.rs`: `the_test_key_with_google_on_the_fake_is_accepted` (row 8) and
 `a_keychain_key_source_with_google_is_accepted_with_and_without_a_rule_prover` (rows 7 and 9). In process, in BR
-`shell/tests/google_link.rs`: `a_run_with_google_and_no_rule_checker_signs_in_and_lists_only_at_a_start_with_one` shows
-row 9's state with the test key, since the core never sees the key source: the sign-in ends `connected` with no
+`shell/tests/google_link.rs`: `a_run_with_google_and_no_rule_checker_signs_in_and_lists_only_at_a_start_with_one`
+shows row 9's state with the test key, since the core never sees the key source: the sign-in ends `connected` with no
 calendar, no proof is asked, `refresh_calendars` succeeds and starts nothing, health says the prover is unavailable,
 not configured, and a later start on the same store with a rule checker that is ready lists the calendars.
 `the_built_in_agents_account_beside_google_is_not_listed_or_counted` shows row 8 with the built-in agent: no list
 proof names the seeded account at either start, and it has no provider account row, so the budget does not count it
 at the reserve. The budget itself is not shown, since the core does not expose it; the test asserts what the budget
 counts. That the seeded account is not unlinked at a start is not claimed: it is `connected`, and a start has no
-unlink for a connected account anyway (ruling R8-58). The table test
-`the_plan_of_each_configuration_is_the_table_of_plan_of` still checks rows 1 to 5, since `Plan::of` has no Google
-column.
+unlink for a connected account anyway (ruling R8-58). Told to the owner: a debug host with a scratch directory passes
+these configurations and the broker then refuses them, and the window shows only "The broker stopped." with the exit
+code, the reason being only in Terminal: the loopback port with a Keychain key source; the test key with an Isabelle
+installed in the scratch directory and a Google name (ED2); the test key with the port alone, or with the client file
+alone; a client file that is empty or not absolute; a port that is not a number from 1 to 65535; a client file that
+is missing, cannot be read or is malformed (each exit 78); and a worker of the Google run that cannot start (exit
+75). The table test `the_plan_of_each_configuration_is_the_table_of_plan_of` still checks rows 1 to 5, since
+`Plan::of` has no Google column.
 
 What the host, the relay and the harness accept and refuse:
 
@@ -7889,18 +7904,17 @@ and sees the pending answer and `prover_unavailable` begin with the bridge's pra
 once on the broker's stderr. c26 (CORE `tests/dispatch.rs`) pins the retry budget's sentence, "The calendar failed for
 a passing reason too often; the retry budget is spent."
 
-As built in the third pull request of step P7b (rulings R8-69, R8-79, R8-82, I.22). e04
-is built in three places: BR `config.rs` `the_test_key_the_rule_prover_and_google_are_refused` (the three paths and an
-installed Isabelle that was found, with the client file, the port or both, with and without the synthetic agent, the
-line exact and no value in it), BR `tests/process.rs` `e04_the_test_key_isabelle_and_google_exit_78` (the built
-broker: exit 78, one stderr line, no frame and no store; the test key and Google without Isabelle get the line of
-another rule, R8-70), and the host's `a_debug_host_refuses_the_test_key_the_prover_paths_and_google`. e01's Google
-term is shown by BR `config.rs` `a_run_with_google_is_never_practice`; e01 itself is unchanged. e05's rows 6 to 9 are
-not rows of its table test, since `Plan::of` has no Google column; rows 6 to 9 are shown by the configuration's tests
-and the in-process tests of rows 8 and 9 (E.1.2, as built). e22's function that names the token service is not
-built: the service is chosen in the one match
-of BR `google.rs` `build` (ED14, as built), and no test shows it, since no test builds a Keychain store. e03 is
-unchanged: `Plan` gains no member. PW c43 is renamed `the_refusal_lists_every_name_the_broker_reads`.
+As built in the third pull request of step P7b (rulings R8-69, R8-79, R8-82, I.22). e04 is built in three places: BR
+`config.rs` `the_test_key_the_rule_prover_and_google_are_refused` (the three paths and an installed Isabelle that was
+found, with the client file, the port or both, with and without the synthetic agent, the line exact and no value in
+it), BR `tests/process.rs` `e04_the_test_key_isabelle_and_google_exit_78` (the built broker: exit 78, one stderr
+line, no frame and no store; the test key and Google without Isabelle get the line of another rule, R8-70), and the
+host's `a_debug_host_refuses_the_test_key_the_prover_paths_and_google`. e01's Google term is shown by BR `config.rs`
+`a_run_with_google_is_never_practice`; e01 itself is unchanged. e05's rows 6 to 9 are not rows of its table test,
+since `Plan::of` has no Google column; rows 6 to 9 are shown by the configuration's tests and the in-process tests of
+rows 8 and 9 (E.1.2, as built). e22's function that names the token service is not built: the service is chosen in
+the one match of BR `google.rs` `build` (ED14, as built), and no test shows it, since no test builds a Keychain
+store. e03 is unchanged: `Plan` gains no member. PW c43 is renamed `the_refusal_lists_every_name_the_broker_reads`.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -8032,11 +8046,11 @@ The longest chain: P0, P2, P3, P4, P5, P6, P7b, G2b, G2c.
 | `crates/fabric-google-calendar/**`, `crates/fabric-google-fake/**`, the W05 design | CD-W05 phase 1 (merged), GC phase 2a, GC phase 2 (the two crates; the W05 design's PD12, section 4, CO10 and OQ4 for W5-20) |
 | `apps/fabric-mcp-bridge/src/mcp/render.rs` and its test r01 (the bridge's r01, not B.16's) | CD-W06 phase 1 (PR 38) and P2 (PR 36), in either order. The bridge's table of request states is one `match` with no default arm, so it does not compile against a contract crate with the new states `completed`, `resolved_as_applied` and `resolved_as_absent`. The one that merges second carries the lines: if PR 38 merges first, PR 36 carries a small patch to this file and r01, written by the CD-W06 session; if PR 36 merges first, the CD-W06 session adds the lines to PR 38. So the second merge does not break `main` (ruled 2026-11-18) |
 | `apps/fabric-desktop/relay/src/config.rs`, `src-tauri/src/host.rs` | the relay: P7b only (practice needs no change); `host.rs`: P6 (ED14), P7b |
-| `docs/plans/calendar-desktop-w04-design.md` | P0, P3 (D3, 3.5, 3.6, section 4, 9.2, R22), P4 (9.3, 10.3, 10.4: one amendment sentence each, ruling R4-32), P5 (D14, D17, D18, D33, 5.6, 5.7, 5.8; in P5b also D35, D40, L2, 5.5, 5.10, 6.1, 9.3, 10.3 and 10.4), P6 (D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; the fourth pull request also 9.3's row c26, ruling R6-102), P7b (D27, D38, R24) |
+| `docs/plans/calendar-desktop-w04-design.md` | P0, P3 (D3, 3.5, 3.6, section 4, 9.2, R22), P4 (9.3, 10.3, 10.4: one amendment sentence each, ruling R4-32), P5 (D14, D17, D18, D33, 5.6, 5.7, 5.8; in P5b also D35, D40, L2, 5.5, 5.10, 6.1, 9.3, 10.3 and 10.4), P6 (D10, D11, D13, D25, D26, D28, L2, 3.2, 5.5, 5.10, 6.1, 10.6; the fourth pull request also 9.3's row c26, ruling R6-102), P7b (D27, D38, R24; the third pull request also D13, 3.3's exit codes, 5.3 item 2 and 6.1, rulings R8-69, R8-83, R8-84) |
 | `docs/plans/calendar-desktop-prover-wiring-design.md` | P0, P4 (3.3's column, 4.3, practice rule P4 and the test rows whose answers change, rulings R4-30, R4-31), P5, P6, P7b |
 | `docs/adr/ADR-115-broker-ledger-envelope.md` | CD-W06 phase 1, P3 |
 | `apps/fabric-desktop/ui/**` | W08 duration branch, screens for version 3, screens for Google |
-| `apps/fabric-desktop/README.md`, `apps/fabric-desktop/harness/serve.ts` | P0 (the two sentences the duration rule makes untrue), P5 (the README's sentences P5a-2 makes untrue, ruling R5-80, and those P5b-1 makes untrue, ruling R5-121), P6 (E.1.9: the lead's sections and the harness lines; ED14: the store's table in "The store" and the table in "Identifiers"), P7b (ED14: the token service in those two tables), screens for version 3 ("The screens", "What a person has to check"); SR-12 |
+| `apps/fabric-desktop/README.md`, `apps/fabric-desktop/harness/serve.ts` | P0 (the two sentences the duration rule makes untrue), P5 (the README's sentences P5a-2 makes untrue, ruling R5-80, and those P5b-1 makes untrue, ruling R5-121), P6 (E.1.9: the lead's sections and the harness lines; ED14: the store's table in "The store" and the table in "Identifiers"), P7b (ED14: the token service in those two tables; the third pull request also the first paragraph, the host's paragraph of "The synthetic demonstration", the `.debug` paragraph of "Identifiers" and the first sentence of part H), screens for version 3 ("The screens", "What a person has to check"); SR-12 |
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -9759,7 +9773,7 @@ readers and a critic, and after the lead's rulings of 2026-12-09 on the nine poi
 with the lead's later ruling on the texts once the screens' session had answered (R8-83). Where the lead changed a row
 of R8-67 to R8-81, the row below says the final rule. The third pull request records R8-47 and R8-48 in full: R8-47 is
 built as R8-81 and R8-83 say, and the clause of R8-48 on `until` is amended by R8-67. The tests it names are those of
-the whole pull request, its test stage included.
+the whole pull request.
 
 **The cut (R8-1 to R8-5).**
 
@@ -9937,12 +9951,12 @@ overruled with the rule that replaced it. The tests named are those of the whole
 | An unlink has no watchdog. An unlink worker that never answers, or answers with another id, holds every later sign-in of that account until its sign-in watchdog | the lead, for the third pull request | not built, ruled by the lead on 2026-12-09 (R8-65 c): no watchdog, since one could not safely release the held `Connect` while the unlink's forget may still run and would delete the new token; the third pull request shows by a test that the unlink worker always answers within a bound. That bound holds with the memory token store only (R8-78, the amendment at R8-65), where `an_unlink_whose_revocation_never_answers_answers_not_confirmed_at_the_adapters_bound` and `an_unlink_whose_revocation_is_closed_unanswered_answers_not_confirmed_and_forgets` show it |
 | The sign-in watchdog counts from the commit that held a `Connect`, not from its release (R8-59), so a sign-in held behind an unlink has that much less time | the lead, told | kept, ruled by the lead on 2026-12-09 (R8-65 d): counted from the release, an account behind an unanswered unlink would wait in `awaiting_consent` for the whole run |
 | When an account's list is ended while its list proof is in flight, the next account's list proof starts at once although the prover may still work on the ended one (R8-49's one at a time holds loosely for that one proof) | the lead, told | fine as it is, ruled by the lead on 2026-12-09 (R8-65 e): the prover refuses a queued job past its deadline, so nothing queues behind it |
-| A store that a run with Google used, opened by a run without Google once the third pull request is merged: `disconnect_google` still writes the provider account, its `Unlink` is dropped, and the token stays stored until the next start with Google; for an account left `awaiting_consent` that recovery cancels, such a run also clears the token's name with no `Unlink`, and that token waits for the next start with Google too (D.8.3, D.8.4, R8-65 f). The screens' session words the revocation texts for a run that cannot act | the lead | ruled 2026-12-09: with the third pull request |
+| A store that a run with Google used, opened by a run without Google once the third pull request is merged: `disconnect_google` still writes the provider account, its `Unlink` is dropped, and the token stays stored until the next start with Google; for an account left `awaiting_consent` that recovery cancels, such a run also clears the token's name with no `Unlink`, and that token waits for the next start with Google too (D.8.3, D.8.4, R8-65 f). The screens' session words the revocation texts for a run that cannot act | the lead | ruled 2026-12-09: with the third pull request. The binary's part is built in the third pull request; the texts come in the screens' session's own pull request right after it. Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). This moves the time that R8-65 (f) names for the screens' revocation texts, from the third pull request to the screens' pull request after it |
 | The flake in `tests/handshake.rs` under load: a broker that opened unavailable, whose start's result the test harness throws away | the lead | the lead's, in a change of its own after this pull request is merged |
 | Whether `/usr/bin/open` works from a broker that the relay started with a cleared environment (R8-76) | the owner; the CD-W05 session for its runbook | not checked by anyone, and no test can check it: the first thing the owner's live run shows; the runbook makes it its first check since pull request 96 |
-| A debug broker started by hand, without the host, with a Keychain key source and a client file keeps Google's tokens under the product's Keychain service: only the host has the scratch rule (R8-79) | the owner, told; the CD-W05 session for its runbook | accepted for the third pull request |
+| A broker started by hand, debug or release, without the host, with the key source `keychain` and a client file attaches Google: the broker reads `FABRIC_BROKER_GOOGLE_CLIENT_FILE` in every build (CO10), and `google.rs` then builds the Keychain token store under the product's service, the system browser and Google's real endpoints. Only the host has the scratch rule (R8-79), and an installed application never attaches Google, since its host passes no Google name | the owner, told; the CD-W05 session for its runbook | accepted for the third pull request |
 | `refresh_calendars` in a run with no rule checker is answered with success and starts nothing in that run; with a rule checker that was found and is not ready the list starts by itself once it is ready (R8-83). A refusal with `prover_unavailable` would be more exact for any other client of the owner's channel | the contract session | answered with pull request 97: under schema version 3 an owner's command cannot answer `prover_unavailable`, so the command stays answered with success in this version |
-| A capability of `hello` for a run with Google, listed exactly when Google is attached, as `practice_calendar` is exactly when the practice calendar is (R8-83). Until it exists the page cannot tell a run with Google from one without | the lead | the contract defines the name `google_calendar` since pull request 97; the broker's half is the lead's, in a pull request of its own right after the third pull request of step P7b, which leaves the capabilities of `hello` alone |
+| A capability of `hello` for a run with Google, listed exactly when Google is attached, as `practice_calendar` is exactly when the practice calendar is (R8-83). Until it exists the page cannot tell a run with Google from one without | the lead | the contract defines the name `google_calendar` since pull request 97; the broker's half is the lead's, in a pull request of its own right after the third pull request of step P7b, which leaves the capabilities of `hello` alone. Between the two merges a run with Google signs accounts in to Google and revokes there without reporting `google_calendar`. That departs from the contract's sentence that "a broker that does not report it signs no account in to Google and sends nothing there in that run" (`contracts/desktop/v1/README.md`, section 7), for that window and only in runs with Google, which an installed application never is. Put to the lead on 2026-12-09 |
 | Whether a disconnected account's token is still stored: a member of the provider account's record that says so would make one of the page's texts exact (R8-83) | the store's and the contract's sessions | open |
 | A release build off macOS has no key source, so `Tokens` has no variant there; that it compiles is shown by reading only | CI | open until CI builds it |
 | Inside an `Unlink` the supersede runs before the unlink (R8-73) | the lead, told | shown from the outcomes by `a_disconnect_is_one_unlink_job_supersede_then_drop_then_revoke_then_forget`: the supersede comes before the revocation ends, and the revocation before the forget. Open only: the drop of the cached access token between the supersede and the revocation is not observable |
@@ -9951,3 +9965,6 @@ overruled with the rule that replaced it. The tests named are those of the whole
 | With the Keychain store every unlink waits behind a sign-in's token write, a Keychain dialog stalls every provider call of every account, and a sign-in held behind the unlink is cancelled `timed_out` 455 s after its hold; no unlink watchdog (R8-78, D.8.6) | the owner, told | accepted; his live check of the Keychain is where it shows |
 | A Keychain key source with Google and no rule checker is not refused: Google attaches, a sign-in works, and nothing is listed or carried out until the rule checker runs (R8-80, row 9 of E.1.2) | the owner, told | accepted. What the owner's entry of the account says in that state is to be read; if it says nothing a person can act on, that is a request to the screens' session |
 | The page's own text for `unknown_method`, which becomes untrue for `connect_google` and `refresh_calendars` in a run without Google; its texts for an account that is connected while the rule checker does not run, and for a disconnect in a run that cannot act (R8-81, R8-65 f) | the screens' session | in a pull request of its own right after this one; its second layer waits for the capability of `hello` |
+| The quit mark stops only a `Connect` still queued: the adapter reads it once, before a flow starts (GC `link.rs`, `sign_in`), so a `Connect` the sign-in worker took just before the mark was set still starts its flow and can open the browser, during a stop after a fault too, where no `Supersede` is routed; on a quit the quit's `Supersede` ends it (D.8.1, D.8.6) | the Google provider's session | a request: read the mark again before the browser is opened |
+| A link worker whose thread panics during a run: the shell drops each job for it, an `Unlink` sent to it is never answered, and with no unlink watchdog the core holds that account's later sign-ins until their own watchdog (D.8.6, R8-65 c, R8-84) | the lead | open: whether such a run should halt |
+| Configurations that a debug host with a scratch directory passes and the broker refuses show the owner only "The broker stopped." with the exit code, 78, or 75 for a worker that cannot start; the reason is only in Terminal (E.1.2, as built) | the owner, told | accepted |

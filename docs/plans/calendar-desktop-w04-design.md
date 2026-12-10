@@ -300,6 +300,9 @@ Contents: `broker.db` (+ `-wal`, `-shm`), `broker.lock` (`File::try_lock` for th
 OS on death), `backups/`, and `prover/`, reserved for the prover's work directory, which the Isabelle wiring sets
 (L7(e)); W04 neither creates nor reads `prover/`. Exit codes: 64 usage and 74 stdin/stdout failure keep their
 meaning; 78 configuration; 75 halt after a failed write (5.2).
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). 75 is
+also returned when a worker of a run with Google cannot be started, before the store opens (phase 2 design, ruling
+R8-84).
 
 Amendment (2026-12-09, step P6, third pull request; approved by the owner with the merge of its pull request). On
 Unix the data directory also holds `run/` (mode 0700, made at the bind when it is absent) and in it `agent.sock`
