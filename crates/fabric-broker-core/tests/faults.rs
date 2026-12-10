@@ -413,6 +413,18 @@ fn an_unavailable_store_answers_hello_and_refuses_everything_else() {
     h.verify();
 }
 
+/// The harness check after a start: a store held by another handle fails the check at once,
+/// and the panic gives the broker's own reason.
+#[test]
+#[should_panic(expected = "is not ready after the start: Another Fabric Calendar broker is using")]
+fn the_harness_check_names_a_held_store() {
+    let mut h = Harness::new("held-check", no_prover());
+    h.kill();
+    let _held = h.open_store();
+    let _ = h.start();
+    h.expect_store_ready();
+}
+
 /// c27. Design D9, D30, 3.4 and 5.8: a store in use at start leaves the broker unavailable; once
 /// the lock is free, an owner frame at least 5 s after the last attempt reopens it through the
 /// full recovery (the dead run's session grant ends `broker_restart`, its issued authorization
