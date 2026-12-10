@@ -26,6 +26,9 @@ R6-11).
 Added 2026-12-09: step 12.5 now begins with one check, that the browser opens when you connect the first
 account, and says what to tell the session if it does not (asked by the lead).
 
+Added 2026-12-10: step 12.3 says three things about the start: start through the application and never the
+broker by hand, the data folder is not optional, and no test key (from the broker's Google part).
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 0. What you have at the end
@@ -401,6 +404,19 @@ FABRIC_BROKER_GOOGLE_CLIENT_FILE="$HOME/.fabric-calendar-dev/google-oauth-client
 
 If macOS shows a Keychain dialog for the store's key, allow it. It can appear when the debug build was rebuilt
 since it made the key.
+
+Three things about this start, as the broker's Google part builds them (the lead's rulings of 2026-12-09):
+
+- **Start it through the application, as above. Do not start the broker program by hand for this run.** Only
+  the application keeps a debug run's sign-ins apart: with a data folder of its own it gives the broker the debug
+  Keychain names of 12.1. A broker started by hand with the key source `keychain` and the client file would keep
+  the test accounts' sign-ins under `ai.paracels.fabric.calendar.google`, the name of an installed build.
+- **The data folder is not optional.** If `FABRIC_BROKER_GOOGLE_CLIENT_FILE` is set and
+  `FABRIC_DESKTOP_DATA_DIR` is not, the debug build refuses to start and names the variable. That is on purpose.
+- **No test key.** If `FABRIC_BROKER_KEY_SOURCE=test` is set, as in the practice run, the broker refuses to
+  start with the client file. The application then says that the broker stopped, with exit code 78, and the
+  terminal names the variable. A run with the test key never reaches Google and never opens a browser, so it is
+  no live run.
 
 ### 12.4 Connect the AI client
 

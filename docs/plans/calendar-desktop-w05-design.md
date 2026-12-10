@@ -200,6 +200,13 @@ gives for a Desktop app client: a JSON object whose member `installed` holds `cl
 are required. Every other member, `redirect_uris` among them, is ignored and never used. Any other shape is an
 error that names the path and nothing of the content.
 
+Only a regular file is read (added 2026-12-10; asked by the lead after its review of the binary). A path that
+names anything else, a directory, a device or a FIFO, is refused as unreadable, as a path that cannot be opened
+is. A FIFO would make the open wait until someone writes to it, and the broker reads the client file at its
+start, before its store opens: the start would hang and not refuse. A symbolic link to a regular file is
+followed. What stays: a path replaced by a FIFO between the check and the open still blocks. The path is the
+owner's own configuration, and nothing in the product replaces it.
+
 The adapter sends the secret in the token and refresh requests. G-DOC marks it optional and calls a desktop client
 public, but reports from developers say Google refuses a Desktop app client without it; whether it can be left out
 is LV2. Where the broker gets the path is CO10. The secret of a desktop client is not a security boundary (PLAN
@@ -1269,7 +1276,7 @@ of its own account.
 | g12 | An unverified address, and one the contract cannot hold, do not connect |
 | g13 | The token answer: no refresh token, another token type, not JSON, each end `Cancelled`; `invalid_client` is `ClientRejected`; `refresh_token_expires_in` is passed on; `expires_in` is held to its bounds |
 | g14 | Refresh: an access token near its end is refreshed before the call; a 401 drops it and is Transient; `invalid_grant` and `admin_policy_enforced` are `AuthLost(GrantEnded)`, `invalid_client` is `AuthLost(ClientRejected)`, each deletes the stored token and the cached one; a new refresh token is stored; other scopes are `AuthLost`; a refresh under way when the account is forgotten stores nothing; a 401 from a real Calendar call drops the cached token and the next call refreshes (`oauth_with_calendar`) |
-| g15 | Revocation: 200 and `invalid_token` are `Revoked`; anything else is `NotConfirmed` |
+| g15 | Revocation: 200 and `invalid_token` are `Revoked`; anything else is `NotConfirmed`. Its time bound: an answer held back past a monotonic deadline is `NotConfirmed` at the deadline and deletes nothing; and an unlink whose revocation never answers is cut after its 30 s and still forgets (3.9; 15.11) |
 | g16 | No secret in any `Debug`, `Display` or error text: the verifier, state, code, tokens, client secret, a calendar id and an event title of a full run with injected faults are searched for in every formatted value the tests can reach |
 | g17 | Token-store failures (a scripted store): `Locked` is Transient, `Refused` and `Failed` are Rejected, and in each case FAKE saw no request |
 | g18 | The calendar list: pages, the roles of 6.2, names, hidden entries listed, an unknown role and an unusable id left out, more than 250 calendars fails; 20 pages are listed and 21 fail; a listing that names one id twice, on one page or on two, fails as a whole (RK27) |
@@ -1302,11 +1309,11 @@ of its own account.
 | g45 | The comparison: each tool, each member and its label, absent against empty, instants written with different offsets, the own address in an approved list; the list of normalisations is empty (unit) |
 | g46 | Forbidden dependencies and FAKE only as a dev-dependency (the scan of 2.1) |
 | g47 | `Endpoints::google()` is the five constants; the loopback set accepts only `127.0.0.1` (unit) |
-| g48 | The client file: the `installed` shape is read, other members ignored; a missing secret and another shape are errors that name the path and no content (unit, with a made-up file) |
+| g48 | The client file: the `installed` shape is read, other members ignored; a missing secret and another shape are errors that name the path and no content (unit, with a made-up file). Only a regular file is read: a directory, a device and a FIFO are refused at once, and a symbolic link to a file is followed (3.1; 15.11) |
 | g49 | The read after a delete (6.8): `confirmed` for each of FAKE's three answers to a deleted event; not confirmed, and still Applied, for a fault on the read, a live event, another event's id, and no time left (then no read is sent) |
 | g50 | A yes with another content (6.12): for every tool a 200 with the right id is Applied and names the member that differed; FAKE's trimmed description and zone alias give `description` and `zone`, and a reconcile read of the rewritten event says it does not match |
 | g51 | Spans (6.4): a read without `time` shows no time and gives one span per event from the event's own start and end; an all-day event gives its two dates; an occurrence's span is not its original start; an item without a usable start and end fails the read |
-| g52 | Superseding a sign-in (3.3): a flow superseded by its generation while it waits for Google writes nothing and forgets nothing; another generation changes nothing; a supersede that meets the write waits for it and answers false with the token stored; a flow superseded before `wait` makes no token request |
+| g52 | Superseding a sign-in (3.3): a flow superseded by its generation while it waits for Google writes nothing and forgets nothing; another generation changes nothing; a supersede that meets the write waits for it and answers false with the token stored; a flow superseded before `wait` makes no token request. At the port: a quit mark set after a flow started and before its browser opens ends it `Cancelled(Superseded)` with no browser opened, and a reconnect then keeps its token (18.8, the lead's R8-85; 15.11) |
 | f01 | FAKE's own rules: a code is single use and bound to its challenge and redirect; `If-Match`; a duplicate id; revisions rise; the log is complete |
 
 The tests are in `crates/fabric-google-calendar/tests/`: `oauth_signin`, `oauth_listener`, `oauth_identity`,
@@ -1553,6 +1560,47 @@ for the order's account; afterwards the stored token is the same text, the store
 access token is the same text and no refresh was asked for; the next list is listed with no refresh; and an
 unlink that revokes answers `Revoked`, after which the store and the cache hold nothing. FAKE did not change. No
 existing test changed.
+
+### 15.11 Results after three points from the review of the binary were built
+
+macOS, Apple silicon, 2026-12-10, debug profile, on a branch from `main` at `b4eb4b1`. Three things, each asked
+after the reading of the binary that attaches Google (the lead's step P7b, third pull request): the quit mark is
+read again before a sign-in opens its browser (18.8, the lead's R8-85); the client file is read only when it is
+a regular file (3.1); and two tests of the time bound of a revocation (3.9), with no source change.
+
+- `sh scripts/verify.sh`: passed. 2175 tests passed, 0 failed, 54 ignored in the workspace. No other run of the
+  script was under way on the Mac.
+- The adapter alone: 343 passed, 0 failed, 1 ignored (the Keychain round trip). That is the 335 of 15.10 and
+  eight new tests: two of the quit mark, four of the client file, two of the revocation's bound.
+- Clippy with warnings as errors and the docs, on a scratch copy of the two crates with the platform switches set
+  as on Linux and then as on Windows: no warning. That copy cannot switch `cfg(unix)` off on a Mac. The three
+  tests gated on unix were read for what Windows then sees: their imports sit inside the test functions.
+- With the browser's read of the quit mark taken out, both new tests of the mark fail at once: the browser was
+  given the address. With the read kept and the supersede taken out, both fail on their outcome, which is then
+  `Cancelled(BrowserNotOpened)`.
+- With both checks of the client file taken out, the tests of the device and of the FIFO fail, the second after
+  its 5 s; the tests of the directory and of the symbolic link pass either way.
+- Not run: Linux and Windows builds; `/usr/bin/open`, a real browser and the Keychain, by any session; anything
+  against the real Google.
+
+The new tests.
+
+- The quit mark (`tests/port_link.rs`). A test clock sets the mark when the flow's start reads the link's clock,
+  which is after the link's first check of the mark and before the flow asks for its browser. A new account's
+  sign-in then ends `Cancelled(Superseded)`: the recording browser was given no address, the fake logged no
+  request, the store counted no write. A reconnect of a connected account ends the same way and keeps its stored
+  token and its cached access token. A build without the rule ends the flow through the unlink handle and fails
+  at once, so no test waits for the listener's 300 s.
+- The client file (unit tests in `client.rs`). A directory and, on unix, `/dev/null` are unreadable; a symbolic
+  link to a good file is read; a FIFO, made with the program `mkfifo`, is unreadable at once. A build without
+  the rule would wait on the FIFO: the test then opens it for writing after 5 s and fails.
+- The revocation's bound. In `tests/oauth_access.rs`: an answer held back 3 s past a monotonic deadline of
+  300 ms is `NotConfirmed` in under 2 s, with one attempt and the token still stored. In `tests/port_link.rs`:
+  an unlink whose revocation is held back 33 s is cut after 30 s, answers `NotConfirmed`, and forgets. That test
+  waits 30 real seconds on purpose: the bound is on the monotonic clock, which no test clock moves. The
+  adapter's test run is 30 s longer for it.
+
+FAKE did not change. No existing test changed. `Cargo.lock` did not change.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -1984,15 +2032,24 @@ for each account, the newest generation a supersede named.
 
 - `connect`, under the registry's lock, answers `Cancelled(Superseded)` without starting when the quit mark is
   set or the order's generation is not newer than the account's superseded generation. Otherwise it starts the
-  flow and registers it, releases the lock and waits. The unlink handle has no browser and answers
-  `Cancelled(BrowserNotOpened)` without starting.
+  flow and registers it, releases the lock and waits, with the browser reading the quit mark once more (below).
+  The unlink handle has no browser and answers `Cancelled(BrowserNotOpened)` without starting.
 - `supersede`, under the same lock, raises the account's superseded generation and takes the handle of a running
   flow of that account at that generation or older. It releases the lock and then supersedes through the
   handle, which takes the lock of the token write (RK23). Its answer is the adapter's: true only when that flow
   then ends `Cancelled(Superseded)` and never writes.
 - `unlink(account, revoke)` drops the cached access token; when asked, makes the one revocation attempt with the
   token still in the store (30 s at most); then forgets. `forget` only forgets.
-- The quit mark stops new sign-ins only. A running one is superseded by the core, by its generation.
+- The quit mark stops a sign-in that has not opened its browser yet. `connect` reads the mark under the
+  registry's lock before it starts a flow. The flow's browser reads it again at the moment the flow asks for the
+  address to be opened (added 2026-12-10; the lead's ruling R8-85). The broker's shell sets the mark at a quit
+  and at the start of every stop, and without the second read a `Connect` that the sign-in worker took just
+  before would still open the browser. With the mark set at the second read nothing is opened, the flow is
+  superseded and ends `Cancelled(Superseded)`. It must not end `Cancelled(BrowserNotOpened)`: that end makes a
+  reconnect forget the account's token (3.7), and a stop must not cost a connected account its sign-in. What
+  stays: the few instructions between that read and the browser's start; and a sign-in whose browser is already
+  open, which the mark does not end. The core supersedes that one, by its generation, and a stop after a fault
+  leaves it to end with the process.
 - `GoogleProvider::over` builds the provider over the same token store and access cache, so an unlink reaches
   the provider's cached token: a call after it finds no stored token and answers `AuthLost(GrantEnded)` with
   nothing sent.
@@ -2048,6 +2105,22 @@ with the address as its one argument, without a shell and with no output of its 
 address is in its argument list (RK12; LV10 looks at it). The address holds the state, the nonce and the
 challenge, never the verifier. Since 2026-12-08 it is made with the link's endpoint set and starts nothing for an
 address that is not that set's authorization endpoint followed by `?` (3.2.1, 15.9).
+
+**As the binary attaches the adapter** (the third pull request of the lead's step P7b, pull request 101, read at
+`9263572` before it was merged; added 2026-12-10). This session read it and found nothing against what the
+adapter assumes (`cd-w05-p7b3-review.md` in the shared notes).
+
+- One set of link parts serves the three workers: the provider is built over them first, then the two handles,
+  and the quit mark is taken before a handle moves to its thread.
+- The key source decides the token store and the browser. With a Keychain key source: `KeychainTokenStore`
+  under ED14's service and `SystemBrowser`. With the test key: the memory store and an opener that opens
+  nothing and says so, so a sign-in ends `browser_not_opened` at once and no run with the test key ever starts
+  `/usr/bin/open`.
+- A run with Google lists the capability `google_calendar` in its first answer on the owner channel (`hello`);
+  a run without Google does not.
+- One consequence of 3.7 that the live run should know: a reconnect whose browser cannot be opened ends
+  `Cancelled(BrowserNotOpened)`, was not superseded, and so forgets the token the account had. The first check
+  of the live run (LV10, RUNBOOK 12.5) connects a new account, which has nothing to lose.
 
 **Not in phase 2 of the crate.** Attaching Google to the broker, its workers and its configuration (the third
 pull request of the lead's step P7b); FAKE as a dev-dependency of the broker binary; the steps of 15.3 in
