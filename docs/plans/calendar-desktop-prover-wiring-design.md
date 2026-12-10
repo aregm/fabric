@@ -141,6 +141,14 @@ build)"; hence a new scratch directory per run. The clause of P4 on O1 now reads
 (PLAN 15.2 NOV17-PRACTICE): the practice calendar is accepted, and a real enrolled agent may use it, in debug builds
 only, with the test key and a configured Isabelle; it is evidence for the wiring only.
 
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). The rest
+of E.1.9's wording of X2, which waited for step P7b (ruling R6-103): X2 is on exactly when `cfg!(debug_assertions)`, the
+test key, `isabelle.is_some()` and no Google provider (`Config::practice`, whose body is
+`cfg!(debug_assertions) && self.key_source_is_test() && self.isabelle.is_some() && self.google.is_none()`); a
+configuration with the test key, Isabelle and Google is refused, exit 78, naming the Google variable and printing no
+value (phase 2 design E.0 ED2, E.1.1; ruling R8-69). `self.google` is `Some` exactly when
+`FABRIC_BROKER_GOOGLE_CLIENT_FILE` is set.
+
 ---------------------------------------------------------------------------------------------------------------------
 
 ## 1. Scope and what the owner sees
@@ -734,6 +742,18 @@ differ in the script and the build label. "Isabelle" still also means an install
 
 Rows 6 to 8 of E.1.2 come with step P7b (ruling R6-103).
 
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). Rows
+6 to 8 of phase 2 design E.1.2, in this table's columns, and row 9, which that pull request adds (rulings R8-69, R8-70,
+R8-80, R8-82). "Google" means that `FABRIC_BROKER_GOOGLE_CLIENT_FILE` is set and the Google adapter and its three
+workers run; with the test key it also needs `FABRIC_BROKER_GOOGLE_LOOPBACK_PORT`, a debug build's name.
+
+| Configuration | `Attachments.prover` | `Attachments.provider` | Requests |
+|---|---|---|---|
+| 6: Isabelle, the test key and Google (debug) | refused, exit 78 (ED2) | | nothing starts |
+| 7: Isabelle, a Keychain key source and Google | `{Isabelle, Starting}` | `Google` | as row 3 while the status is not `Ready`; once `Ready`, the whole path on the Google account's calendars |
+| 8: no Isabelle, the test key and Google on the fake Google server (debug), with or without the synthetic agent | as rows 1 and 2 | `Google` | as rows 1 and 2: nothing is permitted and no calendar is listed; a sign-in ends `browser_not_opened` at once, since the browser of the test key opens nothing |
+| 9: no Isabelle, a Keychain key source and Google | `None`, as row 1 | `Google` | as row 1; a sign-in works, and no calendar is listed until the rule checker runs. Not refused (ruling R8-80, overruled) |
+
 Contract schema version 2 added the agent error `prover_unavailable`, which the broker may send while the prover is not
 ready but need not (CR 8; CR 14 item 40). This step does not send it; whether to refuse tool calls at entry is CD-W06's
 decision. Until then each call ends `undecided` within one turn of the main loop, and its details give the reason
@@ -811,6 +831,12 @@ core a match over `ProviderKind` that is exhaustive only while `Practice` does n
 `a_release_label_never_says_practice` (macOS, release), which matches over `ProverChoice` and rebuilds the `Plan` by a
 literal with no practice member.
 
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). The
+guard's clause that waited for step P7b (ruling R6-103): it is not attached when a Google provider is configured.
+`Config::practice()` is false whenever `FABRIC_BROKER_GOOGLE_CLIENT_FILE` is set, and the test key with Isabelle and a
+Google name is refused, exit 78 (phase 2 design E.0 ED2; rulings R8-69 and R8-82). Test: BR `config.rs`
+`a_run_with_google_is_never_practice`.
+
 The practice rules it keeps:
 - practice rule P1: compiled only with `debug_assertions`; a release build refuses what would start it (the synthetic
   agent, exit 78);
@@ -845,6 +871,12 @@ rules P1, P2 and P5 now read (phase 2 design, E.1.9, without its clause of P2 th
   `practice_calendar` exactly in a practice run: the page shows its practice line only then once the screens session's
   SR-11 pull request is merged; until then it shows in every build (ruling R6-101). The contract has no marker for
   practice records (E3).
+
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request).
+Practice rule P2's clause that waited for step P7b (ruling R6-103): it is never attached with a Google provider. P2 now
+reads: only with the test key, which the host passes only with a scratch data directory chosen by the person running
+it; never with the Keychain store, never with a Google provider. The synthetic agent is not needed (phase 2 design
+E.1.9; rulings R8-69 and R8-82).
 
 ### 4.2 State
 
@@ -1178,7 +1210,7 @@ The scenarios the "Plan" columns name: S1 to S6 are rows of PLAN 14's required s
 | c41 | `each_isabelle_path_is_checked_before_anything_starts` | each row of 3.1 (the execute-bit row under `cfg(unix)`) | DEF-2 |
 | c42 | `practice_is_debug_synthetic_and_isabelle_only` | X2, debug builds | - |
 | c42r | `practice_is_never_on_in_release` | X2 in a release build on macOS (`verify-desktop.sh` runs the release library tests there) | - |
-| c43 | `the_refusal_lists_eight_names` (`the_refusal_lists_six_names` until 2026-11-22) | 3.1, the unknown-name refusal | - |
+| c43 | `the_refusal_lists_every_name_the_broker_reads` (`the_refusal_lists_eight_names` until 2026-12-09, `the_refusal_lists_six_names` until 2026-11-22; renamed in step P7b, third pull request, when the broker began to read the two Google names, phase 2 design ruling R8-69) | 3.1, the unknown-name refusal | - |
 
 Amendment (2026-12-09, step P6, fourth pull request; approved by the owner with the merge of its pull request). Row c42
 changed: its test is now `practice_is_debug_test_key_and_isabelle`, the phase 2 design's e01 (E.1.12). It shows X2 as
@@ -2003,6 +2035,12 @@ exit 78 and one stderr line before stdin or threads, as for the refusals of 3.1:
 The refusal of an unknown `FABRIC_BROKER_*` name and the usage line of `main.rs` list eight names, the two new ones
 last, `FABRIC_BROKER_APP_RESOURCES_DIR` before `FABRIC_BROKER_APP_SUPPORT_DIR`.
 
+Amendment (2026-12-09, step P7b, third pull request; approved by the owner with the merge of its pull request). Both
+list ten names in a debug build and nine in a release build: the eight, then `FABRIC_BROKER_GOOGLE_CLIENT_FILE`, then,
+in a debug build only, `FABRIC_BROKER_GOOGLE_LOOPBACK_PORT` (phase 2 design D.13 CO10; ruling R8-69). The relay's
+`ENVIRONMENT_ALLOWLIST` below holds the same two after the eight, the loopback port in a debug build only (ruling
+R8-79).
+
 The host (`apps/fabric-desktop/src-tauri/src/host.rs`): `BrokerProver` is `Developer { isabelle_home,
 isabelle_user_home, rules_dir }` or `Installed { resources_dir, support_dir }`, chosen by
 `BrokerProver::prover_from(values, release, root, resources_dir)`; `BrokerStore::from_environment(app_data_dir,
@@ -2154,7 +2192,7 @@ CI, without Isabelle (`sh scripts/run.sh cargo test`, and the host's tests in `v
 
 | Id | File | Test | Shows |
 |---|---|---|---|
-| c43 | `apps/fabric-broker/src/config.rs` | `the_refusal_lists_eight_names` (was `the_refusal_lists_six_names`) | 10.2, the unknown-name refusal |
+| c43 | `apps/fabric-broker/src/config.rs` | `the_refusal_lists_every_name_the_broker_reads` (was `the_refusal_lists_eight_names`, and before that `the_refusal_lists_six_names`; renamed in step P7b, third pull request, phase 2 design ruling R8-69) | 10.2, the unknown-name refusal |
 | c44 | `apps/fabric-broker/src/config.rs` | `installed_folders_are_both_or_none` | I1 |
 | c45 | `apps/fabric-broker/src/config.rs` | `installed_folders_and_isabelle_paths_are_exclusive` | I1 |
 | c46 | `apps/fabric-broker/src/config.rs` | `a_relative_installed_folder_is_refused` | I1 |
