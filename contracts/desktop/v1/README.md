@@ -315,13 +315,15 @@ It is the internal authorization type that plan section 8 allows. The CBOR token
 
 ## 12. Versions
 
-`data/version.json` holds the protocol name, the schema version and the authorization profile. A change that an older peer could not read needs a new protocol major. Every other change raises `schema_version`.
+`data/version.json` holds the protocol name, the schema version and the authorization profile. A change that an older peer could not read needs a new protocol major. Every other change raises `schema_version`, except a new capability name.
 
 Version 2 added why the rule prover is unavailable (`prover_problem` in `health`), why a request is undecided (`undecided_reason` in the request's details) and the agent error `prover_unavailable`. The protocol name stays `fabric-desktop/1`: `hello`, the frame format and the error envelope did not change, so a version 1 peer can still read the refusal `unsupported_schema_version`.
 
 Version 3 added the commands that the plan's text needs and its method table does not list: selecting calendars and naming Agent Drafts, adding, approving and removing an agent, and resolving an unknown outcome by hand. With them came the agent's enrollment state and pairing code, the configuration texts, the agent channel's handshake, three request states, a second origin of a grant, and a scope that names no calendar. It also added the list of ended requests, the deletion of a custom profile, the prover problem `not_installed`, the state of the agent channel in `health`, what the broker knows about an account's connection to Google, a command to list an account's calendars again, and in a request's details the notifications, the broker's own proofs, the releases, and why the owner was asked to resolve an outcome. Every request, card, grant and account that was valid under version 2 is valid under version 3, so what a broker stored stays readable.
 
-Two rules were added to version 3 after it was merged, each by the owner's merge and without a new version: what `commit_sequence` is for a command whose commit sends no notice, and the capability `google_calendar` (both in section 7). Neither changes a schema or a data file. Every frame that was valid before is valid after, and the schema already accepted a capability name the reader does not know.
+Three rules were added to version 3 after it was merged, each by the owner's merge and without a new version: what `commit_sequence` is for a command whose commit sends no notice, the capability `google_calendar` (both in section 7), and the rule on capability names that follows. None changes a schema or a data file. Every frame that was valid before is valid after, and the schema already accepted a capability name the reader does not know.
+
+A capability name may be added without a new version. The list says what a run offers, not what a frame may hold, and a reader ignores a name it does not know.
 
 ## 13. Fixtures and the contract suite
 
@@ -475,6 +477,7 @@ Version 3:
 87. A request's details say with two booleans, `more_system_proofs` and `more_releases`, that older entries of a list were left out, as `more` does for ended requests. They give no count. The broker's design asked for them, so that the owner is told when the list of what left the broker is not whole.
 88. A command whose commit sends no notice returns as `commit_sequence` the sequence of the last notice before it. The broker's design asked for the sentence: its `refresh_calendars` commits its answer and nothing else. There the sequence is at least 1, because the notice of the account itself came before.
 89. The capability `google_calendar`. The screens asked for it, so that the page can tell a run that can act at Google from one that cannot; the name is the contract's, beside `practice_calendar`.
+90. A capability name may be added without a new `schema_version`, and a reader ignores a name it does not know (section 12). This is the owner's decision of 2026-12-09.
 
 ## 15. Not covered
 
