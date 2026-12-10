@@ -842,10 +842,10 @@ impl Core {
 /// scopes cleared, revision plus one, and its notice when the owner's entry changed, then the
 /// account `reauthentication_required`, revision plus one, with its notice last. The account's
 /// list ends with the commit. No job (R8-64, R8-66). Where a refresh failed, the adapter has
-/// deleted the stored token before it signals, unless the Keychain refused the delete. Where a
-/// call was refused for a missing permission, the token stays stored under the account's name
-/// until a reconnect replaces it, a disconnect's unlink removes it or the next start's unlink
-/// forgets it. No new order leaves for the account meanwhile.
+/// deleted the stored token before it signals, unless the delete failed. Where a call was
+/// refused for a missing permission, the token stays stored under the account's name until a
+/// reconnect replaces it, a disconnect's unlink removes it or the unlink of the next start with
+/// Google forgets it. No new order leaves for the account meanwhile.
 fn auth_lost_commit(
     tx: &mut WriteTx<'_>,
     cx: &mut Cx<'_>,

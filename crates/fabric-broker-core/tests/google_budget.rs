@@ -319,8 +319,9 @@ fn assert_over_budget(response: &Value, pointer: &str) {
 /// Then two kinds of the owner's own records are filled until the budget refuses each: recipient
 /// sets (the schema's largest is refused; then sets of one address and no domain) and custom
 /// profiles with the longest names. Grants and agents are not filled here; the test of
-/// `tests/limits.rs` fills a grant on the practice account. No owner frame of any step, the list
-/// commits' included, is cut by the broker or longer than `MAX_FRAME_BYTES`; each list that
+/// `tests/limits.rs` refuses a grant at the budget, on the practice account. No owner frame of
+/// any step, the list commits' included, is cut by the broker or longer than
+/// `MAX_FRAME_BYTES`; each list that
 /// changes a record sends the account's notice; the largest owner frame is the answer of the
 /// `get_snapshot` at the end; and the owner is still subscribed after it. On 2026-12-09 one run
 /// saw 247 owner frames and a largest frame of 723,320 bytes; these are one run's measure and
