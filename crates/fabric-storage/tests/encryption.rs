@@ -219,6 +219,7 @@ fn a_plaintext_file_at_the_store_path_is_refused() {
     let dir = TempDir::new("s03-plain");
     let data = dir.data_dir();
     make_data_dir(&data);
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let plain = rusqlite::Connection::open(data.join(DATABASE_FILE)).unwrap();
     plain
         .execute_batch(
@@ -243,6 +244,7 @@ fn a_plaintext_file_at_the_store_path_is_refused() {
     );
 
     // The file is still the plaintext database it was.
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let check = rusqlite::Connection::open(data.join(DATABASE_FILE)).unwrap();
     let body: String = check
         .query_row("SELECT body FROM notes", [], |r| r.get(0))

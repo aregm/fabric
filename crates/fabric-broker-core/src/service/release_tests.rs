@@ -97,6 +97,7 @@ impl Release {
 
     /// The operation types of the ledger, in order, read with a second connection.
     fn ledger(&self) -> Vec<String> {
+        fabric_storage::start_up_sqlite().expect("SQLite starts up");
         let connection =
             rusqlite::Connection::open(self.dir.data().join(fabric_storage::DATABASE_FILE))
                 .unwrap();

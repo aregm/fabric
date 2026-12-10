@@ -28,7 +28,7 @@ const ACCOUNT_NEEDS_OWNER = new Set(["reauthentication_required", "consent_denie
 const NOT_KNOWN = "Not known while the broker's current state has not been read";
 
 // Health is what the broker of this run said; it is not shown for an earlier run.
-function currentHealth(m: Model) {
+export function currentHealth(m: Model) {
   return m.connection?.name === "connected" && m.healthRun === m.run ? m.health : null;
 }
 

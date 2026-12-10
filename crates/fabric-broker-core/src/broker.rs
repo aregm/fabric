@@ -611,7 +611,10 @@ impl Broker {
                             return self.handle_ready(Input::OwnerLine(line), now_ms, out);
                         }
                         Err(CoreOpenError::Open(OpenError::Unavailable(next))) => *reason = next,
-                        // The configuration was accepted at start; keep the reason in hand.
+                        // A refusal of the configuration can first appear at a reopen when the
+                        // start stopped before those checks, the key statement among them. That
+                        // refusal is not shown: the earlier reason stays in hand, and the next
+                        // ask that needs the store and is due opens again.
                         Err(CoreOpenError::Open(OpenError::Config { .. })) => {}
                         Err(CoreOpenError::Halt(fault)) => return Err(fault),
                     }

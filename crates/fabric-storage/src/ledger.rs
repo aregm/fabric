@@ -382,7 +382,11 @@ pub(crate) fn verify_replay(
     connection: &Connection,
     migrations: &[Migration],
 ) -> Result<(), StoreFault> {
-    let replay = Connection::open_in_memory().map_err(|e| sql_fault("open replay", &e))?;
+    let replay = crate::store::connect(
+        std::path::Path::new(":memory:"),
+        rusqlite::OpenFlags::default(),
+    )
+    .map_err(|e| e.fault("open replay"))?;
     replay
         .execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
         .map_err(|e| sql_fault("open replay", &e))?;
@@ -605,7 +609,10 @@ mod tests {
 
     /// An in-memory ledger whose rows carry these times, every hash correct.
     fn chain(times: &[i64]) -> Connection {
-        let connection = Connection::open_in_memory().unwrap();
+        let memory = std::path::Path::new(":memory:");
+        let connection = crate::store::connect(memory, Default::default())
+            .ok()
+            .unwrap();
         connection.execute_batch(crate::MIGRATIONS[0].sql).unwrap();
         let mut previous = GENESIS_HASH.to_owned();
         for (seq, at) in (1_u64..).zip(times) {

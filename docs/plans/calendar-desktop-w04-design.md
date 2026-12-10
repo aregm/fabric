@@ -217,9 +217,44 @@ SQLCipher 4.20.0 community / SQLite 3.54.1 via `rusqlite =0.43.0` `bundled-sqlci
 OpenSSL); `bundled` plain SQLite elsewhere (SPIKE option (c)). One read-write connection, owned by the service
 thread; every write is `BEGIN IMMEDIATE ... COMMIT`. Start-up also uses one short read-only probe connection (3.4).
 
+Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+Before its first connection in a process, the store finishes SQLite's start-up, and on macOS SQLCipher's:
+`start_up_sqlite` in `store.rs`, a public function of the crate. SQLite 3.54.1 as vendored with SQLCipher 4.20.0 marks
+itself initialised and lets other threads through before it runs SQLCipher's own start-up (`SQLITE_EXTRA_INIT`). So a
+thread whose first SQLite call falls into that gap runs the key statement while SQLCipher is not ready, and SQLCipher
+answers `SQLITE_ERROR`. One attempt opens one in-memory connection. On macOS it keys it with `START_UP_KEY`, a constant
+of its own that is the key of nothing, and reads `PRAGMA cipher_version`, which must give a non-empty text to show the
+codec is live. Then it closes the connection. Elsewhere plain SQLite has no codec, and the in-memory open alone runs.
+Only a success is kept, as a flag under a `std::sync::Mutex`; after one, a call returns at once. Callers are
+serialised: while one thread runs the attempt, the others wait for its answer. A failed attempt refuses the call that
+met it, and the next caller tries again. Nothing is retried within a call and nothing sleeps. A poisoned lock is read as
+it is. At open the refusal is the final refusal `OpenError::Config { check: "sqlite start-up" }` (3.4); at the
+backup's and the replay's connections it is `StoreFault::Invariant { what: "sqlite start-up" }`. Every other
+connection the crate's code opens goes through `connect`, which calls `start_up_sqlite` first: the probe, the
+read-write connection, the test-key check of 3.2, the backup's connections (3.6) and the in-memory database of
+`verify_replay`. The crate's unit tests that open SQLite directly go through `connect` too. `start_up_sqlite` is public
+for code that opens a SQLite connection of its own in a process that also opens a store: such code calls it first, so
+that the start-up is the thread that initialises SQLite. Every test and test helper of the workspace that opens SQLite
+directly calls it first: the store's `tests/common/mod.rs`, `tests/encryption.rs` and `tests/migration.rs`, and the
+core's `tests/common/mod.rs`, `src/service/tests.rs` and `src/service/release_tests.rs`. Code that opens SQLite without
+calling it first can still make its first SQLite call in the gap. It is exported as `fabric_storage::start_up_sqlite`.
+Rulings R6-121 and R6-122.
+
 Key statement (macOS): `PRAGMA key = "x'<64 hex>'"` built in a `Zeroizing<String>`, executed, dropped. An error of
 that statement or of the keyed `ATTACH` (3.6) maps to a fixed result (`WrongKey` or `StoreFault::Sql { op, code }`);
 the rusqlite error is never formatted, logged or kept (its `SqlInputError` prints the SQL; D37).
+
+Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request). A
+failed key statement is no longer a wrong key. In SQLCipher the statement only attaches the codec; a wrong key shows at
+the first read of a page, as `SQLITE_NOTADB`. `key_connection` maps the statement's failure by its code alone
+(`key_statement_refusal`) and never formats it, since its text can hold the key. `SQLITE_NOMEM` is `Io`, which passes.
+Any other failure is the final refusal `OpenError::Config { check: "key statement" }` (exit 78), whose text is "store
+configuration refused: key statement". SQLCipher reports every failure inside the key statement as `SQLITE_ERROR`, out
+of memory in its codec included, so in practice only out of memory in SQLite's own parser passes. `WrongKey` stays for
+`SQLITE_NOTADB` at the build assertions, the probe and the pragmas. The keyed `ATTACH` of 3.6 is unchanged. One copy of
+the statement is not the store's to wipe: on a parse error at a token, rusqlite's error keeps the statement's text in a
+plain `String`, which is dropped unformatted and not zeroed, and SQLite's own copies are not zeroed either. The
+statement's fixed syntax does not reach that parse error.
 
 On every keyed connection (macOS), right after the key statement and before any other statement, the build
 assertions run: `cipher_version` returns a row; `cipher_provider` = `commoncrypto`; `compile_options` contains
@@ -314,12 +349,24 @@ design C.9.3, ruling R6-93).
 ### 3.4 Start-up, in order (PLAN 11 para 8)
 
 1. Data directory: create if missing; Unix mode check (3.3).
+
+   Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+   Before this step, after it checks the migration list, the store runs the start-up of 3.1 (`start_up_sqlite`). A
+   failure is `OpenError::Config { check: "sqlite start-up" }`, exit 78, and nothing is made: no directory, no lock
+   file, no key and no store file. A failure is not kept: the next open runs the start-up again.
+
 2. Lock `broker.lock`; held -> `Unavailable::InUse`.
 3. Key (3.2). Remember whether `broker.db` existed before this step.
 4. Probe, only for an existing file: the macOS plaintext-header check (3.1); a read-only connection
    (`SQLITE_OPEN_READ_ONLY`), the key and the build assertions (macOS), then `PRAGMA user_version` and
    `SELECT count(*) FROM sqlite_schema`; `SQLITE_NOTADB` or a key failure -> `WrongKey` (or `KeyKindMismatch`, 3.2),
    `SQLITE_BUSY` -> `InUse`, a passing I/O code -> `Io`. Close the probe. No pragma that writes runs before this step.
+
+   Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+   A failure of the key statement here or at step 6 is not `WrongKey` (3.1): `SQLITE_NOMEM` is `Io`, and anything else
+   is `OpenError::Config { check: "key statement" }`. That refusal is not `WrongKey`, so the test key is not tried for
+   `KeyKindMismatch` (3.2). `SQLITE_NOTADB` at the build assertions or at the reads of this step is still `WrongKey`.
+
 5. `user_version` > the newest migration -> `NewerSchema`; nothing further is read or written. `user_version = 0`
    with a non-empty `sqlite_schema` is `Integrity` (`check: "unversioned schema"`).
 6. Create the file privately if it did not exist; open the read-write connection with the pragmas and assertions of
@@ -327,6 +374,16 @@ design C.9.3, ruling R6-93).
 7. Not created yet (no file before step 3, or `user_version = 0` and an empty `sqlite_schema`, which a crash between
    `Connection::open` and the first migration's commit leaves): draw a store id and run every migration (3.6) with no
    backup, since there is nothing to save; continue at step 10.
+
+   Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+   A first open that fails after step 6 made the file and before `PRAGMA journal_mode = WAL` leaves an empty `broker.db`
+   of 0 bytes. The next open takes that file as not created and creates the store at this step. A file of fewer than 16
+   bytes is not refused by the plaintext check of 3.1. The unit test `an_empty_store_file_opens_as_a_new_store`
+   (`store.rs`) pins this with the test key and with a Keychain-kind key that already exists: the store opens at
+   `SCHEMA_VERSION`, its replay verifies, no key is created, and it opens again. The test makes the empty file directly
+   with `create_private_file`; it does not make an open fail. A file that already has page 1 is s15
+   (`a_store_left_without_tables_is_created_on_the_next_open`).
+
 8. A created store: `meta.key_kind` differs from the provider's kind -> `KeyKindMismatch`; `PRAGMA integrity_check` =
    `ok`; macOS `PRAGMA cipher_integrity_check` no rows; `PRAGMA foreign_key_check` no rows; ledger: every
    `payload_hash`/`envelope_hash` recomputed and the chain verified from seq 1, gap-free, known types and versions,
@@ -364,6 +421,13 @@ pump, at start and at every reopen. Store outcomes:
 | `Unavailable::{InUse, KeychainLocked, KeyGeneration, Io}` | stay up; `store_unavailable{locked}`; on an owner frame that needs the store, at most every 5 s, try `Core::open` again; on success recovery and the first pump run, then the frame is answered |
 | `Unavailable::KeychainRefused` | stay up; `store_unavailable{keychain_refused}`; no reopen in this run |
 | `Unavailable::{KeyMissing, WrongKey, KeyKindMismatch, NotEncrypted, NewerSchema, Integrity}` | stay up; `store_unavailable{locked}`; final for the run |
+
+Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+`OpenError::Config` also has the checks `sqlite start-up` (before step 1) and `key statement` (steps 4 and 6; 3.1). Each
+exits 78 when it is met at start. At a reopen the broker keeps the earlier reason, as for the other checks, so a key
+statement that first fails at a reopen is not shown and the process does not exit. The earlier reason stays until the
+next ask that needs the store and is due opens again. The comment at that reopen in the core's `broker.rs` says the
+same. A start-up that passed at start is not run again at a reopen: its success is kept for the process.
 
 In the unavailable mode `hello` answers normally (with `Limits::CD_G0`), every other owner method, `connect_google`
 included, answers `store_unavailable` with a message built from the reason alone (example: "The store was written by
@@ -1872,6 +1936,18 @@ Amendment (2026-12-08, step P7a, store migration 3; approved by the owner with t
 `a_new_store_is_created_at_the_newest_schema_with_three_creation_rows`. The new unit tests of migration 3 are listed
 in the amendment under the table of 9.2.
 
+Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+`store.rs` adds `sqlite_starts_up_and_connect_then_opens` (`start_up_sqlite` succeeds, a second call succeeds too, and
+`connect` then opens), `a_failed_start_up_is_not_kept_and_the_next_call_tries_again` (with an attempt given by the
+test: a failed attempt refuses its call as `sqlite start-up`, the next call tries again, and after a success no attempt
+runs), `a_poisoned_start_up_lock_is_read_as_it_is` (a poisoned lock does not panic the start-up, and a success is kept),
+`a_failed_key_statement_is_mapped_by_its_code_alone` (on errors built by code, `SQLITE_NOMEM`
+is `Io`; `SQLITE_ERROR`, `SQLITE_MISUSE`, `SQLITE_NOTADB`, `SQLITE_CANTOPEN`, `SQLITE_IOERR`, `SQLITE_BUSY` and an error
+without a code are the refusal `key statement`; for the refusal of `SQLITE_ERROR`, neither the Display nor the Debug
+form holds the key's hex or the text `PRAGMA` in any letter case), `a_failed_start_up_is_a_configuration_refusal`
+(`sqlite start-up` at open, a broken rule outside it) and `an_empty_store_file_opens_as_a_new_store` (3.4 step 7). The
+wrong-key tests are unchanged.
+
 `crates/fabric-broker-core/src/`:
 - `ids.rs`: `a_new_id_is_the_prefix_and_32_hex_digits`, `a_provider_event_id_is_26_base32hex_digits`,
   `base32hex_writes_every_bit`.
@@ -2099,6 +2175,15 @@ Each new test is listed under the id whose subject it extends, so no new id was 
   `a_google_accounts_calendars_commit_with_their_provider_rows`, `a_connected_google_account_commits_with_its_subject`,
   `the_writes_of_a_google_account_commit_in_each_order` and
   `an_account_without_a_provider_account_commits_its_calendars` (`src/apply.rs`).
+
+Amendment (2026-12-09, the store's start-up of SQLCipher; approved by the owner with the merge of its pull request).
+`start_up.rs` is a new test file, its own binary with one test, so that the test's threads make the process's first
+SQLite call: `stores_opened_at_once_on_many_threads_all_open`. 32 threads wait at a `std::sync::Barrier`, then each
+opens a new store with the test key in a directory of its own and closes it. Every open and every close must succeed,
+and every thread is joined before the test asserts. The test guards against the fault's return; it cannot reproduce the
+fault on demand. The effect of a start-up of this kind (one keyed in-memory open before the threads' opens) was measured
+in a minimal program and in a model with the gap widened, not in a real test binary. The test has no id in the table
+above.
 
 ### 9.3 Core acceptance (`crates/fabric-broker-core/tests/`; in-process, test key)
 

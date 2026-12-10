@@ -8,8 +8,9 @@ import { Commands } from "./commands.ts";
 import type { Model } from "./model.ts";
 import { ROW_NAME } from "./profiles.ts";
 import { isLabel } from "./shape.ts";
+import { currentHealth } from "./status.ts";
 import {
-  AGENT_CLIENT_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
+  AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
   grantEndText, grantTitle, requestStateLine, requestTitle,
 } from "./text.ts";
 import type { Fact, GrantSource } from "./text.ts";
@@ -46,6 +47,7 @@ export const SAME_CODES = "Approve only if the two codes are the same. A differe
 export const ALLOWS_HEADING = "What approving allows";
 export const TICK_LABEL = "I compared the two codes and they are the same.";
 export const COMPARE_FIRST = "Compare the codes first.";
+export const NO_CODE_YET = "There is no code to compare yet.";
 export const CODE_CHANGED = "The code changed: another key was proved for this agent. Compare the new code.";
 export const APPROVE_CONFLICT = "This agent changed just now: it may have proved a new key. Nothing was approved. Compare the code again.";
 export const CODE_NOT_CURRENT = "The code you compared is not the code of this agent's key now. Nothing was approved. Compare the code shown now.";
@@ -77,6 +79,9 @@ export const approvedText = (name: string): string => `${name} is approved. Its 
 export const removeQuestion = (name: string): string =>
   `Remove ${name}? It can no longer connect, its permissions end, and its requests that were not handed to the calendar yet are cancelled. A request already handed to the calendar runs to its end. A removed agent cannot be brought back; its record stays.`;
 export const bridgeCommand = (agentId: string): string => `fabric-mcp-bridge code --enrollment ${agentId}`;
+// A pending agent's only line while programs of agents cannot connect in this run.
+export const cannotConnectLine = (client: string): string =>
+  `${AGENT_CHANNEL_TEXT.not_listening}, so ${client} cannot connect and no code can appear here.`;
 
 // Where the agent's program normally sends what it reads, as the owner named the program. Empty for
 // an agent the owner did not add.
@@ -139,6 +144,7 @@ export interface PendingCode {
   readonly compare: string;
   readonly command: string; // the bridge program's command, shown as code
   readonly path: string;
+  readonly option: string; // which option of the text the command needs too
   readonly same: string;
 }
 
@@ -436,6 +442,7 @@ export class AgentsModel {
   approveBlocked(a: Agent): string | null {
     if (this.commands.inFlight(agentKey(a.agent_id))) return SENDING;
     if (this.model.notReadyText !== null) return this.model.notReadyText;
+    if (a.pairing_code === null) return NO_CODE_YET;
     if (!this.ticked(a)) return COMPARE_FIRST;
     return null;
   }
@@ -667,13 +674,16 @@ export class AgentsModel {
         compare: `Compare this code with the code the agent shows you in ${client}. The agent's words pass through its model; to read the code without the model, run the bridge program in Terminal:`,
         command: bridgeCommand(id),
         path: `The text for ${client} holds the program's full path.`,
+        option: `If the text for ${client} has the option --key-dir, add --key-dir and its folder to this command. If it has --socket and no --key-dir, add --socket and its path. The text of an installed Fabric Calendar has neither.`,
         same: SAME_CODES,
       };
     }
+    // While the broker of this run says the channel does not listen, no program can connect.
+    const closed = currentHealth(this.model)?.agent_channel === "not_listening";
     const lines = pending
-      ? (a.pairing_code === null
-        ? [`Waiting for ${client} to connect.`, `Paste the text for ${client} into it and use Fabric Calendar from there once. A code then appears here.`]
-        : [])
+      ? (a.pairing_code !== null ? []
+        : closed ? [cannotConnectLine(client)]
+        : [`Waiting for ${client} to connect.`, `Paste the text for ${client} into it and use Fabric Calendar from there once. A code then appears here.`])
       : [a.client === null ? SEEDED_LINE : destinationNotice(a)];
     return {
       id,

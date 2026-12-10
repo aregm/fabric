@@ -76,6 +76,7 @@ interface AgentDom {
   readonly compare: HTMLParagraphElement;
   readonly command: HTMLElement;
   readonly path: HTMLParagraphElement;
+  readonly option: HTMLParagraphElement;
   readonly same: HTMLParagraphElement;
   readonly codeChanged: HTMLParagraphElement;
   readonly allows: HTMLDivElement;
@@ -315,8 +316,9 @@ export class AgentsView {
     const command = make("code");
     commandLine.append(command);
     const path = make("p");
+    const option = make("p");
     const same = make("p", "title");
-    code.append(connected, pairingCode, compare, commandLine, path, same);
+    code.append(connected, pairingCode, compare, commandLine, path, option, same);
     const codeChanged = make("p", "changed");
     const allows = make("div");
     const allowsList = list(make("ol"));
@@ -372,7 +374,7 @@ export class AgentsView {
     node.append(heading, state, lines.node, configActions, configuration.region, code, codeChanged, allows, tick, facts.node, actions, confirm, note,
       permissions);
     const dom: AgentDom = {
-      heading, state, lines, configuration, code, connected, pairingCode, compare, command, path, same, codeChanged, allows, allowsList, tick, box,
+      heading, state, lines, configuration, code, connected, pairingCode, compare, command, path, option, same, codeChanged, allows, allowsList, tick, box,
       facts, actions, approve, approveReason, pause, remove, reason, confirm, question, keep, confirmButton, note, permissions, permissionsEmpty,
       grantList,
     };
@@ -400,6 +402,7 @@ export class AgentsView {
       setText(dom.compare, a.code.compare);
       setText(dom.command, a.code.command);
       setText(dom.path, a.code.path);
+      setText(dom.option, a.code.option);
       setText(dom.same, a.code.same);
     }
     textLine(dom.codeChanged, a.codeChanged, dom.heading);

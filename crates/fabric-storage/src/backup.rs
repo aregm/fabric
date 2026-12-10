@@ -209,11 +209,11 @@ fn export(
     if version < 2 {
         return Ok(());
     }
-    let copy = Connection::open_with_flags(
-        target,
+    let copy = crate::store::connect(
+        Path::new(target),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| sql_fault("open backup", &e))?;
+    .map_err(|e| e.fault("open backup"))?;
     crate::store::key_connection(&copy, key)
         .map_err(|_| invariant("the backup opens with the store key"))?;
     copy.execute_batch("PRAGMA secure_delete = ON; DELETE FROM held_result_payloads;")
@@ -229,11 +229,11 @@ fn verify(
     head: u64,
     migrations: &[Migration],
 ) -> Result<(), StoreFault> {
-    let backup = Connection::open_with_flags(
+    let backup = crate::store::connect(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| sql_fault("open backup", &e))?;
+    .map_err(|e| e.fault("open backup"))?;
     crate::store::key_connection(&backup, key)
         .map_err(|_| invariant("the backup opens with the store key"))?;
     if crate::apply::user_version(&backup)? != version {
