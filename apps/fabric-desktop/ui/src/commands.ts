@@ -2,7 +2,6 @@
 // screens: in flight until it is answered, its result announced, its problem kept in words beside
 // the control that sent it.
 import type { Failure, Model } from "./model.ts";
-import { UNKNOWN_METHOD } from "./text.ts";
 
 export interface CommandState {
   inFlight: boolean;
@@ -66,7 +65,6 @@ export class Commands {
 // The words for a failed command.
 export function failureText(f: Failure, words: Omit<CommandWords, "held">): string {
   const e = f.error;
-  if (e?.code === "unknown_method") return UNKNOWN_METHOD;
   if (e?.code === "conflict") return words.conflict;
   if (e?.code === "stale_request" && words.stale !== undefined) return words.stale;
   if (e?.code === "not_found" && words.notFound !== undefined) return words.notFound;

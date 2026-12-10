@@ -3,8 +3,7 @@
 // Agent Drafts calendar. Every decision and every word is CalendarsModel's and AccountsModel's; this
 // file only puts it on the page, updated in place. Names from the broker go in as text.
 import {
-  AccountsModel, DISCONNECT_BUTTON, DISCONNECT_EFFECTS, DISCONNECT_GOOGLE, DISCONNECT_GOOGLE_NOTE, DISCONNECT_HERE, DISCONNECT_HERE_NOTE, GO_BACK,
-  REFRESH_BUTTON, SIGN_IN_BUTTON,
+  AccountsModel, DISCONNECT_BUTTON, DISCONNECT_EFFECTS, DISCONNECT_GOOGLE, DISCONNECT_HERE, GO_BACK, REFRESH_BUTTON, SIGN_IN_BUTTON,
 } from "./accounts.ts";
 import type { ConnectionView } from "./accounts.ts";
 import {
@@ -62,6 +61,8 @@ interface ConnectionDom {
   readonly disconnect: ControlDom;
   readonly question: HTMLDivElement;
   readonly questionText: HTMLParagraphElement;
+  readonly hereNote: HTMLParagraphElement;
+  readonly googleNote: HTMLParagraphElement;
   readonly goBack: HTMLButtonElement;
   readonly here: HTMLButtonElement;
   readonly google: HTMLButtonElement;
@@ -93,6 +94,7 @@ export class CalendarsView {
   private readonly connections: AccountsModel;
   private readonly heading = byId("accounts-heading");
   private readonly connectButton: HTMLButtonElement;
+  private readonly connectWarning: HTMLParagraphElement;
   private readonly connectReason: HTMLParagraphElement;
   private readonly connectProblem: HTMLParagraphElement;
   private readonly none: HTMLParagraphElement;
@@ -114,14 +116,15 @@ export class CalendarsView {
     const connectHeading = make("h3", "", c.heading);
     const connectNote = make("p", "note", c.note);
     connectNote.id = uid("connect-note");
+    this.connectWarning = line("note", "connect-warning");
     this.connectReason = make("p", "note");
     this.connectReason.id = uid("connect-reason");
     this.connectProblem = line("problem", "connect-problem");
     this.connectButton = button(c.button, () => this.connections.connectNew(), "primary");
-    this.connectButton.setAttribute("aria-describedby", [connectNote.id, this.connectReason.id, this.connectProblem.id].join(" "));
+    this.connectButton.setAttribute("aria-describedby", [connectNote.id, this.connectWarning.id, this.connectReason.id, this.connectProblem.id].join(" "));
     const actions = make("div", "actions");
     actions.append(this.connectButton, this.connectReason);
-    connect.append(connectHeading, connectNote, actions, this.connectProblem);
+    connect.append(connectHeading, connectNote, this.connectWarning, actions, this.connectProblem);
 
     this.none = make("p", "", NO_ACCOUNT);
     this.none.hidden = true;
@@ -131,6 +134,7 @@ export class CalendarsView {
 
   render(): void {
     const c = this.connections.connect;
+    textLine(this.connectWarning, c.warning, this.connectButton);
     setDisabled(this.connectButton, c.blocked !== null);
     setText(this.connectReason, c.blocked ?? "");
     textLine(this.connectProblem, c.problem, this.connectButton);
@@ -203,9 +207,10 @@ export class CalendarsView {
     const questionText = make("p", "title");
     const effects = make("p", "", DISCONNECT_EFFECTS);
     effects.id = uid("disconnect-effects");
-    const hereNote = make("p", "", DISCONNECT_HERE_NOTE);
+    // The two notes take their words from the view model, in the words of this run.
+    const hereNote = make("p");
     hereNote.id = uid("disconnect-here");
-    const googleNote = make("p", "", DISCONNECT_GOOGLE_NOTE);
+    const googleNote = make("p");
     googleNote.id = uid("disconnect-google");
     goBack = button(GO_BACK, () => this.connections.goBack(accountId));
     const here = button(DISCONNECT_HERE, () => this.connections.disconnect(accountId, false));
@@ -217,7 +222,7 @@ export class CalendarsView {
     question.append(questionText, effects, hereNote, googleNote, questionActions);
     disconnect.part.append(question, disconnect.problem);
 
-    return { lines, builtIn, signIn, refresh, disconnect, question, questionText, goBack, here, google };
+    return { lines, builtIn, signIn, refresh, disconnect, question, questionText, hereNote, googleNote, goBack, here, google };
   }
 
   private updateConnection(dom: ConnectionDom, heading: HTMLHeadingElement, v: ConnectionView | null): void {
@@ -267,6 +272,8 @@ export class CalendarsView {
       setDisabled(dom.google, disconnect.blocked !== null);
       setText(dom.disconnect.reason, disconnect.blocked ?? "");
       setText(dom.questionText, disconnect.question ?? "");
+      setText(dom.hereNote, disconnect.hereNote);
+      setText(dom.googleNote, disconnect.googleNote);
       textLine(dom.disconnect.problem, disconnect.problem, heading);
     }
   }

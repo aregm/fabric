@@ -7,7 +7,7 @@ import {
   LIST_PROBLEMS, NOTIFICATIONS, OWNER_RESOLUTION_REASONS, PROVER_PROBLEMS, REQUEST_STATES, REVOCATIONS, SYSTEM_ACTION_KINDS, TOOL_NAMES,
   UNDECIDED_REASONS,
 } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
-import type { Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot, SystemProofReport } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
+import type { Account, Action, Grant, ProofReport, RecipientSet, Request, RequestDetails, SendUpdates, Snapshot, SystemProofReport } from "../../../contracts/desktop/v1/typescript/src/contract.ts";
 import { CONTRACT_ROOT } from "../../../contracts/desktop/v1/typescript/src/judge.ts";
 import * as agentWords from "../ui/src/agents.ts";
 import * as calendarWords from "../ui/src/calendars.ts";
@@ -17,9 +17,9 @@ import { approvalAllows, destinationNotice } from "../ui/src/agents.ts";
 import {
   ACCESS_TEXT, ACCOUNT_TEXT, AGENTS_LINK_LINE, AGENT_CHANNEL_PROBLEM, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD, NO_APPROVED_AGENT,
   PROVER_NOT_READY_REQUESTS, PROVER_STARTING_TEXT, proverUnavailableText,
-  SESSION_NOTE, UNKNOWN_METHOD, grantTitle, requestStateLine, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
+  SESSION_NOTE, grantTitle, requestStateLine, AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, ALLOWED_TEXT, ATTEMPT_TEXT, CONNECT_PROBLEM_TEXT,
   DURATIONS, DURATION_NOTE, DURATION_ONLY, DURATION_TEXT, GRANT_END_TEXT, LIST_PROBLEM_TEXT, NOTIFICATION_TEXT, OWNER_CAN_DO, OWNER_RESOLUTION_REASON,
-  PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
+  PROOF_OUTCOME, PROOF_PURPOSE, PROVER_PROBLEM, PROVER_PROBLEM_UNKNOWN, PROVER_TEXT, REVOCATION_TEXT, REVOCATION_TEXT_WITHOUT_GOOGLE, revocationText, STATE_TEXT, STORE_TEXT, SYSTEM_ACTION_TEXT,
   UNDECIDED_REASON, UNDECIDED_REASON_UNKNOWN,
   ALLOWED_HEADING, BEFORE_TERMS, CARD_ALL_SELECTED, LIST_LASTING, LIST_NO_LIST, LIST_ONE_REQUEST, LIST_ONLY_WHILE, LIST_SEES, LIST_SEES_TERM,
   MORE_RELEASES, NO_RELEASE, READ_GRANT_CONSUMED, READ_GRANT_HELD, READ_GRANT_TAKEN_BACK, READ_RESULT_KEPT, termValues, OWNER_RESOLUTION_REASON_UNKNOWN, RELEASES_HEADING, RELEASE_TEXT, RESOLUTION_TEXT, RESOLVE_BACK, RESOLVE_CONFIRM,
@@ -269,7 +269,7 @@ function practiceAccountTexts(): string[] {
     const v = model.connection(a.account_id);
     assert.ok(v !== null);
     texts.push(v.title, ...v.lines, ...(v.builtIn === null ? [] : [v.builtIn]), `${ACCOUNT_TEXT[a.state]}.`,
-      ...accountWords.connectionLines(a, null, "America/Chicago"));
+      ...accountWords.connectionLines(a, null, "America/Chicago", accountWords.runOf(s.model)));
   }
   for (const i of attention(s.model)) texts.push(i.title, i.text, i.detail ?? "");
   texts.push(...Object.values(ATTENTION_LINK), CHANNEL_DOWN, CHANNEL_UP, channelText(s.model));
@@ -280,7 +280,7 @@ function practiceAccountTexts(): string[] {
     ...AGENT_CHANNEL_PROBLEMS.map((p) => ({ prover: "ready", prover_problem: null, store: "ready", agent_channel: "not_listening", agent_channel_problem: p } as const)),
   ]) {
     s.host.notice(++sequence, { kind: "health", health });
-    texts.push(changeText({ kind: "health", health }, NAMES), channelText(s.model), channelCauseText(s.model) ?? "");
+    texts.push(changeText({ kind: "health", health }, NAMES, false), channelText(s.model), channelCauseText(s.model) ?? "");
     for (const i of attention(s.model)) texts.push(i.title, i.text, i.detail ?? "");
   }
   texts.push(...s.announced);
@@ -313,7 +313,7 @@ test("no text that a practice run can show names Google", () => {
     ].flatMap((words) => Object.values(words)),
     PROVER_PROBLEM_UNKNOWN, UNDECIDED_REASON_UNKNOWN, DURATION_ONLY, DURATION_NOTE,
     lastingCoversText("fabric_calendar_propose_create"), lastingCoversText("fabric_calendar_propose_update"),
-    SESSION_NOTE, UNKNOWN_METHOD, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD,
+    SESSION_NOTE, ...AGENTS_LINK_LINE, NO_APPROVED_AGENT, ALL_SELECTED_CALENDARS, GIVEN_AT_APPROVAL, GIVEN_BY_TEST_BUILD,
     PROVER_NOT_READY_REQUESTS, PROVER_STARTING_TEXT, proverUnavailableText(null), ...PROVER_PROBLEMS.map(proverUnavailableText),
     // The card for a calendar list, resolving an outcome and the releases.
     ...[BEFORE_TERMS, RETURNED_TERMS, SEEN_TERMS, RELEASE_TEXT, ...Object.values(RESOLUTION_TEXT)].flatMap((words) => Object.values(words)),
@@ -400,8 +400,32 @@ test("a state in words by tool: the tool's own words where the state needs them,
 
 test("the activity line of a request says its state by its tool", () => {
   const { change } = message("accept-owner-notice-request-completed.json");
-  assert.equal(changeText(change, NAMES),
+  assert.equal(changeText(change, NAMES, true),
     "See the names of your calendars, from An agent this app does not know (agent-claude-desktop): Done: the list of your selected calendars was released to the agent");
+});
+
+test("a revocation in words: two read otherwise in a run that is not set up for Google", () => {
+  assert.equal(REVOCATION_TEXT_WITHOUT_GOOGLE.not_requested, "No agent can use this account. If you disconnected it in a run that is not set up for Google, as this one is not, Fabric's key to the account stays stored on this Mac until Fabric Calendar next starts set up for Google, and is deleted then. Google was not asked to end the access on its side; you can remove Fabric Calendar's access in your Google account.");
+  assert.equal(REVOCATION_TEXT_WITHOUT_GOOGLE.pending, "You asked for Google to end Fabric Calendar's access to this account. This run of Fabric Calendar is not set up for Google, so it cannot ask: Fabric asks Google the next time it starts set up for Google. Until then Fabric's key to the account may still be stored on this Mac. No agent can use the account. You can remove Fabric Calendar's access in your Google account now.");
+  for (const r of REVOCATIONS) assert.equal(revocationText(r, true), REVOCATION_TEXT[r], r);
+  assert.equal(revocationText("not_requested", false), REVOCATION_TEXT_WITHOUT_GOOGLE.not_requested);
+  assert.equal(revocationText("pending", false), REVOCATION_TEXT_WITHOUT_GOOGLE.pending);
+  assert.equal(revocationText("revoked", false), REVOCATION_TEXT.revoked);
+  assert.equal(revocationText("not_confirmed", false), REVOCATION_TEXT.not_confirmed);
+});
+
+test("the activity line of a disconnected account's connection with a revocation pending, in a run with and without Google", () => {
+  const account: Account = { account_id: "acct-2", revision: 11, state: "disconnected", email: "owner.work@example.org", calendars: [] };
+  const names = { ...NAMES, accounts: new Map([["acct-2", account]]) };
+  const change = {
+    kind: "provider_account", provider_account: {
+      account_id: "acct-2", last_connect_problem: null, last_list_problem: null, missing_scope: null, refresh_token_ends_at: null, revocation: "pending",
+    },
+  } as const;
+  assertValid("owner_notice", { protocol: "fabric-desktop/1", sequence: 1, change });
+  assert.equal(changeText(change, names, true), "Account owner.work@example.org, its connection: Fabric is asking Google to end its access to this account");
+  assert.equal(changeText(change, names, false),
+    "Account owner.work@example.org, its connection: You asked for Google to end Fabric Calendar's access to this account. This run of Fabric Calendar is not set up for Google, so it cannot ask: Fabric asks Google the next time it starts set up for Google. Until then Fabric's key to the account may still be stored on this Mac. No agent can use the account. You can remove Fabric Calendar's access in your Google account now");
 });
 
 test("a configuration error: the app's settings or the installation", () => {

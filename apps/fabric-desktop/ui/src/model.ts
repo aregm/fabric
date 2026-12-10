@@ -7,6 +7,7 @@ import type {
   Request, RequestDetails, ResultHello, SCHEMA_VERSION as SchemaVersion, Snapshot, UndecidedReason,
 } from "../../../../contracts/desktop/v1/typescript/src/contract.ts";
 import type { Host, HostMessage, HostState, SendRefusal } from "./host.ts";
+import { googleAttached } from "./status.ts";
 import {
   AGENT_CHANNEL_PROBLEM, ALLOWED_TEXT, CHANNEL_DOWN, CHANNEL_UP, CHECKING_STATES, DURATIONS, DURATION_TEXT, STORE_PROBLEM, TERMINAL, approvalHolds, changeText,
   durationWithin, isChangeTool, lastingCoversText, listCardLines, proverProblemText, requestTitle, stateText,
@@ -462,7 +463,7 @@ export class Model {
   private onNotice(n: OwnerNotice): void {
     if (this.phase !== "live" || n.sequence <= this.cursor) return;
     if (n.change.kind === "snapshot_required" || n.sequence !== this.cursor + 1) {
-      this.log(n.sequence, n.change.kind === "snapshot_required" ? changeText(n.change, this.names)
+      this.log(n.sequence, n.change.kind === "snapshot_required" ? changeText(n.change, this.names, googleAttached(this))
         : `Notices ${this.cursor + 1} to ${n.sequence - 1} were missed; this app reads everything again`);
       this.snapshot();
       return;
@@ -484,7 +485,7 @@ export class Model {
         if (c.request.tool === "fabric_request_result" && c.request.status.state === "completed") this.releaseDone(c.request.agent_id);
         break;
     }
-    this.log(n.sequence, changeText(c, this.names));
+    this.log(n.sequence, changeText(c, this.names, googleAttached(this)));
   }
 
   // A release of a result completed. The broker sends no notice for the release itself, and the request

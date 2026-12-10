@@ -10,7 +10,7 @@ import { ROW_NAME } from "./profiles.ts";
 import { isLabel } from "./shape.ts";
 import { currentHealth } from "./status.ts";
 import {
-  AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, SESSION_NOTE, TERMINAL, UNKNOWN_METHOD, agentFacts, agentName, formatInstant, grantFacts,
+  AGENT_CHANNEL_TEXT, AGENT_CLIENT_TEXT, SESSION_NOTE, TERMINAL, agentFacts, agentName, formatInstant, grantFacts,
   grantEndText, grantTitle, requestStateLine, requestTitle,
 } from "./text.ts";
 import type { Fact, GrantSource } from "./text.ts";
@@ -298,8 +298,7 @@ export class AgentsModel {
         this.model.announce(NO_ROOM);
         return;
       }
-      this.addNote = e?.code === "unknown_method" ? UNKNOWN_METHOD
-        : f.code === null ? `${ADD_NOT_KNOWN} (${f.text})`
+      this.addNote = f.code === null ? `${ADD_NOT_KNOWN} (${f.text})`
         : `${ADD_REFUSED} ${f.text}`;
       this.model.announce(this.addNote);
     });
@@ -415,8 +414,7 @@ export class AgentsModel {
       if (c.read !== read) return;
       c.state = {
         kind: "refused",
-        text: f.error?.code === "unknown_method" ? UNKNOWN_METHOD
-          : f.code === null ? `The text was not read: ${f.text}. Show it again to read it again.`
+        text: f.code === null ? `The text was not read: ${f.text}. Show it again to read it again.`
           : `${TEXT_REFUSED} ${f.text}`,
       };
     });

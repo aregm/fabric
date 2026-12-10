@@ -9,7 +9,7 @@ import {
   SAVE_CONFLICT, SAVE_NOTE, SAVE_NOT_FOUND, SAVE_NOT_KNOWN, SAVE_REFUSED, SAVING, SELECTED_LEGEND, savedText,
 } from "../ui/src/calendars.ts";
 import type { AccountForm } from "../ui/src/calendars.ts";
-import { NO_WRITE_LINE, UNKNOWN_METHOD } from "../ui/src/text.ts";
+import { NO_WRITE_LINE } from "../ui/src/text.ts";
 import { assertRequestsValid, connect, details, fixture, flush, setup } from "./support.ts";
 
 const RICH: Snapshot = fixture("accept-owner-response-get-snapshot-rich.json").result;
@@ -240,8 +240,8 @@ test("save: invalid_params, not_found, a refusal, unknown_method and no answer e
 
   calendars.save("acct-2");
   host.fail("select_calendars", UNKNOWN);
-  assert.equal(form(calendars, "acct-2").note, UNKNOWN_METHOD);
-  assert.equal(announced.at(-1), UNKNOWN_METHOD);
+  assert.equal(form(calendars, "acct-2").note, `${SAVE_REFUSED} approve_all is not a method of the owner channel.`, "the broker's message, as for any refusal");
+  assert.equal(announced.at(-1), form(calendars, "acct-2").note);
   assert.equal(form(calendars, "acct-2").result, null);
   assert.deepEqual(ticked(form(calendars, "acct-2")), ["cal-work-primary", "cal-family-shared"], "the choices stay");
 
@@ -343,7 +343,7 @@ test("two accounts keep separate forms: their own choices, their own save and th
   assert.equal(form(calendars, "acct-2").blocked, SAVING);
   assert.equal(form(calendars, "acct-1").blocked, null, "a save of the other account does not hold this one");
   host.fail("select_calendars", UNKNOWN);
-  assert.equal(form(calendars, "acct-2").note, UNKNOWN_METHOD);
+  assert.equal(form(calendars, "acct-2").note, `${SAVE_REFUSED} approve_all is not a method of the owner channel.`);
   assert.equal(form(calendars, "acct-1").note, null);
   assert.deepEqual(ticked(form(calendars, "acct-1")), ["cal-primary", "cal-drafts"]);
   assert.deepEqual(host.last("select_calendars").params.account_id, "acct-2");

@@ -11,7 +11,7 @@ import { ReviewModel, requestTitle } from "../ui/src/review.ts";
 import {
   MORE_RELEASES, MORE_SYSTEM_PROOFS, NO_APPROVED_AGENT, NO_PROOF, NO_RELEASE, READ_RESULT_KEPT, NOTIFICATION_TERM, NOTIFICATION_TEXT, OWNER_RESOLUTION_REASON, RESOLVE_NOTE,
   RESOLVE_ONLY_APPLIED, RESOLVE_QUESTION, RETURNED_MISSING, STATE_TEXT, SYSTEM_ACTION_TEXT, SYSTEM_PROOF_OUTCOME, SYSTEM_PROOF_PROVER, SYSTEM_PROOFS_HEADING,
-  UNDECIDED_REASON, UNKNOWN_METHOD, approvalFacts, cardFacts, requestStateLine, stateText, systemProofLine,
+  UNDECIDED_REASON, approvalFacts, cardFacts, requestStateLine, stateText, systemProofLine,
 } from "../ui/src/text.ts";
 import { assertRequestsValid, connect, details, entry, fixture, flush, request, setup, snapshot } from "./support.ts";
 
@@ -577,8 +577,7 @@ test("no answer, a refusal and unknown_method each say so in words; only no answ
     review.askResolve("spike-request-1", "absent");
     review.confirmResolve();
     host.fail("resolve_outcome", UNKNOWN);
-    assert.equal(review.resolveNote("spike-request-1"), UNKNOWN_METHOD);
-    assert.equal(UNKNOWN_METHOD, "The broker of this build does not know this command yet, so nothing was done.");
+    assert.equal(review.resolveNote("spike-request-1"), "The broker did not record your answer: approve_all is not a method of the owner channel.");
     assert.equal(review.resolveView(e)?.confirming, null);
   }
 });
