@@ -179,16 +179,20 @@ impl OwnerChannel {
                 out.extend(self.publish(notices));
                 out.push(answer);
             }
-            // Not stored: not implemented in this build (contract schema version 3), and
-            // `refresh_calendars` in a run without Google.
-            OwnerCall::RefreshCalendars(_) | OwnerCall::ListEndedRequests(_) => {
-                out.push(frames::refuse(
-                    &frame_id,
-                    request.call.method(),
-                    OwnerFault::UnknownMethod,
-                    frames::NOT_IN_THIS_BUILD_MESSAGE,
-                ))
-            }
+            // Not stored: a run without Google does not run it (R8-6, R8-83).
+            OwnerCall::RefreshCalendars(_) => out.push(frames::refuse(
+                &frame_id,
+                OwnerMethod::RefreshCalendars,
+                OwnerFault::UnknownMethod,
+                frames::REFRESH_CALENDARS_MESSAGE,
+            )),
+            // Not stored: not implemented in this build (contract schema version 3).
+            OwnerCall::ListEndedRequests(_) => out.push(frames::refuse(
+                &frame_id,
+                OwnerMethod::ListEndedRequests,
+                OwnerFault::UnknownMethod,
+                frames::NOT_IN_THIS_BUILD_MESSAGE,
+            )),
             OwnerCall::AddAgent(_)
             | OwnerCall::ApproveAgent(_)
             | OwnerCall::RemoveAgent(_)

@@ -39,7 +39,9 @@ use fabric_broker_policy::gate::{
 
 /// The exit code when stdin or stdout fails (`EX_IOERR`); moved here from main.
 pub const EXIT_IO: u8 = 74;
-/// The exit code after a failed write to the store: the run is over (`EX_TEMPFAIL`).
+/// The exit code after a failed write to the store: the run is over (`EX_TEMPFAIL`). Main also
+/// returns it when a worker of a run with Google cannot be started, before the store opens
+/// (R8-84).
 pub const EXIT_HALT: u8 = 75;
 /// The exit code for a refused configuration (`EX_CONFIG`).
 pub const EXIT_CONFIG: u8 = 78;

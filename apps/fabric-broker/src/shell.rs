@@ -92,6 +92,10 @@ pub const LOSS_LOOK_MS: u64 = 250;
 /// (CD19).
 pub const QUIT_WRITE_BOUND_MS: u64 = 500;
 
+/// How long a stop waits at most for the answer of the quit's `Supersede`, counted inside the
+/// stop's one deadline (D.8.1, DD18; R8-75 as R8-82 changed it).
+pub const QUIT_SUPERSEDE_WAIT_MS: u64 = 250;
+
 /// How often a stop looks whether the writers ended.
 #[cfg(unix)]
 const WRITER_LOOK_MS: u64 = 5;
@@ -644,6 +648,12 @@ pub struct Shell<W: Write> {
     provider: Option<Sender<ProviderJob>>,
     /// The account link's workers; `None` in a run without Google.
     link: Option<LinkWorkers>,
+    /// Set by [`Shell::quit`] just before the core's quit: a `Supersede` that `route` hands to
+    /// the unlink worker from then on is the quit's.
+    quitting: bool,
+    /// The answer of the quit's `Supersede`, on a channel of its own from the unlink worker;
+    /// `Some` once this quit routed one to that worker. [`Shell::stop`] waits for it.
+    quit_supersede: Option<Receiver<()>>,
     /// The synthetic agent.
     #[cfg(debug_assertions)]
     agent: Option<crate::synthetic::SyntheticAgent>,
@@ -747,6 +757,8 @@ impl<W: Write> Shell<W> {
             stale_work_dir: Some(plan.work_dir),
             provider,
             link,
+            quitting: false,
+            quit_supersede: None,
             #[cfg(debug_assertions)]
             agent: plan.agent,
             #[cfg(debug_assertions)]
@@ -1094,7 +1106,9 @@ impl<W: Write> Shell<W> {
     /// `Reconcile`, `List`) to the provider, each stamped here with `Instant::now()`: the
     /// provider starts no order past the stamp plus `PROVIDER_CALL_MS`. The account link's jobs
     /// go to their workers in the order of `jobs` (R8-44, R8-73): `Connect` and `Forget` to the
-    /// sign-in worker, `Supersede` and `Unlink` to the unlink worker. A shell with no link
+    /// sign-in worker, `Supersede` and `Unlink` to the unlink worker. A `Supersede` routed
+    /// while the quit is under way is the quit's: it goes with a channel of its own for its
+    /// answer, which the stop waits for (R8-75 as R8-82 changed it). A shell with no link
     /// workers prints each one's fixed line and drops it, with no input for the core (R8-53,
     /// R8-74). Then binds the agent channel's listener once, when the plan names one.
     pub fn route(&mut self, broker: &Broker, jobs: Vec<Job>) {
@@ -1134,6 +1148,14 @@ impl<W: Write> Shell<W> {
                             let _ = link.sign_in.send(job);
                         }
                         (Some(link), LinkJob::Unlink(job)) => {
+                            let job = match job {
+                                UnlinkJob::Supersede(flow, None) if self.quitting => {
+                                    let (answer, answered) = mpsc::channel();
+                                    self.quit_supersede = Some(answered);
+                                    UnlinkJob::Supersede(flow, Some(answer))
+                                }
+                                job => job,
+                            };
                             let _ = link.unlink.send(job);
                         }
                         // Nothing answers it, and no input is made up for the core (R8-53).
@@ -1374,12 +1396,18 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
-    /// On unix the listener's refusals once more (R6-64); then `broker.quit`, the agent's last
-    /// replies, settled: the held answers go to their writers before their connections' closes
-    /// (B.8.4).
+    /// On unix the listener's refusals once more (R6-64); then, in a run with Google, the link's
+    /// quit mark, so a `Connect` still queued on the sign-in worker starts no flow (D.8.1); then
+    /// `broker.quit`, the agent's last replies, settled: the held answers go to their writers
+    /// before their connections' closes (B.8.4), and the quit's `Supersede`, when the core
+    /// hands one out, is routed after the frames (R8-75 as R8-82 changed it).
     pub fn quit(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
         #[cfg(unix)]
         self.feed_refusals(broker, now_ms)?;
+        if let Some(link) = &self.link {
+            link.quit.set();
+        }
+        self.quitting = true;
         let mut output = broker.quit(now_ms);
         self.agent_replies(&mut output, now_ms);
         self.settle(broker, output, now_ms)
@@ -1421,22 +1449,34 @@ impl<W: Write> Shell<W> {
         &mut self.stdout
     }
 
-    /// The stop, on a quit and after a fault alike (R6-61). On unix the agent channel ends
-    /// first, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
-    /// (`end_agent_channel`), while the events still queued wait; its connections' entries are
-    /// dropped then, so the broker's last descriptors of the agents' streams are closed before
-    /// the Isabelle worker's stop begins (R6-84). Then the Isabelle worker stops within
-    /// `QUIT_BOUND`, draining `events` meanwhile, so a worker blocked on the full channel can
-    /// read its stop. False when the worker did not acknowledge in time; its work directory is
-    /// then removed by this thread. True when no Isabelle worker runs. The other workers end
-    /// when their channels close, with the shell. `main` closes the store after.
+    /// The stop, on a quit and after a fault alike (R6-61). In a run with Google it first sets
+    /// the link's quit mark, on every path, so a `Connect` still queued on the sign-in worker
+    /// opens no browser; that sends nothing and waits for nothing. On unix the agent channel
+    /// ends next, within [`QUIT_WRITE_BOUND_MS`] from the start of the stop
+    /// (`end_agent_channel`), while the events still queued wait; between the writers' closes
+    /// and the wait for the writers it waits for the answer of the quit's `Supersede`, only
+    /// when this quit routed one (`await_quit_supersede`). Off unix that wait is all there is
+    /// of this part. The connections' entries are dropped then, so the broker's last
+    /// descriptors of the agents' streams are closed before the Isabelle worker's stop begins
+    /// (R6-84). Then the Isabelle worker stops within `QUIT_BOUND`, draining `events`
+    /// meanwhile, so a worker blocked on the full channel can read its stop. False when the
+    /// worker did not acknowledge in time; its work directory is then removed by this thread.
+    /// True when no Isabelle worker runs. The other workers' queues close with the shell, and
+    /// each worker ends after the jobs it holds. A sign-in that waits in its listener does not
+    /// end so: on a quit, the quit's `Supersede` ends it, and the mark answers each `Connect`
+    /// queued behind it without a flow. Whatever still runs when `main` returns ends with the process. `main`
+    /// closes the store after.
     pub fn stop(self, events: &Receiver<Event>) -> bool {
+        if let Some(link) = &self.link {
+            link.quit.set();
+        }
         #[cfg(unix)]
         let deadline = after_ms(Instant::now(), QUIT_WRITE_BOUND_MS);
         let Shell {
             prover,
             events: sender,
             provider,
+            quit_supersede,
             #[cfg(unix)]
             listener,
             #[cfg(unix)]
@@ -1444,7 +1484,11 @@ impl<W: Write> Shell<W> {
             ..
         } = self;
         #[cfg(unix)]
-        let _ = end_agent_channel(listener.as_ref(), connections, deadline);
+        let _ = end_agent_channel(listener.as_ref(), connections, deadline, || {
+            await_quit_supersede(quit_supersede.as_ref(), Some(deadline));
+        });
+        #[cfg(not(unix))]
+        await_quit_supersede(quit_supersede.as_ref(), None);
         drop(provider);
         drop(sender);
         match prover {
@@ -1497,11 +1541,28 @@ impl<W: Write> Shell<W> {
 }
 
 /// `instant` plus `ms` milliseconds, or `instant` itself when that cannot be told.
-#[cfg(unix)]
 fn after_ms(instant: Instant, ms: u64) -> Instant {
     instant
         .checked_add(Duration::from_millis(ms))
         .unwrap_or(instant)
+}
+
+/// The stop's wait for the answer of the quit's `Supersede` (D.8.1; R8-75 as R8-82 changed
+/// it). None when `answer` is `None`: this quit routed no `Supersede` to the unlink worker, as
+/// on a fault's path or in a run without Google. Else until the answer comes, the unlink worker
+/// is gone, or the earlier of [`QUIT_SUPERSEDE_WAIT_MS`] from now and `deadline` passes: the
+/// stop's one deadline on unix, none off unix, where the cap alone bounds it. It never waits
+/// for an `Unlink` in flight. A worker that is blocked on a send to the main loop's channel
+/// when the quit comes, or busy with a job ahead of the quit's (an `Unlink` with a
+/// revocation), takes the quit's job only after; the wait then ends at its cap. That is
+/// accepted.
+fn await_quit_supersede(answer: Option<&Receiver<()>>, deadline: Option<Instant>) {
+    let Some(answer) = answer else {
+        return;
+    };
+    let cap = after_ms(Instant::now(), QUIT_SUPERSEDE_WAIT_MS);
+    let until = deadline.map_or(cap, |deadline| deadline.min(cap));
+    let _ = answer.recv_timeout(until.saturating_duration_since(Instant::now()));
 }
 
 /// Ends the agent channel at a stop (R6-61, R6-72), in these steps, no wait past `deadline`,
@@ -1510,9 +1571,10 @@ fn after_ms(instant: Instant, ms: u64) -> Instant {
 /// 1. the accept thread refuses every new stream, with no count;
 /// 2. every writer is sent its close, after the frames it holds, and its sender is dropped;
 ///    from here every close is sent;
-/// 3. the writers are awaited, together, until `deadline`;
-/// 4. the writers still running are shut down;
-/// 5. the socket file is removed if it is still this user's socket.
+/// 3. `between` runs: the stop's wait for the quit's `Supersede` (`await_quit_supersede`);
+/// 4. the writers are awaited, together, until `deadline`;
+/// 5. the writers still running are shut down;
+/// 6. the socket file is removed if it is still this user's socket.
 ///
 /// The entries stay, with their writers, until the caller drops them; the stop drops them at
 /// once after these steps, before the rule checker's stop ([`end_agent_channel`]).
@@ -1521,11 +1583,13 @@ fn stop_agent_channel(
     listener: Option<&AgentListener>,
     connections: &mut HashMap<ConnectionId, AgentConnection>,
     deadline: Instant,
+    between: impl FnOnce(),
 ) -> bool {
     if let Some(listener) = listener {
         listener.stop_accepting();
     }
     close_writers(connections);
+    between();
     let ended = await_writers(connections, deadline);
     shut_down_writers(connections);
     if let Some(listener) = listener {
@@ -1537,15 +1601,16 @@ fn stop_agent_channel(
 /// The agent channel's steps at a stop ([`stop_agent_channel`]), and then the drop of every
 /// connection's entry, with its writer's descriptor of the stream (R6-78 (c), R6-84): once
 /// the listener's reader and writer threads have let go too, a peer that waits in a read sees
-/// the end, without waiting for the rule checker's stop. Whether every writer ended before
-/// `deadline`.
+/// the end, without waiting for the rule checker's stop. `between` runs between the writers'
+/// closes and the wait for them. Whether every writer ended before `deadline`.
 #[cfg(unix)]
 fn end_agent_channel(
     listener: Option<&AgentListener>,
     mut connections: HashMap<ConnectionId, AgentConnection>,
     deadline: Instant,
+    between: impl FnOnce(),
 ) -> bool {
-    let ended = stop_agent_channel(listener, &mut connections, deadline);
+    let ended = stop_agent_channel(listener, &mut connections, deadline, between);
     drop(connections);
     ended
 }
@@ -1665,7 +1730,7 @@ impl LinkJob {
             LinkJob::SignIn(SignInJob::Connect(_)) => {
                 "fabric-broker: a sign-in came with no account link attached; it is not carried out"
             }
-            LinkJob::Unlink(UnlinkJob::Supersede(_)) => {
+            LinkJob::Unlink(UnlinkJob::Supersede(..)) => {
                 "fabric-broker: a supersede came with no account link attached; it is not carried out"
             }
             LinkJob::SignIn(SignInJob::Forget(_)) => {
@@ -1688,8 +1753,9 @@ enum SignInJob {
 
 /// One job of the unlink worker.
 enum UnlinkJob {
-    /// A supersede of one sign-in, answered `Superseded`.
-    Supersede(FlowName),
+    /// A supersede of one sign-in, answered `Superseded` on the main loop's channel; the
+    /// quit's carries the sender of a channel of its own, and is answered only there.
+    Supersede(FlowName, Option<Sender<()>>),
     /// An unlink, answered `Unlinked`.
     Unlink(UnlinkOrder),
 }
@@ -1710,7 +1776,7 @@ impl ProviderOrder {
                 Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Connect(order))))
             }
             Job::Supersede(flow) => Err(NotAnOrder::Link(LinkJob::Unlink(UnlinkJob::Supersede(
-                flow,
+                flow, None,
             )))),
             Job::Forget(account_id) => Err(NotAnOrder::Link(LinkJob::SignIn(SignInJob::Forget(
                 account_id,
@@ -1869,8 +1935,8 @@ struct LinkWorkers {
     sign_in: Sender<SignInJob>,
     /// The unlink worker's queue.
     unlink: Sender<UnlinkJob>,
-    /// The link's quit mark, taken before the sign-in handle moved to its thread (R8-72).
-    #[expect(dead_code, reason = "no path of the shell sets the quit mark yet")]
+    /// The link's quit mark, taken before the sign-in handle moved to its thread (R8-72);
+    /// [`Shell::quit`] and [`Shell::stop`] set it.
     quit: fabric_google_calendar::QuitMark,
 }
 
@@ -1916,11 +1982,13 @@ fn start_sign_in(
 }
 
 /// Starts the unlink handle `link` on one thread (R8-73). A `Supersede` supersedes its sign-in
-/// and is answered `Superseded`. An `Unlink` supersedes first when the order names a
-/// generation, then unlinks with the order's `revoke`, and is answered `Unlinked` with the
-/// order's id and account, and the revocation's outcome only when the order asked for one; the
-/// supersede inside it has no answer of its own. Every answer is a blocking send, so an
-/// `Unlinked` is never dropped. `Err` when the thread cannot be started.
+/// and is answered `Superseded`; the quit's is answered only on its own channel, to the stop,
+/// never on the main loop's (R8-75 as R8-82 changed it). An `Unlink` supersedes first when the
+/// order names a generation, then unlinks with the order's `revoke`, and is answered
+/// `Unlinked` with the order's id and account, and the revocation's outcome only when the order
+/// asked for one; the supersede inside it has no answer of its own. Every answer on the main
+/// loop's channel is a blocking send, so an `Unlinked` is never dropped. `Err` when the thread
+/// cannot be started.
 fn start_unlink(
     mut link: Box<dyn AccountLink>,
     events: SyncSender<Event>,
@@ -1931,8 +1999,13 @@ fn start_unlink(
         .spawn(move || {
             for job in received {
                 let event = match job {
-                    UnlinkJob::Supersede(flow) => {
+                    UnlinkJob::Supersede(flow, quit) => {
                         let ended = link.supersede(&flow.account_id, flow.generation);
+                        if let Some(answer) = quit {
+                            // The stop may have stopped waiting; the core is stopped.
+                            let _ = answer.send(());
+                            continue;
+                        }
                         Event::Superseded(Box::new(flow), ended)
                     }
                     UnlinkJob::Unlink(order) => {
@@ -6514,6 +6587,7 @@ mod tests {
                 run.shell.listener.as_ref(),
                 &mut run.shell.connections,
                 deadline,
+                || {},
             );
             assert!(ended, "a writer did not end within its bound");
             assert!(
@@ -6566,6 +6640,7 @@ mod tests {
                 run.shell.listener.as_ref(),
                 &mut run.shell.connections,
                 deadline,
+                || {},
             );
             let took = began.elapsed();
             assert!(!ended, "the stuck writer ended");
@@ -6832,7 +6907,8 @@ mod tests {
             assert!(end_agent_channel(
                 run.shell.listener.as_ref(),
                 connections,
-                deadline
+                deadline,
+                || {}
             ));
             let within = 2 * Duration::from_millis(READ_POLL_MS) + Duration::from_secs(1);
             match ended.recv_timeout(within) {

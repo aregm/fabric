@@ -73,11 +73,14 @@ pub(crate) fn conflict_because<T>(
 /// The answer to a pause of an agent that is pending or removed (C.3.5).
 pub(crate) const NOT_APPROVED_MESSAGE: &str = "This agent is not approved.";
 
-/// The answer to a command that would grow the owner's records past their budget. The agents
-/// count toward the budget, but the owner can only shorten the other records.
-pub(crate) const BUDGET_MESSAGE: &str = "The recipient sets, profiles, grants and agents would \
-     no longer fit in one snapshot frame of 1,048,576 bytes, so remove or shorten some recipient \
-     sets, profiles or grants first.";
+/// The answer to a command that would grow the owner's records past their budget: the records
+/// are kept within `OWNER_STATE_BUDGET_BYTES` (720 KiB), so that a snapshot fits one frame of
+/// 1,048,576 bytes (R8-83). The agents and the accounts count toward the budget, but the owner
+/// can only shorten or delete the other records.
+pub(crate) const BUDGET_MESSAGE: &str = "Fabric Calendar has no room for this: your groups, \
+     profiles, permissions, agents and accounts together must fit in a fixed space, and this \
+     would pass it. Delete or shorten a group, or take back a permission, and try again. \
+     Removing an agent or disconnecting an account frees no room.";
 
 /// Refuses a command whose changes so far grew the owner's records (`before` bytes) past
 /// their budget, so that a snapshot stays within the frame bound (README section 1).

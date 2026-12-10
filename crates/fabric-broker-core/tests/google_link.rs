@@ -32,11 +32,11 @@ const FIVE: [&str; 5] = [
     "https://www.googleapis.com/auth/calendar.events",
 ];
 /// The fixed answer to `connect_google` in a run without Google (`frames::CONNECT_GOOGLE_MESSAGE`).
-const CONNECT_GOOGLE_TEXT: &str = "This build cannot connect a Google account yet; CD-W05 adds it.";
+const CONNECT_GOOGLE_TEXT: &str = "This run of Fabric Calendar is not set up for Google, so it cannot start a sign-in. Nothing was changed.";
 /// The refusal of an account with no provider account.
 const NOT_GOOGLE: &str = "This account is not a Google account.";
 /// The refusal of a new account past the owner's budget.
-const NO_ROOM: &str = "Fabric cannot hold another account.";
+const NO_ROOM: &str = "Fabric Calendar has no room left for another account. Disconnecting an account does not make room; deleting a group or taking back a permission can.";
 /// When the refresh token of a passing outcome ends.
 const TOKEN_ENDS_MS: i64 = 1_800_000_000_000;
 
@@ -263,7 +263,7 @@ fn snapshot_entry(h: &mut Harness, member: &str, account_id: &str) -> Value {
 // Without Google.
 
 /// R8-56, R8-6: in a practice run, in a run with no provider, in a run with nothing attached
-/// and in the synthetic run, `connect_google` is refused `unknown_method` with today's text, with
+/// and in the synthetic run, `connect_google` is refused `unknown_method` with its fixed text, with
 /// no account id and with one. It is not stored: the same command id is answered the same way
 /// again and can then name another command. Nothing is committed and no link job leaves.
 #[test]

@@ -35,6 +35,10 @@ const LIST_DROPPED: &str =
 const CONNECT_DROPPED: &str =
     "fabric-broker: a sign-in came with no account link attached; it is not carried out";
 
+/// The line of a supersede that reaches a shell with no link workers.
+const SUPERSEDE_DROPPED: &str =
+    "fabric-broker: a supersede came with no account link attached; it is not carried out";
+
 /// Attachments of a run with Google whose rule checker is Isabelle, ready.
 fn google_attachments() -> Attachments {
     Attachments {
@@ -74,7 +78,7 @@ fn system_permit(job: &SystemProofJob) -> SystemProofDone {
     }
 }
 
-/// D.0 (the lead's point 7 of R8-82): the core accepts a scripted system proof in a shell unit
+/// D.0 (R8-82, point 7): the core accepts a scripted system proof in a shell unit
 /// test. The core starts with Google attached and an Isabelle rule checker ready; the shell's
 /// prover slot is the test's channel, and the shell has no Google workers. A `connect_google`
 /// and a passing outcome fed by hand make the account connected; its list proof reaches the
@@ -295,17 +299,9 @@ impl Run {
         .expect("an id")
     }
 
-    /// The fake's clock set to the system's, so the identity token's times pass the adapter's
-    /// check on its system clock; then the person allows the sign-in at `address`.
+    /// The person allows the sign-in at `address` ([`allow_at`]).
     fn allow(&self, address: &Secret) {
-        let now = i64::try_from(now_ms()).expect("the time fits i64");
-        self.fake.with_state(|s| s.set_now_ms(now));
-        let visit = self
-            .fake
-            .browser()
-            .visit(address.expose(), Decision::allow())
-            .expect("the visit");
-        assert_eq!(visit.authorization.status, 302, "the fake did not redirect");
+        allow_at(&self.fake, address);
     }
 
     /// A new account signed in through the shell's sign-in worker and `browser`, its outcome
@@ -325,6 +321,18 @@ impl Run {
         let Run { shell, events, .. } = self;
         assert!(shell.stop(&events));
     }
+}
+
+/// The fake's clock set to the system's, so the identity token's times pass the adapter's check
+/// on its system clock; then the person allows the sign-in at `address` at `fake`.
+fn allow_at(fake: &FakeGoogle, address: &Secret) {
+    let now = i64::try_from(now_ms()).expect("the time fits i64");
+    fake.with_state(|s| s.set_now_ms(now));
+    let visit = fake
+        .browser()
+        .visit(address.expose(), Decision::allow())
+        .expect("the visit");
+    assert_eq!(visit.authorization.status, 302, "the fake did not redirect");
 }
 
 /// D.1 (R8-77): `connect_google` through the shell; the sign-in worker runs the adapter against
@@ -406,7 +414,7 @@ fn a_disconnect_with_a_revocation_revokes_and_leaves_no_token() {
     run.stop();
 }
 
-/// D.4 (the lead's point 5 of R8-82): with the test key and no test browser, the product's
+/// D.4 (R8-82, point 5): with the test key and no test browser, the product's
 /// browser of the test key opens nothing and answers that it did not open; the sign-in ends
 /// `browser_not_opened` at once, well inside the listener's 300 s, and the fake is never asked.
 #[test]
@@ -772,4 +780,328 @@ fn the_sign_in_worker_hands_over_each_outcome_before_its_next_job() {
     }
     assert!(fake.log().is_empty(), "the fake was asked");
     assert!(shell.stop(&events));
+}
+
+/// The quit's wait (D.8.1; R8-75 as R8-82 changed it): a sign-in of a new account under way,
+/// waiting at the browser, and every event the workers sent until then fed to the core, so the
+/// main channel is empty when the quit comes.
+fn sign_in_under_way(label: &str) -> (Run, RecordingBrowser, Id) {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new(label, Some(browser.clone()));
+    let account_id = run.connect_google();
+    let _ = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the sign-in opened the browser");
+    while let Ok(event) = run.events.recv_timeout(Duration::from_millis(300)) {
+        run.feed(event);
+    }
+    (run, browser, account_id)
+}
+
+/// The flow of an account that no core knows, for a `Supersede` that is not the quit's.
+fn other_flow() -> FlowName {
+    FlowName {
+        account_id: Id::new("account-other").expect("an id"),
+        generation: 1,
+    }
+}
+
+/// The quit while a sign-in is under way and the unlink worker is free (R8-75 as R8-82 changed
+/// it): the quit routes the core's `Supersede` with a channel of its own; the stop's wait ends
+/// at its answer, well before its cap; the sign-in ends `Cancelled(Superseded)`. The quit's
+/// `Supersede` is never answered on the main channel, while one that is not the quit's, routed
+/// before the quit, is. The main channel is kept drained: the test read every event before the
+/// quit, and the sign-in's outcome is the one event that follows. Bound: the stop takes less
+/// than `QUIT_SUPERSEDE_WAIT_MS`; only a wait to the cap reaches it.
+#[test]
+fn a_quit_during_a_sign_in_is_answered_off_the_main_channel_well_before_the_cap() {
+    let (mut run, _browser, account_id) = sign_in_under_way("google-quit-free");
+    run.shell
+        .route(&run.broker, vec![Job::Supersede(other_flow())]);
+    let Event::Superseded(named, ended) = run.next_event() else {
+        panic!("not the answer of the supersede that is not the quit's");
+    };
+    assert_eq!((*named, ended), (other_flow(), false));
+    assert!(run.events.try_recv().is_err(), "an event is left unread");
+    assert!(run.shell.quit_supersede.is_none());
+
+    run.shell.quit(&mut run.broker, now_ms()).unwrap();
+    assert!(
+        run.shell.quit_supersede.is_some(),
+        "the quit routed no Supersede"
+    );
+    let Run {
+        _dir,
+        fake,
+        broker,
+        shell,
+        events,
+        ..
+    } = run;
+    let began = Instant::now();
+    assert!(shell.stop(&events));
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        "the stop took {took:?}"
+    );
+    let Ok(Event::Connected(outcome)) = events.recv_timeout(ANSWER_BOUND) else {
+        panic!("the sign-in's outcome is not the next event");
+    };
+    assert_eq!(outcome.account_id, account_id);
+    assert_eq!(
+        outcome.result,
+        ConnectResult::Cancelled(ConnectProblem::Superseded)
+    );
+    assert!(
+        events.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a further event came: the quit's Supersede was answered on the main channel"
+    );
+    assert!(fake.log().is_empty(), "the fake was asked");
+    drop(broker);
+}
+
+/// D.8.6: a blocked unlink worker costs the wait its cap and no more (R8-75 as R8-82 changed
+/// it). Before the quit, `QUEUED_EVENTS + 1` supersedes that are not the quit's go to the unlink
+/// worker and nobody reads the main channel: their answers fill it and the worker blocks on the
+/// last send, so it cannot take the quit's job. The stop then waits `QUIT_SUPERSEDE_WAIT_MS`
+/// and goes on. Bounds a loaded machine meets: at least `QUIT_SUPERSEDE_WAIT_MS` (the wait ends
+/// by its cap, which begins after the stop began), and at most `QUIT_WRITE_BOUND_MS` plus 1 s,
+/// the margin of the stop's other tests. Once the test reads, the worker answers those
+/// supersedes on the main channel, then takes the quit's job, which ends the sign-in; the
+/// quit's own answer never reaches the main channel.
+#[test]
+fn quit_waits_at_most_quit_supersede_wait_ms_for_the_supersede_acknowledgement() {
+    let (mut run, _browser, account_id) = sign_in_under_way("google-quit-blocked");
+    run.shell.route(
+        &run.broker,
+        (0..=QUEUED_EVENTS)
+            .map(|_| Job::Supersede(other_flow()))
+            .collect(),
+    );
+    run.shell.quit(&mut run.broker, now_ms()).unwrap();
+    assert!(
+        run.shell.quit_supersede.is_some(),
+        "the quit routed no Supersede"
+    );
+    let Run {
+        _dir,
+        fake,
+        broker,
+        shell,
+        events,
+        ..
+    } = run;
+    let began = Instant::now();
+    assert!(shell.stop(&events));
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        "the stop took {took:?}"
+    );
+    assert!(
+        took <= Duration::from_millis(QUIT_WRITE_BOUND_MS) + Duration::from_secs(1),
+        "the stop took {took:?}"
+    );
+    let mut superseded = 0;
+    let outcome = loop {
+        match events.recv_timeout(ANSWER_BOUND) {
+            Ok(Event::Superseded(named, _)) => {
+                assert_eq!(*named, other_flow());
+                superseded += 1;
+            }
+            Ok(Event::Connected(done)) => break done,
+            Ok(_) => panic!("an event that is neither a supersede's nor the sign-in's"),
+            Err(e) => panic!("no answer of a worker: {e}"),
+        }
+    };
+    assert_eq!(superseded, QUEUED_EVENTS + 1);
+    assert_eq!(outcome.account_id, account_id);
+    assert_eq!(
+        outcome.result,
+        ConnectResult::Cancelled(ConnectProblem::Superseded)
+    );
+    assert!(
+        events.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a further event came: the quit's Supersede was answered on the main channel"
+    );
+    assert!(fake.log().is_empty(), "the fake was asked");
+    drop(broker);
+}
+
+/// The mark at the quit (D.8.1; R8-82, point 2 (d)): a `Connect` still queued behind a sign-in
+/// under way when the quit comes opens no browser. The quit's `Supersede` ends the sign-in under
+/// way; the queued `Connect`, of another account, which that supersede does not name, is
+/// answered `Cancelled(Superseded)` by the mark set in `Shell::quit`, without a flow. Both
+/// outcomes are read, and the browser is checked, after the quit and before the stop, which
+/// sets the mark again.
+#[test]
+fn a_connect_queued_at_the_quit_opens_no_browser() {
+    let (mut run, browser, account_id) = sign_in_under_way("google-quit-mark");
+    let queued = Id::new("account-queued").expect("an id");
+    run.shell.route(&run.broker, vec![connect_order(&queued)]);
+    run.shell.quit(&mut run.broker, now_ms()).unwrap();
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 2 {
+        match run.events.recv_timeout(ANSWER_BOUND) {
+            Ok(Event::Connected(done)) => outcomes.push((done.account_id, done.result)),
+            Ok(_) => panic!("an event that is not a sign-in's"),
+            Err(e) => panic!("no answer of the sign-in worker: {e}"),
+        }
+    }
+    let cancelled = ConnectResult::Cancelled(ConnectProblem::Superseded);
+    assert_eq!(
+        outcomes,
+        [(account_id, cancelled.clone()), (queued, cancelled)]
+    );
+    assert!(
+        browser
+            .wait_for_address(Duration::from_millis(300))
+            .is_none(),
+        "the queued sign-in opened the browser"
+    );
+    assert!(run.fake.log().is_empty(), "the fake was asked");
+    run.stop();
+}
+
+/// The mark at a stop with no quit, a fault's path (R8-82, point 2 (d)): the stop
+/// sets the mark; no `Supersede` was routed, so nothing waits: the stop takes less than
+/// `QUIT_SUPERSEDE_WAIT_MS`. The sign-in under way goes on; once the person allows it, it
+/// ends, and the `Connect` queued behind it is answered `Cancelled(Superseded)` by the mark and
+/// opens no browser.
+#[test]
+fn a_stop_without_a_quit_sets_the_mark_and_waits_for_nothing() {
+    let browser = RecordingBrowser::new();
+    let mut run = Run::new("google-stop-mark", Some(browser.clone()));
+    let first = Id::new("account-first").expect("an id");
+    let queued = Id::new("account-queued").expect("an id");
+    run.shell.route(
+        &run.broker,
+        vec![connect_order(&first), connect_order(&queued)],
+    );
+    let address = browser
+        .wait_for_address(ANSWER_BOUND)
+        .expect("the first sign-in opened the browser");
+    let mark = run
+        .shell
+        .link
+        .as_ref()
+        .expect("the link workers")
+        .quit
+        .clone();
+    assert_eq!(format!("{mark:?}"), "QuitMark(false)");
+    assert!(run.shell.quit_supersede.is_none());
+    let Run {
+        _dir,
+        fake,
+        broker,
+        shell,
+        events,
+        ..
+    } = run;
+    let began = Instant::now();
+    assert!(shell.stop(&events));
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        "the stop took {took:?}"
+    );
+    assert_eq!(format!("{mark:?}"), "QuitMark(true)");
+    allow_at(&fake, &address);
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 2 {
+        match events.recv_timeout(ANSWER_BOUND) {
+            Ok(Event::Connected(done)) => outcomes.push((done.account_id, done.result)),
+            Ok(_) => panic!("an event that is not a sign-in's"),
+            Err(e) => panic!("no answer of the sign-in worker: {e}"),
+        }
+    }
+    assert_eq!(outcomes[0].0, first);
+    assert!(
+        matches!(outcomes[0].1, ConnectResult::Connected { .. }),
+        "{:?}",
+        outcomes[0].1
+    );
+    assert_eq!(
+        outcomes[1],
+        (queued, ConnectResult::Cancelled(ConnectProblem::Superseded))
+    );
+    assert!(
+        browser
+            .wait_for_address(Duration::from_millis(300))
+            .is_none(),
+        "the queued sign-in opened the browser"
+    );
+    drop(broker);
+}
+
+/// Without link workers the stop is as before (R8-75 as R8-82 changed it): the core, with
+/// Google attached, hands out the quit's `Supersede` for its sign-in, and the shell drops it
+/// with its line, so nothing waits: the stop takes less than `QUIT_SUPERSEDE_WAIT_MS`.
+#[test]
+fn without_link_workers_a_quit_routes_no_supersede_and_the_stop_does_not_wait() {
+    let dir = TempDir::new("google-quit-no-workers");
+    let config = config(&dir.data(), false, None);
+    let (mut broker, started) = start_google(&config);
+    let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+    let mut shell = Shell::new(Vec::new(), plan_of(&config, 0), sender);
+    shell.emit(&broker, started).unwrap();
+    let _ = owner(
+        &mut shell,
+        &mut broker,
+        "connect-1",
+        "connect_google",
+        json!({ "account_id": null }),
+    );
+    assert_eq!(shell.dropped, [CONNECT_DROPPED]);
+    shell.quit(&mut broker, now_ms()).unwrap();
+    assert_eq!(shell.dropped, [CONNECT_DROPPED, SUPERSEDE_DROPPED]);
+    assert!(shell.quit_supersede.is_none());
+    let began = Instant::now();
+    assert!(shell.stop(&events));
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS),
+        "the stop took {took:?}"
+    );
+}
+
+/// The wait ends at the earlier of its cap and the stop's deadline (R8-82, point 2 (a)): with no
+/// answer routed it does not wait; with a deadline 20 ms away and no answer it ends at that
+/// deadline, before the cap; with the worker gone it ends at once (bound: less than
+/// `QUIT_SUPERSEDE_WAIT_MS` each). With the worker alive and no answer, a deadline 10 s away and
+/// no deadline (off unix) each end at the cap (bounds: at least `QUIT_SUPERSEDE_WAIT_MS`, which
+/// `recv_timeout` cannot undershoot, and less than 5 s, which a loaded machine meets).
+#[test]
+fn the_wait_ends_at_the_stops_deadline_when_that_comes_first() {
+    let cap = Duration::from_millis(QUIT_SUPERSEDE_WAIT_MS);
+    let began = Instant::now();
+    await_quit_supersede(None, Some(after_ms(began, QUIT_WRITE_BOUND_MS)));
+    assert!(began.elapsed() < cap, "{:?}", began.elapsed());
+
+    let (answer, answered) = mpsc::channel::<()>();
+    let deadline = after_ms(Instant::now(), 20);
+    let began = Instant::now();
+    await_quit_supersede(Some(&answered), Some(deadline));
+    assert!(
+        Instant::now() >= deadline,
+        "the wait ended before the deadline"
+    );
+    assert!(began.elapsed() < cap, "{:?}", began.elapsed());
+
+    for deadline in [Some(after_ms(Instant::now(), 10_000)), None] {
+        let began = Instant::now();
+        await_quit_supersede(Some(&answered), deadline);
+        let took = began.elapsed();
+        assert!(took >= cap, "{deadline:?}: the wait took {took:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "{deadline:?}: the wait took {took:?}"
+        );
+    }
+
+    drop(answer);
+    let began = Instant::now();
+    await_quit_supersede(Some(&answered), None);
+    assert!(began.elapsed() < cap, "{:?}", began.elapsed());
 }

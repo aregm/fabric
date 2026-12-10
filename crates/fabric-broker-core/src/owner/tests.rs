@@ -534,7 +534,7 @@ fn an_oversized_line_is_malformed() {
 }
 
 #[test]
-fn connect_google_is_unknown_in_this_build_and_not_stored() {
+fn connect_google_is_unknown_in_a_run_without_google_and_not_stored() {
     let mut run = Run::new(testing::isabelle());
     let output = run.send("connect-1", "connect_google", json!({"account_id": null}));
     let OwnerResponse::Error { error, .. } = (match &output.owner[..] {
@@ -547,7 +547,7 @@ fn connect_google_is_unknown_in_this_build_and_not_stored() {
     assert_eq!(error.fault.detail(), Value::Null);
     assert_eq!(
         error.message.as_str(),
-        "This build cannot connect a Google account yet; CD-W05 adds it."
+        "This run of Fabric Calendar is not set up for Google, so it cannot start a sign-in. Nothing was changed."
     );
     assert_eq!(
         run.store(|s| s.read(|r| r.command(&id("connect-1"))).unwrap()),

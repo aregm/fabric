@@ -27,9 +27,12 @@ pub(crate) const OVERSIZED_MESSAGE: &str = "The frame is longer than 1,048,576 b
 /// The answer whose frame would be longer than the frame limit (README section 1).
 pub(crate) const TOO_LONG_MESSAGE: &str = "The answer would be longer than 1,048,576 bytes, so \
      the broker cannot send it; remove some recipient sets, profiles or grants.";
-/// The answer to `connect_google` in this build (design 5.3, CCR-1).
-pub(crate) const CONNECT_GOOGLE_MESSAGE: &str =
-    "This build cannot connect a Google account yet; CD-W05 adds it.";
+/// The answer to `connect_google` in a run without Google (design 5.3, CCR-1, R8-83).
+pub(crate) const CONNECT_GOOGLE_MESSAGE: &str = "This run of Fabric Calendar is not set up for \
+     Google, so it cannot start a sign-in. Nothing was changed.";
+/// The answer to `refresh_calendars` in a run without Google (R8-83).
+pub(crate) const REFRESH_CALENDARS_MESSAGE: &str = "This run of Fabric Calendar is not set up \
+     for Google, so it cannot list calendars. Nothing was changed.";
 /// The answer to a method or change that contract schema version 3 added and this build cannot
 /// run yet.
 pub(crate) const NOT_IN_THIS_BUILD_MESSAGE: &str =

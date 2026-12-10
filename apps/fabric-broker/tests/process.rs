@@ -970,7 +970,7 @@ fn refused_decisions_and_a_denial() {
 }
 
 #[test]
-fn connect_google_is_not_available_until_cd_w05() {
+fn connect_google_is_not_available_in_a_run_without_google() {
     let fixtures = contract_dir().join("fixtures/messages");
     let mut frames = Vec::new();
     for entry in std::fs::read_dir(fixtures).unwrap() {
@@ -1001,7 +1001,7 @@ fn connect_google_is_not_available_until_cd_w05() {
         };
         assert_eq!(
             error.message.as_str(),
-            "This build cannot connect a Google account yet; CD-W05 adds it."
+            "This run of Fabric Calendar is not set up for Google, so it cannot start a sign-in. Nothing was changed."
         );
     }
     // Not stored: the same id is answered the same way again, not as a reused command.

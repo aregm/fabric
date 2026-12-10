@@ -159,7 +159,9 @@ fn main() -> ExitCode {
     let ending = Arc::new(AtomicBool::new(false));
     spawn_reader(sender, Arc::clone(&ending));
     let code = run(&mut shell, &mut broker, started, &events, &ending);
-    // After the last frames: the agent channel ends, then the Isabelle worker stops and its
+    // After the last frames: the link's quit mark is set, the agent channel ends, with the wait
+    // for the quit's `Supersede`, when the quit routed one, between the writers' closes and the
+    // wait for them, then the Isabelle worker stops and its
     // work directory goes. Then the store closes, so its lock covered that stop; a fault of the
     // close is said on stderr and leaves the exit code as it is.
     shell.stop(&events);
