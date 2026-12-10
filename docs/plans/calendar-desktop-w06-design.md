@@ -17,9 +17,9 @@ default of section 11.2 is the owner's to change.
 
 Date 2026-11-17. Status: Proposed. Three independent readers critiqued the first draft before anything was built
 (section 12). Phase 2 of the bridge is section 14 (2026-12-06); two independent readers critiqued it (14.8). Two
-corrections to the bridge's reader after phase 2 are 14.9 and 14.10 (2026-12-08). What the first three pull
-requests of step P6 of the phase 2 design built on the broker's side, and what it uses of the bridge, is 14.11
-(2026-12-09). Gate `CD-G2c` is not closed by this document or by phase 1.
+corrections to the bridge's reader after phase 2 are 14.9 and 14.10 (2026-12-08). What the second, third and
+fourth pull requests of step P6 of the phase 2 design built on the broker's side, and what it uses of the
+bridge, is 14.11 (2026-12-09). Gate `CD-G2c` is not closed by this document or by phase 1.
 
 Abbreviations (paths relative to the repository root):
 
@@ -703,10 +703,14 @@ needs a card.
 `Broker::seed` stays what it is, a debug seam for the synthetic agent and the practice account (W04 5.10, D11).
 A real agent never comes from it. In a release build agents exist only through the approval of 5.2.
 
-For the practice run of S5 a real client enrolls the same way, through the same commands. Today's binary cannot
-host it: the practice calendar exists only together with the synthetic agent, which then runs its own script
-(`apps/fabric-broker/src/shell.rs`), and a practice read has no path to a result. Both are asked of the lead
-(LR-B6, LR-C4).
+For the practice run of S5 a real client enrolls the same way, through the same commands. When this was written
+the binary could not host it: the practice calendar existed only together with the synthetic agent, which then
+ran its own script (`apps/fabric-broker/src/shell.rs`), and a practice read had no path to a result. Both were
+asked of the lead (LR-B6, LR-C4). The second was answered first, by step P5b of the phase 2 design (pull request
+72): the agent takes the result of a read with `fabric_request_result`, and the practice calendar answers the
+read. The first was answered by the fourth pull request of step P6 (P2D E.1.2 row 4, E.1.10; pull request 90): a
+debug build with the test key and Isabelle is a practice run, with or without the synthetic agent. Since then a
+real agent reaches both (14.11).
 
 ### 5.7 Removal
 
@@ -1674,9 +1678,10 @@ protects it; the order of its shutdowns does not, and a test that reads to the e
 ### 14.11 After step P6: the broker's listener as built, and what it uses of the bridge (2026-12-09)
 
 The third pull request of P2D step P6 (pull request 87, merged 2026-12-09) gave the broker its listener and put
-the bridge into the application's bundle. Pull request 86 (14.10) was merged before it. This subsection records
-what is now true on the bridge's side. It changes this document alone. The CD-W06 session reviewed pull request
-87 by reading it, for the requests W6-6 and W6-9 (13). It ran none of it.
+the bridge into the application's bundle. Pull request 86 (14.10) was merged before it. The fourth (pull request
+90) gave a real agent the practice run. This subsection records what is now true on the bridge's side. It changes
+this document alone. The CD-W06 session reviewed pull request 87 by reading it, for the requests W6-6 and W6-9
+(13). It did not review pull request 90; what is said of it here is read from `main`. It ran none of either.
 
 **The requests of 7.2 that step P6 answers.**
 
@@ -1686,10 +1691,9 @@ what is now true on the bridge's side. It changes this document alone. The CD-W0
 | LR-B2 | `run` is made with mode 0700 and the socket is set to 0600, each checked under the mask 07777; these are the bridge's own checks (4.2). The broker took the second form of the request: it checks the path's length and does not bind by the relative name. On macOS a path over 103 bytes is not bound, `run` is not made, and `health` says `path_too_long` (R7, P2D OPC5). A stale socket is removed only when it is a socket of this user and the store is open |
 | LR-B3 | The peer's user id is read on every accepted connection. On macOS it is read alone, with no process id (14.9). Linux reads the peer's credentials and uses only the user id. Any other system refuses every peer |
 | LR-B5 | Built with the second pull request of step P6, in the broker's shell (P2D C.10) |
+| LR-B6 | Built with the fourth pull request of step P6 (P2D E.1.2 row 4, E.1.10): a debug build with the test key and a configured Isabelle is a practice run, with or without the synthetic agent; row 4 has none. The broker's answer to the proof, pending or approved, then says `practice`. While that connection is up the bridge begins the first block of every tool result with its practice sentence, and the answer to a waiting agent of such a proof begins with it too. An answer made with no connection up does not, and that includes `broker_not_running` for the calls whose connection has just ended (14.1 B3, 3.7) |
+| LR-C4, the result of a read | Built before step P6, in step P5b of P2D (pull request 72): the agent takes the result of a read with `fabric_request_result`, and the practice calendar answers the read. A real agent reaches it on the practice calendar since the fourth pull request of step P6 |
 | LR-C6 | Built with the second pull request of step P6, in the core: a connection is closed when its agent is removed |
-
-LR-B6, the practice mode for a real agent, is the fourth pull request of step P6. It was not merged when this was
-written.
 
 **What the bridge meets at the broker.**
 
@@ -1731,13 +1735,13 @@ writes. P2D OPC13 relies on B16, and pull request 86 was merged before pull requ
 
 **The bundle (7.5).** `scripts/build-desktop.sh` builds the bridge by its package name with the broker, in one
 profile, and stages both; the bundle holds `Contents/MacOS/fabric-mcp-bridge` beside the broker. It checks the
-bridge's architecture and that `--version` answers. `scripts/verify-desktop.sh`, from the sources, builds and
-stages the debug bridge, runs the lead's test with it (below), checks the release bridge and runs its library's
-tests in release, without the ignored test k06. With `--packaged` it checks that the bundled bridge is an
-executable file, that `--version` answers, that the first line of `config` is the bridge's test line, so that a
-debug bundle holds a debug bridge, and that the text names the bundle's own path; it then runs the same test
-with the bundle's broker and the bundle's bridge. No release bridge executable is built or started by either
-script.
+bridge's architecture and that `--version` answers. `scripts/verify-desktop.sh`, from the sources and on macOS,
+builds and stages the debug bridge, runs the lead's two tests with it (below), checks the release bridge and runs
+its library's tests in release, without the ignored test k06. With `--packaged` it checks that the bundled bridge is
+an executable file, that `--version` answers, that the first line of `config` is the bridge's test line, so that
+a debug bundle holds a debug bridge, and that the text names the bundle's own path; it then runs the same two
+tests with the bundle's broker and the bundle's bridge. With `--live-proofs` it builds the debug bridge beside
+the debug broker for the live test (below). No release bridge executable is built or started by either script.
 
 **What the broker's side takes from the bridge.** A change to any of these is told to the lead first.
 
@@ -1746,27 +1750,55 @@ script.
 - From the executable, in the broker's code: its file name, `fabric-mcp-bridge`, beside the broker's own
   executable.
 - From the library, in the broker's tests: `config_text::TEST_LINE`; `broker::handshake`'s `hello_line`,
-  `prove_line`, `signature`, `read_hello_answer`, `read_prove_answer`, `HelloAnswer` and `ProveAnswer`;
-  `broker::key::AgentKey` with `from_seed` and `pairing_code`; `mcp::render::pending` and its result's
-  `content`; `mcp::render::PRACTICE`; `bridge::ANSWER_LIMIT_MS`.
+  `prove_line`, `signature`, `read_hello_answer` and `read_prove_answer` with its three arguments, `HelloAnswer`
+  with `Nonce`, and `ProveAnswer` with `Approved` and `Pending`, each holding `practice`, and `Error`;
+  `broker::key::AgentKey` with `from_seed` and `pairing_code`; `mcp::render::pending`, and its result's
+  `practice` and `content`; `mcp::render::PRACTICE`; `bridge::ANSWER_LIMIT_MS`, which the tests' own wait of
+  40 s must pass, checked when they are compiled.
 - From the executable, in the two scripts: the form of `--version`; `config --client claude-desktop
   --enrollment <id>`, which reads no key and no socket; its first line in a debug build, whose words
   `scripts/verify-desktop.sh` repeats; the entry `"command": ` with the bridge's own path.
-- From the executable, in the lead's test: the flags `--enrollment`, `--socket` and `--key-dir`; every line of
-  stdout is one JSON value; `initialize` with the revision `2025-11-25` is answered with a result; the tool
-  `fabric_calendar_list`; an error result has `isError` true and the contract's error as JSON in its second
-  block; the sentence for a waiting agent, which the test quotes ("This agent waits for the owner's approval in
-  Fabric Calendar, Agents. Its code is ..."); exit 0 at the end of stdin.
+- From the executable, in the lead's tests: the flags `--enrollment`, `--socket` and `--key-dir`; every line of
+  stdout is one JSON value; `initialize` with the revision `2025-11-25` is answered with a result; the tools by
+  their names; a result has two text blocks, the bridge's words and then the contract's value as JSON; `isError`
+  is true for an error and for a blocked request, and false for a request that waits, is in progress, is
+  reconciled or is completed (3.7); the sentence for a waiting agent, which one test quotes ("This agent waits
+  for the owner's approval in Fabric Calendar, Agents. Its code is ..."); the practice sentence at the start of
+  the first block while a connection of a practice run is up and in the answer to a waiting agent of a practice
+  proof, and not in an answer made with no connection up; exit 0 at the end of stdin.
+- From the Claude Code configuration text, in the live test, which starts the bridge from it: the text begins
+  with the test line; the `.mcp.json` block begins with a line `{` and a line that begins `  "mcpServers"`, and
+  ends with a line `}`; its entry `fabric-calendar` holds `command` and `args`; the arguments are
+  `--enrollment`, the id, `--socket`, the path, `--key-dir`, the path, in that order.
+- From the bridge's stderr, in the live test: the lines that hold "connected, practice run" and "the broker
+  closed the connection".
 
-**What was shown with the real bridge, and what 10.3 still lacks.** One test of the broker starts the real debug
-bridge (`the_real_debug_bridge_enrolls_and_reaches_the_broker` in `apps/fabric-broker/tests/agent_socket.rs`, run
-by name from `scripts/verify-desktop.sh`), with `--socket`, `--key-dir` and a scratch home, against a broker with
-the test key. It shows: `initialize` is answered; the first call is answered as a waiting agent, with the pairing
-code the owner sees and without the practice sentence; after the owner approves, the next call reaches the
-broker and, with no rule prover, is answered `prover_unavailable`; the bridge ends with exit 0 when stdin ends. No
-other test of the broker starts the bridge's executable. So 10.3 still lacks every other row of 10.2 against the
-listener: the list permission, held answers, revocation while polling (S8), removal, restart, the idle end, the
-allow path (LR-B6), and the block and pause paths.
+**What was shown with the real bridge, and what 10.3 still lacks.** Three tests of the broker start the real
+debug bridge with `--socket`, `--key-dir` and a scratch home, against a broker with the test key. No other test
+of the broker starts the bridge's executable.
+
+- `the_real_debug_bridge_enrolls_and_reaches_the_broker` (`apps/fabric-broker/tests/agent_socket.rs`, run by
+  name from `scripts/verify-desktop.sh`): `initialize` is answered; the first call is answered as a waiting
+  agent, with the pairing code the owner sees and without the practice sentence; after the owner approves, the
+  next call reaches the broker and, with no rule prover, is answered `prover_unavailable`; the bridge ends with
+  exit 0 when stdin ends.
+- `the_real_debug_bridge_is_told_practice_in_a_practice_run` (the same file, run with the first): the same in a
+  practice run whose Isabelle is a stand-in. Both answers begin with the practice sentence.
+- `a_real_agent_acts_on_the_practice_calendar_through_the_real_bridge` (`apps/fabric-broker/tests/live.rs`, run
+  by `scripts/verify-desktop.sh --live-proofs` with the real Isabelle): the bridge is started from the broker's
+  own configuration text. The agent waits and is approved; lists the practice calendar; reads availability,
+  which the owner approves, and takes the result with `fabric_request_result`; creates, moves and deletes an
+  event, each approved and applied; is blocked from deleting an event it did not create (the rule
+  `fabric_created`); is blocked while paused (`agent_not_paused`) and lists again when resumed; and is removed,
+  after which its connection is closed and its next call is refused `not_permitted`. Every answer while it is
+  connected begins with the practice sentence, and the refusal after the removal does not.
+
+This session ran none of the three: each is an ignored test, and the session never runs ignored tests. The lead
+reported two passes of the live test on 2026-12-09.
+
+Of 10.3 these show enrollment through the owner's commands, the list permission, the allow path, the block and
+pause paths, and removal. Still not shown with the real bridge: revocation while polling (S8), a restart of the
+broker, the idle end of a session, held answers as such, and the rows of 10.2 one by one against the listener.
 
 ---------------------------------------------------------------------------------------------------------------------
 
