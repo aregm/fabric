@@ -194,6 +194,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// A second connection to the store's database with the test key, as the fault-injection
 /// tests use it (design 7.2). On macOS it keys SQLCipher; elsewhere the store is plain SQLite.
 pub fn raw(data_dir: &Path) -> rusqlite::Connection {
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection = rusqlite::Connection::open(data_dir.join(DATABASE_FILE)).unwrap();
     key_connection(&connection, &TEST_KEY);
     connection
@@ -240,6 +241,7 @@ fn private_database(data_dir: &Path) -> PathBuf {
 /// in `data_dir`, keyed with the test key (SQLCipher on macOS, plain SQLite elsewhere), in one
 /// transaction, and closes it.
 pub fn load_frozen_sql(data_dir: &Path, dump: &str) {
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection = rusqlite::Connection::open(private_database(data_dir)).unwrap();
     key_connection(&connection, &TEST_KEY);
     connection

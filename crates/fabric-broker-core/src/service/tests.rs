@@ -1150,6 +1150,7 @@ fn stored_void_reason(run: &Run, authorization_id: &Id) -> VoidReason {
 
 /// A second connection to the store of `run`, for what no reader of the store returns.
 fn raw_connection(run: &Run) -> rusqlite::Connection {
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection =
         rusqlite::Connection::open(run.dir.data().join(fabric_storage::DATABASE_FILE)).unwrap();
     #[cfg(target_os = "macos")]

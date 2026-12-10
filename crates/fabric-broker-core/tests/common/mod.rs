@@ -261,6 +261,7 @@ pub fn load_frozen(data_dir: &Path, name: &str) {
     if name.ends_with(".sql") {
         let dump = std::fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        fabric_storage::start_up_sqlite().expect("SQLite starts up");
         let connection = rusqlite::Connection::open(&database).expect("open the new database");
         key_with_test_key(&connection);
         connection
@@ -1404,6 +1405,7 @@ pub fn scan(h: &mut Harness, needles: &[&str], backup: Option<&Path>) -> Vec<Pla
 
 /// `file` opened read only as a database keyed with the test key on macOS.
 pub fn open_keyed(file: &Path) -> rusqlite::Connection {
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection =
         rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap_or_else(|e| panic!("open {}: {e}", file.display()));
@@ -2433,6 +2435,7 @@ impl Harness {
     /// A second connection to `broker.db`, keyed with the test key on macOS.
     #[must_use]
     pub fn raw(&self) -> rusqlite::Connection {
+        fabric_storage::start_up_sqlite().expect("SQLite starts up");
         let connection = rusqlite::Connection::open(self.data_dir.join(DATABASE_FILE))
             .expect("open a second connection");
         #[cfg(target_os = "macos")]

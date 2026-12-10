@@ -192,6 +192,7 @@ fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
             b"SQLite format 3\0",
             "the backup is plaintext"
         );
+        fabric_storage::start_up_sqlite().expect("SQLite starts up");
         let wrong = rusqlite::Connection::open(&backup).unwrap();
         common::key_connection(&wrong, &[0x47; 32]);
         assert!(
@@ -203,6 +204,7 @@ fn the_backup_opens_with_the_same_key_and_verifies_chain_and_replay() {
         );
     }
 
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection =
         rusqlite::Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -521,6 +523,7 @@ fn a_held_payload_is_gone_after_its_purge() {
             .unwrap()
             .starts_with("broker-v3-")
     );
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let connection =
         rusqlite::Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -1594,6 +1597,7 @@ fn the_frozen_schema_reads_the_same_from_a_crlf_checkout() {
 #[test]
 fn migration_1_matches_the_frozen_schema() {
     assert_eq!(MIGRATIONS[0].to, 1);
+    fabric_storage::start_up_sqlite().expect("SQLite starts up");
     let empty = rusqlite::Connection::open_in_memory().unwrap();
     empty.execute_batch(MIGRATIONS[0].sql).unwrap();
     assert_eq!(schema_dump(&empty), frozen_schema_v1(), "migration 1 SQL");

@@ -155,7 +155,8 @@ impl Unavailable {
 /// Why [`Store::open`] failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// Exit 78: failed SQLCipher build assertions or an unusable data directory. `check` is fixed text; `path` is the
+    /// Exit 78: a failed SQLite or SQLCipher start-up, failed SQLCipher build assertions, a
+    /// failed key statement or an unusable data directory. `check` is fixed text; `path` is the
     /// data directory when it is the cause.
     Config {
         /// The failed check.
@@ -222,8 +223,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`OpenError::Config`] for a failed build assertion or an unusable data directory;
-    /// [`OpenError::Unavailable`] otherwise.
+    /// [`OpenError::Config`] for a failed SQLite start-up, a failed build assertion, a failed key
+    /// statement or an unusable data directory; [`OpenError::Unavailable`] otherwise.
     pub fn open(options: OpenOptions) -> Result<Store, OpenError> {
         Store::open_with_migrations(options, MIGRATIONS)
     }
@@ -249,6 +250,8 @@ impl Store {
             });
         }
         let supported = migrations.last().map_or(0, |m| m.to);
+        // SQLite's start-up, before a directory or a file is made. Only a success is kept.
+        start_up_sqlite()?;
 
         // 1. The data directory.
         prepare_data_dir(&data_dir)?;
@@ -639,7 +642,7 @@ fn kind_refusal(database: &Path, kind: KeyKind, error: OpenError) -> OpenError {
 
 /// True when the test key opens `database` and its `meta` records the test key.
 fn test_keyed(database: &Path) -> bool {
-    let Ok(connection) = Connection::open_with_flags(
+    let Ok(connection) = connect(
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
@@ -675,6 +678,128 @@ fn refuse_plaintext(database: &Path) -> Result<(), OpenError> {
     #[cfg(not(target_os = "macos"))]
     let _ = database;
     Ok(())
+}
+
+/// The key of nothing: it keys only the in-memory database of [`start_up_sqlite`], which holds no
+/// data and is closed before the start-up returns. It is not the test key and no store's key.
+#[cfg(target_os = "macos")]
+const START_UP_KEY: &str =
+    "PRAGMA key = \"x'0000000000000000000000000000000000000000000000000000000000000000'\";";
+
+/// The refusal of a failed start-up: a final refusal of the configuration.
+const START_UP_REFUSED: OpenError = OpenError::Config {
+    check: "sqlite start-up",
+    path: None,
+};
+
+/// Finishes SQLite's start-up, and on macOS SQLCipher's, before a connection is opened.
+///
+/// Call it first in any code that opens a SQLite connection of its own (a test helper's second
+/// connection, a fixture loader) in a process that also opens a [`Store`]. Every connection of
+/// this crate already calls it, so a process that opens SQLite only through a `Store` needs
+/// nothing more.
+///
+/// The fault it prevents, found in SQLite 3.54.1 as vendored with SQLCipher 4.20.0 (through
+/// rusqlite 0.43.0): SQLite marks itself started, and lets other threads through, before it runs
+/// SQLCipher's own start-up. A thread whose first SQLite call falls in that gap opens a
+/// connection whose key statement fails, so a store with a good key could not be opened. When
+/// this function runs before any other SQLite call of the process, it is the one thread that
+/// starts SQLite, and every later connection finds SQLCipher ready.
+///
+/// It opens one in-memory connection; on macOS it keys it with a constant key of nothing and
+/// reads the cipher's version, which shows the codec is live; then it closes it. Elsewhere plain
+/// SQLite has no codec and the in-memory open alone runs. Only a success is kept: after one, a
+/// call returns at once. Callers are serialised: while one thread runs the start-up, the others
+/// wait for its answer, and a caller after a failure tries again. Nothing is retried within a
+/// call and nothing sleeps.
+///
+/// # Errors
+///
+/// [`OpenError::Config`] with the check "sqlite start-up" when the start-up failed: the same
+/// final refusal [`Store::open`] gives for it. The error is fixed text and holds no SQLite error.
+pub fn start_up_sqlite() -> Result<(), OpenError> {
+    static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    start_up_with(&STARTED, start_up_attempt)
+}
+
+/// Runs `attempt` under `started` unless a success is already recorded, and records only a
+/// success. A poisoned lock is taken as it is: `attempt` does not panic, and the flag is set only
+/// after `attempt` returned true, so a panic inside it would leave the flag false and the next
+/// caller would try again.
+fn start_up_with(
+    started: &std::sync::Mutex<bool>,
+    attempt: impl FnOnce() -> bool,
+) -> Result<(), OpenError> {
+    let mut started = started
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*started {
+        *started = attempt();
+    }
+    if *started {
+        Ok(())
+    } else {
+        Err(START_UP_REFUSED)
+    }
+}
+
+/// One start-up attempt of [`start_up_sqlite`]: true when it succeeded. In the crate's code this
+/// is the one open that does not go through [`connect`].
+fn start_up_attempt() -> bool {
+    let Ok(connection) = Connection::open_in_memory() else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if connection.execute_batch(START_UP_KEY).is_err() {
+            return false;
+        }
+        let version = first_text(&connection, "PRAGMA cipher_version");
+        if !version.is_ok_and(|v| v.is_some_and(|v| !v.is_empty())) {
+            return false;
+        }
+    }
+    connection.close().is_ok()
+}
+
+/// Why [`connect`] gave no connection. The SQLite error is never formatted.
+pub(crate) enum ConnectError {
+    /// [`start_up_sqlite`] failed for this call: a final refusal of the configuration.
+    StartUp,
+    /// SQLite refused the open.
+    Open(rusqlite::Error),
+}
+
+impl ConnectError {
+    /// The fault of a failed open outside [`Store::open`]: a failed start-up is a broken rule,
+    /// an SQLite error is [`sql_fault`] at `op`.
+    pub(crate) fn fault(&self, op: &'static str) -> StoreFault {
+        match self {
+            ConnectError::StartUp => crate::tx::invariant("sqlite start-up"),
+            ConnectError::Open(error) => sql_fault(op, error),
+        }
+    }
+}
+
+/// Every connection the crate opens, its unit tests' raw connections included:
+/// [`start_up_sqlite`] first, then the open. A failed start-up refuses this open only; the next
+/// call tries the start-up again. `":memory:"` opens an in-memory database, as
+/// `Connection::open_in_memory` does, and `OpenFlags::default()` gives what `Connection::open`
+/// gives.
+pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, ConnectError> {
+    if start_up_sqlite().is_err() {
+        return Err(ConnectError::StartUp);
+    }
+    Connection::open_with_flags(path, flags).map_err(ConnectError::Open)
+}
+
+/// The refusal of a failed open in [`Store::open`]: a failed start-up is the final configuration
+/// refusal "sqlite start-up"; an SQLite error is the probe's refusal.
+fn connect_error(error: ConnectError) -> OpenError {
+    match error {
+        ConnectError::StartUp => START_UP_REFUSED,
+        ConnectError::Open(error) => probe_error(&error),
+    }
 }
 
 /// A failure while keying or checking a connection.
@@ -766,8 +891,30 @@ fn all_text(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<String>>
     rows.collect()
 }
 
+/// The refusal of a failed key statement, by its code alone: its text can hold the key and is
+/// never formatted. The key statement only attaches SQLCipher's codec, so its failure is never a
+/// wrong key, which shows at the first read of a page as "not a database". Out of memory is
+/// [`Refusal::Io`], which passes; anything else is the configuration refusal "key statement".
+/// SQLCipher reports every failure inside the key statement as `SQLITE_ERROR`, out of memory in
+/// its codec included. So in practice only out of memory in SQLite's own parser comes back here
+/// as out of memory and passes.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only SQLCipher on macOS runs a key statement")
+)]
+fn key_statement_refusal(error: &rusqlite::Error) -> Refusal {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OutOfMemory) {
+        Refusal::Io
+    } else {
+        Refusal::Config("key statement")
+    }
+}
+
 /// Keys the connection (macOS) and runs the build assertions of 3.1 before any other statement.
-/// The key statement lives in zeroed-on-drop memory and its error is never formatted.
+/// The key statement lives in zeroed-on-drop memory and its error is never formatted. One copy
+/// is not ours to wipe: on a parse error at a token, rusqlite's error keeps the statement's text
+/// in a plain `String`, which is dropped unformatted and not zeroed. SQLite's own copies of the
+/// text are not zeroed either. The statement's fixed syntax does not reach that parse error.
 pub(crate) fn key_connection(connection: &Connection, key: &StoreKey) -> Result<(), Refusal> {
     #[cfg(target_os = "macos")]
     {
@@ -778,7 +925,7 @@ pub(crate) fn key_connection(connection: &Connection, key: &StoreKey) -> Result<
         statement.push_str("\";");
         connection
             .execute_batch(&statement)
-            .map_err(|_| Refusal::WrongKey)?;
+            .map_err(|e| key_statement_refusal(&e))?;
         drop(statement);
         let check = |sql: &str| {
             first_text(connection, sql).map_err(|e| {
@@ -823,11 +970,11 @@ pub(crate) fn key_connection(connection: &Connection, key: &StoreKey) -> Result<
 
 /// Step 4: a read-only connection reads `user_version` and the number of schema objects.
 fn probe(database: &Path, key: &StoreKey) -> Result<(u32, i64), OpenError> {
-    let connection = Connection::open_with_flags(
+    let connection = connect(
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| probe_error(&e))?;
+    .map_err(connect_error)?;
     key_connection(&connection, key)?;
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -855,13 +1002,13 @@ fn probe_error(error: &rusqlite::Error) -> OpenError {
 
 /// Step 6: the read-write connection with the pragmas of 3.1, each asserted.
 fn open_read_write(database: &Path, key: &StoreKey) -> Result<Connection, OpenError> {
-    let connection = Connection::open_with_flags(
+    let connection = connect(
         database,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| probe_error(&e))?;
+    .map_err(connect_error)?;
     key_connection(&connection, key)?;
     set_pragmas(&connection)?;
     Ok(connection)
@@ -1565,7 +1712,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(dir.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let plain = Connection::open(dir.data().join(crate::DATABASE_FILE)).unwrap();
+        let plain = connect(&dir.data().join(crate::DATABASE_FILE), OpenFlags::default());
+        let plain = plain.ok().unwrap();
         plain.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
         plain.close().unwrap();
         let error = Store::open(testing::options(&dir, T0)).err().unwrap();
@@ -1794,7 +1942,9 @@ mod tests {
         let store = Store::open_with_migrations(testing::options(&dir, T0 + 1), &FOUR).unwrap();
         let name = crate::backup::file_name(3, store.store_id(), 4, T0 + 1);
         let path = dir.data().join(crate::BACKUP_DIR).join(name);
-        let backup = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let backup = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .unwrap();
         assert!(key_connection(&backup, &StoreKey::from_bytes(TEST_KEY)).is_ok());
         assert_eq!(crate::apply::user_version(&backup).unwrap(), 3);
         assert_eq!(crate::ledger::verify_chain(&backup).unwrap(), 4);
@@ -2010,5 +2160,152 @@ mod tests {
             states,
             texts(&crate::rows::EnrollmentState::ALL.map(crate::rows::EnrollmentState::name))
         );
+    }
+
+    /// The start-up succeeds, a second call succeeds too, and `connect` then opens.
+    #[test]
+    fn sqlite_starts_up_and_connect_then_opens() {
+        assert_eq!(start_up_sqlite(), Ok(()));
+        assert_eq!(start_up_sqlite(), Ok(()));
+        let connection = connect(Path::new(":memory:"), OpenFlags::default());
+        assert!(connection.is_ok());
+    }
+
+    /// Only a success is kept: a failed attempt refuses its call as "sqlite start-up", the next
+    /// call tries again, and after a success no attempt runs.
+    #[test]
+    fn a_failed_start_up_is_not_kept_and_the_next_call_tries_again() {
+        let started = Mutex::new(false);
+        let attempts = std::cell::Cell::new(0);
+        let attempt = |answer: bool| {
+            let attempts = &attempts;
+            move || {
+                attempts.set(attempts.get() + 1);
+                answer
+            }
+        };
+        assert_eq!(
+            start_up_with(&started, attempt(false)),
+            Err(OpenError::Config {
+                check: "sqlite start-up",
+                path: None,
+            })
+        );
+        assert_eq!(
+            start_up_with(&started, attempt(false)),
+            Err(START_UP_REFUSED)
+        );
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(start_up_with(&started, attempt(true)), Ok(()));
+        assert_eq!(start_up_with(&started, attempt(false)), Ok(()));
+        assert_eq!(attempts.get(), 3);
+    }
+
+    /// A poisoned lock does not panic the start-up: the flag is read as it is, so a start-up not
+    /// yet done runs, and a success is kept.
+    #[test]
+    fn a_poisoned_start_up_lock_is_read_as_it_is() {
+        let started = Mutex::new(false);
+        let poisoned = std::panic::catch_unwind(|| {
+            let _held = started.lock().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(poisoned.is_err());
+        assert!(started.is_poisoned());
+        assert_eq!(start_up_with(&started, || true), Ok(()));
+        assert_eq!(start_up_with(&started, || false), Ok(()));
+    }
+
+    /// A failed key statement is never a wrong key: out of memory passes as `Io`, any other code
+    /// is the configuration refusal "key statement", and the statement's text is never kept.
+    #[test]
+    fn a_failed_key_statement_is_mapped_by_its_code_alone() {
+        let literal = fabric_desktop_contracts::digest::hex(&TEST_KEY);
+        let statement = format!("PRAGMA key = \"x'{literal}'\";");
+        let failure = |code: i32| {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(statement.clone()))
+        };
+        let refused = OpenError::Config {
+            check: "key statement",
+            path: None,
+        };
+        for code in [
+            rusqlite::ffi::SQLITE_ERROR,
+            rusqlite::ffi::SQLITE_MISUSE,
+            rusqlite::ffi::SQLITE_NOTADB,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_BUSY,
+        ] {
+            let error = OpenError::from(key_statement_refusal(&failure(code)));
+            assert_eq!(error, refused, "code {code}");
+        }
+        let error = OpenError::from(key_statement_refusal(&rusqlite::Error::InvalidQuery));
+        assert_eq!(error, refused);
+        let error = OpenError::from(key_statement_refusal(&failure(rusqlite::ffi::SQLITE_NOMEM)));
+        assert_eq!(error, OpenError::Unavailable(Unavailable::Io));
+        let error = OpenError::from(key_statement_refusal(&failure(rusqlite::ffi::SQLITE_ERROR)));
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains(&literal), "{text}");
+            assert!(!text.to_lowercase().contains("pragma"), "{text}");
+        }
+        assert_eq!(
+            error.to_string(),
+            "store configuration refused: key statement"
+        );
+    }
+
+    /// A failed start-up is the configuration refusal "sqlite start-up" at open, and a broken
+    /// rule outside it.
+    #[test]
+    fn a_failed_start_up_is_a_configuration_refusal() {
+        assert_eq!(
+            connect_error(ConnectError::StartUp),
+            OpenError::Config {
+                check: "sqlite start-up",
+                path: None,
+            }
+        );
+        assert_eq!(
+            ConnectError::StartUp.fault("open replay"),
+            StoreFault::Invariant {
+                what: "sqlite start-up"
+            }
+        );
+    }
+
+    /// A first open that fails after it made the store file and before `PRAGMA journal_mode = WAL`
+    /// leaves an empty file. The next open takes that file as a new store, with either kind of key.
+    /// Design 3.4 step 7. A file that already has page 1 (a failure at or after the WAL pragma,
+    /// or in migration 1) is s15 in tests/crash.rs. The failed open's lock file is not made here:
+    /// the next open's lock opens or creates it.
+    #[test]
+    fn an_empty_store_file_opens_as_a_new_store() {
+        for kind in [KeyKind::Test, KeyKind::Keychain] {
+            let dir = TempDir::new();
+            prepare_data_dir(&dir.data()).unwrap();
+            let database = dir.data().join(crate::DATABASE_FILE);
+            create_private_file(&database).unwrap();
+            assert_eq!(std::fs::metadata(&database).unwrap().len(), 0);
+            let mut key = Scripted::new(Some(if kind == KeyKind::Test {
+                TEST_KEY
+            } else {
+                [9; 32]
+            }));
+            key.kind = kind;
+            let store = open_with(&dir, key.clone()).expect("an empty store file opens");
+            assert_eq!(store.key_kind(), kind);
+            assert_eq!(
+                crate::apply::user_version(store.connection()).unwrap(),
+                crate::SCHEMA_VERSION
+            );
+            store.verify_replay().unwrap();
+            store.close().unwrap();
+            assert_eq!(*key.creates.lock().unwrap(), 0);
+            open_with(&dir, key)
+                .expect("it opens again")
+                .close()
+                .unwrap();
+        }
     }
 }

@@ -15,6 +15,8 @@
 //! - [`ledger`]: the envelope, its hashes, verification and replay.
 //! - [`migrate`]: the schema versions and their migrations.
 //! - [`time`]: contract timestamps from Unix milliseconds.
+//! - [`start_up_sqlite`]: SQLite's start-up, which code that opens a SQLite connection of its
+//!   own calls first in a process that also opens a store.
 //!
 //! No error of this crate carries key material or row content: they hold fixed labels, codes
 //! and numbers only.
@@ -47,7 +49,7 @@ pub use migrate::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use mutation::{Counter, Mutation, SessionEndReason, VoidReason};
 pub use read::ReadTx;
 pub use rows::*;
-pub use store::{OpenError, OpenOptions, Store, Unavailable};
+pub use store::{OpenError, OpenOptions, Store, Unavailable, start_up_sqlite};
 pub use time::{MAX_TIMESTAMP_MS, format_timestamp};
 pub use tx::{
     Actor, ActorKind, AuditEntry, Committed, IdempotencyScope, OpMeta, StoreFault, TxError, WriteTx,

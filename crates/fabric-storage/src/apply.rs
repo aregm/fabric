@@ -3827,7 +3827,10 @@ mod tests {
         assert!(store.purged_since_checkpoint());
         let wal = dir.data().join(format!("{}-wal", crate::DATABASE_FILE));
         assert!(std::fs::metadata(&wal).unwrap().len() > 0);
-        let other = Connection::open(dir.data().join(crate::DATABASE_FILE)).unwrap();
+        let database = dir.data().join(crate::DATABASE_FILE);
+        let other = crate::store::connect(&database, rusqlite::OpenFlags::default())
+            .ok()
+            .unwrap();
         assert!(
             crate::store::key_connection(
                 &other,
@@ -3862,7 +3865,10 @@ mod tests {
         .unwrap();
         assert!(store.purged_since_checkpoint());
         // A reader of another connection holds its snapshot, so the WAL cannot be truncated.
-        let reader = Connection::open(dir.data().join(crate::DATABASE_FILE)).unwrap();
+        let database = dir.data().join(crate::DATABASE_FILE);
+        let reader = crate::store::connect(&database, rusqlite::OpenFlags::default())
+            .ok()
+            .unwrap();
         assert!(
             crate::store::key_connection(
                 &reader,
