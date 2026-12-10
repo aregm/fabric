@@ -847,7 +847,7 @@ else that is not a plain yes or a plain refusal is an unknown outcome. For a cha
 | 429, or 403 with reason `rateLimitExceeded` or `userRateLimitExceeded` | Transient, with `Retry-After` in whole seconds when present (at most 120 s) |
 | 403 with reason `quotaExceeded` | Rejected `provider_rejected` ("Google's usage limit for this calendar is reached") |
 | 403 with reason `forbiddenForNonOrganizer` | Rejected `provider_rejected` ("only the organizer can change this") |
-| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope. Nothing is deleted on this row: the stored refresh token and the cached access token stay. Only a failed refresh deletes (3.8). Google still accepts this token, so a disconnect can still revoke it; it leaves the store with a reconnect, a disconnect or the unlink of the next start (the lead's phase 2 design, D.8.3 and D.8.4). Stated 2026-12-09, after the review of the second pull request of step P7b: the row was built so and did not say it |
+| 403 with reason `insufficientPermissions` | Rejected `account_authentication_required`, and `AuthLost(GrantEnded)`: the token no longer carries the scope. Nothing is deleted on this row: the stored refresh token and the cached access token stay. Only a failed refresh deletes (3.8). Google still accepts this token, so a disconnect can still revoke it; it leaves the store with a reconnect, a disconnect or the unlink of the next start (the lead's phase 2 design, D.8.3 and D.8.4). Stated 2026-12-09, after the review of the second pull request of step P7b: the row was built so and did not say it. A test at the port pins it since that day (15.10) |
 | 403 with any other reason | Rejected `provider_rejected` ("Google refused the change for this account"), and `AccessChanged` for the account, so the core lists its calendars again |
 | 404, 409, 410, 412 | 6.6 to 6.8 |
 | any other status, a 3xx among them | Rejected `provider_rejected` |
@@ -1291,7 +1291,7 @@ of its own account.
 | g34 | Invitation: the attendee list after the change is exactly the approved one; kept attendees keep their answers; the own entry stays; a changed revision or a cut list at the read makes no PATCH |
 | g35 | Response: the whole list is sent and only the own entry differs; an occurrence is addressed by instance id and its original start is checked; without an own entry, and on a shared calendar, Rejected and no PATCH |
 | g36 | Delete: `If-Match` and `sendUpdates` as approved, then the one read of 6.8; 412, 404 and 410 are `revision_conflict` |
-| g37 | Classification, one case per row of 6.10, for a change and for a read; `Retry-After` is passed on and capped |
+| g37 | Classification, one case per row of 6.10, for a change and for a read; `Retry-After` is passed on and capped. At the port, with the real token store: a 403 `insufficientPermissions` keeps the stored token and the cached one, and an unlink still revokes (6.10, RK29; 15.10) |
 | g38 | Nothing sent (FAKE closed, deadline already past) is Transient; sent and unanswered is NoAnswer for a change and Transient for a read; every request came on its own connection |
 | g39 | A redirect is not followed; a body over its bound, a compressed body and a wrong content type are no usable answer |
 | g40 | One changing request per order: for every tool and every fault, FAKE's log holds at most one POST, PATCH or DELETE per order, and only a delete reads after it, at most once |
@@ -1525,6 +1525,33 @@ new account and for a reconnect; and, in a debug build, a browser of the loopbac
 address and a browser of Google's set does not open it. `SystemBrowser::open` itself has no test, since a test of
 it would start `/usr/bin/open`: it is four lines around the tested function, and LV10 is its first real run. No
 test in `tests/` changed, and FAKE did not change.
+
+### 15.10 Results after the test of the 403 for a missing permission was added
+
+macOS, Apple silicon, 2026-12-09, debug profile, on a branch with `main` at `4ebcae8` merged in. No source file
+of the adapter changed its behaviour: two doc comments in `tokens.rs`, and one new test.
+
+- `sh scripts/verify.sh`: passed on its second run. 2149 tests passed, 0 failed, 52 ignored in the workspace.
+- Its first run failed, in five tests of the core's `tests/google_unlink.rs`, each with the store's answer "the
+  store key does not open the store". Those tests are the lead's and came to this branch with `main`; nothing of
+  the adapter is in them. Two other sessions were running the same script on this Mac at that time. That test
+  file alone then passed three times out of three, and the second run of the whole script was made with no other
+  run on the Mac. The lead is told.
+- The adapter alone: 335 passed, 0 failed, 1 ignored (the Keychain round trip). That is the 334 of 15.9 and one
+  new test.
+- Clippy with warnings as errors and the docs, on a scratch copy of the two crates with the platform switches set
+  as on Linux and then as on Windows: no warning.
+- With the cached token dropped on a 403 as on a 401, in both places, the new test fails at "the access token
+  stays".
+- Not run: Linux and Windows builds; anything against the real Google.
+
+The new test (6.10, RK29), in `tests/port_provider.rs`, with the real token store, the real cache, and the
+provider and the link built over the same parts: a list and a create, each answered 403
+`insufficientPermissions`, are answered `account_authentication_required` with the signal `AuthLost(GrantEnded)`
+for the order's account; afterwards the stored token is the same text, the store counted no delete, the cached
+access token is the same text and no refresh was asked for; the next list is listed with no refresh; and an
+unlink that revokes answers `Revoked`, after which the store and the cache hold nothing. FAKE did not change. No
+existing test changed.
 
 ---------------------------------------------------------------------------------------------------------------------
 
