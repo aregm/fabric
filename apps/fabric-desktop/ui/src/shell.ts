@@ -11,7 +11,7 @@ import type { AgentsView } from "./agents-view.ts";
 import type { ReviewView } from "./review-view.ts";
 import {
   ATTENTION_LINK, attention, brokerText, buildLine, calendarLine, channelCauseText, channelText, connectionText, lastCheckText, proverCauseText,
-  proverText, storeText,
+  practiceLineShown, proverText, storeText,
 } from "./status.ts";
 import type { AttentionItem } from "./status.ts";
 import { ACCOUNTS_LINK_LINE, ACCOUNT_TEXT, accountTitle } from "./text.ts";
@@ -145,6 +145,9 @@ export class Shell {
   render(): void {
     const m = this.model;
     setText(byId("build-line"), buildLine(m));
+    const practice = byId("practice-line");
+    const practiceHidden = !practiceLineShown(m);
+    if (practice.hidden !== practiceHidden) practice.hidden = practiceHidden;
     this.renderStrip();
 
     const connected = m.connection?.name === "connected";

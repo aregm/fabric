@@ -1580,6 +1580,14 @@ pub struct HelloParams {
     pub schema_version: Count,
 }
 
+/// The capability a broker reports in `hello` exactly when it runs with the practice calendar
+/// (README section 7).
+pub const CAPABILITY_PRACTICE_CALENDAR: &str = "practice_calendar";
+
+/// The capability a broker reports in `hello` exactly when it runs with Google Calendar as its
+/// provider (README section 7).
+pub const CAPABILITY_GOOGLE_CALENDAR: &str = "google_calendar";
+
 /// `owner#/$defs/result_hello`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

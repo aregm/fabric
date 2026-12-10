@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { canonical, digest } from "../src/canonical.ts";
+import { CAPABILITY_GOOGLE_CALENDAR, CAPABILITY_PRACTICE_CALENDAR } from "../src/contract.ts";
 import { handshakeText, pairingCode } from "../src/handshake.ts";
 import { CONTRACT_ROOT, checkLifecycle, judge, loadContract } from "../src/judge.ts";
 import { frameDigests, sourceBytes } from "../src/report.ts";
@@ -105,5 +106,14 @@ test("messages/", async (t) => {
         assert.deepEqual({ verdict: "reject", layer: r.layer, error: r.error }, e.expect, `message ${f}`);
       }
     });
+  }
+});
+
+test("the capability names are those of the hello fixtures", () => {
+  for (const [file, name] of [
+    ["messages/accept-owner-response-hello-practice.json", CAPABILITY_PRACTICE_CALENDAR],
+    ["messages/accept-owner-response-hello-google.json", CAPABILITY_GOOGLE_CALENDAR],
+  ] as const) {
+    assert.deepEqual(read(file).value.result.capabilities, [name], file);
   }
 });
