@@ -216,12 +216,16 @@ impl Plan {
     /// The plan of a configuration (the table below); the practice calendar with
     /// `Faults::default()`; the listener of [`listener_plan`]. Main's only way to make one.
     ///
-    /// | Configuration | Prover | Provider |
-    /// |---|---|---|
-    /// | no Isabelle, no synthetic agent | none | none |
-    /// | no Isabelle, synthetic agent (debug) | the synthetic classifier | none |
-    /// | Isabelle, no synthetic agent | Isabelle | none |
-    /// | Isabelle and the synthetic agent (debug): practice | Isabelle | the practice calendar |
+    /// | Configuration | Prover | Provider | Script |
+    /// |---|---|---|---|
+    /// | 1: no Isabelle, no synthetic agent | none | none | none |
+    /// | 2: no Isabelle, the test key and the synthetic agent (debug) | the synthetic classifier | none | the synthetic agent |
+    /// | 3: Isabelle, a Keychain key source | Isabelle | none | none |
+    /// | 4: Isabelle and the test key (debug): practice | Isabelle | the practice calendar | none |
+    /// | 5: Isabelle, the test key and the synthetic agent (debug): practice | Isabelle | the practice calendar | the synthetic agent on the practice calendar |
+    ///
+    /// Isabelle is the three paths or an installed Isabelle that was found. A run is a practice
+    /// run when [`Config::practice`] says so; its build label ends ` practice` ([`build_label`]).
     #[must_use]
     pub fn of(config: &Config, now_ms: u64) -> Plan {
         let prover = match &config.isabelle {
@@ -485,17 +489,21 @@ fn unnamed_opener(_config: &Config) -> Opener {
     })
 }
 
-/// The build named in `hello`: ` synthetic` or ` synthetic practice` after `CD-W04`.
+/// The build named in `hello`, after `CD-W04`: ` synthetic` when the synthetic agent runs, then
+/// ` practice` in a practice run (debug builds), so ` synthetic practice` with both and
+/// ` practice` for a practice run without the synthetic agent.
 #[must_use]
 pub fn build_label(config: &Config) -> String {
-    let suffix = if config.practice() {
-        " synthetic practice"
-    } else if config.synthetic_agent {
+    let synthetic = if config.synthetic_agent {
         " synthetic"
     } else {
         ""
     };
-    format!("{} CD-W04{suffix}", env!("CARGO_PKG_VERSION"))
+    #[cfg(debug_assertions)]
+    let practice = if config.practice() { " practice" } else { "" };
+    #[cfg(not(debug_assertions))]
+    let practice = "";
+    format!("{} CD-W04{synthetic}{practice}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Waits for the next event, or until `due`; `None` when the wait ended at `due`. With no due
@@ -605,6 +613,14 @@ pub struct Shell<W: Write> {
     /// The synthetic agent.
     #[cfg(debug_assertions)]
     agent: Option<crate::synthetic::SyntheticAgent>,
+    /// Whether this is a practice run: the plan held the practice calendar, which is exactly
+    /// when the provider attached is the practice provider.
+    #[cfg(debug_assertions)]
+    practice: bool,
+    /// Whether the practice account's seed was committed in this process; false until a seed
+    /// on a ready store settled with no halt.
+    #[cfg(debug_assertions)]
+    practice_seeded: bool,
     /// The status the shell itself must feed: a lost worker or an overrun; drained by `turn`.
     pending_health: Option<ProverStatus>,
     /// The results the shell itself must feed, in order: the answer to each job it could not
@@ -671,6 +687,8 @@ impl<W: Write> Shell<W> {
             .map(|calendar| spawn_provider(Box::new(calendar.provider()), events.clone()));
         #[cfg(not(debug_assertions))]
         let provider = None;
+        #[cfg(debug_assertions)]
+        let practice = plan.practice.is_some();
         Shell {
             stdout,
             events,
@@ -679,6 +697,10 @@ impl<W: Write> Shell<W> {
             provider,
             #[cfg(debug_assertions)]
             agent: plan.agent,
+            #[cfg(debug_assertions)]
+            practice,
+            #[cfg(debug_assertions)]
+            practice_seeded: false,
             pending_health: None,
             pending_results: Vec::new(),
             pending_system_results: Vec::new(),
@@ -1214,10 +1236,17 @@ impl<W: Write> Shell<W> {
     }
 
     /// One turn: `notice`; on unix the listener's pending state and its refusals; then
-    /// `pending_health` if any (to the broker and the agent); each pending result; the input
-    /// (health also to the agent), the agent's replies; the agent's tick. On unix an agent
-    /// line whose connection those earlier steps closed is fed as a tick instead. Each step's
-    /// output is settled ([`Shell::settle`]).
+    /// `pending_health` if any (to the broker and the agent); each pending result; in a debug
+    /// build the practice account's seed (`seed_practice`); the input (health also to the
+    /// agent), the agent's replies; the practice account's seed again; the agent's tick. On
+    /// unix an agent line whose connection those earlier steps closed is fed as a tick instead.
+    /// Each step's output is settled ([`Shell::settle`]).
+    ///
+    /// The first seed comes after the listener's state, so on a start whose store is open the
+    /// listener's health notice stays the run's first notice. The second comes after an owner
+    /// frame that reopened the store and before the synthetic agent's tick, so the practice
+    /// account is seeded with its own calendar name before the synthetic agent's seed, which
+    /// then finds the account.
     ///
     /// Once the worker is lost, a status still queued from it is dropped and fed as a tick, so it
     /// cannot replace `failed` (PW 2.2).
@@ -1241,6 +1270,8 @@ impl<W: Write> Shell<W> {
             self.agent_replies(&mut output, now_ms);
             self.settle(broker, output, now_ms)?;
         }
+        #[cfg(debug_assertions)]
+        self.seed_practice(broker, now_ms)?;
         let input = match input {
             Input::ProverHealth(_) if self.prover_lost => Input::Tick,
             input => input,
@@ -1253,8 +1284,28 @@ impl<W: Write> Shell<W> {
         let mut output = broker.handle(input, now_ms);
         self.agent_replies(&mut output, now_ms);
         self.settle(broker, output, now_ms)?;
+        #[cfg(debug_assertions)]
+        self.seed_practice(broker, now_ms)?;
         let output = self.agent_tick(broker, now_ms);
         self.settle(broker, output, now_ms)
+    }
+
+    /// In a practice run, the practice account's seed ([`crate::practice::seed`]) once in this
+    /// process: when the account is not seeded here and the store is ready, `broker.seed` at
+    /// `now_ms`, its output given to the agent and settled. `practice_seeded` is set only after
+    /// that settle, which fails on a halt, so a seed that halted is never counted. A store
+    /// that is unavailable is seeded in the turn whose owner frame reopens it. The core skips an
+    /// account that exists, so a store seeded by an earlier run gets nothing written.
+    #[cfg(debug_assertions)]
+    fn seed_practice(&mut self, broker: &mut Broker, now_ms: u64) -> Result<(), ExitCode> {
+        if !self.practice || self.practice_seeded || !broker.store_ready() {
+            return Ok(());
+        }
+        let mut output = broker.seed(&crate::practice::seed(), now_ms);
+        self.agent_replies(&mut output, now_ms);
+        self.settle(broker, output, now_ms)?;
+        self.practice_seeded = true;
+        Ok(())
     }
 
     /// On unix the listener's refusals once more (R6-64); then `broker.quit`, the agent's last
@@ -1730,8 +1781,11 @@ mod tests {
         }
     }
 
-    /// PW sh01: each configuration attaches what the table of `Plan::of` says. Only plans are built
-    /// here; no store is opened and no worker starts.
+    /// e05 (rewrites PW sh01): each configuration attaches what the table of `Plan::of` says,
+    /// rows 1 to 5 of E.1.2: the prover, the provider, the script and the build label. Row 4
+    /// (the test key and Isabelle, no synthetic agent) attaches the practice calendar and no
+    /// script; rows 4 and 5 differ in their labels. Row 3 needs a Keychain key source, which
+    /// only macOS has. Only plans are built here; no store is opened and no worker starts.
     #[cfg(any(debug_assertions, target_os = "macos"))]
     #[test]
     fn the_plan_of_each_configuration_is_the_table_of_plan_of() {
@@ -1739,6 +1793,7 @@ mod tests {
         let isabelle = Some(nowhere(&dir.0));
         let version = env!("CARGO_PKG_VERSION");
 
+        // Row 1.
         let bare = config(&dir.data(), false, None);
         let plan = Plan::of(&bare, 0);
         assert!(matches!(plan.prover, ProverChoice::None));
@@ -1747,23 +1802,43 @@ mod tests {
         assert_eq!(attachments.provider, None);
         assert_eq!(build_label(&bare), format!("{version} CD-W04"));
 
-        let proved = config(&dir.data(), false, isabelle.clone());
-        let plan = Plan::of(&proved, 0);
-        match &plan.prover {
-            ProverChoice::Isabelle(options) => {
-                assert_eq!(options.gate.work_dir, dir.data().join("prover"));
-                assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+        // Row 3: in a release build `config` has the Keychain; in a debug build both Keychain
+        // values are given by hand.
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(debug_assertions)]
+            let sources = [KeySource::Keychain, KeySource::KeychainDebug];
+            #[cfg(not(debug_assertions))]
+            let sources = [KeySource::Keychain];
+            for source in sources {
+                let proved = Config {
+                    key_source: source,
+                    ..config(&dir.data(), false, isabelle.clone())
+                };
+                let plan = Plan::of(&proved, 0);
+                match &plan.prover {
+                    ProverChoice::Isabelle(options) => {
+                        assert_eq!(options.gate.work_dir, dir.data().join("prover"));
+                        assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+                    }
+                    _ => panic!("not Isabelle with {source:?}"),
+                }
+                #[cfg(debug_assertions)]
+                assert!(
+                    plan.practice.is_none() && plan.agent.is_none(),
+                    "{source:?}"
+                );
+                let attachments = plan.attachments();
+                assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
+                assert_eq!(IsabelleProver::identity().health, ProverStatus::Starting);
+                assert_eq!(attachments.provider, None, "{source:?}");
+                assert_eq!(build_label(&proved), format!("{version} CD-W04"));
             }
-            _ => panic!("not Isabelle"),
         }
-        let attachments = plan.attachments();
-        assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
-        assert_eq!(IsabelleProver::identity().health, ProverStatus::Starting);
-        assert_eq!(attachments.provider, None);
-        assert_eq!(build_label(&proved), format!("{version} CD-W04"));
 
         #[cfg(debug_assertions)]
         {
+            // Row 2.
             let synthetic = config(&dir.data(), true, None);
             let plan = Plan::of(&synthetic, 0);
             assert!(matches!(plan.prover, ProverChoice::Classifier));
@@ -1784,8 +1859,27 @@ mod tests {
                 format!("{version} CD-W04 synthetic")
             );
 
-            let practice = config(&dir.data(), true, isabelle);
+            // Row 4: the test key and Isabelle, no synthetic agent.
+            let practice = config(&dir.data(), false, isabelle.clone());
+            assert_eq!(practice.key_source, KeySource::Test);
             let plan = Plan::of(&practice, 0);
+            match &plan.prover {
+                ProverChoice::Isabelle(options) => {
+                    assert_eq!(options.gate.work_dir, dir.data().join("prover"));
+                    assert_eq!(options.restart_waits, crate::prover::RESTART_WAITS.to_vec());
+                }
+                _ => panic!("not Isabelle"),
+            }
+            assert!(plan.practice.is_some());
+            assert!(plan.agent.is_none(), "row 4 has no script");
+            let attachments = plan.attachments();
+            assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
+            assert_eq!(attachments.provider, Some(ProviderKind::Practice));
+            assert_eq!(build_label(&practice), format!("{version} CD-W04 practice"));
+
+            // Row 5: the same with the synthetic agent.
+            let both = config(&dir.data(), true, isabelle);
+            let plan = Plan::of(&both, 0);
             assert!(matches!(plan.prover, ProverChoice::Isabelle(_)));
             assert!(plan.practice.is_some());
             assert!(plan.agent.is_some());
@@ -1793,10 +1887,46 @@ mod tests {
             assert_eq!(attachments.prover, Some(IsabelleProver::identity()));
             assert_eq!(attachments.provider, Some(ProviderKind::Practice));
             assert_eq!(
-                build_label(&practice),
+                build_label(&both),
                 format!("{version} CD-W04 synthetic practice")
             );
         }
+        assert!(!dir.data().exists(), "a plan made the data directory");
+    }
+
+    /// e03 and e02's guards in this crate (R6-110): in a release build on macOS a configuration
+    /// with the Keychain, the synthetic agent and Isabelle, which the rules never build, has a
+    /// build label with no `practice` and attaches no provider. Its prover is matched over every
+    /// kind a release build has, and its plan is rebuilt by a literal with no practice member:
+    /// both stop compiling when a debug-only kind or member reaches a release build. Only a
+    /// plan is built; nothing opens a store.
+    #[cfg(all(not(debug_assertions), target_os = "macos"))]
+    #[test]
+    fn a_release_label_never_says_practice() {
+        let dir = TempDir::new("release-label");
+        let by_hand = Config {
+            key_source: KeySource::Keychain,
+            ..config(&dir.data(), true, Some(nowhere(&dir.0)))
+        };
+        let label = build_label(&by_hand);
+        assert!(!label.contains("practice"), "{label}");
+        let plan = Plan::of(&by_hand, 0);
+        assert_eq!(plan.attachments().provider, None);
+        let Plan {
+            prover,
+            work_dir,
+            listener,
+        } = plan;
+        match &prover {
+            ProverChoice::None => panic!("Isabelle is configured"),
+            ProverChoice::Isabelle(_) => {}
+        }
+        let rebuilt = Plan {
+            prover,
+            work_dir,
+            listener,
+        };
+        assert_eq!(rebuilt.attachments().provider, None);
         assert!(!dir.data().exists(), "a plan made the data directory");
     }
 
@@ -1854,7 +1984,9 @@ mod tests {
     }
 
     /// PW sh02: while another holder keeps the store, the broker runs in the unavailable mode and
-    /// the Isabelle worker never starts, so it never touches `<data_dir>/prover`.
+    /// the Isabelle worker never starts, so it never touches `<data_dir>/prover`. Its
+    /// configuration, the test key and Isabelle without the synthetic agent, is a practice run
+    /// (row 4 of E.1.2) whose store is held, so nothing is seeded.
     #[cfg(debug_assertions)]
     #[test]
     fn the_isabelle_worker_does_not_start_while_the_store_is_in_use() {
@@ -1932,11 +2064,24 @@ mod tests {
         method: &str,
         params: serde_json::Value,
     ) -> serde_json::Value {
+        owner_at(shell, broker, id, method, params, now_ms())
+    }
+
+    /// One owner frame through `turn` at `now_ms`; its response's result.
+    #[cfg(debug_assertions)]
+    fn owner_at(
+        shell: &mut Shell<Vec<u8>>,
+        broker: &mut Broker,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+        now_ms: u64,
+    ) -> serde_json::Value {
         let line = fabric_desktop_contracts::canonical(&serde_json::json!({
             "protocol": "fabric-desktop/1", "id": id, "method": method, "params": params
         }));
         shell
-            .turn(broker, Input::OwnerLine(line.into_bytes()), now_ms())
+            .turn(broker, Input::OwnerLine(line.into_bytes()), now_ms)
             .unwrap();
         let response = shell
             .stdout_mut()
@@ -2941,14 +3086,15 @@ mod tests {
         }
     }
 
-    /// e14 (E.1.12, B.4.2, BD2): in a practice run, a list by the seeded agent under its list
-    /// grant, proved by Isabelle, completes and its answer lists the seeded account's selected
-    /// calendar only, from the broker's records. No output holds an order for the provider. It
-    /// runs on a fixed clock.
+    /// e14 (E.1.12, B.4.2, BD2, R6-27): in a practice run, the practice account seeded by its own
+    /// seed (`practice::seed`) and then the built-in agent's seed, a list by that agent under its
+    /// list grant, proved by Isabelle, completes and its answer lists the practice calendar only,
+    /// under the practice calendar's name, from the broker's records. No output holds an order
+    /// for the provider. It runs on a fixed clock.
     #[cfg(debug_assertions)]
     #[test]
     fn e14_a_list_in_a_practice_run_completes_and_asks_the_provider_nothing() {
-        use crate::practice::{Faults, PracticeCalendar};
+        use crate::practice::{Faults, PRACTICE_CALENDAR_NAME, PracticeCalendar};
         use crate::synthetic::{ACCOUNT_ID, AGENT_ID, CALENDAR_ID, SyntheticAgent};
         use fabric_broker_core::ports::{AgentInput, ProverIdentity};
 
@@ -2974,14 +3120,17 @@ mod tests {
         .unwrap_or_else(|e| panic!("the broker starts: {e}"));
         let calendar = PracticeCalendar::new(t0 + 1, Faults::default());
         let mut provider = calendar.provider();
-        let mut outputs = vec![broker.seed(&SyntheticAgent::seed(), t0 + 2)];
+        // The practice account's own seed first, as the shell seeds it; the built-in agent's
+        // seed then finds the account and adds only the agent and its list grant.
+        let mut outputs = vec![broker.seed(&crate::practice::seed(), t0 + 2)];
+        outputs.push(broker.seed(&SyntheticAgent::seed(), t0 + 3));
         let connection = SyntheticAgent::CONNECTION;
         outputs.push(broker.handle(
             Input::Agent(AgentInput::Connect {
                 connection,
                 agent_id: Id::new(AGENT_ID).expect("an id"),
             }),
-            t0 + 3,
+            t0 + 4,
         ));
         let request: fabric_desktop_contracts::agent::AgentRequest =
             match fabric_desktop_contracts::decode(
@@ -2996,7 +3145,7 @@ mod tests {
                 connection,
                 request,
             }),
-            t0 + 4,
+            t0 + 5,
         );
         let proof_jobs = |output: &Output| -> Vec<ProofJob> {
             output
@@ -3021,12 +3170,12 @@ mod tests {
             .grant_id
             .clone();
         outputs.push(called);
-        let allowed = broker.handle(Input::ProofDone(permit(&classification[0], &grant)), t0 + 5);
+        let allowed = broker.handle(Input::ProofDone(permit(&classification[0], &grant)), t0 + 6);
         let fresh = proof_jobs(&allowed);
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
         outputs.push(allowed);
-        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), t0 + 6);
+        let released = broker.handle(Input::ProofDone(permit(&fresh[0], &grant)), t0 + 7);
         assert!(released.halt.is_none(), "{:?}", released.halt);
         let answers: Vec<serde_json::Value> = released
             .agent
@@ -3048,7 +3197,7 @@ mod tests {
                     "account_id": ACCOUNT_ID,
                     "calendars": [{
                         "calendar_id": CALENDAR_ID,
-                        "name": "Synthetic calendar (test build)",
+                        "name": PRACTICE_CALENDAR_NAME,
                         "access": "owner",
                         "agent_drafts": false
                     }]
@@ -3463,6 +3612,655 @@ mod tests {
             json!("No result is held for that request.")
         );
         assert_eq!((calendar.calls(), calendar.dispatches()), (1, 0));
+    }
+
+    /// The plan of a practice run built by hand, with no prover and no listener: the practice
+    /// calendar `practice` and the synthetic agent `agent`. The seed tests build it so, since
+    /// the practice account's seed asks nothing of a prover.
+    #[cfg(debug_assertions)]
+    fn hand_plan(
+        config: &Config,
+        practice: Option<crate::practice::PracticeCalendar>,
+        agent: Option<crate::synthetic::SyntheticAgent>,
+    ) -> Plan {
+        Plan {
+            prover: ProverChoice::None,
+            work_dir: config.data_dir.join("prover"),
+            practice,
+            agent,
+            listener: None,
+        }
+    }
+
+    /// What a store holds of the seeds, read once the broker that held it is dropped.
+    #[cfg(debug_assertions)]
+    #[derive(Debug)]
+    struct Stored {
+        /// The ledger's last row.
+        head: u64,
+        /// `revocation_epoch`.
+        epoch: u64,
+        /// The practice account's record.
+        account: Option<fabric_desktop_contracts::owner::Account>,
+        /// Whether the synthetic agent has an agents row.
+        agent: bool,
+    }
+
+    /// What the store of `config` holds of the seeds; the store must be free.
+    #[cfg(debug_assertions)]
+    fn stored(config: &Config) -> Stored {
+        let now = i64::try_from(now_ms()).unwrap();
+        let store = (opener(config))(now).expect("the store opens");
+        let account = Id::new(crate::synthetic::ACCOUNT_ID).expect("an id");
+        let agent = Id::new(crate::synthetic::AGENT_ID).expect("an id");
+        store
+            .read(|r| {
+                Ok(Stored {
+                    head: r.meta()?.ledger_head_seq,
+                    epoch: r.counters()?.revocation_epoch,
+                    account: r.account(&account)?,
+                    agent: r.agent(&agent)?.is_some(),
+                })
+            })
+            .expect("the store reads")
+    }
+
+    /// A run of `plan` on `config`'s store with the clock read at each step: the start settled,
+    /// one tick, and, when `subscribe` holds, a snapshot and a subscribe at its cursor, each in
+    /// its own turn. Then the shell stops and the broker is dropped, so the store is free.
+    /// Whether the shell seeded the practice account after the tick, and at the end.
+    #[cfg(debug_assertions)]
+    fn seed_run(config: &Config, plan: Plan, subscribe: bool) -> (bool, bool) {
+        use serde_json::json;
+
+        let (mut broker, started) = start(config, &plan);
+        assert!(broker.store_ready());
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        shell.settle(&mut broker, started, now_ms()).unwrap();
+        shell.turn(&mut broker, Input::Tick, now_ms()).unwrap();
+        let after_tick = shell.practice_seeded;
+        if subscribe {
+            let snapshot = owner(&mut shell, &mut broker, "seed-1", "get_snapshot", json!({}));
+            let cursor = snapshot["cursor"].clone();
+            owner(
+                &mut shell,
+                &mut broker,
+                "seed-2",
+                "subscribe",
+                json!({ "cursor": cursor }),
+            );
+        }
+        let at_end = shell.practice_seeded;
+        assert!(shell.stop(&events));
+        drop(broker);
+        (after_tick, at_end)
+    }
+
+    /// e06 (E.1.12, E.1.3, R6-105): a practice run with no synthetic agent, the test key and a
+    /// temporary directory, and no `subscribe`: after one turn the store holds the practice
+    /// account, `synthetic-account` with its one selected calendar named
+    /// "Practice calendar (test build)", at revision 1, and no `synthetic-agent`. Against a
+    /// control run on a fresh store without the practice calendar, the ledger has one row more
+    /// (the one `broker.seed` commit) and `revocation_epoch` one raise more. A restart of both
+    /// on their directories writes the seed's row again in neither: the differences stay one.
+    /// The plans are built by hand (no prover), so this runs on every system.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e06_a_practice_run_without_the_synthetic_agent_seeds_the_practice_account_once() {
+        use crate::practice::{Faults, PRACTICE_CALENDAR_NAME, PracticeCalendar};
+
+        let practice_dir = TempDir::new("e06-practice");
+        let control_dir = TempDir::new("e06-control");
+        let practice = config(&practice_dir.data(), false, None);
+        let control = config(&control_dir.data(), false, None);
+        let calendar = || Some(PracticeCalendar::new(now_ms(), Faults::default()));
+
+        assert_eq!(
+            seed_run(&practice, hand_plan(&practice, calendar(), None), false),
+            (true, true)
+        );
+        assert_eq!(
+            seed_run(&control, hand_plan(&control, None, None), false),
+            (false, false)
+        );
+        let (first, base) = (stored(&practice), stored(&control));
+        assert_eq!(first.head, base.head + 1, "{first:?} {base:?}");
+        assert_eq!(first.epoch, base.epoch + 1, "{first:?} {base:?}");
+        assert_eq!(base.account, None);
+        let account = first.account.clone().expect("the practice account");
+        assert_eq!(account, crate::practice::account());
+        assert_eq!(account.revision.get(), 1);
+        assert_eq!(account.calendars.len(), 1);
+        assert_eq!(account.calendars[0].name.as_str(), PRACTICE_CALENDAR_NAME);
+        assert!(account.calendars[0].selected);
+        assert!(
+            !first.agent,
+            "the practice seed carried the synthetic agent"
+        );
+
+        // A restart on the same directories: the account exists, so the seed writes nothing.
+        assert_eq!(
+            seed_run(&practice, hand_plan(&practice, calendar(), None), false),
+            (true, true)
+        );
+        assert_eq!(
+            seed_run(&control, hand_plan(&control, None, None), false),
+            (false, false)
+        );
+        let (again, base_again) = (stored(&practice), stored(&control));
+        assert_eq!(
+            again.head - first.head,
+            base_again.head - base.head,
+            "the restart wrote the seed again"
+        );
+        assert_eq!(again.epoch, first.epoch);
+        assert_eq!(base_again.epoch, base.epoch);
+        assert_eq!(again.account, first.account);
+        assert!(!again.agent);
+    }
+
+    /// e07 (E.1.12, E.1.3, ED3, R6-98, R6-105): a practice run with the synthetic agent. The
+    /// shell seeds the practice account at the first turn, and the synthetic agent's seed at the
+    /// subscribe adds only its agent: the account is at revision 1 (one `AccountPut`) under the
+    /// practice calendar's name, the epoch is raised once (as in a control run whose synthetic
+    /// agent seeds the account itself), and the ledger has one row more than that control (the
+    /// shell's seed). The same holds when the `subscribe` that starts the synthetic agent is
+    /// the frame that reopens the store: the seed after that frame comes before the synthetic
+    /// agent's tick.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e07_with_the_synthetic_agent_the_practice_seed_wins_also_at_a_reopen() {
+        use crate::practice::{Faults, PRACTICE_CALENDAR_NAME, PracticeCalendar};
+        use crate::synthetic::SyntheticAgent;
+        use fabric_broker_core::REOPEN_INTERVAL_MS;
+        use serde_json::json;
+
+        let practice_dir = TempDir::new("e07-practice");
+        let control_dir = TempDir::new("e07-control");
+        let bare_dir = TempDir::new("e07-bare");
+        let practice = config(&practice_dir.data(), true, None);
+        let control = config(&control_dir.data(), true, None);
+        let bare = config(&bare_dir.data(), false, None);
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let plan = hand_plan(
+            &practice,
+            Some(calendar.clone()),
+            Some(SyntheticAgent::practice(calendar, false)),
+        );
+        assert_eq!(seed_run(&practice, plan, true), (true, true));
+        let plan = hand_plan(&control, None, Some(SyntheticAgent::new()));
+        assert_eq!(seed_run(&control, plan, true), (false, false));
+        assert_eq!(
+            seed_run(&bare, hand_plan(&bare, None, None), true),
+            (false, false)
+        );
+        let (seeded, base, fresh) = (stored(&practice), stored(&control), stored(&bare));
+        assert!(seeded.agent && base.agent && !fresh.agent);
+        assert_eq!(seeded.head, base.head + 1, "{seeded:?} {base:?}");
+        assert_eq!(seeded.epoch, fresh.epoch + 1, "{seeded:?} {fresh:?}");
+        assert_eq!(base.epoch, fresh.epoch + 1, "{base:?} {fresh:?}");
+        assert_eq!(seeded.account, Some(crate::practice::account()));
+        assert_eq!(
+            base.account.expect("the control's account").calendars[0]
+                .name
+                .as_str(),
+            "Synthetic calendar (test build)"
+        );
+
+        // The reopen: the store is held at the start, so the first turn seeds nothing; the
+        // subscribe after the reopen interval reopens it, and the practice seed comes before
+        // the synthetic agent's.
+        let dir = TempDir::new("e07-reopen");
+        let config = config(&dir.data(), true, None);
+        let held = (opener(&config))(0).expect("the test holds the store");
+        let (cursor, epoch) = held
+            .read(|r| Ok((r.meta()?.notice_sequence, r.counters()?.revocation_epoch)))
+            .expect("the held store reads");
+        let calendar = PracticeCalendar::new(now_ms(), Faults::default());
+        let plan = hand_plan(
+            &config,
+            Some(calendar.clone()),
+            Some(SyntheticAgent::practice(calendar, false)),
+        );
+        let t0 = now_ms();
+        let (mut broker, started) = start(&config, &plan);
+        assert!(!broker.store_ready());
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        shell.settle(&mut broker, started, t0).unwrap();
+        shell.turn(&mut broker, Input::Tick, t0).unwrap();
+        assert!(!shell.practice_seeded);
+        drop(held);
+        let at = t0 + REOPEN_INTERVAL_MS + 1_000;
+        owner_at(
+            &mut shell,
+            &mut broker,
+            "reopen-1",
+            "subscribe",
+            json!({ "cursor": cursor }),
+            at,
+        );
+        assert!(broker.store_ready() && broker.subscribed());
+        assert!(shell.practice_seeded);
+        assert!(shell.stop(&events));
+        drop(broker);
+        let reopened = stored(&config);
+        assert!(reopened.agent, "the synthetic agent was not seeded");
+        assert_eq!(reopened.epoch, epoch + 1);
+        let account = reopened.account.expect("the practice account");
+        assert_eq!(account, crate::practice::account());
+        assert_eq!(account.calendars[0].name.as_str(), PRACTICE_CALENDAR_NAME);
+    }
+
+    /// e08 (E.1.12): a practice run with no synthetic agent, row 4 of `Plan::of`, subscribed and
+    /// with the prover `Ready`, turned for 10 s of injected time: the shell seeds the practice
+    /// account, and nothing proposes. No request notice is written, the snapshot holds no
+    /// request, and the practice calendar is asked nothing. The plan and the build label are
+    /// row 4's; only the prover is replaced by hand: the plan starts no Isabelle worker, and the
+    /// broker is told the Isabelle prover is `Ready`.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e08_a_practice_run_without_the_synthetic_agent_proposes_nothing() {
+        use fabric_broker_core::ports::ProverIdentity;
+        use serde_json::json;
+
+        let dir = TempDir::new("e08");
+        let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
+        assert_eq!(
+            build_label(&config),
+            format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))
+        );
+        let plan = Plan {
+            prover: ProverChoice::None,
+            ..plan_of(&config, now_ms())
+        };
+        assert!(plan.agent.is_none());
+        let calendar = plan
+            .practice
+            .clone()
+            .expect("row 4 has the practice calendar");
+        let attachments = Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            ..plan.attachments()
+        };
+        assert_eq!(attachments.provider, Some(ProviderKind::Practice));
+        let t0 = now_ms();
+        let (mut broker, started) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            Box::new(|_, _| None),
+            t0,
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        shell.settle(&mut broker, started, t0).unwrap();
+        let snapshot = owner_at(
+            &mut shell,
+            &mut broker,
+            "e08-1",
+            "get_snapshot",
+            json!({}),
+            t0,
+        );
+        assert_eq!(snapshot["health"]["prover"], json!("ready"), "{snapshot}");
+        let cursor = snapshot["cursor"].clone();
+        owner_at(
+            &mut shell,
+            &mut broker,
+            "e08-2",
+            "subscribe",
+            json!({ "cursor": cursor }),
+            t0,
+        );
+        assert!(broker.subscribed() && shell.practice_seeded);
+        for step in 1..=20 {
+            shell
+                .turn(&mut broker, Input::Tick, t0 + step * 500)
+                .unwrap();
+        }
+        let snapshot = owner_at(
+            &mut shell,
+            &mut broker,
+            "e08-3",
+            "get_snapshot",
+            json!({}),
+            t0 + 10_000,
+        );
+        assert_eq!(snapshot["requests"], json!([]), "{snapshot}");
+        assert_eq!(
+            snapshot["accounts"].as_array().map(Vec::len),
+            Some(1),
+            "{snapshot}"
+        );
+        let requests = shell
+            .stdout_mut()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok())
+            .filter(|v| v["change"]["kind"] == "request")
+            .count();
+        assert_eq!(requests, 0, "a request notice was written");
+        assert!(shell.stop(&events));
+        assert_eq!((calendar.calls(), calendar.dispatches()), (0, 0));
+    }
+
+    /// e09 (E.1.12, E.1.3, W04 D12): a practice run whose store another holder keeps at the
+    /// start: the shell seeds nothing and `practice_seeded` stays false, also after a turn.
+    /// Once the store is free, the owner frame after the reopen interval reopens it; that
+    /// frame is answered before the seed, which comes after it in the same turn, once. Later
+    /// turns seed nothing more: the account stays at revision 1 and the epoch is raised once.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e09_a_store_unavailable_at_start_is_seeded_once_after_its_reopen() {
+        use crate::practice::{Faults, PracticeCalendar};
+        use fabric_broker_core::REOPEN_INTERVAL_MS;
+        use serde_json::json;
+
+        let dir = TempDir::new("e09");
+        let config = config(&dir.data(), false, None);
+        let held = (opener(&config))(0).expect("the test holds the store");
+        let account_id = Id::new(crate::synthetic::ACCOUNT_ID).expect("an id");
+        let epoch = held
+            .read(|r| Ok(r.counters()?.revocation_epoch))
+            .expect("the held store reads");
+        let plan = hand_plan(
+            &config,
+            Some(PracticeCalendar::new(now_ms(), Faults::default())),
+            None,
+        );
+        let t0 = now_ms();
+        let (mut broker, started) = start(&config, &plan);
+        assert!(!broker.store_ready());
+        let (sender, events) = mpsc::sync_channel(QUEUED_EVENTS);
+        let mut shell = Shell::new(Vec::new(), plan, sender);
+        shell.settle(&mut broker, started, t0).unwrap();
+        assert!(!shell.practice_seeded);
+        shell.turn(&mut broker, Input::Tick, t0 + 1).unwrap();
+        assert!(!shell.practice_seeded);
+        let account = held
+            .read(|r| r.account(&account_id))
+            .expect("the held store reads");
+        assert_eq!(account, None, "seeded while the store was held");
+        drop(held);
+
+        let at = t0 + REOPEN_INTERVAL_MS + 1_000;
+        let snapshot = owner_at(
+            &mut shell,
+            &mut broker,
+            "e09-1",
+            "get_snapshot",
+            json!({}),
+            at,
+        );
+        assert!(broker.store_ready());
+        assert_eq!(snapshot["accounts"], json!([]), "seeded before the frame");
+        assert!(shell.practice_seeded);
+        let snapshot = owner_at(
+            &mut shell,
+            &mut broker,
+            "e09-2",
+            "get_snapshot",
+            json!({}),
+            at + 1,
+        );
+        assert_eq!(
+            snapshot["accounts"].as_array().map(Vec::len),
+            Some(1),
+            "{snapshot}"
+        );
+        shell.turn(&mut broker, Input::Tick, at + 2).unwrap();
+        assert!(shell.practice_seeded);
+        assert!(shell.stop(&events));
+        drop(broker);
+        let seeded = stored(&config);
+        assert_eq!(seeded.account, Some(crate::practice::account()));
+        assert_eq!(seeded.epoch, epoch + 1);
+        assert!(!seeded.agent);
+    }
+
+    /// e10 (E.1.12, R6-108): an agent enrolled by the owner's path, not the built-in agent, acts
+    /// on the practice calendar, in process with the Isabelle kind and the practice provider
+    /// attached and its proofs scripted. The owner adds it; it says hello and proves a fixed
+    /// key with the bridge's own frames on a listener connection id and is pending; the owner
+    /// approves it by its pairing code; it proves again on a second connection and its session
+    /// starts, told practice both times. Its create on the practice account asks the owner, is
+    /// approved for one request and permitted, is carried out by the real practice provider
+    /// and ends `reconciled`; the practice calendar holds the event as Fabric's, made by that
+    /// request. It runs on a fixed clock; the practice account is seeded first, as the shell
+    /// seeds it. The configuration is row 4's, and so are the practice calendar, the provider's
+    /// kind and the build label; only the prover's health is set by hand to `Ready`.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn e10_an_agent_the_owner_approved_creates_on_the_practice_calendar() {
+        use crate::synthetic::{ACCOUNT_ID, CALENDAR_ID};
+        use fabric_broker_core::ports::{AgentInput, ConnectionId, ProverIdentity};
+        use fabric_mcp_bridge::broker::handshake::{
+            HelloAnswer, ProveAnswer, hello_line, prove_line, read_hello_answer, read_prove_answer,
+            signature,
+        };
+        use fabric_mcp_bridge::broker::key::AgentKey;
+        use serde_json::json;
+
+        /// The first id the listener gives a connection; on a system with no listener, the
+        /// same number.
+        #[cfg(unix)]
+        const FIRST: u64 = crate::listener::FIRST_LISTENER_CONNECTION;
+        #[cfg(not(unix))]
+        const FIRST: u64 = 1 << 32;
+        const CREATE: &str = "fabric_calendar_propose_create";
+        const DAY_MS: u64 = 86_400_000;
+        const HOUR_MS: u64 = 3_600_000;
+
+        /// One line of `connection` as the listener hands it over, without its line feed.
+        fn line(run: &mut Fixed, connection: ConnectionId, text: &str) -> Output {
+            run.handle(Input::Agent(AgentInput::Line {
+                connection,
+                line: text.trim_end_matches('\n').as_bytes().to_vec(),
+            }))
+        }
+
+        /// The one frame `output` holds for `connection`, as a line without its line feed, as
+        /// the bridge reads it.
+        fn answer(output: &Output, connection: ConnectionId) -> String {
+            let lines: Vec<String> = output
+                .agent
+                .iter()
+                .filter(|r| r.connection == connection)
+                .map(|r| r.frame.to_line().trim_end_matches('\n').to_owned())
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            lines[0].clone()
+        }
+
+        /// The handshake on `connection`: hello, then prove the key; the prove's output and
+        /// what the bridge reads in its answer.
+        fn handshake(
+            run: &mut Fixed,
+            connection: ConnectionId,
+            agent: &Id,
+            key: &AgentKey,
+        ) -> (Output, ProveAnswer) {
+            let frame = Id::new("hello-1").expect("an id");
+            let said = line(run, connection, &hello_line(&frame, agent, key));
+            let HelloAnswer::Nonce(nonce) =
+                read_hello_answer(answer(&said, connection).as_bytes(), &frame)
+            else {
+                panic!("no nonce");
+            };
+            let frame = Id::new("prove-1").expect("an id");
+            let proved = line(
+                run,
+                connection,
+                &prove_line(&frame, signature(key, agent, &nonce)),
+            );
+            let read = read_prove_answer(answer(&proved, connection).as_bytes(), &frame, true);
+            (proved, read)
+        }
+
+        let dir = TempDir::new("e10");
+        let config = config(&dir.data(), false, Some(nowhere(&dir.0)));
+        assert_eq!(
+            build_label(&config),
+            format!("{} CD-W04 practice", env!("CARGO_PKG_VERSION"))
+        );
+        let t0 = now_ms();
+        let plan = plan_of(&config, t0);
+        assert!(plan.agent.is_none());
+        let attachments = Attachments {
+            prover: Some(ProverIdentity {
+                kind: ProverKind::Isabelle,
+                health: ProverStatus::Ready,
+            }),
+            ..plan.attachments()
+        };
+        assert_eq!(attachments.provider, Some(ProviderKind::Practice));
+        let (broker, _) = Broker::start(
+            opener(&config),
+            fabric_broker_core::Settings::cd_w04(build_label(&config)),
+            attachments,
+            Box::new(|_, _| None),
+            t0,
+        )
+        .unwrap_or_else(|e| panic!("the broker starts: {e}"));
+        let mut run = Fixed {
+            broker,
+            now: t0,
+            owner_ids: 0,
+        };
+        let calendar = plan.practice.expect("row 4 has the practice calendar");
+        let mut provider = calendar.provider();
+        run.now += 1;
+        let seeded = run.broker.seed(&crate::practice::seed(), run.now);
+        assert!(seeded.halt.is_none(), "{:?}", seeded.halt);
+
+        // The owner adds the agent; it proves its key and is pending, told practice.
+        let key = AgentKey::from_seed(&[7; 32]);
+        let (added, _) = run.owner(
+            "add_agent",
+            json!({"registered_name": "Practice test agent", "client": "claude_code"}),
+        );
+        let agent = Id::new(added["agent"]["agent_id"].as_str().expect("an id")).expect("an id");
+        assert_ne!(agent.as_str(), crate::synthetic::AGENT_ID);
+        let first = ConnectionId(FIRST);
+        let (proved, read) = handshake(&mut run, first, &agent, &key);
+        assert_eq!(read, ProveAnswer::Pending { practice: true });
+        assert!(
+            proved.close.contains(&first),
+            "the core did not close the pending agent's connection"
+        );
+        let _ = run.handle(Input::Agent(AgentInput::Disconnect { connection: first }));
+
+        // The owner approves it by its pairing code; on a second connection its session starts.
+        let (snapshot, _) = run.owner("get_snapshot", json!({}));
+        let view = snapshot["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["agent_id"] == json!(agent.as_str()))
+            .cloned()
+            .expect("the agent in the snapshot");
+        run.owner(
+            "approve_agent",
+            json!({"agent_id": agent.as_str(), "expected_revision": view["revision"],
+                   "pairing_code": view["pairing_code"]}),
+        );
+        let second = ConnectionId(FIRST + 1);
+        let (proved, read) = handshake(&mut run, second, &agent, &key);
+        assert_eq!(read, ProveAnswer::Approved { practice: true });
+        assert!(proved.bound.contains(&second), "the session did not start");
+
+        // A create on the practice calendar, a week ahead from 11:00 to 12:00 UTC.
+        let start_ms = (t0 / DAY_MS + 7) * DAY_MS + 11 * HOUR_MS;
+        let at = |ms: u64| {
+            let text = fabric_broker_core::format_timestamp(ms);
+            json!({"date_time": format!("{}+00:00", &text.as_str()[..19]), "zone": "Etc/UTC"})
+        };
+        let mut call = fabric_desktop_contracts::canonical(&json!({
+            "protocol": "fabric-desktop/1", "id": "create-1", "method": CREATE,
+            "params": {
+                "account_id": ACCOUNT_ID,
+                "calendar_id": CALENDAR_ID,
+                "event": {
+                    "title": "Practice test block",
+                    "start": at(start_ms),
+                    "end": at(start_ms + HOUR_MS),
+                    "description": null,
+                    "location": null
+                },
+                "task": "Please hold an hour."
+            }
+        }));
+        call.push('\n');
+        let called = line(&mut run, second, &call);
+        let classification = proof_jobs_of(&called);
+        assert_eq!(classification.len(), 1, "{:?}", agent_lines(&called));
+        assert_eq!(classification[0].purpose, ProofPurpose::Classification);
+        let create = classification[0].request_id.as_str().to_owned();
+        let asked = run.handle(Input::ProofDone(need_approval(&classification[0])));
+        assert!(
+            answer(&asked, second).contains("\"pending_approval\""),
+            "the card's state was not the call's answer"
+        );
+
+        // The owner approves it for one request; Isabelle permits it on the new grant.
+        let request = run.details(&create)["request"].clone();
+        let (approval, approved) = run.owner(
+            "decide_request",
+            json!({
+                "request_id": create,
+                "request_digest": request["request_digest"],
+                "expected_revision": request["revision"],
+                "decision": "approve",
+                "selected": null,
+                "duration": {"kind": "one_request"}
+            }),
+        );
+        let grant = Id::new(
+            approval["approval"]["grant_id"]
+                .as_str()
+                .expect("the approval names its grant"),
+        )
+        .expect("an id");
+        let fresh = proof_jobs_of(&approved);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, ProofPurpose::FreshPermit);
+        let permitted = run.handle(Input::ProofDone(permit(&fresh[0], &grant)));
+
+        // The practice provider carries out the one dispatch; the create ends `reconciled`.
+        let mut orders = Vec::new();
+        for job in permitted.jobs {
+            match ProviderOrder::of(job) {
+                Ok(order @ ProviderOrder::Dispatch(_)) => orders.push(order),
+                Ok(_) => panic!("an order for the provider that is not a dispatch"),
+                Err(_) => panic!("a proof started after the create's fresh permit"),
+            }
+        }
+        assert_eq!(orders.len(), 1, "expected one dispatch");
+        let until = Instant::now() + Duration::from_millis(PROVIDER_CALL_MS);
+        let done = input_of(carry_out(&mut provider, &orders[0], until)).expect("an input");
+        assert!(
+            matches!(done, Input::Attempt(..)),
+            "not an attempt's answer"
+        );
+        let _ = run.handle(done);
+        assert_eq!(
+            run.details(&create)["request"]["status"]["state"],
+            json!("reconciled")
+        );
+        assert_eq!(calendar.dispatches(), 1);
+        let event = calendar
+            .event_of_request(&Id::new(&create).expect("an id"))
+            .expect("the practice calendar holds the created event");
+        assert!(event.fabric_created && !event.deleted, "{event:?}");
+        assert_eq!(
+            event.request_id.as_ref().map(Id::as_str),
+            Some(create.as_str())
+        );
     }
 
     /// o03 (B.13, R4-16, R4-17): `route` stamps a dispatch when it leaves `Output.jobs`, so the
@@ -4985,6 +5783,70 @@ mod tests {
             let health = run.health();
             assert_eq!(health["agent_channel"], json!("not_listening"), "{health}");
             assert_eq!(health["agent_channel_problem"], Value::Null, "{health}");
+            assert!(run.stop());
+        }
+
+        /// R6-98, R6-57: in a practice run whose store opens at the start, the first turn feeds
+        /// the listener's state, then seeds the practice account, then routes its input. The
+        /// listener's health notice is the run's first notice and comes before the account's
+        /// notice, and an owner frame given as the first input after the start already finds
+        /// the account. The plan is built by hand, with no prover and no synthetic agent.
+        #[test]
+        fn a_practice_run_s_first_turn_feeds_the_listener_then_seeds_then_routes_its_input() {
+            use crate::practice::{Faults, PracticeCalendar};
+
+            let scratch = Scratch::new();
+            let config = config(&scratch.data(), false, None);
+            let cursor = (opener(&config))(0)
+                .expect("the store opens")
+                .read(|r| Ok(r.meta()?.notice_sequence))
+                .expect("the store reads");
+            let plan = Plan {
+                prover: ProverChoice::None,
+                work_dir: scratch.data().join("prover"),
+                practice: Some(PracticeCalendar::new(now_ms(), Faults::default())),
+                agent: None,
+                listener: scratch.listener(),
+            };
+            let (broker, started) = start(&config, &plan);
+            let mut run = Run::with(broker, started, plan);
+            assert!(run.broker.store_ready());
+            assert_eq!(run.shell.pending_channel, Some(Ok(())));
+            assert!(!run.shell.practice_seeded);
+
+            let snapshot = run.owner("get_snapshot", json!({}));
+            assert!(run.shell.practice_seeded);
+            assert_eq!(
+                snapshot["health"]["agent_channel"],
+                json!("listening"),
+                "{snapshot}"
+            );
+            assert_eq!(
+                snapshot["accounts"].as_array().map(Vec::len),
+                Some(1),
+                "the input was routed before the seed: {snapshot}"
+            );
+
+            run.shell.stdout_mut().clear();
+            run.owner("subscribe", json!({ "cursor": cursor }));
+            let changes: Vec<Value> = run
+                .shell
+                .stdout_mut()
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter_map(|frame| frame.get("change").cloned())
+                .collect();
+            let account = changes
+                .iter()
+                .position(|c| c["kind"] == json!("account"))
+                .unwrap_or_else(|| panic!("no account notice: {changes:?}"));
+            assert_eq!(changes[0]["kind"], json!("health"), "{changes:?}");
+            assert_eq!(
+                changes[0]["health"]["agent_channel"],
+                json!("listening"),
+                "the listener's health notice is not the first: {changes:?}"
+            );
+            assert!(account > 0, "{changes:?}");
             assert!(run.stop());
         }
 

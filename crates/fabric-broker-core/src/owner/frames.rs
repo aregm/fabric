@@ -11,7 +11,7 @@ use fabric_desktop_contracts::owner::{
     HelloParams, HelloResult, OwnerMethod, OwnerResponse, OwnerResult, Party,
 };
 use fabric_desktop_contracts::scalar::{
-    Explanation, Id, Label, List, MethodText, PositiveCount, Text,
+    Explanation, Id, Label, List, MethodText, NameToken, PositiveCount, Text,
 };
 use fabric_desktop_contracts::{Frame, Layer, Limits, Refusal, SCHEMA_VERSION, parse_strict};
 use serde_json::Value;
@@ -124,9 +124,37 @@ pub(crate) fn invalid_params(pointer: &str) -> OwnerFault {
     })
 }
 
-/// `hello`: the broker's name, the build, the schema version and the limits; another schema
-/// version is refused.
-pub(crate) fn hello(frame_id: Id, params: &HelloParams, build: &str, limits: Limits) -> Frame {
+/// The capability of a run that serves the practice calendar (contract README, section 7).
+#[cfg(debug_assertions)]
+const PRACTICE_CALENDAR: &str = "practice_calendar";
+
+/// The capabilities `hello` lists: the practice calendar's exactly when the run serves it
+/// (rulings R6-16, R6-27).
+#[cfg(debug_assertions)]
+fn capabilities(practice: bool) -> Vec<NameToken> {
+    if practice {
+        vec![NameToken::new(PRACTICE_CALENDAR).expect("a capability name is a name token")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A release build serves no practice calendar, so `hello` lists no capability.
+#[cfg(not(debug_assertions))]
+fn capabilities(_practice: bool) -> Vec<NameToken> {
+    Vec::new()
+}
+
+/// `hello`: the broker's name, the build, the schema version, the capabilities and the limits;
+/// another schema version is refused. `practice` is true when the run serves the practice
+/// calendar.
+pub(crate) fn hello(
+    frame_id: Id,
+    params: &HelloParams,
+    build: &str,
+    limits: Limits,
+    practice: bool,
+) -> Frame {
     if params.schema_version.get() != SCHEMA_VERSION {
         return refuse(
             &frame_id,
@@ -149,7 +177,7 @@ pub(crate) fn hello(frame_id: Id, params: &HelloParams, build: &str, limits: Lim
                 build,
             },
             schema_version: PositiveCount::of(SCHEMA_VERSION),
-            capabilities: List::new(Vec::new()).expect("no capabilities"),
+            capabilities: List::new(capabilities(practice)).expect("at most one capability"),
             limits,
         }),
     )

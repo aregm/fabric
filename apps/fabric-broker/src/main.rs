@@ -11,6 +11,10 @@
 //! to stop (exit 0). A failed read of stdin or write of stdout is exit 74; a failed write to the
 //! store ends the run with exit 75. Every exit after the shell exists first stops the shell
 //! (`Shell::stop`) within its bounds, then closes the store.
+//!
+//! A practice run (a debug build with the test key and Isabelle, `Config::practice`) writes one
+//! fixed line on stderr before the store opens: approved changes go to a practice calendar in
+//! memory.
 
 use std::io;
 use std::process::ExitCode;
@@ -85,6 +89,13 @@ fn main() -> ExitCode {
         eprintln!("{line}");
     }
     let plan = Plan::of(&config, now_ms());
+    // A practice run says so once, with no id and no title.
+    #[cfg(debug_assertions)]
+    if plan.practice.is_some() {
+        eprintln!(
+            "fabric-broker: practice run: approved changes go to a practice calendar in memory; nothing real changes"
+        );
+    }
     let settings = Settings::cd_w04(shell::build_label(&config));
     let (mut broker, started) = match Broker::start(
         shell::opener(&config),

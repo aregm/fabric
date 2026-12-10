@@ -1748,6 +1748,9 @@ fn finish_attempt(
             }
         }
         AttemptReport::Transient { retry_after_ms } => {
+            /// The explanation of a change that ends `retry_budget_exhausted`. It names no provider.
+            const RETRY_BUDGET_SPENT: &str =
+                "The calendar failed for a passing reason too often; the retry budget is spent.";
             finish(tx, cx.now_ms, AttemptOutcome::TransientFailure)?;
             let first = effect.first_attempt_at_ms.unwrap_or(cx.now_ms);
             match retry_due(
@@ -1768,7 +1771,7 @@ fn finish_attempt(
                     Event::Fail,
                     Some(terminal(
                         FailureCode::RetryBudgetExhausted,
-                        "Google failed for a passing reason too often; the retry budget is spent.",
+                        RETRY_BUDGET_SPENT,
                     )?),
                     None,
                 ),

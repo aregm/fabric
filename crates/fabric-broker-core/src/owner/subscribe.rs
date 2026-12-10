@@ -128,7 +128,7 @@ mod tests {
     }
 
     fn channel(base: u64) -> OwnerChannel {
-        let mut channel = OwnerChannel::new("test".to_owned());
+        let mut channel = OwnerChannel::new("test".to_owned(), false);
         channel.begin_run(base, Vec::new());
         channel
     }

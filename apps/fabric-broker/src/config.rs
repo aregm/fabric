@@ -175,14 +175,15 @@ pub struct Config {
 }
 
 impl Config {
-    /// True when this run uses the practice calendar: a debug build, the test key, the synthetic
-    /// agent and a configured Isabelle. A Keychain value is never practice.
+    /// True when this run uses the practice calendar: a debug build, the test key and a
+    /// configured Isabelle, either the three paths or an installed Isabelle that was found. The
+    /// synthetic agent is not needed: an agent program the owner approved acts on the practice
+    /// calendar too. A Keychain value is never practice, and a release build never is.
     #[must_use]
     pub fn practice(&self) -> bool {
-        cfg!(debug_assertions)
-            && self.key_source_is_test()
-            && self.synthetic_agent
-            && self.isabelle.is_some()
+        // E.1.1's third term, `&& self.google.is_none()`, belongs with a Google provider, which
+        // this broker does not have.
+        cfg!(debug_assertions) && self.key_source_is_test() && self.isabelle.is_some()
     }
 
     /// True when the key source is the public test key, which only a debug build has.
@@ -953,36 +954,57 @@ mod tests {
         }
     }
 
-    /// PW c42: the practice calendar runs only in a debug build with the synthetic agent and a
-    /// configured Isabelle.
+    /// e01 (replaces PW c42): the practice calendar runs in a debug build with the test key and a
+    /// configured Isabelle, the three paths or an installed Isabelle that was found, with and
+    /// without the synthetic agent; never without Isabelle. On macOS a Keychain value with
+    /// Isabelle is not practice.
     #[cfg(debug_assertions)]
     #[test]
-    fn practice_is_debug_synthetic_and_isabelle_only() {
+    fn practice_is_debug_test_key_and_isabelle() {
         let dir = absolute();
         let layout = Layout::new("practice");
         let all = layout.variables();
         let pairs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let alone = config_from(vars(&with_base(&dir, &pairs))).unwrap();
+        assert_eq!(alone.key_source, KeySource::Test);
+        assert!(!alone.synthetic_agent);
+        assert!(alone.practice(), "the test key and Isabelle alone");
         let mut both = pairs.clone();
         both.push((SYNTHETIC_AGENT, "1"));
         assert!(
             config_from(vars(&with_base(&dir, &both)))
                 .unwrap()
-                .practice()
-        );
-        assert!(
-            !config_from(vars(&with_base(&dir, &pairs)))
-                .unwrap()
-                .practice()
+                .practice(),
+            "the test key, Isabelle and the synthetic agent"
         );
         let synthetic_only = [(SYNTHETIC_AGENT, "1")];
         assert!(
             !config_from(vars(&with_base(&dir, &synthetic_only)))
                 .unwrap()
-                .practice()
+                .practice(),
+            "the synthetic agent without Isabelle"
         );
+        assert!(
+            !config_from(vars(&with_base(&dir, &[]))).unwrap().practice(),
+            "the test key alone"
+        );
+        // R6-112: an installed Isabelle that was found counts as configured.
+        let installed = Installed::new("e01");
+        installed.install(Some(ISABELLE_VERSION));
+        let found = installed.config(false);
+        assert!(found.isabelle.is_some() && !found.synthetic_agent);
+        assert!(found.practice(), "an installed Isabelle that was found");
+        #[cfg(target_os = "macos")]
+        for source in ["keychain", "keychain-debug"] {
+            let mut list: Vec<(&str, &str)> = vec![(DATA_DIR, &dir), (KEY_SOURCE, source)];
+            list.extend_from_slice(&pairs);
+            let config = config_from(vars(&list)).unwrap();
+            assert!(config.isabelle.is_some(), "{source}");
+            assert!(!config.practice(), "{source} with Isabelle");
+        }
     }
 
-    /// PW c42r: a release build never runs the practice calendar, whatever its configuration
+    /// e02 (PW c42r): a release build never runs the practice calendar, whatever its configuration
     /// holds. Only a value is built here; nothing opens a store.
     #[cfg(all(not(debug_assertions), target_os = "macos"))]
     #[test]
