@@ -1,6 +1,8 @@
 # Fabric Calendar: a standalone, offline installer (plan)
 
 Status: Proposed, for the owner to accept, change or reject. Nothing in it is built.
+Amended 2026-12-13: the scripts of the first stage (items K1 to K4) are written; section 4a.7 says what they do
+where it differs from this plan. Nothing else is built.
 Date: 2026-12-13. Written against `main` at cfeb788.
 
 Repository references are `file:line` at cfeb788. Anything about macOS, Apple's tools or Isabelle that was not
@@ -238,7 +240,7 @@ looks for Isabelle only at `<support>/Isabelle2025-2` and builds the heap in `<s
   the product's folder and the product's Keychain item `ai.paracels.fabric.calendar.store` (`host.rs:314`,
   `:354-356`; README.md:209), made under an ad hoc identity that a later signed release does not share (README.md:108).
 
-The steps, for a practice run:
+The steps, for a practice run (amended 2026-12-13: steps 1, 3 and 4 are corrected, and step 2 extended, in 4a.7):
 
 1. Copy the kit from a USB stick (V20, V24). Move the app to `/Applications` or another folder where it stays,
    because a moved app builds the heap again (README.md:207). The kit starts the app from Terminal (step 4); whether
@@ -308,6 +310,54 @@ checkout (`:519-524`), so K4 lets it take them from a kit folder; the comparison
 
 By hand, on a second Mac (item K5): the owner runs section 4a.3 with the network off, in an account that never ran
 Fabric Calendar, and records the quarantine attributes, Gatekeeper's answer and the time to "running".
+
+### 4a.7 Amended 2026-12-13: what the kit's scripts do, where it differs from sections 4a, 6, 9 and 10
+
+Items K1 to K4 were written on 2026-12-13: `scripts/pack-offline-kit.sh`, `scripts/kit/start-fabric-calendar.sh`,
+`scripts/kit/README.md`, and the mode `--kit-proofs` of `scripts/verify-desktop.sh`. Reading the code for them
+showed that parts of this section were wrong or unwise. The text above is kept as it was written; where the two
+differ, this subsection is right.
+
+- The steps (4a.3). The person copies the whole kit folder to the internal disk, to the place where it stays, and
+  checks it there. The application is not moved out of the kit: step 1 above had it moved before step 2 checked
+  `SHA256SUMS`, and that check would then fail. Step 2 has two more checks in the kit's README: no file whose name
+  begins with `._`, and no file with the quarantine attribute. There is one path, the start script: it installs
+  Isabelle itself, so the separate installer command of step 3 is gone.
+- The start script starts only the application beside it. A release application would ignore the data folder and
+  the test key and use the real store and the Keychain (`apps/fabric-desktop/src-tauri/src/host.rs:256-276`). So
+  the script has no option that names another application, checks the application against `SHA256SUMS`, and
+  refuses one that is not a debug build.
+- The data folder. Besides the host's rules, the script refuses a folder that holds anything a practice run did
+  not put there, and it checks everything before Isabelle is unpacked. It moves an earlier store to
+  `D/earlier-runs/`. It unsets every inherited `FABRIC_BROKER_*` and `FABRIC_DESKTOP_*` name, not five only. It
+  tells that a run goes on by probing the lock with `lockf`, with `lsof` only where `lockf` is missing (the K2 row
+  names `lsof` alone), and it looks for Isabelle processes that a run ended with Ctrl-C left behind. It never stops
+  a process. No mode of the check script tries the refusal while a run goes on, which the K2 row promises: it was
+  tried by hand only.
+- The tools (V22). The start script and the README's checks call more of the system's tools than V22 names: `sh`,
+  `uname`, `dirname`, `basename`, `tr`, `wc`, `grep`, `sed`, `awk`, `ls`, `find`, `sort`, `head`, `id`, `ps`, `df`,
+  `env`, `date`, `mkdir`, `rmdir`, `mv`, `shasum`, `codesign`, `xattr`, and `lockf` or `lsof`. K5 shows whether a
+  Mac without Apple's command line tools has them all.
+- The commit (4a.2, K1). Nothing in a bundle records the commit it was built from. The pack script writes the
+  commit of the checkout that held the bundle into `BUILD-INFO.txt` as observed, not stamped. It refuses a bundle
+  from a checkout with modified tracked files, and one whose host is older than that checkout's HEAD.
+- Who may receive it (4a.5). Only the owner's own Macs, as decision D12 proposes. The words "or for people he
+  hands it to privately" above went further than D12.
+- The kit's README (K3) lists no Keychain names. A practice run makes no Keychain item, and naming the debug
+  items would point to the Google start, which the kit does not offer.
+- The check (4a.6, K4). It is a mode of its own, `--kit-proofs <kit folder>`, and `--installed-proofs` is
+  unchanged. Its scratch folder lies under `/private/tmp`: the scratch path of `--installed-proofs` gives a socket
+  path of 132 bytes on the build Mac, over the 103 bytes that macOS binds
+  (`apps/fabric-broker/src/listener.rs:65`), which the start script keeps by allowing a data folder of at most 81
+  bytes. It refuses a kit whose recorded
+  commit is not its checkout's HEAD, because its last step proves a request with the checkout's code
+  (`apps/fabric-broker/tests/live.rs`, the test `a_request_is_proved_through_the_installed_layout`) and would
+  vouch wrongly for a kit of another commit. Comparing the rule files, as a risk row of section 9 says, does not
+  catch a stale bundle. The mode also starts the kit a second time on the same data folder.
+- The manual (section 6, the paragraph on I13). It said the manual "describes no installer and no kit, since
+  neither exists". The manual now points to the kit's scripts and says that no kit has been tried on a second Mac.
+- Still not done: the part of `--kit-proofs` that starts the application has not been run, no bundle is built at
+  the commit of the scripts, and K5 is the owner's.
 
 ## 5. Design of the recommended way
 
@@ -509,6 +559,8 @@ Work items of the first stage, the offline kit of section 4a (all ad hoc, debug 
 | K3 | The kit's README: steps of 4a.3, what works (4a.4), its Keychain names, removal of `D` and of `.debug` items, the private-copy note of 4a.5 | New `scripts/kit/README.md` | K2; D12, D13 | Now | Read through in K5 | Small |
 | K4 | Automated check of a kit folder: `--installed-proofs` takes the bundle, archive and install script from the kit, starts through K2, and also checks `SHA256SUMS` and that no kit file carries a quarantine attribute | `scripts/verify-desktop.sh` (`:517-706`) | K1, K2 | Now (write); runs once a bundle exists | Passes on a packed kit on the build Mac; fails on a kit with one file changed | Medium |
 | K5 | Trial on a second Apple Silicon Mac, network off, a new account: 4a.3 by hand, Gatekeeper's answer, quarantine, time to "running", one practice request | Evidence note under `docs/plans` | K4; D11, D12 | Owner | The practice request is carried out; `codesign --verify` passes after the run | Small |
+
+Amended 2026-12-13: K1 to K4 are written. Section 4a.7 says where they differ from the rows above.
 
 K1 to K4 can be written now by an implementer, with no Keychain, no download, no Developer ID and no notary service;
 running K1 and K4 waits for a debug bundle built on the owner's word, and K5 is the owner's.

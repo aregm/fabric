@@ -8,6 +8,10 @@
 #                                               the bundle with an Isabelle that install-isabelle.sh
 #                                               installed, and one request proved through it (this
 #                                               Mac only, by hand)
+#   sh scripts/verify-desktop.sh --kit-proofs <kit folder>
+#                                               an offline kit that scripts/pack-offline-kit.sh
+#                                               made, started through its start script (this Mac
+#                                               only, by hand)
 #
 # scripts/verify.sh already checks the broker (apps/fabric-broker) and the host's relay
 # (apps/fabric-desktop/relay) on every platform, because they are members of the Cargo workspace.
@@ -26,6 +30,17 @@
 # core's and the bridge's library tests in release (never the ignored ones), and formats, lints
 # and tests the Tauri host.
 # The host's tests start the debug broker with the test key in temporary directories.
+# Then, on macOS on Apple Silicon only (the kit's scripts run nowhere else), it checks the offline
+# kit's scripts without a bundle and without a kit:
+# sh -n over every scripts/*.sh and scripts/kit/*.sh; that scripts/pack-offline-kit.sh and
+# scripts/kit/start-fabric-calendar.sh name no curl, wget, http:// or https://; the refusals of
+# the pack script that need no bundle (--out missing, relative, existing or inside the checkout,
+# and a bundle that does not exist); and the refusals of the start script that need no kit (no
+# data folder, a relative one, one with '..', the application's own folder and a folder inside
+# it, such a folder under another home, one over 81 bytes, one whose parent does not exist, one
+# that holds other things than a practice run puts there, one that holds the temporary folder of
+# an Isabelle installation, and a good folder outside a kit). Each must fail with its words and
+# make or change nothing.
 #
 # With --packaged it copies the bundle to a directory whose path contains spaces, checks that the
 # copy's Contents/Resources/isabelle holds the repository's two rule files and nothing else (no
@@ -97,6 +112,34 @@
 # It removes its scratch directory on every exit. It never uses the Keychain and never touches the
 # real ~/Library/Application Support/ai.paracels.fabric.calendar. A Fabric Calendar that is
 # already running is left alone: this run has its own directory, store and Isabelle server.
+#
+# With --kit-proofs <kit folder>, run by a person on this Mac and never in CI, it checks an offline
+# kit that scripts/pack-offline-kit.sh made. First, without starting anything:
+#   a. the kit's files are exactly those SHA256SUMS lists, and SHA256SUMS itself; it holds no
+#      symbolic link and no empty folder;
+#   b. shasum -a 256 -c SHA256SUMS passes;
+#   c. no file carries com.apple.quarantine, and no ._ file is there;
+#   d. its install-isabelle.sh, start-fabric-calendar.sh and README.md equal this checkout's;
+#   e. the commit in its BUILD-INFO.txt is this checkout's HEAD: the last step proves a request
+#      with this checkout's code, which would vouch wrongly for a kit of another commit; and the
+#      code hashes in BUILD-INFO.txt are those of the kit's three programs;
+#   f. its application's signature verifies, its host and broker are debug builds (they name
+#      object files under target/debug/deps/), and it holds this checkout's two rule files;
+#   g. the start script refuses a data folder too long for the agent socket and makes nothing.
+# SHA256SUMS and BUILD-INFO.txt are written by the pack script and are not signed, so these
+# checks find damage and mix-ups, not a deliberate change; the commit is observed, not proved.
+# Then it starts the kit's application through the kit's start script, with the synthetic agent
+# and the trace, and a data folder with spaces in a new scratch directory under /private/tmp (short,
+# so that the agent socket fits): the start script installs Isabelle there from the kit's archive.
+# It waits for the first request notice as --installed-proofs step 5 does, stops the application
+# as step 6 does, checks the heap, runs step 7's live test with the kit application's
+# Contents/Resources and the data folder, checks that no process of the run is left and that the
+# kit's files and sums are unchanged and no entry of the kit (folders included) changed its time
+# or size, then starts the application a second time on the same data folder: the earlier store
+# must be in earlier-runs/, and the run connects and shows a request notice again. It needs about
+# 4 GB free, never uses the Keychain or the application's real folder, signals only the process
+# it started and processes whose command line holds its scratch directory, waits for the kit's
+# broker to end before it removes that directory, and removes it on every exit.
 set -eu
 
 die() {
@@ -104,16 +147,24 @@ die() {
     exit 1
 }
 
-USAGE="usage: sh scripts/verify-desktop.sh [--packaged | --live-proofs | --installed-proofs]"
+USAGE="usage: sh scripts/verify-desktop.sh [--packaged | --live-proofs | --installed-proofs | --kit-proofs <kit folder>]"
 mode=sources
-for argument in "$@"; do
+kit_folder=
+while [ "$#" -gt 0 ]; do
     [ "$mode" = sources ] || die "$USAGE"
-    case "$argument" in
+    case "$1" in
         --packaged) mode=packaged ;;
         --live-proofs) mode=live ;;
         --installed-proofs) mode=installed ;;
+        --kit-proofs)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "$USAGE"
+            mode=kit
+            kit_folder=$2
+            shift
+            ;;
         *) die "$USAGE" ;;
     esac
+    shift
 done
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -705,11 +756,417 @@ installed() {
     sed 's/^/    /' "$WORK/app.trace"
 }
 
+# The offline kit's scripts, without a bundle and without a kit (the default mode, macOS only).
+# Every refusal must fail with its words and make nothing.
+kit_scripts() {
+    echo "The offline kit's scripts"
+    if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != arm64 ]; then
+        echo "skipped: the offline kit is made and started only on macOS on Apple Silicon."
+        return
+    fi
+    PACK="$ROOT/scripts/pack-offline-kit.sh"
+    START_SCRIPT="$ROOT/scripts/kit/start-fabric-calendar.sh"
+    for script in "$ROOT"/scripts/*.sh "$ROOT"/scripts/kit/*.sh; do
+        sh -n "$script" || die "$script does not parse (sh -n)."
+    done
+    echo "ok: sh -n passes on every scripts/*.sh and scripts/kit/*.sh"
+    for script in "$PACK" "$START_SCRIPT"; do
+        if grep -nE 'curl|wget|http://|https://' "$script"; then
+            die "$script names a way to download; the kit's scripts download nothing."
+        fi
+    done
+    echo "ok: the pack script and the start script name no curl, wget, http:// or https://"
+
+    # Short and physical, so that the good data folders below stay within the start script's 81
+    # bytes and only the long one is refused for its length.
+    SCRATCH=$(mktemp -d /private/tmp/fk-verify.XXXXXX)
+    SCRATCH=$(cd "$SCRATCH" && pwd -P)
+    trap 'rm -rf "$SCRATCH"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Runs the command, which must fail with a message that holds the given words.
+    refused() {
+        what=$1
+        words=$2
+        shift 2
+        status=0
+        output=$("$@" 2>&1) || status=$?
+        [ "$status" -ne 0 ] || die "the kit's scripts accepted $what: $output"
+        case "$output" in
+            *"$words"*) ;;
+            *) die "the kit's scripts refused $what with other words than '$words': $output" ;;
+        esac
+        echo "ok: refused $what (exit $status): $output"
+    }
+    nothing_in_scratch() {
+        [ -z "$(ls -A "$SCRATCH")" ] || die "a refusal left something in $SCRATCH: $(ls -A "$SCRATCH" | tr '\n' ' ')"
+    }
+
+    refused "a pack without --out" "--out is required" sh "$PACK"
+    refused "a relative --out" "must be an absolute path" sh "$PACK" --out kit
+    refused "an existing --out" "exists" sh "$PACK" --out "$SCRATCH"
+    inside="$ROOT/.verify-desktop-kit-$$"
+    [ ! -e "$inside" ] || die "$inside exists already; remove it and run this again."
+    refused "an --out inside the checkout" "inside this checkout" sh "$PACK" --out "$inside"
+    [ ! -e "$inside" ] || die "the refused pack made $inside."
+    refused "a bundle that does not exist" "there is no bundle" \
+        sh "$PACK" --out "$SCRATCH/kit" --bundle "$SCRATCH/Fabric Calendar.app"
+    nothing_in_scratch
+
+    APP_FOLDER="$HOME/Library/Application Support/ai.paracels.fabric.calendar"
+    app_folder_before=absent
+    [ ! -e "$APP_FOLDER" ] || app_folder_before=present
+    refused "a start without a data folder" "name the run's data folder" sh "$START_SCRIPT"
+    refused "a relative data folder" "must be an absolute path" sh "$START_SCRIPT" practice
+    refused "a data folder with '..'" "'..' component" sh "$START_SCRIPT" "$SCRATCH/a/../b"
+    refused "the application's own folder" "Fabric Calendar's own folder" sh "$START_SCRIPT" "$APP_FOLDER"
+    refused "a folder inside the application's own folder" "Fabric Calendar's own folder" \
+        sh "$START_SCRIPT" "$APP_FOLDER/practice-$$"
+    refused "the application's folder under another home" "Fabric Calendar's own folder" \
+        sh "$START_SCRIPT" "$SCRATCH/Library/Application Support/ai.paracels.fabric.calendar/practice"
+    long="$SCRATCH/"
+    while [ "$(printf '%s' "$long" | LC_ALL=C wc -c | tr -d ' ')" -lt 82 ]; do
+        long="${long}x"
+    done
+    refused "a data folder of 82 bytes" "it may be at most 81" sh "$START_SCRIPT" "$long"
+    refused "a data folder whose parent does not exist" "does not exist" \
+        sh "$START_SCRIPT" "$SCRATCH/missing/practice"
+    refused "a good data folder outside a kit" "runs only from an offline kit" \
+        sh "$START_SCRIPT" "$SCRATCH/practice"
+    nothing_in_scratch
+    # A folder that holds something else is refused and left as it is; one that holds only what a
+    # practice run puts there passes that check and is refused later, for not being in a kit.
+    mkdir "$SCRATCH/used" "$SCRATCH/used/broker" "$SCRATCH/own" "$SCRATCH/own/broker" "$SCRATCH/own/Isabelle2025-2"
+    echo note >"$SCRATCH/used/notes.txt"
+    refused "a data folder that holds other things" "holds other things than a practice run" \
+        sh "$START_SCRIPT" "$SCRATCH/used"
+    # The temporary folder that an Isabelle installation leaves when it is cut off is named as that,
+    # with what to do, and the folder is left where it is.
+    mkdir "$SCRATCH/cut" "$SCRATCH/cut/.install-isabelle.Ab12Cd"
+    refused "a data folder with a cut-off Isabelle installation" "the temporary folder of an Isabelle installation" \
+        sh "$START_SCRIPT" "$SCRATCH/cut"
+    [ -d "$SCRATCH/cut/.install-isabelle.Ab12Cd" ] || die "a refusal of the start script removed a folder in the data folder."
+    rm -rf "$SCRATCH/cut"
+    refused "a practice run's own data folder outside a kit" "runs only from an offline kit" \
+        sh "$START_SCRIPT" "$SCRATCH/own"
+    [ "$(LC_ALL=C ls -A "$SCRATCH/used" | tr '\n' ' ')" = "broker notes.txt " ] \
+        && [ "$(LC_ALL=C ls -A "$SCRATCH/own" | tr '\n' ' ')" = "Isabelle2025-2 broker " ] \
+        || die "a refusal of the start script changed a data folder: $(ls -A "$SCRATCH/used" "$SCRATCH/own" | tr '\n' ' ')"
+    rm -rf "$SCRATCH/used" "$SCRATCH/own"
+    nothing_in_scratch
+    app_folder_after=absent
+    [ ! -e "$APP_FOLDER" ] || app_folder_after=present
+    [ "$app_folder_before" = "$app_folder_after" ] || die "a refusal of the start script made $APP_FOLDER."
+    [ ! -e "$APP_FOLDER/practice-$$" ] || die "a refusal of the start script made $APP_FOLDER/practice-$$."
+
+    rm -rf "$SCRATCH"
+    trap - EXIT INT TERM
+    echo "ok: the pack script and the start script refused each wrong call and made nothing"
+}
+
+# How long the start script may take to install Isabelle before it starts the application: the
+# SHA-256 of the 1.7 GB archive and the unpacking of about 3.5 GB.
+KIT_INSTALL_SECONDS=900
+
+# --kit-proofs. The function installed above is left as it is: nobody can run it in this work, so
+# this mode repeats the lines it needs, and each repeated block names the lines of installed it
+# follows.
+kit() {
+    [ "$(uname -s)" = "Darwin" ] || die "the kit proofs run only on macOS."
+    [ -d "$kit_folder" ] || die "the kit folder $kit_folder is not a folder."
+    KIT=$(CDPATH= cd -- "$kit_folder" && pwd -P)
+    KIT_APP="$KIT/Fabric Calendar.app"
+    START="$KIT/start-fabric-calendar.sh"
+
+    # Under /private/tmp, so that the data folder with spaces below stays within the start
+    # script's 81 bytes; that path is already physical. The Isabelle processes that the broker
+    # starts from the scratch installation have WORK in their command lines. The kit's host and
+    # broker run from the kit folder with no argument that names WORK: they are found by their
+    # paths (kit_running below).
+    WORK=$(mktemp -d /private/tmp/fk.XXXXXX)
+    WORK=$(cd "$WORK" && pwd -P)
+    # As installed, its lines "host_pid=" to "trap 'exit 129' HUP".
+    host_pid=
+    started_here() {
+        ps -axwwo pid=,command= | WORK_PATH="$WORK" awk 'index($0, ENVIRON["WORK_PATH"]) { print $1 }'
+    }
+    # As running above, with ps in a UTF-8 locale, so that a kit path with an accent is printed as
+    # it is (in the C locale ps prints such bytes in another form, and nothing would be found).
+    kit_running() {
+        LC_ALL=en_US.UTF-8 ps -axo pid=,comm= | awk -v path="$1" 'index($0, path) { print $1 }'
+    }
+    cleanup() {
+        if [ -n "$host_pid" ]; then
+            kill -KILL "$host_pid" 2>/dev/null || true
+        fi
+        # The kit's broker writes its store below WORK until it sees its input close: wait for it
+        # (it is never signalled here) before WORK is removed.
+        tries=150
+        while [ -n "$(kit_running "$KIT_APP/Contents/MacOS/fabric-broker")" ] && [ "$tries" -gt 0 ]; do
+            sleep 0.2
+            tries=$((tries - 1))
+        done
+        for pass in 1 2; do
+            for pid in $(started_here); do
+                kill -KILL "$pid" 2>/dev/null || true
+            done
+            [ "$pass" = 2 ] || sleep 1
+        done
+        rm -rf "$WORK"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    # The kit's own host and broker run from the kit folder, outside WORK: they are looked for by
+    # their paths, and never signalled except the host's pid.
+    kit_processes() {
+        kit_running "$KIT_APP/Contents/MacOS/fabric-desktop"
+        kit_running "$KIT_APP/Contents/MacOS/fabric-broker"
+        started_here
+    }
+
+    # a and b: the file list and the sums, again after the run.
+    kit_files() {
+        [ -f "$KIT/SHA256SUMS" ] || die "the kit has no SHA256SUMS."
+        malformed=$(grep -cv '^[0-9a-f]\{64\}  .' "$KIT/SHA256SUMS" || true)
+        [ "$malformed" = 0 ] || die "the kit's SHA256SUMS has $malformed lines that are not '<SHA-256>  <file>'."
+        listed=$({ sed 's/^[0-9a-f]\{64\}  //' "$KIT/SHA256SUMS"; echo SHA256SUMS; } | LC_ALL=C sort)
+        present=$(CDPATH= cd -- "$KIT" && find . ! -type d | sed 's|^\./||' | LC_ALL=C sort)
+        if [ "$listed" != "$present" ]; then
+            unlisted=$(printf '%s\n' "$present" | LIST="$listed" awk 'BEGIN { n = split(ENVIRON["LIST"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 } !($0 in s)' | tr '\n' ' ')
+            missing=$(printf '%s\n' "$listed" | LIST="$present" awk 'BEGIN { n = split(ENVIRON["LIST"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 } !($0 in s)' | tr '\n' ' ')
+            die "the kit's files are not those SHA256SUMS lists; not listed: ${unlisted:-none}; missing: ${missing:-none}"
+        fi
+        check=$(CDPATH= cd -- "$KIT" && shasum -a 256 -c SHA256SUMS 2>&1) \
+            || die "the kit's files do not match SHA256SUMS: $(printf '%s\n' "$check" | grep -v ': OK$' | tr '\n' ' ')"
+    }
+
+    echo "[1/9] The kit's files, without a start: $KIT"
+    kit_files
+    links=$(find "$KIT" -type l)
+    [ -z "$links" ] || die "the kit holds symbolic links: $(printf '%s\n' "$links" | tr '\n' ' ')"
+    empty=$(find "$KIT" -mindepth 1 -type d -empty)
+    [ -z "$empty" ] || die "the kit holds empty folders, which SHA256SUMS does not list: $(printf '%s\n' "$empty" | tr '\n' ' ')"
+    echo "ok: the kit holds exactly the files SHA256SUMS lists, and they match it; no symbolic link, no empty folder"
+    quarantined=$(find "$KIT" -exec sh -c 'for f in "$@"; do if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then echo "$f"; fi; done' sh {} +)
+    [ -z "$quarantined" ] || die "these files of the kit carry com.apple.quarantine: $(printf '%s\n' "$quarantined" | tr '\n' ' ')"
+    dot_underscore=$(find "$KIT" -name '._*')
+    [ -z "$dot_underscore" ] || die "the kit holds ._ files, left by a copy through a disk that keeps no attributes: $(printf '%s\n' "$dot_underscore" | tr '\n' ' ')"
+    echo "ok: no file carries com.apple.quarantine, and there is no ._ file"
+    for pair in "install-isabelle.sh scripts/install-isabelle.sh" \
+        "start-fabric-calendar.sh scripts/kit/start-fabric-calendar.sh" "README.md scripts/kit/README.md"; do
+        cmp -s "$KIT/${pair%% *}" "$ROOT/${pair#* }" || die "the kit's ${pair%% *} differs from this checkout's ${pair#* }."
+    done
+    echo "ok: the kit's install-isabelle.sh, start-fabric-calendar.sh and README.md equal this checkout's"
+    [ -f "$KIT/BUILD-INFO.txt" ] || die "the kit has no BUILD-INFO.txt."
+    [ "$(grep -c '^commit: ' "$KIT/BUILD-INFO.txt" || true)" = 1 ] || die "the kit's BUILD-INFO.txt does not name one commit."
+    kit_commit=$(sed -n 's/^commit: //p' "$KIT/BUILD-INFO.txt")
+    head_commit=$(git -C "$ROOT" rev-parse HEAD)
+    [ "$kit_commit" = "$head_commit" ] \
+        || die "the kit's bundle comes from commit $kit_commit, and this checkout is at $head_commit. The last step proves a request with this checkout's code, so it would vouch wrongly for this kit; check the kit from a checkout at $kit_commit. Nothing was started."
+    for program in fabric-desktop fabric-broker fabric-mcp-bridge; do
+        recorded=$(sed -n "s/^cdhash $program: //p" "$KIT/BUILD-INFO.txt")
+        actual=$(codesign -dvvv "$KIT_APP/Contents/MacOS/$program" 2>&1 | sed -n 's/^CDHash=//p')
+        [ -n "$recorded" ] && [ "$recorded" = "$actual" ] \
+            || die "the kit's $program has the code hash '$actual', and BUILD-INFO.txt records '$recorded'; the kit's application is not the one that was packed. Nothing was started."
+    done
+    echo "ok: the kit's bundle comes from this checkout's commit $head_commit, and its programs' code hashes are those BUILD-INFO.txt records"
+    # As installed, its lines "codesign --verify --deep --strict "$COPY"" and "rule_files "$COPY"".
+    codesign --verify --deep --strict "$KIT_APP" || die "the kit's bundle's signature does not verify."
+    # A release build would ignore the data folder and the test key; the start script refuses one too.
+    for program in fabric-desktop fabric-broker; do
+        LC_ALL=C grep -q -a -F '/target/debug/deps/' "$KIT_APP/Contents/MacOS/$program" \
+            || die "the kit's $program names no object file under target/debug/deps/, so it is not a debug build. Nothing was started."
+    done
+    echo "ok: the kit's host and broker are debug builds"
+    echo "The bundle under test: $KIT_APP"
+    rule_files "$KIT_APP"
+    mkdir "$WORK/refused"
+    long="$WORK/refused/"
+    while [ "$(printf '%s' "$long" | LC_ALL=C wc -c | tr -d ' ')" -lt 82 ]; do
+        long="${long}x"
+    done
+    status=0
+    output=$(sh "$START" "$long" 2>&1) || status=$?
+    [ "$status" -ne 0 ] || die "the kit's start script accepted a data folder of 82 bytes: $output"
+    case "$output" in
+        *"it may be at most 81"*"Nothing was started or changed."*) ;;
+        *) die "the kit's start script refused a data folder of 82 bytes with other words: $output" ;;
+    esac
+    [ -z "$(ls -A "$WORK/refused")" ] || die "the refused start left something behind: $(ls -A "$WORK/refused" | tr '\n' ' ')"
+    echo "ok: the start script refused a data folder too long for the agent socket and made nothing"
+
+    # As installed, its lines "free_kb=" to "die "Isabelle needs about 4 GB"".
+    free_kb=$(df -Pk "$WORK" | awk 'NR == 2 { print $4 }')
+    [ "$free_kb" -ge $((4 * 1024 * 1024)) ] \
+        || die "Isabelle needs about 4 GB in $WORK; its volume has $((free_kb / 1024)) MB free."
+    SPACED="$WORK/a path with spaces"
+    mkdir "$SPACED"
+    # The run's data folder (61 bytes): the start script installs Isabelle into it, and the
+    # broker's store is its broker/ folder.
+    SUPPORT="$SPACED/Application Support"
+    ISABELLE="$SUPPORT/Isabelle2025-2"
+
+    # Starts the kit through its start script. The subshell ends in exec, and the start script
+    # ends in exec of the host, so $! is the host's own process id once the script has started it.
+    start_kit() {
+        (
+            exec sh "$START" "$SUPPORT" --synthetic-agent --trace
+        ) >"$WORK/$1.log" 2>"$WORK/$1.trace" &
+        host_pid=$!
+        tries=$((KIT_INSTALL_SECONDS * 5))
+        while ! grep -q '^Starting Fabric Calendar for a practice run' "$WORK/$1.log" 2>/dev/null; do
+            # kill -0 sends no signal: it only asks whether the start script still runs.
+            if grep -q '^error: ' "$WORK/$1.trace" 2>/dev/null || [ "$tries" -le 0 ] \
+                || ! kill -0 "$host_pid" 2>/dev/null; then
+                sed 's/^/    /' "$WORK/$1.log" "$WORK/$1.trace" >&2 || true
+                die "the start script did not start the application."
+            fi
+            sleep 0.2
+            tries=$((tries - 1))
+        done
+        sed 's/^/    /' "$WORK/$1.log"
+    }
+
+    # As installed, its lines "wait_for "$WORK/app.trace" ' state run=" to "echo "ok: a request
+    # notice arrived"", with the trace of this start.
+    wait_for_request() {
+        wait_for "$WORK/$1.trace" ' state run=[0-9]+ (connected|conflict|configuration_error)' 30
+        if grep -Eq ' (conflict|configuration_error)' "$WORK/$1.trace"; then
+            sed 's/^/    /' "$WORK/$1.trace" >&2
+            die "the application did not start its broker."
+        fi
+        wait_for "$WORK/$1.trace" ' state run=1 connected pid=[0-9]+ ' 1
+        broker_pid=$(sed -n 's/.* state run=1 connected pid=\([0-9]*\) .*/\1/p' "$WORK/$1.trace" | head -n 1)
+        echo "Waiting up to $((FIRST_START_SECONDS / 60)) minutes for the first change=request notice. The practice agent proposes only"
+        echo "once the rule checker is ready, and the first start builds Isabelle's Fabric_Broker session heap"
+        echo "in $SUPPORT/isabelle-user-home."
+        wait_for "$WORK/$1.trace" ' <- notice sequence=[0-9]+ change=request ' "$FIRST_START_SECONDS"
+        grep -Eq ' state run=1 connected pid=[0-9]+ .* installed$' "$WORK/$1.trace" \
+            || die "the host did not pass the installed layout to its broker."
+        if grep -Eq 'fabric-broker: Isabelle2025-2 is (not installed|taken as not installed)' "$WORK/$1.trace"; then
+            sed 's/^/    /' "$WORK/$1.trace" >&2
+            die "the broker did not find the installed Isabelle."
+        fi
+        echo "ok: a request notice arrived from broker $broker_pid with the rule checker of the installed layout"
+    }
+
+    # As installed, its lines "kill -KILL "$host_pid"" to "die "processes of this run still run 30 s
+    # after the application ended"", with the kit's own host and broker looked for too.
+    stop_kit() {
+        kill -KILL "$host_pid" 2>/dev/null || true
+        wait "$host_pid" 2>/dev/null || true
+        host_pid=
+        tries=150
+        while [ -n "$(kit_processes)" ] && [ "$tries" -gt 0 ]; do
+            sleep 0.2
+            tries=$((tries - 1))
+        done
+        [ -z "$(kit_processes)" ] \
+            || die "processes of this run still run 30 s after the application ended: $(kit_processes | tr '\n' ' ')"
+    }
+
+    [ -z "$(kit_processes)" ] \
+        || die "the kit's application already runs (pids $(kit_processes | tr '\n' ' ')); quit it and run this again."
+
+    # Every entry of the kit, folders included, with its time and size, as --installed-proofs
+    # takes the state of the bundle's Resources: nothing may be written into the kit.
+    kit_state() {
+        find "$KIT" -exec stat -f '%m %z %N' {} + | LC_ALL=C sort
+    }
+    kit_state >"$WORK/kit.before"
+    kit_unchanged() {
+        kit_state >"$WORK/kit.after"
+        cmp -s "$WORK/kit.before" "$WORK/kit.after" \
+            || die "something was written into the kit: $(diff "$WORK/kit.before" "$WORK/kit.after" | tr '\n' ' ')"
+    }
+
+    echo "[2/9] The start script installs Isabelle and starts the application"
+    start_kit first
+    grep -qF "Isabelle2025-2 is installed in $ISABELLE." "$WORK/first.log" \
+        || die "the start script's installer did not say that it installed Isabelle2025-2 in $ISABELLE."
+    [ -f "$ISABELLE/bin/isabelle" ] || die "the start script did not install Isabelle into $ISABELLE."
+    [ "$(stat -f %Lp "$SUPPORT")" = 700 ] || die "the start script made $SUPPORT with mode $(stat -f %Lp "$SUPPORT"), not 700."
+    [ ! -e "$SUPPORT/earlier-runs" ] || die "the first start found an earlier run in a new data folder."
+
+    echo "[3/9] The application with the installed Isabelle"
+    wait_for_request first
+
+    echo "[4/9] Quit, then the heap"
+    stop_kit
+    # As installed, its lines "heap=" to "echo "ok: the application ended"".
+    heap=$(find "$SUPPORT/isabelle-user-home" -type f -path '*/heaps/*' -name Fabric_Broker 2>/dev/null | head -n 1)
+    [ -n "$heap" ] || die "there is no Fabric_Broker heap below $SUPPORT/isabelle-user-home."
+    echo "ok: the application ended, no process of this run is left, and the heap is $heap"
+
+    # As installed, its lines "echo "[7/7] A request proved"" to "die "processes of this run still
+    # run 30 s after the live test ended"", with the kit application's Contents/Resources.
+    echo "[5/9] A request proved through the installed Isabelle ($INSTALLED_LIVE_TEST)"
+    status=0
+    (
+        unset FABRIC_BROKER_ISABELLE_HOME FABRIC_BROKER_ISABELLE_USER_HOME FABRIC_BROKER_RULES_DIR
+        FABRIC_LIVE_INSTALLED_RESOURCES_DIR="$KIT_APP/Contents/Resources" \
+            FABRIC_LIVE_INSTALLED_SUPPORT_DIR="$SUPPORT" \
+            sh "$RUN" cargo test --locked -p fabric-broker --test live -- \
+            --ignored --exact "$INSTALLED_LIVE_TEST"
+    ) >"$WORK/installed-test.log" 2>&1 || status=$?
+    cat "$WORK/installed-test.log"
+    [ "$status" -eq 0 ] || die "the live test $INSTALLED_LIVE_TEST failed."
+    grep -q 'test result: ok. 1 passed' "$WORK/installed-test.log" \
+        || die "the live test $INSTALLED_LIVE_TEST did not run exactly once."
+    tries=150
+    while [ -n "$(kit_processes)" ] && [ "$tries" -gt 0 ]; do
+        sleep 0.2
+        tries=$((tries - 1))
+    done
+    [ -z "$(kit_processes)" ] \
+        || die "processes of this run still run 30 s after the live test ended: $(kit_processes | tr '\n' ' ')"
+    echo "ok: a request was proved through the installed Isabelle, and no process of this run is left"
+
+    echo "[6/9] The kit is unchanged"
+    codesign --verify --deep --strict "$KIT_APP" || die "the kit's bundle's signature no longer verifies after the run."
+    kit_files
+    kit_unchanged
+    echo "ok: the signature verifies, and the kit's files, sums and folders are as before: nothing was written into the kit"
+
+    echo "[7/9] A second start on the same data folder"
+    start_kit second
+    grep -q "is already installed in $ISABELLE; nothing to do\.$" "$WORK/second.log" \
+        || die "the second start did not find Isabelle already installed."
+    earlier=$(ls -A "$SUPPORT/earlier-runs" 2>/dev/null || true)
+    case "$earlier" in
+        broker-*) ;;
+        *) die "the second start did not move the earlier store to $SUPPORT/earlier-runs; it holds: $earlier" ;;
+    esac
+    [ "$(printf '%s\n' "$earlier" | wc -l | tr -d ' ')" = 1 ] || die "$SUPPORT/earlier-runs holds more than one store: $earlier"
+    [ -d "$SUPPORT/earlier-runs/$earlier" ] \
+        || die "$SUPPORT/earlier-runs/$earlier is not the earlier store."
+    echo "ok: Isabelle was already installed and the earlier store is in $SUPPORT/earlier-runs/$earlier"
+
+    echo "[8/9] The second run"
+    wait_for_request second
+
+    echo "[9/9] Quit the second run"
+    stop_kit
+    kit_files
+    kit_unchanged
+    echo "ok: the application ended, no process of this run is left, and the kit is unchanged"
+
+    echo "The trace of the first run:"
+    sed 's/^/    /' "$WORK/first.trace"
+}
+
 case "$mode" in
-    sources) sources ;;
+    sources)
+        sources
+        kit_scripts
+        ;;
     packaged) packaged ;;
     live) live ;;
     installed) installed ;;
+    kit) kit ;;
 esac
 
 echo "All desktop checks of this mode passed."

@@ -59,6 +59,7 @@ sh scripts/build-desktop.sh --configuration debug # target/debug/bundle/macos/Fa
 sh scripts/verify-desktop.sh --packaged           # the bundle, from a path with spaces
 sh scripts/verify-desktop.sh --live-proofs        # the broker with the real Isabelle, never in CI
 sh scripts/verify-desktop.sh --installed-proofs   # the bundle with an installed Isabelle, by hand, never in CI
+sh scripts/verify-desktop.sh --kit-proofs <kit>   # an offline kit, started through its start script, by hand, never in CI
 ```
 
 `--live-proofs` runs the tests that need the real rule prover: the broker's live tests ([`apps/fabric-broker/tests/live.rs`](../fabric-broker/tests/live.rs)), the first of them alone and by name, and the rule theory's corpus. Before the other live tests it builds the debug bridge beside the debug broker, and one live test runs an agent's program through that bridge in a practice run: it starts the bridge from the broker's own text for the program, with a key folder and a scratch home, so it never opens the Keychain. Install Isabelle first, by hand, with `sh scripts/setup-demo.sh`; the script never installs it and stops if it is missing. It takes Isabelle's place from the three variables of "The practice run", all three or none; with none, from the checkout (`.tooling/isabelle` and `isabelle`). Every test uses the test key in a temporary directory. The first run can take several minutes while Isabelle builds its session heap. The live proofs assert that the in-process stop of the prover is acknowledged within 1.5 s (the prover gives Isabelle at most 1.2 s to stop and then ends it), so run them on an otherwise idle Mac.
@@ -215,6 +216,26 @@ sh scripts/verify-desktop.sh --installed-proofs
 ```
 
 It needs the debug bundle ("Build and check"), the archive in `.tooling/isabelle/download/` (it never downloads) and about 4 GB free. It installs Isabelle with the script into a scratch folder, runs the script again and twice with a wrong archive (a small file, and one of the pinned size), then starts a copy of the bundle with that scratch folder, the test key and the synthetic agent, and waits up to 15 minutes for the first request, which the practice agent makes only once the rule checker is ready, so that request shows that the rule checker became ready in the installed layout; it also checks that the host passed the installed layout and that the broker did not report Isabelle as not installed, since a run without Isabelle is a synthetic run that proposes too. After it kills the application it started, it checks that the heap was built in the scratch folder. Its last step runs the broker's live test `a_request_is_proved_through_the_installed_layout` against the scratch installation and the copy's `Contents/Resources`, which proves one request through the installed Isabelle, and then checks that no process of the run is left, that the bundle's signature still verifies and that nothing was written into the bundle. It never uses the Keychain or the application's real folder.
+
+## The offline kit
+
+An offline kit is a folder that carries the debug bundle, the pinned Isabelle archive, `install-isabelle.sh`, a start script and a README to an Apple Silicon Mac with no network and no checkout, for a practice run there. It is not an installer and not a release: the bundle is a debug build signed ad hoc, so Apple vouches for nothing in it. It is only for the owner's own Macs, because it holds a private copy of the Isabelle archive whose licences are not yet reviewed. It gives no Google start and no start from Finder, and a practice run with it makes no Keychain item.
+
+```sh
+sh scripts/pack-offline-kit.sh --out <new folder>
+```
+
+The pack script reads the Isabelle pin from `scripts/install-isabelle.sh`, checks the bundle and the archive, and copies them with the two scripts and `scripts/kit/README.md` into the new folder, with `BUILD-INFO.txt` and `SHA256SUMS`. It refuses an `--out` that is missing, relative, already there, whose parent folder does not exist, inside the checkout (under `target/` is allowed), inside another git checkout where git does not ignore it, or inside the bundle; a bundle that is not `target/debug/bundle/macos/Fabric Calendar.app` of a git checkout, whose checkout has modified tracked files, or whose host executable is older than that checkout's HEAD; a bundle whose host or broker is not a debug build (a debug build's programs name object files under `target/debug/deps/`, a release build's never do, and a release build would ignore the data folder and the test key); a bundle that is not arm64, not ad hoc or does not verify, that carries a team identifier, whose name, identifier or minimum macOS version is not the one `scripts/build-desktop.sh` checks, whose rule files are not its checkout's, or that holds a symbolic link or an empty folder; an archive that is not the pinned one; and a copy in which a file carries the quarantine attribute. Nothing in a bundle records its commit, so `BUILD-INFO.txt` writes the commit of the checkout that held the bundle as observed, not stamped, and also the commit of the checkout that gave the kit's scripts and README. On a failure it removes the folder it made. It downloads nothing and builds nothing.
+
+To check a kit by hand, never in CI:
+
+```sh
+sh scripts/verify-desktop.sh --kit-proofs <kit folder>
+```
+
+It first checks the kit without starting anything: its files against `SHA256SUMS`, no symbolic link and no empty folder, no quarantine attribute and no `._` file, its scripts and README equal to the checkout's, the commit in `BUILD-INFO.txt` equal to the checkout's HEAD and its code hashes equal to those of the kit's programs, the signature, a debug host and broker, the rule files, and one refusal of the start script. So it needs a bundle built at the checkout's HEAD. `SHA256SUMS` and `BUILD-INFO.txt` are written by the pack script and are not signed, so these checks find damage and mix-ups, not a deliberate change, and the commit is observed, not proved. Then it starts the kit's application through the kit's start script in a scratch folder, which opens its window on this Mac, waits for a request as `--installed-proofs` does, proves a request through the installed Isabelle, and starts it a second time on the same folder; after each run it checks that nothing in the kit, folders included, changed. It needs about 4 GB free and the checkout's toolchain, since its proof step runs a broker live test with cargo, and it never uses the Keychain or the application's real folder.
+
+The person's own steps on the other Mac are in [`scripts/kit/README.md`](../../scripts/kit/README.md), which goes into every kit. Neither part of `--kit-proofs` has been run on a kit packed at the checkout's HEAD: its static part was seen only up to the commit comparison, its start part has not been run at all, and no kit has been tried on a second Mac.
 
 ## Identifiers
 

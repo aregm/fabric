@@ -3,7 +3,7 @@
 This manual describes the repository's main branch at commit cfeb788, as of 2026-12-13. Today you build
 Fabric Calendar from source as a debug build. There is no release build and no installer yet. Where this manual
 disagrees with a README or with the Google runbook, the README or the runbook is right, and this manual has a
-fault that should be reported.
+fault that should be reported. Its sentences on the offline kit were added later, with the kit's scripts.
 
 ## Contents
 
@@ -334,11 +334,12 @@ Isabelle itself is not in the bundle.
   code identity for macOS. So macOS asks again about a Keychain item that an earlier build made. Section 7 says
   which dialogs to expect.
 - Run the bundle where it was built, from Terminal. The documents do not describe copying the debug bundle to
-  `/Applications` or to another Mac.
+  `/Applications`. For a practice run on another Mac with no network there is the offline kit
+  (`apps/fabric-desktop/README.md`, "The offline kit"). No kit has been tried on a second Mac yet.
 
 Sources: scripts/build-desktop.sh; apps/fabric-desktop/src-tauri/tauri.conf.json;
 apps/fabric-desktop/README.md ("Build and check", "The store", "Installing the rule checker for the installed
-application").
+application", "The offline kit").
 
 ## 5. Checking the build
 
@@ -350,10 +351,11 @@ Note: `verify-desktop.sh` and `verify-contracts.sh --typecheck` download npm pac
 |---|---|---|---|
 | `sh scripts/verify.sh` | format, check, clippy, tests and docs of the Rust workspace (the same set `setup.sh` runs) | the toolchain | no |
 | `sh scripts/verify-contracts.sh --typecheck` | the contract tests in Rust and TypeScript, and Python if you have it | the toolchain; Node; downloads two npm packages | no |
-| `sh scripts/verify-desktop.sh` | the page's typecheck and tests, the broker and bridge with a stand-in rule checker, the host's tests | Node; downloads npm packages | no |
+| `sh scripts/verify-desktop.sh` | the page's typecheck and tests, the broker and bridge with a stand-in rule checker, the host's tests, and on Apple Silicon the refusals of the offline kit's scripts | Node; downloads npm packages | no |
 | `sh scripts/verify-desktop.sh --packaged` | the built bundle, copied to a path with spaces | the bundle; Node 22.18 or later; Fabric Calendar must not be running | yes, for a few seconds |
 | `sh scripts/verify-desktop.sh --live-proofs` | the broker with the real rule checker | Isabelle from 3.3; an otherwise idle Mac | no |
 | `sh scripts/verify-desktop.sh --installed-proofs` | the bundle with Isabelle installed as the Finder layout expects, in a scratch folder | the bundle, the archive from 3.3, about 4 GB free | yes |
+| `sh scripts/verify-desktop.sh --kit-proofs <kit folder>` | an offline kit that `scripts/pack-offline-kit.sh` made: its files, then a practice run started through its start script | a kit packed from a bundle built at the checkout's HEAD; the toolchain; about 4 GB free; the kit's application must not be running | yes |
 
 What the documents say about time:
 
@@ -1267,8 +1269,9 @@ This manual therefore cannot tell you about these:
 
 - A release build: the build script refuses it.
 - A signed package: there is no Developer ID signature and no notarization.
-- An installer or a disk image: none exists. A plan for one, with an offline kit as a first stage, is proposed
-  separately as `docs/plans/calendar-desktop-standalone-installer-plan.md`. Nothing of it is built.
+- An installer or a disk image: none exists. A plan for one is in
+  `docs/plans/calendar-desktop-standalone-installer-plan.md`; it is Proposed. Of it only the scripts of the
+  offline kit exist, its first stage. No kit has been tried on a second Mac.
 - Automatic updates: none exist.
 - Google in the application opened from Finder: it passes no Google variable.
 - Windows and Linux: the application builds only on macOS on Apple Silicon.
