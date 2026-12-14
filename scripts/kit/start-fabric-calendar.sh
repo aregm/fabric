@@ -18,7 +18,8 @@
 #      application's own folder (~/Library/Application Support/ai.paracels.fabric.calendar) or a
 #      folder inside it, not such a folder under any home, not the top folder (/), at most 81
 #      bytes (the agent socket <data folder>/broker/run/agent.sock may be at most 103), its parent
-#      exists, and if it exists it holds nothing but what a practice run puts there;
+#      exists; and, a rule of this script only: if it exists it holds nothing but what a practice
+#      run puts there, and no folder that an interrupted Isabelle installation left;
 #   2. checks that it runs in a kit, that the data folder lies outside the kit, and that the
 #      application beside it is the kit's own: its files match SHA256SUMS, it holds no other file,
 #      its signature verifies, and it is a debug build;
@@ -139,7 +140,13 @@ parent=$(dirname -- "$D")
 # Anything else means the folder is used for something else: Isabelle would be unpacked into it,
 # and a folder named broker in it would be moved.
 if [ -d "$D" ]; then
-    entries=$(ls -A "$D") || refuse "the data folder $D cannot be read."
+    # -q prints a newline in a name as "?", so that one odd name cannot pass as two good ones.
+    entries=$(ls -Aq "$D") || refuse "the data folder $D cannot be read."
+    # The installer unpacks into a temporary folder here and removes it when it ends; one that is
+    # left is from an installation that was cut off, or from one that goes on in another window.
+    unfinished=$(printf '%s\n' "$entries" | grep -x -e '\.install-isabelle\.[A-Za-z0-9]*' | head -n 1 || true)
+    [ -z "$unfinished" ] \
+        || refuse "the data folder $D holds $unfinished, the temporary folder of an Isabelle installation. If another start with this data folder is installing Isabelle right now, wait for it. Otherwise that installation was cut off: remove the folder $D/$unfinished and start again."
     other=$(printf '%s\n' "$entries" | grep -v -x -e 'instance\.lock' -e 'broker' -e 'earlier-runs' \
         -e 'isabelle-user-home' -e 'Isabelle[A-Za-z0-9._-]*' -e '\.DS_Store' -e '' | head -n 3 | tr '\n' ' ' | sed 's/ $//')
     [ -z "$other" ] \

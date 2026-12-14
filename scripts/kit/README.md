@@ -60,8 +60,8 @@ the licences of the programs inside that archive have not been reviewed yet.
 
 3. Start the practice run with the start script and a data folder: a new or empty folder outside the kit, used
    only for these runs. It must be an absolute path of at most 81 bytes (a letter with an accent counts as two), for
-   example `$HOME/FabricPractice`; it is made if it is missing. The script refuses a folder that holds anything
-   else than a practice run puts there:
+   example `$HOME/FabricPractice`; it is made if it is missing, and its parent folder must exist. The script
+   refuses a folder that holds anything else than a practice run puts there:
 
    ```sh
    sh start-fabric-calendar.sh "$HOME/FabricPractice" --synthetic-agent
@@ -127,9 +127,9 @@ Not checked: whether macOS itself keeps anything under the application's identif
 ## BUILD-INFO.txt
 
 BUILD-INFO.txt says what was observed when the kit was packed: the commit of the checkout that held the bundle, the
-time of that commit, the time the application's host program was last modified (close to when it was built), that
-it is a debug build, the code hashes of the application's three programs, the macOS version and date of packing,
-the sizes, the Isabelle version and the archive's SHA-256, and the commit of the checkout that gave the kit's
-scripts and this README. Nothing in the application itself records the commit it was built from, so this is
-observed, not stamped. BUILD-INFO.txt and SHA256SUMS are not signed: they show damage and mix-ups, not a deliberate
-change.
+time of that commit, the time the application's host program was last modified (close to when it was built), that it
+is a debug build, the code hashes of the application's three programs, the macOS version and date of packing, the
+sizes, the Isabelle version and the archive's SHA-256, and the commit of the checkout that gave the kit's scripts
+and this README (and whether they were modified there). Nothing in the application itself records the commit it was
+built from, so this is observed, not stamped. BUILD-INFO.txt and SHA256SUMS are not signed: they show damage and
+mix-ups, not a deliberate change.

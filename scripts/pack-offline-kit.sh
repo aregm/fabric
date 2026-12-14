@@ -241,7 +241,7 @@ finished=
 cleanup() {
     if [ -n "$made" ] && [ -z "$finished" ]; then
         rm -rf "$OUT"
-        echo "The unfinished kit folder $OUT was removed." >&2
+        printf '%s\n' "The unfinished kit folder $OUT was removed." >&2
     fi
 }
 trap cleanup EXIT
@@ -294,7 +294,7 @@ echo "[4/4] The checks of the copy"
 codesign --verify --deep --strict "$OUT/Fabric Calendar.app" || die "the copied bundle's signature does not verify."
 links=$(find "$OUT" -type l)
 [ -z "$links" ] || die "the kit holds symbolic links: $(printf '%s\n' "$links" | tr '\n' ' ')"
-quarantined=$(find "$OUT" -exec sh -c 'for f in "$@"; do if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then echo "$f"; fi; done' sh {} +)
+quarantined=$(find "$OUT" -exec sh -c 'for f in "$@"; do if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then printf "%s\n" "$f"; fi; done' sh {} +)
 [ -z "$quarantined" ] \
     || die "these files of the kit carry the attribute com.apple.quarantine, which a kit must not carry from this Mac; remove it from the sources and pack again: $(printf '%s\n' "$quarantined" | tr '\n' ' ')"
 # Every file but SHA256SUMS, relative to the kit folder, sorted bytewise. The archive's line takes
@@ -330,4 +330,5 @@ finished=1
 printf '%s\n' "The kit: $OUT"
 echo "Its size: $(du -sh "$OUT" | awk '{print $1}')"
 echo "Check it, here or on the other Mac, from the kit folder: shasum -a 256 -c SHA256SUMS"
-printf '%s\n' "The full check, on this Mac only (it starts the application with practice data): sh scripts/verify-desktop.sh --kit-proofs \"$OUT\""
+echo "The full check, on this Mac only (it starts the application with practice data), from the checkout's"
+echo "top folder: sh scripts/verify-desktop.sh --kit-proofs <the kit folder named above>"

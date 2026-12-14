@@ -38,8 +38,9 @@
 # and a bundle that does not exist); and the refusals of the start script that need no kit (no
 # data folder, a relative one, one with '..', the application's own folder and a folder inside
 # it, such a folder under another home, one over 81 bytes, one whose parent does not exist, one
-# that holds other things than a practice run puts there, and a good folder outside a kit). Each
-# must fail with its words and make or change nothing.
+# that holds other things than a practice run puts there, one that holds the temporary folder of
+# an Isabelle installation, and a good folder outside a kit). Each must fail with its words and
+# make or change nothing.
 #
 # With --packaged it copies the bundle to a directory whose path contains spaces, checks that the
 # copy's Contents/Resources/isabelle holds the repository's two rule files and nothing else (no
@@ -839,6 +840,13 @@ kit_scripts() {
     echo note >"$SCRATCH/used/notes.txt"
     refused "a data folder that holds other things" "holds other things than a practice run" \
         sh "$START_SCRIPT" "$SCRATCH/used"
+    # The temporary folder that an Isabelle installation leaves when it is cut off is named as that,
+    # with what to do, and the folder is left where it is.
+    mkdir "$SCRATCH/cut" "$SCRATCH/cut/.install-isabelle.Ab12Cd"
+    refused "a data folder with a cut-off Isabelle installation" "the temporary folder of an Isabelle installation" \
+        sh "$START_SCRIPT" "$SCRATCH/cut"
+    [ -d "$SCRATCH/cut/.install-isabelle.Ab12Cd" ] || die "a refusal of the start script removed a folder in the data folder."
+    rm -rf "$SCRATCH/cut"
     refused "a practice run's own data folder outside a kit" "runs only from an offline kit" \
         sh "$START_SCRIPT" "$SCRATCH/own"
     [ "$(LC_ALL=C ls -A "$SCRATCH/used" | tr '\n' ' ')" = "broker notes.txt " ] \
